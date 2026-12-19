@@ -24,6 +24,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fault_paths import same_path
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("offline_deps", ROOT / "tools/ci/offline_deps.py")
 deps = importlib.util.module_from_spec(SPEC)
@@ -252,7 +255,7 @@ class OfflineDependenciesTests(unittest.TestCase):
             info = real_lstat(path, *args, **kwargs)
             fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
             # Junctions and unknown reparse tags can retain directory mode.
-            fields["st_file_attributes"] = 0x400 if Path(path) == marked else 0
+            fields["st_file_attributes"] = 0x400 if same_path(path, marked) else 0
             return SimpleNamespace(**fields)
 
         with patch.object(deps._PATH_SAFETY, "WINDOWS", True), \
@@ -284,7 +287,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         def metadata(path, *args, **kwargs):
             info = real_lstat(path, *args, **kwargs)
             fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
-            fields["st_file_attributes"] = 0x400 if inject and Path(path) == nested else 0
+            fields["st_file_attributes"] = 0x400 if inject and same_path(path, nested) else 0
             return SimpleNamespace(**fields)
 
         with patch.object(deps._PATH_SAFETY, "WINDOWS", True), \
@@ -339,7 +342,7 @@ class OfflineDependenciesTests(unittest.TestCase):
 
         with patch.object(deps._PATH_SAFETY, "WINDOWS", True), \
                 patch.object(deps._PATH_SAFETY, "is_reparse_point", side_effect=lambda p:
-                             inject and Path(p) == source), \
+                             inject and same_path(p, source)), \
                 patch.object(deps.shutil, "copytree", side_effect=copytree):
             with self.assertRaisesRegex(deps.DependencyError, "reparse point"):
                 self.stage()
@@ -354,7 +357,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         content.write_text("preserved\n", encoding="utf-8")
         with patch.object(deps._PATH_SAFETY, "WINDOWS", True), \
                 patch.object(deps._PATH_SAFETY, "is_reparse_point", side_effect=lambda p:
-                             Path(p) == destination):
+                             same_path(p, destination)):
             with self.assertRaisesRegex(deps.DependencyError, "reparse point"):
                 deps.remove_stage(destination)
         self.assertEqual(content.read_text(encoding="utf-8"), "preserved\n")
@@ -601,7 +604,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         is_symlink = Path.is_symlink
         before = self.fixture_state()
         # No symlink privilege is needed to check refusal ordering on Windows.
-        with patch.object(Path, "is_symlink", lambda path: path == scratch or is_symlink(path)), \
+        with patch.object(Path, "is_symlink", lambda path: same_path(path, scratch) or is_symlink(path)), \
                 patch.object(deps, "reject_reparse_points", side_effect=AssertionError("reparse lookup ran")), \
                 patch.object(deps, "verify", side_effect=AssertionError("verification ran")):
             with self.assertRaisesRegex(deps.DependencyError, "symlinked scratch root"):
@@ -752,7 +755,7 @@ class OfflineDependenciesTests(unittest.TestCase):
 
         def fail(source, target, *args, **kwargs):
             result = real_copy(source, target, *args, **kwargs)
-            if Path(target) == dest / "sample":
+            if same_path(target, dest / "sample"):
                 raise original
             return result
 
@@ -787,7 +790,7 @@ class OfflineDependenciesTests(unittest.TestCase):
 
                 def lstat(path, *args, **kwargs):
                     info = real_lstat(path, *args, **kwargs)
-                    if Path(path) in simulated_links:
+                    if any(same_path(path, link, follow_symlinks=False) for link in simulated_links):
                         fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
                         fields["st_mode"] = stat.S_IFLNK | 0o777
                         return SimpleNamespace(**fields)
@@ -824,7 +827,7 @@ class OfflineDependenciesTests(unittest.TestCase):
 
                 def copy(source, target, *args, **kwargs):
                     result = real_copy(source, target, *args, **kwargs)
-                    if phase == "copy" and Path(target) == dest / "sample":
+                    if phase == "copy" and same_path(target, dest / "sample"):
                         fail()
                     return result
 
@@ -1139,7 +1142,7 @@ class OfflineDependenciesTests(unittest.TestCase):
                         fields = {key: getattr(info, key) for key in dir(info) if key.startswith("st_")}
                         fields["st_ino" if metadata.endswith("inode") else "st_dev"] = 0
                         return SimpleNamespace(**fields)
-                    if path == init and observing:
+                    if same_path(path, init) and observing:
                         if metadata == "denied":
                             raise PermissionError("lookup denied")
                         if metadata == "interrupted":
@@ -1354,7 +1357,7 @@ class OfflineDependenciesTests(unittest.TestCase):
 
         def link_stat(path, *args, **kwargs):
             info = lstat(path, *args, **kwargs)
-            if path == alias:
+            if same_path(path, alias):
                 return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
             return info
 
@@ -1364,12 +1367,12 @@ class OfflineDependenciesTests(unittest.TestCase):
             expected = deps.DependencyError if isinstance(failure, RuntimeError) or failure.errno == errno.ELOOP else OSError
             for target in (alias, self.source):
                 def failed_resolve(path):
-                    if path == target:
+                    if same_path(path, target):
                         raise failure
                     return resolve(path)
 
                 with self.subTest(target=target, failure=failure), patch.object(Path, "lstat", link_stat), \
-                        patch.object(os, "readlink", lambda path: "alias" if Path(path) == alias else readlink(path)), \
+                        patch.object(os, "readlink", lambda path: "alias" if same_path(path, alias) else readlink(path)), \
                         patch.object(Path, "resolve", failed_resolve):
                     for action in (lambda: deps.source_digest(self.source), self.verify, self.stage):
                         with self.subTest(action=action), self.assertRaises(expected):
@@ -1393,7 +1396,7 @@ class OfflineDependenciesTests(unittest.TestCase):
             expected = deps.DependencyError if isinstance(failure, RuntimeError) or failure.errno == errno.ELOOP else OSError
             for target, action in cases:
                 def failed_resolve(path):
-                    if path == target:
+                    if same_path(path, target):
                         raise failure
                     return resolve(path)
 
@@ -1425,7 +1428,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         lstat, readlink, resolve, exists = Path.lstat, os.readlink, Path.resolve, Path.exists
 
         def link_stat(path, *args, **kwargs):
-            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777) if path == alias else lstat(path, *args, **kwargs)
+            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777) if same_path(path, alias) else lstat(path, *args, **kwargs)
 
         # Equality with the source root is allowed for source links, whereas
         # Git metadata must be strictly inside its cache. A sibling source
@@ -1438,9 +1441,9 @@ class OfflineDependenciesTests(unittest.TestCase):
         before = self.fixture_state()
         for target, resolved, present, refusal in cases:
             with self.subTest(target=target), patch.object(Path, "lstat", link_stat), \
-                    patch.object(os, "readlink", lambda path: target if Path(path) == alias else readlink(path)), \
-                    patch.object(Path, "resolve", lambda path: resolved if path == alias else resolve(path)), \
-                    patch.object(Path, "exists", lambda path: present if path == alias else exists(path)):
+                    patch.object(os, "readlink", lambda path: target if same_path(path, alias) else readlink(path)), \
+                    patch.object(Path, "resolve", lambda path: resolved if same_path(path, alias) else resolve(path)), \
+                    patch.object(Path, "exists", lambda path: present if same_path(path, alias) else exists(path)):
                 if refusal:
                     with self.assertRaisesRegex(deps.DependencyError, refusal):
                         deps.source_digest(self.source)
@@ -1790,16 +1793,16 @@ class CachedGitSafetyTests(unittest.TestCase):
                 is_link, is_file, readlink = Path.is_symlink, Path.is_file, os.readlink
 
                 def link_type(path):
-                    if not real_links and path.parent == root and path.name in targets:
+                    if not real_links and Path(path).name in targets and same_path(Path(path).parent, root):
                         return True
                     return is_link(path)
 
                 def file_type(path):
-                    return False if path == unknown else is_file(path)
+                    return False if same_path(path, unknown) else is_file(path)
 
                 def link_value(path):
-                    if not real_links and path.parent == root and path.name in targets:
-                        return targets[path.name][0]
+                    if not real_links and Path(path).name in targets and same_path(Path(path).parent, root):
+                        return targets[Path(path).name][0]
                     return readlink(path)
 
                 expected = {"nested/payload": b"nested\xff",
@@ -2251,7 +2254,7 @@ class CachedGitSafetyTests(unittest.TestCase):
                         OSError(errno.EIO, "partial metadata lookup"),
                         FileNotFoundError("metadata disappeared"), None):
             def lookup(path, *args, **kwargs):
-                if path == entry:
+                if same_path(path, entry):
                     if failure is not None:
                         raise failure
                     return SimpleNamespace(st_mode=stat.S_IFIFO | 0o600)
@@ -2377,7 +2380,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         read_text = Path.read_text
 
         def unreadable(path, *args, **kwargs):
-            if path == config:
+            if same_path(path, config):
                 raise PermissionError("unreadable Git config")
             return read_text(path, *args, **kwargs)
 
@@ -2604,7 +2607,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         resolve = Path.resolve
         for target in (self.cache / "objects", self.base / "outside", self.cache):
             with self.subTest(target=target), patch.object(
-                    Path, "resolve", lambda path: target if path == alias else resolve(path)), \
+                    Path, "resolve", lambda path: target if same_path(path, alias) else resolve(path)), \
                     patch.object(deps, "reject_reparse_points") as check:
                 if target == self.cache / "objects":
                     self.assertEqual(deps.contained(alias, self.cache), target)
@@ -2614,7 +2617,7 @@ class CachedGitSafetyTests(unittest.TestCase):
                 self.assertEqual([call.args[0] for call in check.call_args_list], [alias, self.cache])
         for failure in (PermissionError("unreadable alias"), RuntimeError("cyclic alias")):
             def failed_resolve(path):
-                if path == alias:
+                if same_path(path, alias):
                     raise failure
                 return resolve(path)
             with self.subTest(failure=type(failure)), patch.object(Path, "resolve", failed_resolve), \
@@ -3329,7 +3332,7 @@ class ScratchPreparationTests(unittest.TestCase):
         entry.parent.mkdir()
         entry.write_bytes(b"placeholder")
         lstat = Path.lstat
-        with patch.object(Path, "lstat", lambda path: SimpleNamespace(st_mode=0) if path == entry else lstat(path)):
+        with patch.object(Path, "lstat", lambda path: SimpleNamespace(st_mode=0) if same_path(path, entry) else lstat(path)):
             self.refused()
         if os.name == "posix":
             entry.unlink()
@@ -3349,7 +3352,7 @@ class ScratchPreparationTests(unittest.TestCase):
             def metadata(path, *args, **kwargs):
                 info = lstat(path, *args, **kwargs)
                 fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
-                fields.update(st_file_attributes=0x400 if Path(path) == marked else 0,
+                fields.update(st_file_attributes=0x400 if same_path(path, marked) else 0,
                               st_reparse_tag=0xDEADBEEF)
                 return SimpleNamespace(**fields)
             before = self.state()
@@ -3364,7 +3367,7 @@ class ScratchPreparationTests(unittest.TestCase):
                          "scratch/local-tidy", "scratch/offline-deps", "scratch/offline-init.cmake"):
             target = self.root / relative
             with self.subTest(relative=relative), patch.object(
-                    Path, "resolve", lambda path: self.outside if path == target else resolve(path)):
+                    Path, "resolve", lambda path: self.outside if same_path(path, target) else resolve(path)):
                 self.refused()
 
     def test_documented_preparation_refuses_lookup_resolution_and_partial_scan_errors_without_writes(self):
@@ -3379,7 +3382,7 @@ class ScratchPreparationTests(unittest.TestCase):
         for method, original in (("lstat", lstat), ("scandir", scandir)):
             for failure in (PermissionError(errno.EACCES, "scan denied"), OSError(errno.EIO, "partial scan")):
                 def failed(path, *args, **kwargs):
-                    if Path(path) == entry.parent:
+                    if same_path(path, entry.parent):
                         raise failure
                     return original(path, *args, **kwargs)
                 before = self.state()
@@ -3408,13 +3411,13 @@ class ScratchPreparationTests(unittest.TestCase):
                 raise OSError(errno.EIO, "partial directory scan")
 
         before = self.state()
-        with patch.object(os, "scandir", lambda path: PartialScan() if Path(path) == entry.parent else scandir(path)):
+        with patch.object(os, "scandir", lambda path: PartialScan() if same_path(path, entry.parent) else scandir(path)):
             self.assertEqual(self.preparation(), 1)
         self.assertEqual(self.state(), before)
         mkdir = Path.mkdir
         for failure in (PermissionError(errno.EACCES, "creation denied"), OSError(errno.EIO, "creation failed")):
             def failed_mkdir(path, *args, **kwargs):
-                if path == self.root / "scratch/tmp":
+                if same_path(path, self.root / "scratch/tmp"):
                     raise failure
                 return mkdir(path, *args, **kwargs)
             with self.subTest(failure=failure), patch.object(Path, "mkdir", failed_mkdir):
@@ -3422,7 +3425,7 @@ class ScratchPreparationTests(unittest.TestCase):
         # An I/O error creating the second directory may leave the first
         # empty directory; no cleanup may remove a pre-existing occupant.
         def failed_cache_mkdir(path, *args, **kwargs):
-            if path == self.root / "scratch/ccache":
+            if same_path(path, self.root / "scratch/ccache"):
                 raise PermissionError(errno.EACCES, "cache creation denied")
             return mkdir(path, *args, **kwargs)
         before = self.state()

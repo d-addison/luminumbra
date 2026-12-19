@@ -1812,6 +1812,11 @@ static bool ProcessMesh(const std::string& input_path,
         return false;
     }
 
+    if (kit && output_path.ends_with(".finishes.json")) {
+        const bool ok = Luminumbra::Kit::CompileKitMaterials(*data, output_path);
+        cgltf_free(data);
+        return ok;
+    }
     if (kit) {
         if (!Luminumbra::Kit::ValidateKitMaterials(*data)) {
             cgltf_free(data);
@@ -2063,7 +2068,8 @@ int main(int argc, char* argv[]) {
         std::cerr << "       asset_processor <kit-dir> <output-dir> --kit-manifest <sha256> "
                      "<physical_materials.json>\n";
         std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD3 from LOD0\n";
-        std::cerr << "  --kit: enforce kit GLB material rules for mesh or morph output\n";
+        std::cerr << "  --kit: enforce kit material rules for mesh or morph output, or compile "
+                     "material bindings to .finishes.json\n";
         std::cerr << "  --max-tris N: for.lmesh output, simplify toward N triangles, bounded by "
                      "topology and error (LOD0)"
                   << std::endl;
@@ -2208,6 +2214,10 @@ int main(int argc, char* argv[]) {
             std::cerr << "Error: unrecognized argument '" << arg << "'" << std::endl;
             return 1;
         }
+    }
+    if (output_path.ends_with(".finishes.json") && (!kit || argc != 4)) {
+        ImportError("kit.finish", "Finish readback requires only --kit.");
+        return 1;
     }
     if (kit && emit_lods) {
         if (max_tris || !output_path.ends_with(".lmesh")) {
