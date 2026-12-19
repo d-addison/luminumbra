@@ -150,7 +150,7 @@
     "res/shaders/magical_particles.frag": "512f0b9879ef3ded2d3b082bebfe72571bd190c5264960f5d336f5fa9241f5a0",
     "res/shaders/skybox.frag": "883e2a90a1ff4ffc6e4b27af8e5666095feb44d4296ab2c78c80c48c9a93cec4",
     "res/shaders/ssao.vert": "f5c6db443362910b98714dd5dcfb5bc1c54e4e23e4a87f1cfc043f07ee01777c",
-    "res/shaders/static_asset.frag": "38945ff338541c021f1b4d736648794cc556ce09183d520d76a28e7843e08d2c",
+    "res/shaders/static_asset.frag": "52808e5cae07f389f983bcc2eb1fdced9e778500c95f27cc7b944abf9a2b71ca",
     "res/shaders/static_asset.vert": "3c6ca3b3154e0f28bbecd1c5fa2048b09e6623a1a58823b64d6a01e5f78e475d",
     "res/shaders/surface_weather.glsl": "f9286ed84efc8c4ee816f0dd117e0b83c1306ab17d886ce2d4d117b2c93bbdbc",
     "res/shaders/taau_resolve.frag": "c549bb470d85835c64cf1d6f70f1f3c540afe0df6ba2b9701a92e5bf937a92d2",
