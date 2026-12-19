@@ -1,14 +1,18 @@
-// The same indexed part, production shaders and camera for both texture paths.
+// The same indexed part, production shaders and camera for every texture path.
 
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <luminumbra/rendering/StaticRenderer.h>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace {
 using namespace Luminumbra::Rendering;
@@ -54,24 +58,41 @@ void LoadPng(StaticMaterial& material, const fs::path& root) {
     }
 }
 
-StaticFrame Render(StaticRenderer& renderer, const fs::path& root, bool basis, bool fallback) {
-    const auto mesh = root / (basis ? "basis.lmesh" : "png.lmesh");
+using Formats = std::array<StaticStorage, 5>;
+constexpr Formats kBasis{StaticStorage::Bc1,
+                         StaticStorage::Bc7,
+                         StaticStorage::Bc5,
+                         StaticStorage::Bc7,
+                         StaticStorage::Bc1};
+constexpr Formats kDirect{StaticStorage::Bc7,
+                          StaticStorage::Bc7,
+                          StaticStorage::Bc5,
+                          StaticStorage::Bc7,
+                          StaticStorage::Bc7};
+constexpr Formats kMask{StaticStorage::Bc7,
+                        StaticStorage::Bc7,
+                        StaticStorage::Bc5,
+                        StaticStorage::Bc4,
+                        StaticStorage::Bc7};
+
+// Without formats the part samples the PNG reference maps.
+StaticFrame Render(StaticRenderer& renderer,
+                   const fs::path& root,
+                   const std::string& name,
+                   const Formats* formats,
+                   bool fallback) {
+    const auto mesh = root / (name + ".lmesh");
     auto material = std::make_shared<StaticMaterial>();
-    material->identity = fallback ? "fallback" : mesh.string();
+    material->identity = mesh.string() + (fallback ? "#fallback" : "");
     material->metallic = 0;
     material->emissive = {.6, .5, .4};
-    if (basis) {
+    if (formats) {
         renderer.LoadKitTextures(*material, mesh.string(), 0, fallback);
         const auto& maps = material->textures;
-        Check(maps[1].texture == maps[3].texture, "ORM uploaded twice");
-        constexpr auto formats = std::to_array<StaticStorage>({StaticStorage::Bc1,
-                                                               StaticStorage::Bc7,
-                                                               StaticStorage::Bc5,
-                                                               StaticStorage::Bc7,
-                                                               StaticStorage::Bc1});
-        for (std::size_t i = 0; i < formats.size(); ++i)
+        Check(formats == &kMask || maps[1].texture == maps[3].texture, "ORM uploaded twice");
+        for (std::size_t i = 0; i < formats->size(); ++i)
             Check(maps[i].texture &&
-                      maps[i].texture->storage == (fallback ? StaticStorage::Rgba8 : formats[i]),
+                      maps[i].texture->storage == (fallback ? StaticStorage::Rgba8 : (*formats)[i]),
                   "Unexpected transcode format");
         if (!fallback) {
             // BC5's second BC4 block must encode normal Y, never opaque alpha.
@@ -125,18 +146,36 @@ int main(int argc, char** argv) {
     try {
         Check(argc == 2, "Expected fixture directory");
         StaticRenderer renderer(KIT_SHADER_ROOT, true);
-        StaticMaterial damaged;
-        damaged.identity = "damaged";
-        try {
-            renderer.LoadKitTextures(damaged, (fs::path(argv[1]) / "damaged.lmesh").string(), 0);
-            throw std::runtime_error("Accepted damaged kit texture");
-        } catch (const std::runtime_error& error) {
-            Check(std::string_view(error.what()).find("SHA-256") != std::string_view::npos,
-                  "Expected kit texture integrity refusal");
+        const fs::path root = argv[1];
+        // Integrity, BC format and binding role refusals at load.
+        for (const auto& [name, expected] : std::to_array<std::pair<const char*, std::string_view>>(
+                 {{"damaged", "SHA-256"},
+                  {"mismatch", "BC format does not match map kind"},
+                  {"role", "map kind does not match binding role"}})) {
+            StaticMaterial refused;
+            refused.identity = name;
+            try {
+                renderer.LoadKitTextures(
+                    refused, (root / (std::string(name) + ".lmesh")).string(), 0);
+                throw std::runtime_error("Accepted invalid kit texture");
+            } catch (const std::runtime_error& error) {
+                std::cout << name << ": " << error.what() << '\n';
+                Check(std::string_view(error.what()).find(expected) != std::string_view::npos,
+                      "Expected kit texture refusal");
+            }
         }
-        const auto reference = Render(renderer, argv[1], false, false);
-        Compare(reference, Render(renderer, argv[1], true, false));
-        Compare(reference, Render(renderer, argv[1], true, true));
+        const auto reference = Render(renderer, root, "png", nullptr, false);
+        for (const bool fallback : {false, true}) {
+            Compare(reference, Render(renderer, root, "basis", &kBasis, fallback));
+            Compare(reference, Render(renderer, root, "bc", &kDirect, fallback));
+            // A separate occlusion mask changes shading, so check coverage. The
+            // other maps match the direct part's bytes, and a frame retires only
+            // textures it did not use, so the mask is the one new upload.
+            const auto mask = Render(renderer, root, "mask", &kMask, fallback);
+            Check(mask.coverage8 == reference.coverage8 && mask.draw_count == 1 &&
+                      mask.uploaded_textures == 1,
+                  "Mask part coverage or upload count mismatch");
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

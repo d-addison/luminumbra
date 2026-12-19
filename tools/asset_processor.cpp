@@ -1779,6 +1779,21 @@ static size_t g_max_tris = 0;
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 static int g_only_primitive = -1;
 
+// --texture-mode bc|basis selects the kit texture payload. Direct BC is the
+// first-party default; Basis Universal stays available per part.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+static Luminumbra::Kit::TextureMode g_texture_mode = Luminumbra::Kit::TextureMode::Bc;
+
+static bool ParseTextureMode(const std::string& value) {
+    if (value == "bc" || value == "basis") {
+        g_texture_mode =
+            value == "bc" ? Luminumbra::Kit::TextureMode::Bc : Luminumbra::Kit::TextureMode::Basis;
+        return true;
+    }
+    std::cerr << "Error: --texture-mode needs bc or basis" << std::endl;
+    return false;
+}
+
 static bool ProcessMesh(const std::string& input_path, const std::string& output_path, bool kit) {
     cgltf_options options = {};
     cgltf_data* data = nullptr;
@@ -1810,7 +1825,7 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
 
     if (kit) {
         if (!Luminumbra::Kit::ValidateKitMaterials(*data) ||
-            !Luminumbra::Kit::WriteKitTextures(*data, output_path)) {
+            !Luminumbra::Kit::WriteKitTextures(*data, output_path, g_texture_mode)) {
             cgltf_free(data);
             return false;
         }
@@ -2025,7 +2040,8 @@ void process_gltf(const std::string& input_path, const std::string& output_path)
 }
 
 int main(int argc, char* argv[]) {
-    if (argc > 1 && std::string_view(argv[1]) == "--decode-ktx2")
+    if (argc > 1 && (std::string_view(argv[1]) == "--decode-ktx2" ||
+                     std::string_view(argv[1]) == "--encode-ktx2"))
         return Luminumbra::Kit::TextureCommand(argc, argv) ? 0 : 1;
     g_only_primitive = -1;
     g_max_tris = 0;
@@ -2035,6 +2051,9 @@ int main(int argc, char* argv[]) {
                      "[target_size] [--preview-png] [--max-tris N]"
                   << std::endl;
         std::cerr << "  --kit: enforce kit GLB material rules for mesh or morph output\n";
+        std::cerr << "  --texture-mode bc|basis: with --kit, write direct BC (default) or Basis "
+                     "Universal KTX2 maps\n";
+        std::cerr << "  --decode-ktx2|--encode-ktx2 KIND INPUT OUTPUT: transcode one kit map\n";
         std::cerr << "  --max-tris N: for.lmesh output, simplify toward N triangles, bounded by "
                      "topology and error (LOD0)"
                   << std::endl;
@@ -2072,7 +2091,9 @@ int main(int argc, char* argv[]) {
     };
 
     if (ends_with(output_path, ".lmorph")) {
-        const bool kit = argc == 4 && std::string(argv[3]) == "--kit";
+        const bool kit = (argc == 4 || argc == 6) && std::string(argv[3]) == "--kit";
+        if (argc == 6 && (std::string(argv[4]) != "--texture-mode" || !ParseTextureMode(argv[5])))
+            return 1;
         if (argc != 3 && !kit) {
             std::cerr
                 << "Error: The static morph profile accepts no LOD/texture/primitive switches\n";
@@ -2082,7 +2103,7 @@ int main(int argc, char* argv[]) {
         if (kit)
             check = [&](const cgltf_data& data) {
                 return Luminumbra::Kit::ValidateKitMaterials(data) &&
-                       Luminumbra::Kit::WriteKitTextures(data, output_path);
+                       Luminumbra::Kit::WriteKitTextures(data, output_path, g_texture_mode);
             };
         return process_morph_gltf_checked(argv[1], output_path, check) ? 0 : 1;
     }
@@ -2157,6 +2178,7 @@ int main(int argc, char* argv[]) {
     // picks these by camera distance; missing variants fall back to LOD0. This is
     // a render-only optimization and does not change the LOD0 output.
     bool kit = false;
+    bool texture_mode = false;
     bool emit_lods = false;
     for (int a = 3; a < argc; ++a) {
         const std::string arg = argv[a];
@@ -2176,12 +2198,20 @@ int main(int argc, char* argv[]) {
             }
         } else if (arg == "--kit") {
             kit = true;
+        } else if (arg == "--texture-mode" && a + 1 < argc) {
+            if (!ParseTextureMode(argv[++a]))
+                return 1;
+            texture_mode = true;
         } else if (arg == "--emit-lods") {
             emit_lods = true;
         } else {
             std::cerr << "Error: unrecognized argument '" << arg << "'" << std::endl;
             return 1;
         }
+    }
+    if (texture_mode && !kit) {
+        std::cerr << "Error: --texture-mode needs --kit" << std::endl;
+        return 1;
     }
     g_max_tris = max_tris;
     if (!ProcessMesh(argv[1], output_path, kit))

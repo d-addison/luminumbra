@@ -150,7 +150,9 @@ inputs put `asset_processor` on PATH or set `LUMINUMBRA_ASSET_PROCESSOR` to the
 executable so Python can use the same decoder as native admission.
 
 `asset_processor part.glb part.lmesh --kit` emits `part.lmesh.textures.json`
-and numbered `part.lmesh.N.ktx2` files. Ship these together. The index records
+and numbered `part.lmesh.N.ktx2` files. The default `--texture-mode bc` writes
+direct BC payloads and `--texture-mode basis` writes Basis Universal ones.
+Ship these together. The index records
 the source material, slot, UV set, sampler, map kind, image index, SHA-256 and
 byte counts. A shared packed image for occlusion and metallic-roughness uses
 one output. The mesh ABI, ordinary PNG import and standalone `.ltex` stay
@@ -159,6 +161,29 @@ New encodes also carry a `luminumbra.payloadSha256` KTX key for the bytes
 following the key/value section, covering the codebook and all mip levels.
 The loader checks it when present. External GLBs retain the bundle SHA-256 pin.
 
+Direct BC payloads store one Zstandard level 9 frame per mip. Each map kind
+has exactly one Vulkan format and data format descriptor. The loader refuses
+any other pairing, a descriptor that differs from the one the processor writes,
+and Zstandard frames whose size does not match the level.
+
+| Map | Kind | Format | Maximum RMS error per channel |
+| --- | --- | --- | ---: |
+| Base colour, emissive | `color`, `emissive` | BC7 sRGB | 10 (alpha 4) |
+| ORM | `orm` | BC7 | 8 (alpha 4) |
+| Tangent normal | `normal` | BC5, red and green | 8 |
+| Image used only for occlusion | `mask` | BC4 | 8 |
+| Linear HDR data | `hdr` | BC6H unsigned float | 5% of the RGB RMS |
+
+BC7 blocks come from the slowest UASTC search transcoded for the lowest BC7
+error. BC4 and BC5 use the Basis BC4 encoder and BC6H uses its fast encoder.
+An image shared between occlusion and metallic-roughness stays ORM. No glTF
+material slot carries HDR. Use `asset_processor --encode-ktx2 hdr in.hdr
+out.ktx2` and `--decode-ktx2 KIND in.ktx2 out` to convert one map of any kind.
+Decoding writes mip zero as RGBA8, or RGBA16F for HDR. `KHR_texture_basisu`
+images must contain Basis payloads, never direct BC.
+
+Basis mode uses these encodings:
+
 | Map | Transfer | PNG encoding | Maximum RMS error per RGB channel | Preferred GPU format |
 | --- | --- | --- | ---: | --- |
 | Base colour | sRGB | ETC1S quality 200 for opaque inputs, otherwise UASTC | 10 | BC1 for opaque ETC1S, BC7 otherwise |
@@ -166,7 +191,7 @@ The loader checks it when present. External GLBs retain the bundle SHA-256 pin.
 | Tangent normal | Linear | UASTC | 8 | BC5, storing red and green |
 | Occlusion, roughness, metallic (ORM) | Linear | UASTC | 8 | BC7 |
 
-Use UASTC level 3 with Zstandard level 6. The pinned encoder runs single threaded.
+Basis mode uses UASTC level 3 with Zstandard level 6. The pinned encoder runs single threaded.
 Measure mip zero after decoding to RGBA8 against the source PNG in byte units.
 The alpha bound is 4 for every map. Retry over-budget ETC1S with UASTC and
 refuse over-budget UASTC. Generate box-filtered mips down to 1×1, with colour
@@ -177,8 +202,12 @@ straight alpha and no swizzle. The maximum axis is 16,384 texels.
 `Kit::LoadTextures` verifies and transcodes all levels at load. The OpenGL static
 pass reconstructs positive normal Z from BC5. Backends can use BC7 if BC1 or
 BC5 is unavailable and RGBA8 when no suitable block format is supported.
-The software GL gate compares the same triangle rendered from PNG and KTX2
-with both desktop formats and forced RGBA8. Coverage must be identical. Over
+Direct BC levels upload as stored. A backend without the format gets a CPU
+decode to RGBA8, or RGBA16F for BC6H. The index kind must match the binding
+role, and only `occlusionTexture` accepts a mask.
+The software GL gate compares the same triangle rendered from PNG and from
+both KTX2 modes, with desktop formats and with forced RGBA8. Coverage must be
+identical. Over
 covered RGB samples the mean absolute error must be at most 5 and the maximum
 at most 20 in 8-bit output.
 
@@ -190,7 +219,9 @@ The two GLBs in `atlas-fixture-v1` have no maps, so both savings are zero bytes.
 For a textured control, `WorldContentKitTextures` generates a 64×32 part with
 four distinct images and five bindings. On the Linux reference build the PNGs
 total 8,784 bytes and the KTX2 files 7,348 bytes. The complete chains use
-43,696 bytes as RGBA8 and 8,304 bytes as BC1, BC5 and BC7.
+43,696 bytes as RGBA8 and 8,304 bytes as BC1, BC5 and BC7. In the default
+direct mode the KTX2 files total 10,146 bytes and the chains 11,072 bytes
+as BC5 and BC7.
 
 Enable `LUMINUMBRA_ENABLE_STATIC_PREVIEW` for `WorldContentKitTextureSoftwareGL`
 on Linux. It calls `StaticRenderer::LoadKitTextures` with the authored material

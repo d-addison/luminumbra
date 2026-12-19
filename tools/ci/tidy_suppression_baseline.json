@@ -529,6 +529,18 @@
       ],
       "scope": [],
       "target": "static int g_only_primitive = - 1 ;"
+    },
+    {
+      "path": "tools/asset_processor.cpp",
+      "directive": "NOLINTNEXTLINE",
+      "checks": [
+        "cppcoreguidelines-avoid-non-const-global-variables"
+      ],
+      "patterns": [
+        "cppcoreguidelines-avoid-non-const-global-variables"
+      ],
+      "scope": [],
+      "target": "static Luminumbra : : Kit : : TextureMode g_texture_mode = Luminumbra : : Kit : : TextureMode : : Bc ;"
     }
   ],
   "tracked_global_tus": []
