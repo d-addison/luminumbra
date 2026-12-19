@@ -734,6 +734,13 @@ target_link_libraries(world_content_kit_test PRIVATE gtest luminumbra_client)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 
+add_executable(surface_weather_test common/SurfaceWeather_test.cpp)
+target_include_directories(surface_weather_test PRIVATE ../src)
+target_link_libraries(surface_weather_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(surface_weather_test)
+luminumbra_pin_fp_determinism(surface_weather_test)
+add_test(NAME SurfaceWeather COMMAND surface_weather_test)
+
 # Use the same static geometry and lighting passes as the live developer panel.
 set(_browser_fixture "${CMAKE_CURRENT_BINARY_DIR}/kit-browser")
 add_executable(kit_browser_test client/kit_browser_test.cpp
