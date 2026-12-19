@@ -149,7 +149,7 @@ def build_presets(table=None, recipes=None):
     return {
         "schema": SCHEMA,
         "default": table["default"],
-        "extensions": table["extensions"],
+        "extensions": table["legacy_extensions"],
         "classes": out,
     }
 
