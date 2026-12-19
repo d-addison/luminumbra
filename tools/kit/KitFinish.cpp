@@ -386,7 +386,7 @@ bool ValidateKitMaterials(const cgltf_data& data) {
         // Read authored numbers as doubles. cgltf's rounded float factors can change
         // an inclusive comparison at a limit, and do not retain JSON scalar types.
         const auto doc = Json::parse(data.json, data.json + data.json_size);
-        const auto& allowed = table.at("extensions");
+        const auto& allowed = table.at("legacy_extensions");
         for (const auto* field : {"extensionsUsed", "extensionsRequired"}) {
             if (doc.contains(field))
                 for (const auto& name : doc.at(field))
