@@ -8874,8 +8874,30 @@ bool SHIELD_WorldSystem::sample_collision_layers(
                 return false;
             slabs[count++] = std::move(source);
         } else {
+            // A resident record without a lattice (heightmap-only authority)
+            // defines its surface through the samples. When the generator's
+            // lattice would contradict them, keep the heights.
+            auto resident = find_streamed_chunk(coords);
+            if (!resident) {
+                const auto parked = m_parked.find(Chunk::calculate_id(coords));
+                if (parked != m_parked.end())
+                    resident = parked->second.chunk;
+            }
+            if ((!resident || !resident->has_terrain_authority()) && !resolved.empty()) {
+                const auto& slab_source = resolved[static_cast<u32>(y) % resolved.size()];
+                if (slab_source && slab_source->get_coords() == coords)
+                    resident = slab_source;
+            }
+            const bool heights_only =
+                resident && resident->has_terrain_authority() && resident->sdf_data.empty();
             auto generated = std::make_shared<Chunk>(coords);
             GenerateChunkData(*generated);
+            if (heights_only && !std::ranges::equal(generated->heightmap_data, heights)) {
+                cached.layer_heights.assign(heights.begin(), heights.end());
+                cached.layers.reset();
+                cached.layers_ready = true;
+                return true;
+            }
             slabs[count++] = std::move(generated);
         }
     }

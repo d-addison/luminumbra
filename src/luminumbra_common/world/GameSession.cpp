@@ -2090,6 +2090,9 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
                                          ? Persistence::StableChecksum(m_savedPresetJson)
                                          : std::string{},
             .owner_world_seed = m_numericSeed,
+            .owner_terrain = m_worldSystem && m_continuationOptions.owner_continuation
+                                 ? std::make_shared<TerrainGenParams>(m_worldSystem->get_params())
+                                 : nullptr,
             .owner_preset_identity = m_presetContentHash.substr(0, 16),
             .owner_roster_count = m_ownerRosterCount,
             .owner_moving_anchor = m_ownerMovingAnchor,
@@ -3982,6 +3985,11 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
                                                 : saved.metadata.resolvedSeed);
     auto state_options = options;
     state_options.owner_world_seed = static_cast<std::uint32_t>(prepared->world_seed);
+    if (options.owner_continuation) {
+        auto params = std::make_shared<TerrainGenParams>(preset.params);
+        ClampTerrainParams(*params);
+        state_options.owner_terrain = std::move(params);
+    }
     state_options.owner_preset_identity = preset.preset_content_hash.substr(0, 16);
     if (options.body_plan)
         state_options.saved_preset_checksum = Persistence::StableChecksum(saved.preset_json);
@@ -5716,6 +5724,11 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         body::GatherBox gather;
         gather.min = MillimetresToMetres(box.min_mm);
         gather.max = MillimetresToMetres(box.max_mm);
+        // Include the full up/across/down stair sweep and standing headroom.
+        constexpr float extra =
+            static_cast<float>(body::kLayerStepMm - kBodyGatherMarginMm) / 1000.0f;
+        gather.min.y -= extra;
+        gather.max.y += extra;
         return Systems::gather_sweep_candidates(*m_physicsSystem, lease, gather, set, budget);
     };
     hooks.pose = [&](const body::BodyKey& key,
@@ -8351,47 +8364,62 @@ bool GameSession::ReadPreparedWorldState(
         return false;
     }
     if (state.continuation) {
+        // Rebuild derived terrain before restoring contacts. The isolated
+        // sampler uses the saved preset/seed and the admitted authority, including
+        // cold edits. It never consults the world being replaced.
+        if (!options.owner_terrain) {
+            state.input_refused = true;
+            error = "Saved-input admission refused: missing terrain sampler.";
+            return false;
+        }
+        const auto make_sampler = [&](bool durable) {
+            auto sampler = std::make_unique<Systems::SHIELD_WorldSystem>(
+                nullptr,
+                nullptr,
+                *options.owner_terrain,
+                static_cast<int>(options.owner_world_seed));
+            if (durable) {
+                sampler->set_durable_residency(true);
+                sampler->set_durable_chunk_loader(
+                    [&](const IVec3& coords) {
+                        return Persistence::WorldSaveService::read_chunk(
+                                   save_dir, coords, state.requires_index)
+                            .chunk;
+                    },
+                    {});
+                sampler->replace_durable_chunks(state.durable_inventory);
+            }
+            for (const auto& source : state.chunks.snapshot_chunks()) {
+                if (source && source->has_terrain_authority())
+                    sampler->adopt_streamed_chunk(source);
+            }
+            return sampler;
+        };
+        // Legacy chunk bodies belong to worlds without durable residency, and a
+        // durable sampler would make the physics system ignore their restore.
+        // The simulation columns are rebuilt against the durable sampler below.
+        auto sampler = make_sampler(false);
         auto physics = std::make_unique<Systems::PhysicsSystem>();
         physics->startup();
+        physics->set_world_system(sampler.get());
         bool restored = true;
-        // Startup-only index, bounded by the admitted saved chunks. Legacy body
-        // continuation must use the same descending slab projection as live edits.
-        std::map<std::pair<i32, i32>, std::map<i32, const Chunk*, std::greater<i32>>>
-            terrain_layers;
-        for (const auto& source : state.chunks.snapshot_chunks()) {
-            if (source && source->has_terrain_authority() && !source->sdf_data.empty()) {
-                const auto coords = source->get_coords();
-                terrain_layers[{coords.x, coords.z}].emplace(coords.y, source.get());
-            }
-        }
         for (const auto& terrain : state.continuation->terrain) {
             const auto chunk = state.chunks.find_chunk(terrain.chunk_id);
-            std::array<float, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> heights{};
-            bool valid_heights = chunk && chunk->heightmap_data.size() == heights.size();
-            if (valid_heights) {
-                std::copy(
-                    chunk->heightmap_data.begin(), chunk->heightmap_data.end(), heights.begin());
-                const auto coords = chunk->get_coords();
-                const auto layers = terrain_layers.find({coords.x, coords.z});
-                if (layers != terrain_layers.end()) {
-                    for (const auto& [slab_y, source] : layers->second) {
-                        (void)slab_y;
-                        if (!World::OverlayTerrainCollision(*source, heights)) {
-                            valid_heights = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (cancelled() || !chunk || !valid_heights ||
-                !physics->add_chunk_collision(*chunk, JPH::BodyID(terrain.body_id), heights) ||
+            if (cancelled() || !chunk ||
+                !physics->add_chunk_collision(*chunk, JPH::BodyID(terrain.body_id)) ||
                 physics->chunk_collision_body(terrain.chunk_id) != JPH::BodyID(terrain.body_id)) {
                 restored = false;
                 break;
             }
         }
+        std::unique_ptr<Systems::SHIELD_WorldSystem> durable_sampler;
+        if (restored && options.active_regions) {
+            durable_sampler = make_sampler(true);
+            physics->set_world_system(durable_sampler.get());
+        }
         restored =
             restored && physics->restore_simulation_terrain(state.continuation->simulation_terrain);
+        Systems::PhysicsSystem::OwnerContinuation(*physics).attach_world_system(nullptr);
         Systems::PhysicsSystem::BodySetState bodies;
         bodies.slot_count = state.continuation->slot_count;
         bodies.free_slots = state.continuation->free_slots;

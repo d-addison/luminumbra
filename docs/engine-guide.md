@@ -601,6 +601,54 @@ both GNS and Steam sockets. Loopback and TCP always deliver reliably and ignore
 libraries; that compile coverage does not test a live GNS/Steam multi-client
 connection. The owner-provided Steam SDK needs separate build validation.
 
+#### Layered terrain collision {#terrain-layer-contacts}
+
+The controller and Jolt use the same terrain samples. In each 16 m column,
+`SHIELD_WorldSystem` resolves edited, parked and committed terrain and
+generates missing pristine slabs with the mesher's full-resolution SDF.
+Render LOD and worker completion do not select collision. The vertical band
+includes the highest surface slab, four slabs below it and up to three more
+for relief. This gives at least 64 m below the high point within world bounds.
+Deeper cavities lie outside that band.
+
+A lattice site with air below the upper surface marks the adjacent cells.
+Each marked cell uses the marching-cubes crossings, including the floor,
+walls, underside and exposed surface. Edge positions round to millimetres.
+Marked cells with no crossings stay open throughout the band. The remaining
+cells retain the heightfield diagonal. An unmarked column keeps its
+original Jolt heightfield. A layered column uses one static mesh in the
+same body slot. Jolt mesh quantization can slightly
+change even exposed surface contacts there. Water remains a separate
+medium. A flooded floor still supports contact, and the water surface
+does not act as a solid.
+
+Each SDF face has a stable identity from its column, cell, voxel height
+and table triangle. The frozen view sorts candidates by identity. Standing
+controllers can step 0.7 m on layered terrain and walk slopes through
+50 degrees. The capsule must clear the roof throughout
+the step. Jolt avatars and creatures now use the player's stair sweep,
+including on the surface. The standard integer biped keeps its original
+step and slope limits on ordinary heightfields and explicit solids.
+
+Each simulation horizon admits up to 128 columns and replaces at most 128
+shapes per preparation. Each column takes up to eight 17³ lattices and
+16,384 layer triangles (at most 458,752 bytes of facet storage) plus at
+most 512 ordinary triangles. Excess geometry refuses publication. The
+128-entry cache shares immutable geometry with the view. A steady tick
+reuses published shapes. Digging and filling
+invalidate affected columns even when the roof height stays unchanged.
+Restoration derives the same triangles from saved authority and the preset.
+The authority revision changes because these contacts affect motion.
+The terrain generator and save payload formats stay unchanged.
+
+Run the `CaveCollision.*` tests in `surface_query_test` for the roofed
+floor probe, underground walks, edit and restore, and lockstep replay.
+At seed 8675309 the probe finds 102 dry samples in Caverns and 23 in
+Cave Dense. The Caverns walk starts at `(-269, -20.5, -672)` and checks
+ground contact, roof cover and water on each frame in both directions.
+`BodySweepCourse.LayeredStepSlopeAndHeadroom` in `common_tests` checks
+the step, slope and clearance limits.
+
 #### Player and avatar saves {#player-controller-save}
 
 An ordinary walking save records the feet plus `1.8 × 0.95` metres on Y.
