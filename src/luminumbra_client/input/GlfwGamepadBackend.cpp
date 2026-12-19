@@ -1,5 +1,9 @@
 #include "input/GlfwGamepadBackend.h"
 
+#if defined(_WIN32) && defined(LUMINUMBRA_ENABLE_GAMEINPUT)
+#include "input/GameInputGamepadBackend.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <utility>
@@ -58,6 +62,16 @@ bool ReadGamepad(int jid, GLFWgamepadstate& state) {
            glfwGetGamepadState(jid, &state) == GLFW_TRUE;
 }
 } // namespace
+
+SelectedGamepadBackend CreateGamepadBackend() {
+    SelectedGamepadBackend selected;
+#if defined(_WIN32) && defined(LUMINUMBRA_ENABLE_GAMEINPUT)
+    selected.backend = TryCreateGameInputGamepadBackend(selected.fallback_reason);
+#endif
+    if (!selected.backend)
+        selected.backend = std::make_unique<GlfwGamepadBackend>();
+    return selected;
+}
 
 GamepadRawState ConvertGlfwGamepadState(int device_id, const GLFWgamepadstate& state) {
     GamepadRawState raw;

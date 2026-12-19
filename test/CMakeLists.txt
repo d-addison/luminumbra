@@ -2654,10 +2654,11 @@ target_link_libraries(developer_console_pure_test PRIVATE
 luminumbra_configure_first_party_target(developer_console_pure_test)
 
 # Backend-neutral gamepad seam driven through a fake backend: dead zones, hot-plug,
-# keyboard-equivalent ownership gating and one-shot replay suppression. Pure CPU; the
-# GLFW backend is compiled for its conversion function only (glfwInit is never called).
+# keyboard-equivalent ownership gating and one-shot replay suppression. Pure CPU.
+# GLFW uses a scripted reader. GameInput conversion is portable even with the option off.
 add_executable(gamepad_input_test
     client/gamepad_input_test.cpp
+    ../src/luminumbra_client/input/GameInputGamepadBackend.cpp
     ../src/luminumbra_client/input/GamepadInput.cpp
     ../src/luminumbra_client/input/GlfwGamepadBackend.cpp
 )
@@ -2665,6 +2666,9 @@ target_include_directories(gamepad_input_test PRIVATE
     ../src/luminumbra_client ../src/luminumbra_common)
 target_link_libraries(gamepad_input_test PRIVATE
     gtest_main glfw Threads::Threads spdlog::spdlog command_registry_test_support)
+if(LUMINUMBRA_ENABLE_GAMEINPUT)
+    target_link_libraries(gamepad_input_test PRIVATE luminumbra_gameinput)
+endif()
 luminumbra_configure_first_party_target(gamepad_input_test)
 
 # Gamepad frames through the real PlayerController (hidden no-API window, no physics).
