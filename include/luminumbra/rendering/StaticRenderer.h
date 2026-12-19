@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <luminumbra/rendering/RenderView.h>
 #include <luminumbra/rendering/StaticScene.h>
 #include <memory>
@@ -7,6 +8,34 @@
 #include <vector>
 
 namespace Luminumbra::Rendering {
+
+// Lighting inputs of one inspection frame. Defaults equal the fixed studio light
+// that every frame used before rigs existed, so callers that pass no rig see no change.
+struct StaticLightRig {
+    std::array<float, 3> sun_direction{.35f, -.55f, -.75f}; // Direction of travel, normalized.
+    std::array<float, 3> sun_color{1.0f, 1.0f, 1.0f};
+    float sun_intensity = 1.0f;
+    std::array<float, 3> sky_ambient{.22f, .22f, .22f};
+    std::array<float, 3> moon_direction{0.0f, 0.0f, 0.0f}; // Direction of travel, normalized.
+    std::array<float, 3> moon_radiance{.40f, .52f, .92f};
+    float moon_illumination = 0.0f;
+    float exposure = 1.0f;
+};
+
+// Per-pixel material values the production geometry pass wrote, before lighting.
+// Rows follow StaticFrame (row zero is the bottom image row). Only covered pixels
+// carry meaning; uncovered pixels are zero.
+struct StaticMaterialPlanes {
+    std::vector<float> albedo_rgb;   // Three linear floats per pixel (8-bit G-buffer storage).
+    std::vector<float> roughness;    // One value per pixel.
+    std::vector<float> metallic;     // One value per pixel.
+    std::vector<float> emissive_rgb; // Three floats per pixel from the authored surface target.
+};
+
+struct StaticRenderOptions {
+    StaticLightRig rig;
+    bool read_material_planes = false;
+};
 
 struct StaticFrame {
     std::uint64_t sequence = 0, scene_revision = 0;
@@ -21,6 +50,7 @@ struct StaticFrame {
     std::size_t uploaded_meshes = 0, uploaded_textures = 0, updated_instances = 0;
     double synchronous_render_readback_ms = 0;
     std::string vendor, renderer, version;
+    StaticMaterialPlanes material; // Empty unless StaticRenderOptions asked for it.
 };
 
 // Initial installed inspection module: one hidden context on its owning thread,
@@ -40,6 +70,10 @@ public:
     StaticRenderer& operator=(const StaticRenderer&) = delete;
     StaticFrame Render(const RenderView& view,
                        const std::shared_ptr<const StaticDrawSnapshot>& scene);
+    // Same capture with an explicit light rig and optional material-plane readback.
+    StaticFrame Render(const RenderView& view,
+                       const std::shared_ptr<const StaticDrawSnapshot>& scene,
+                       const StaticRenderOptions& options);
 
 private:
     struct Impl;
