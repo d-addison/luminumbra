@@ -1,4 +1,6 @@
 #version 450 core
+#include "gbuffer_finish.glsl"
+#include "specular_aa.glsl"
 layout(location = 0) out vec3 gPosition;
 layout(location = 1) out vec4 gNormalMaterial;
 layout(location = 2) out vec4 gAlbedoRoughness;
@@ -39,13 +41,15 @@ vec2 octahedral(vec3 n) {
 }
 void main() {
     vec4 base = texture(u_baseColor, sampleUv(0)) * u_baseFactor;
-    if (u_mask != 0 && base.a < u_alphaCutoff) discard;
     vec3 mr = texture(u_metallicRoughness, sampleUv(1)).rgb;
     vec3 normal = normalize(worldNormal);
     // Derive tangent orientation from the compiler-selected RAW UVs. Texture
     // offset/rotation/scale only controls sampling, never the surface tangent basis.
+    float texelLength = 1.0;
     if (u_hasNormal != 0) {
         vec3 tangentNormal = texture(u_normalMap, sampleUv(2)).xyz * 2.0 - 1.0;
+        // Mip-filtered normals shorten where texels disagree (Toksvig).
+        texelLength = length(tangentNormal);
         tangentNormal.xy *= u_normalScale;
         vec3 dp1 = dFdx(worldPosition), dp2 = dFdy(worldPosition);
         vec2 duv1 = dFdx(rawUv), duv2 = dFdy(rawUv);
@@ -61,14 +65,20 @@ void main() {
         }
     }
     if (u_doubleSided != 0 && !gl_FrontFacing) normal = -normal;
+    // Specular AA: widen roughness by the normal variance inside the pixel.
+    // Derivatives run before the alpha-mask discard so the quad stays complete.
+    float roughness = filteredRoughness(mr.g * u_roughnessFactor, normal, texelLength,
+                                        u_hasNormal != 0);
+    if (u_mask != 0 && base.a < u_alphaCutoff) discard;
     gPosition = viewPosition;
     gNormalMaterial = vec4(octahedral(normalize(u_normalView * normal)) * .5 + .5, 0.0, 0.0);
-    gAlbedoRoughness = vec4(base.rgb, mr.g * u_roughnessFactor);
+    gAlbedoRoughness = vec4(base.rgb, roughness);
     float ao = mix(1.0, texture(u_occlusion, sampleUv(3)).r, u_occlusionStrength);
     gMetallicAO = vec2(mr.b * u_metallicFactor, ao);
     // The first static profile has no temporal history; its caller refuses TAAU.
     gMotionVector = vec2(0.0);
-    gAuthoredSurface = vec4(texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor, 1.0);
+    gAuthoredSurface = vec4(texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor,
+                            authoredTag(SurfaceFinish(0u, 0u)));
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
 #endif
