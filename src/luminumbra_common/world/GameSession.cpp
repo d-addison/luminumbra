@@ -8372,23 +8372,33 @@ bool GameSession::ReadPreparedWorldState(
             error = "Saved-input admission refused: missing terrain sampler.";
             return false;
         }
-        auto sampler = std::make_unique<Systems::SHIELD_WorldSystem>(
-            nullptr, nullptr, *options.owner_terrain, static_cast<int>(options.owner_world_seed));
-        if (options.active_regions) {
-            sampler->set_durable_residency(true);
-            sampler->set_durable_chunk_loader(
-                [&](const IVec3& coords) {
-                    return Persistence::WorldSaveService::read_chunk(
-                               save_dir, coords, state.requires_index)
-                        .chunk;
-                },
-                {});
-            sampler->replace_durable_chunks(state.durable_inventory);
-        }
-        for (const auto& source : state.chunks.snapshot_chunks()) {
-            if (source && source->has_terrain_authority())
-                sampler->adopt_streamed_chunk(source);
-        }
+        const auto make_sampler = [&](bool durable) {
+            auto sampler = std::make_unique<Systems::SHIELD_WorldSystem>(
+                nullptr,
+                nullptr,
+                *options.owner_terrain,
+                static_cast<int>(options.owner_world_seed));
+            if (durable) {
+                sampler->set_durable_residency(true);
+                sampler->set_durable_chunk_loader(
+                    [&](const IVec3& coords) {
+                        return Persistence::WorldSaveService::read_chunk(
+                                   save_dir, coords, state.requires_index)
+                            .chunk;
+                    },
+                    {});
+                sampler->replace_durable_chunks(state.durable_inventory);
+            }
+            for (const auto& source : state.chunks.snapshot_chunks()) {
+                if (source && source->has_terrain_authority())
+                    sampler->adopt_streamed_chunk(source);
+            }
+            return sampler;
+        };
+        // Legacy chunk bodies belong to worlds without durable residency, and a
+        // durable sampler would make the physics system ignore their restore.
+        // The simulation columns are rebuilt against the durable sampler below.
+        auto sampler = make_sampler(false);
         auto physics = std::make_unique<Systems::PhysicsSystem>();
         physics->startup();
         physics->set_world_system(sampler.get());
@@ -8401,6 +8411,11 @@ bool GameSession::ReadPreparedWorldState(
                 restored = false;
                 break;
             }
+        }
+        std::unique_ptr<Systems::SHIELD_WorldSystem> durable_sampler;
+        if (restored && options.active_regions) {
+            durable_sampler = make_sampler(true);
+            physics->set_world_system(durable_sampler.get());
         }
         restored =
             restored && physics->restore_simulation_terrain(state.continuation->simulation_terrain);
