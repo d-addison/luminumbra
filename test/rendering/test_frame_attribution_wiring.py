@@ -6702,7 +6702,10 @@ class FroxelShadowFetchBudget(unittest.TestCase):
         self.assertRegex(revision4, r"auto values\s*=\s*kRevision1;")
         self.assertNotIn("volumetric_quality", revision4)
         header = read(ROOT / "src/luminumbra_common/core/GraphicsPresets.h")
-        self.assertRegex(header, r"kGraphicsPresetRevision\s*=\s*4;")
+        revision5 = block(presets, "constexpr auto kRevision5")
+        self.assertRegex(revision5, r"auto values\s*=\s*kRevision4;")
+        self.assertNotIn("volumetric_quality", revision5)
+        self.assertRegex(header, r"kGraphicsPresetRevision\s*=\s*5;")
         validation = re.findall(r'if \(key == "volumetric_quality" && (.*?)\)\s*\{', presets)
         self.assertEqual(validation, ["(*number == 0.0 || *number == 1.0)"],
                          "A new volumetric quality level needs its own row in the froxel "
