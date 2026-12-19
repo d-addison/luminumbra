@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "81599a5bb762e1c6b4194e18e29cf316ad0bdf10c70ad72c627bc32fcd12f46c", "reason": "This layer edits test/CMakeLists.txt, so the ratchet selects the full tree (1066 compiler-unit pairs), past the per-shard limit; the CI strict diagnostics shards check every pair."}
