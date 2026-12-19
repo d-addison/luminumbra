@@ -13,6 +13,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,6 +41,7 @@
 #include "stb_image_resize2.h"
 
 #include "kit/KitFinish.h"
+#include "kit/KitMeshCodec.h"
 #include "kit/MorphImport.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
@@ -1786,6 +1788,11 @@ static bool ProcessMesh(const std::string& input_path, const std::string& output
         return false;
     }
 
+    std::vector<std::uint8_t> decoded;
+    if (kit && !Luminumbra::Kit::PrepareGeometry(data, decoded)) {
+        cgltf_free(data);
+        return false;
+    }
     if (kit && (data->file_type != cgltf_file_type_glb || data->buffers_count != 1 ||
                 data->buffers[0].uri)) {
         cgltf_free(data);
@@ -2037,6 +2044,7 @@ int main(int argc, char* argv[]) {
                   << std::endl;
         std::cerr << "  --kit: enforce kit material rules for mesh or morph output, or compile "
                      "material bindings to .finishes.json\n";
+        std::cerr << "  --encode-kit or --decode-kit: transcode kit geometry to a GLB\n";
         std::cerr << "  --max-tris N: for.lmesh output, simplify toward N triangles, bounded by "
                      "topology and error (LOD0)"
                   << std::endl;
@@ -2072,6 +2080,13 @@ int main(int argc, char* argv[]) {
                    std::tolower(static_cast<unsigned char>(b));
         });
     };
+
+    if (argc == 4 && ends_with(output_path, ".glb")) {
+        const std::string_view mode(argv[3]);
+        if (mode == "--encode-kit" || mode == "--decode-kit")
+            return Luminumbra::Kit::TranscodeGeometry(argv[1], argv[2], mode == "--encode-kit") ? 0
+                                                                                                : 1;
+    }
 
     if (ends_with(output_path, ".lmorph")) {
         const bool kit = argc == 4 && std::string(argv[3]) == "--kit";
