@@ -225,6 +225,10 @@ struct RenderPipeline::FarSessionState {
         const auto phase = controller->phase();
         return phase == Phase::Source || phase == Phase::Planning || phase == Phase::Admission;
     }
+
+    bool defer_loading_warmup() const {
+        return host.defer_loading_warmup || (host.benchmark_warmup && host.benchmark_warmup());
+    }
 };
 
 RenderPipeline::RenderPipeline()
@@ -1753,11 +1757,12 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
     }
     // Upload retries share the held frame's pump. Normal entry already has
     // the spawn camera and waits for the horizon. Benchmarks select their
-    // starting pose later, so defer only their capture until that point.
+    // starting pose later, including after reload actions, so defer only
+    // their capture until that point.
     if (presentation == UploadPresentation::Settled && state.pumped_while_settling)
         return;
-    const bool benchmark = state.host.benchmark_warmup && state.host.benchmark_warmup();
-    if (presentation == UploadPresentation::Loading && benchmark)
+    const bool benchmark_warmup = state.host.benchmark_warmup && state.host.benchmark_warmup();
+    if (presentation == UploadPresentation::Loading && state.defer_loading_warmup())
         return;
 
     // Preparation runs even while effective selection is still Legacy. Refresh
@@ -1787,7 +1792,7 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
         drain();
     if (wanted_changed && state.controller->Request(state.wanted))
         state.previous = state.wanted;
-    const bool warmup = presentation == UploadPresentation::Loading || benchmark;
+    const bool warmup = presentation == UploadPresentation::Loading || benchmark_warmup;
     const auto pump_begin = std::chrono::steady_clock::now();
     state.controller->Pump(m_far_world_frame + 1, warmup, [&] {
         if (copy_only)
@@ -3390,9 +3395,11 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     manage_chunk_gpu_resources(renderable_chunk_snapshots, camera, snapshot_ms, presentation);
     manage_water_gpu_resources(renderable_chunk_snapshots, camera, presentation);
     // Keep draining near uploads while the first immutable source is being
-    // prepared. A terminal refusal still advances and draws the fallback.
+    // prepared. A terminal refusal or deferred benchmark entry still advances
+    // and draws the fallback.
     const bool waiting_for_authority =
-        presentation == UploadPresentation::Loading && m_far_session && m_far_world_submission &&
+        presentation == UploadPresentation::Loading && m_far_session &&
+        !m_far_session->defer_loading_warmup() && m_far_world_submission &&
         m_frame_far_selection.refusal == FarWorldRefusal::ImmutableAuthorityUnavailable &&
         m_far_session->awaiting_authority();
     if (!draw_upload_frame(presentation, render_uploads_settled()) || waiting_for_authority) {

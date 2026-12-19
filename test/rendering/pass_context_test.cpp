@@ -3786,7 +3786,7 @@ TEST(PassContext, FarWorkerWaitCoalescesUntilTargetFinishesOrRefuses) {
         EXPECT_TRUE(wait.Take(phase, true, true));
 }
 
-void CheckFarSessionEntry(bool benchmark) {
+void CheckFarSessionEntry(bool benchmark, bool post_warmup_reload = false) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
     using namespace Luminumbra;
@@ -3806,7 +3806,7 @@ void CheckFarSessionEntry(bool benchmark) {
         int pumps = 0;
     } host{std::make_shared<Systems::SHIELD_WorldSystem>(&jobs, &water, params, 1337),
            saved.Path()};
-    bool warmup = benchmark;
+    bool warmup = benchmark && !post_warmup_reload;
     RenderPipeline pipeline;
     ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
     pipeline.set_far_lod_enabled(!benchmark);
@@ -3833,10 +3833,8 @@ void CheckFarSessionEntry(bool benchmark) {
                  return true;
              },
          .fence = [](void*, bool) {},
-         .benchmark_warmup =
-             [&] {
-                 return warmup;
-             }});
+         .benchmark_warmup = [&] { return warmup; },
+         .defer_loading_warmup = post_warmup_reload});
     entt::registry registry;
     Camera camera({8, 80, 8}, {0, 1, 0}, -90, 0);
     pipeline.render_frame(registry, *host.world, camera, 0, false, UploadPresentation::Loading);
@@ -3852,9 +3850,19 @@ void CheckFarSessionEntry(bool benchmark) {
         EXPECT_FALSE(pipeline.far_world_diagnostic().captured);
         return;
     }
-    // Benchmarks defer capture until the measured pose is selected.
+    // Benchmarks defer capture until the measured pose is selected, including
+    // post-warmup reloads where benchmark_warmup() already returns false.
     EXPECT_EQ(host.pumps, 0);
+    EXPECT_TRUE(pipeline.far_world_diagnostic().captured);
+    EXPECT_EQ(pipeline.far_world_diagnostic().frame, pipeline.far_world_render_frame());
     EXPECT_FALSE(pipeline.far_world_diagnostic().refresh_work);
+    if (post_warmup_reload) {
+        pipeline.render_frame(registry, *host.world, camera, 0, false, UploadPresentation::Loading);
+        EXPECT_EQ(host.pumps, 0);
+        EXPECT_TRUE(pipeline.far_world_diagnostic().captured);
+        EXPECT_EQ(pipeline.far_world_diagnostic().frame, pipeline.far_world_render_frame());
+        return;
+    }
 
     // The count ceiling guarantees a backlog even on the first measured frame.
     ASSERT_NO_FATAL_FAILURE(AdoptTerrainUploads(*host.world, 3 * kTerrainUploadLimits.count + 1));
@@ -3898,6 +3906,10 @@ TEST(PassContext, LoadingPumpsLadderBeforeFirstWorldFrame) {
 
 TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
     CheckFarSessionEntry(true);
+}
+
+TEST(PassContext, PostWarmupBenchmarkReloadSkipsLoadingLadderPumpAndDraws) {
+    CheckFarSessionEntry(/*benchmark=*/true, /*post_warmup_reload=*/true);
 }
 
 TEST(PassContext, QualificationUploadsDrainBeforeDispatchAndTemporalHistory) {

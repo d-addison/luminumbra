@@ -2941,7 +2941,8 @@ int main(int argc, char* argv[]) {
                 [&g_app] {
                     return !g_app.capture.render_benchmark_path.empty() &&
                            g_app.benchmark.warmupFrames < g_app.capture.render_benchmark_warmup;
-                }};
+                },
+            .defer_loading_warmup = !g_app.capture.render_benchmark_path.empty()};
         renderPipeline.enable_far_world_session(jobSystem, far_session_host);
     }
     std::optional<Luminumbra::Rendering::FarWorldReportingState> previous_far_report;
