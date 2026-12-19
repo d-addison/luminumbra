@@ -961,6 +961,9 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             DestroyGBufferTargets(m_gbuffer, *resources);
             CreateGBufferTargets(m_gbuffer, *resources, ctx.internal_w(), ctx.internal_h(), true);
         }
+    } else if (!ctx.frozen_replay) {
+        // Closing the kit browser must release the last snapshot and its GPU resources.
+        m_authored_pass.reset();
     }
     // An authored view can create the first target on entry.
     if (!m_gbuffer.fbo_id)
