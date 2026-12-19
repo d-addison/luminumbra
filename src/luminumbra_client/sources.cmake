@@ -102,6 +102,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/FarWorldPassUniforms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeResidency.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FoliageSurface.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/DecalStampInstances.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameScan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameHealth.cpp
@@ -172,6 +173,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/FroxelPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/GlassOitPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/PlantProcgenPass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/DecalBoxPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/GroundDecalPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/GodRaysPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/DebugViewPass.cpp
