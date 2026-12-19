@@ -24,12 +24,15 @@ permissions:
 concurrency:
   # Unique non-PR groups also protect pending schedules from dispatch replacement.
   # The single Windows runner serializes jobs, including tracking-issue updates.
-  group: windows-daily-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  # Only same-repo windows-proof PR events share the PR group. Every other PR
+  # event (no label, fork, or adding an unrelated label) is a no-op run with a
+  # unique group, so it can never cancel a running proof.
+  group: windows-daily-${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof') && (github.event.action != 'labeled' || github.event.label.name == 'windows-proof') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
-    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) }}
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (github.event.action != 'labeled' || github.event.label.name == 'windows-proof') }}
     uses: ./.github/workflows/windows-build.yml
     with:
       runner: '["self-hosted", "windows", "x64", "lum-windows"]'
@@ -38,7 +41,7 @@ jobs:
 
   hosted-msvc:
     name: Windows / Hosted MSVC compile
-    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) }}
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (github.event.action != 'labeled' || github.event.label.name == 'windows-proof') }}
     runs-on: windows-2025
     timeout-minutes: 90
     steps:

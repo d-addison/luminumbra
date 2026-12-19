@@ -734,6 +734,35 @@ target_link_libraries(world_content_kit_test PRIVATE gtest luminumbra_client)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 
+# Use the same static geometry and lighting passes as the live developer panel.
+set(_browser_fixture "${CMAKE_CURRENT_BINARY_DIR}/kit-browser")
+add_executable(kit_browser_test client/kit_browser_test.cpp
+    ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
+target_include_directories(kit_browser_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(kit_browser_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_BROWSER_FIXTURE="${_browser_fixture}")
+target_link_libraries(kit_browser_test PRIVATE gtest_main luminumbra_client)
+add_dependencies(kit_browser_test asset_processor)
+luminumbra_configure_first_party_target(kit_browser_test)
+add_test(NAME KitBrowserFixture COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/kit_browser.py"
+    "${_browser_fixture}" "$<TARGET_FILE:asset_processor>")
+set_tests_properties(KitBrowserFixture PROPERTIES FIXTURES_SETUP kit_browser)
+add_test(NAME KitBrowserModel COMMAND kit_browser_test --gtest_filter=KitBrowser.*)
+set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser)
+if(UNIX AND NOT APPLE)
+    find_program(KIT_BROWSER_XVFB_RUN xvfb-run)
+    if(KIT_BROWSER_XVFB_RUN)
+        # -noreset keeps the private server up between clients, as for the other Xvfb tests.
+        add_test(NAME KitBrowserCapture COMMAND "${KIT_BROWSER_XVFB_RUN}" -a
+            -s "-screen 0 640x480x24 -noreset"
+            "$<TARGET_FILE:kit_browser_test>" --gtest_filter=KitBrowserCapture.*)
+        set_tests_properties(KitBrowserCapture PROPERTIES FIXTURES_REQUIRED kit_browser
+            ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe;LP_NUM_THREADS=2"
+            RESOURCE_LOCK luminumbra_gl_context)
+    endif()
+endif()
+
 # Physical material registry: strict data load, bank-backed audio fallbacks, burn seeds.
 add_executable(physical_material_test materials/physical_material_test.cpp)
 target_compile_definitions(physical_material_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
@@ -4812,6 +4841,9 @@ set_tests_properties(PythonFloorContract PROPERTIES TIMEOUT 120)
 add_test(NAME StaticPreviewRuntimeClosureContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/static_preview/test_runtime_closure.py)
 set_tests_properties(StaticPreviewRuntimeClosureContract PROPERTIES TIMEOUT 30)
+add_test(NAME StaticPreviewShaderInstallClosure COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/static_preview/test_shader_install_closure.py)
+set_tests_properties(StaticPreviewShaderInstallClosure PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
 add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
 set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
@@ -4925,6 +4957,10 @@ add_test(NAME ShaderScenesPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_shader_scenes.py")
 add_test(NAME TemporalAssemblyPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_assembly.py")
+add_test(NAME ShaderBallBandCheckPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/shaderball/test_band_check.py")
+add_test(NAME KitFinishPresetsPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_kit_finish_presets.py")
 
 # Ordinary test lanes need no downloaded game art. Generate valid synthetic
 # meshes/materials and their manifest solely for the isolated runner roots.

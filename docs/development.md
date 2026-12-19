@@ -197,7 +197,8 @@ RmlUi's pack to its normal ownership and patch checks.
 
 Linux/GCC and Diligent RHI each use a 500M ccache on the runner during
 compilation. Before saving to Actions they trim to 400M and 350M respectively.
-ASan uses 1200M, and preview-frame and paired performance use 250M each.
+ASan uses 3G during compilation and trims to 1500M before saving.
+Preview-frame and paired performance use 250M each.
 UCRT64 uses 1200M (1.2 GB) and MSVC 4G on the daily runner's disk, outside
 the repository cache limit. Qualification captures bypass the cache.
 Hosted lanes' immutable save keys include
@@ -205,9 +206,9 @@ the commit SHA; restores prefer the matching CMake configuration prefix where
 available, then the lane prefix. Caches are trimmed with `ccache --cleanup`
 before saving, and cache-save failures cannot
 fail a job. At the five hosted lanes' save caps, one generation per branch totals
-400 + 1200 + 350 + 250 + 250 = 2450 MB (2.45 GB), or 4.9 GB across
-main/devel, fitting within the 9.5 GB cleanup budget with 4.6 GB to spare. That
-leaves 5.1 GB of the repository's 10 GB cache limit for package and analysis
+400 + 1500 + 350 + 250 + 250 = 2750 MB (2.75 GB), or 5.5 GB across
+main/devel, fitting within the 9.5 GB cleanup budget with 4.0 GB to spare. That
+leaves 4.5 GB of the repository's 10 GB cache limit for package and analysis
 caches, grace-window generations and saves in progress. Devel receives frequent pushes; main rarely
 does. Main's newest caches remain reserved even when old, so infrequent main
 pushes do not create more headroom. The hosted lanes use standard runners and the
@@ -236,8 +237,12 @@ On `18e2328468` with GCC 13.3, ccache 4.9.1 and Jolt LTO off, those entries
 used 64.2 MB after eviction. Rebuilding both targets from the warm cache
 gave 324 direct hits with identical output hashes. Allowing 70 MB for these
 entries brings the budgets to 211 MB and 227.2 MB. The 500M runner cap
-holds two full builds in each lane. `tools/ci/test_cache_retention.py`
-checks both the build and save caps.
+holds two full builds in both lanes. A debug ASan tree is at least 1.3 GB:
+at the old 1200M cap, each shard of devel run 50288743536 ended at 109.6% of
+the cap after 701 cleanups, with under 20% hits and 46-54 minute builds.
+The 3G ASan cap holds two such builds and its 1500M save cap holds one.
+`tools/ci/test_cache_retention.py` checks the build and save caps of all
+three lanes, and fails on the old ASan workflow.
 
 Before cleanup, `tools/ci/ccache_report.py cleanups` warns if ccache evicted
 entries during compilation. If that happens, measure a full build again.
@@ -247,8 +252,8 @@ the smaller save cap.
 
 Fast compile also saves verified FetchContent sources under an exact dependency
 key, with a 500 MB uncompressed save cap and one retained generation per branch.
-Those two source generations add at most 1 GB to the 4.9 GB compiler-cache total,
-leaving 3.6 GB within the unchanged 9.5 GB cleanup budget for other caches and
+Those two source generations add at most 1 GB to the 5.5 GB compiler-cache total,
+leaving 3.0 GB within the unchanged 9.5 GB cleanup budget for other caches and
 protected generations. See [fast hosted validation](ci/local-checks.md).
 
 The Linux/GCC and Diligent RHI lanes configure with
@@ -288,9 +293,9 @@ cache whose key ends in one of their SHAs, so queued or running reruns of older
 pushes keep their caches. If that listing fails, cleanup deletes nothing. It also
 targets 9.5 GB total repository cache storage, including package and other caches,
 when reserved caches fit that budget. Both branches' newest compiler generations
-at the hosted save caps total 4.9 GB, leaving cleanup room to retire obsolete generations outside
+at the hosted save caps total 5.5 GB, leaving cleanup room to retire obsolete generations outside
 the grace window. Extra protected or grace-window caches can exceed the budget
-and force cleanup to skip deletion. The 5.1 GB margin below the 10 GB
+and force cleanup to skip deletion. The 4.5 GB margin below the 10 GB
 repository limit must accommodate all other caches and grace-window generations;
 GitHub's free least-recently-used eviction can still apply at that limit. Frequent
 devel saves within the one-hour grace window can retain more than one generation;
@@ -342,7 +347,7 @@ cleanup, dependencies and resource locks stay together; CTest keeps its existing
 qualification still sees all required cases. Explicit serial NetSoak, packaging
 checks and diagnostic artifacts remain enabled.
 
-The shared helper partitions ASan across three shards with a 90-minute job
+The shared helper partitions ASan across five shards with a 90-minute job
 deadline. Fixture groups and each of `SimBudgetWorldParity.` and
 `AmbientDeterminismReceipt.` stay together. Each runner has its own Xvfb
 server, so tests holding `luminumbra_gl_context` can run on separate shards.
@@ -600,16 +605,26 @@ credentials, actual migration or cleanup.
 
 ### Hosted validation and required checks
 
-For ready pull requests needing native validation, ASan first runs a Python-only
-fast lane with the `ChangedTranslationUnitsContract` and
+AddressSanitizer is not a required check. On pull requests it runs only when the
+pull request carries the `ci:asan` label: adding that label starts a run, and later
+`synchronize`, `reopened`, `ready_for_review` and `converted_to_draft` events
+rerun it while the label is present. Without the label every ASan job skips.
+Adding any other label starts a no-op run in its own concurrency group, so it never
+cancels a running ASan pull-request run. Pushes to main/devel, and manual
+dispatches, always run ASan exactly as before. Labelled pull requests whose
+changes are only documentation or reviewed Python (see the native route below)
+take ASan's existing routed skip.
+
+For labelled ready pull requests needing native validation, ASan first runs a
+Python-only fast lane with the `ChangedTranslationUnitsContract` and
 `OfflineDependenciesContract` suites registered by the compiler-free contracts
-project. All three shards wait for success; a failed fast lane skips the shards and
-fails the required `Linux / GCC ASan` aggregate. The fast lane skips drafts and
+project. All five shards wait for its success; a failed fast lane skips the shards and
+fails the `Linux / GCC ASan` aggregate. The fast lane skips drafts and
 non-C++ routes, preserving their existing rejection and successful path skip,
 respectively. Pushes to main/devel and manual dispatches skip the fast lane and
 retain their existing shard admission and full ASan build/test execution.
 
-The required `Linux / GCC` and `Linux / GCC ASan` checks are ordinary aggregates.
+The required `Linux / GCC` check and the `Linux / GCC ASan` check are ordinary aggregates.
 Workflow cancellation stops aggregates with valid dependencies; invalid dependencies
 still reach an explicit failure step. They reject drafts, missing draft metadata,
 cancellations and missing or unsuccessful expected producers. GCC retains its
@@ -665,9 +680,10 @@ first-party translation unit and its headers on every executed merged-tip run;
 pushes use `writeonly` caching and never skip analysis. PRs restore only their
 matching shard's cache. The required `Static analysis / clang-tidy` check aggregates the
 shards and requires all six to succeed whenever native analysis is needed.
-The shards use the same path gate as other heavy lanes. On ready PRs where
-classification succeeds with `needs_cpp=false`, skipped shards produce a successful
-aggregate with an explicit routed-skip summary. Missing or failed classification
+The shards and the required `GNS transport / compile probe` job use the native
+route: on ready PRs to `devel` whose classification from the base revision
+reports `needs_native=false`, skipped shards produce a successful aggregate with an
+explicit routed-skip summary, and the skipped GNS probe reports success. Missing or failed classification
 keeps analysis required; skipped, failed, or cancelled shards then fail the
 aggregate. Both the shards and the aggregate check skip draft pull requests.
 Local `scripts/tidy.sh` still analyses the full scope by default;
@@ -700,6 +716,16 @@ Unknown tooling remains on the build path. Heavy sensitivity takes precedence
 over standalone Python exemptions, so persistence tooling and validation
 entrypoints also require native correctness tests.
 
+The native route (`ci_paths.py classify-native`, `needs_native`) is narrower and
+only feeds clang-tidy, the GNS compile probe, ASan and the paired server
+comparison. A path is native-inert only when it is documentation-only (as above)
+or reviewed Python with standalone coverage that no configure, build, generator
+or install rule names. CTest-registered Python still runs on `Linux / GCC`.
+Changes to `tools/ci/**`, `.github/workflows/**` or `scripts/**`, non-PR events,
+non-`devel` bases, fork PRs and any classification failure keep every native lane.
+The paired server comparison also keeps running for `tools/perf/**` and
+`tools/persistence/**`, which it executes.
+
 The performance workflow's three `Runner contract` checks depend directly on
 `changes` and skip PRs only when classification succeeds with both `needs_cpp`
 and `needs_python` false. Covered Python changes therefore retain these contracts
@@ -725,9 +751,10 @@ The draft guards use the existing required-check configuration.
 Marking a pull request ready for review triggers the full checks on its current
 head. The CI, AddressSanitizer, and performance workflows listen for `opened`,
 `synchronize`, `reopened`, `ready_for_review`, and `converted_to_draft`; existing
-branch and path filters still apply. CI also listens for `labeled` and
-`unlabeled`. CI does not listen for `edited`; its required check names are plain
-strings. The separate Base retarget workflow reports `Base retarget / fresh CI
+branch and path filters still apply. CI does not listen for `labeled`,
+`unlabeled` or `edited`: no CI job reads labels and its required check names are
+plain strings. AddressSanitizer additionally listens for `labeled` for its
+`ci:asan` opt-in. The separate Base retarget workflow reports `Base retarget / fresh CI
 required` on every CI pull-request event listed above and on `edited`, including
 drafts. Its job always computes a verdict; title/body edits cannot clear a base
 mismatch. Bases outside `ci.yml`'s pull-request branch filter (`main` and `devel`)
@@ -745,8 +772,7 @@ records the base and head; the check uses a sparse checkout of the base revision
 and never executes pull-request code. A missing base-revision script fails.
 
 After retargeting, start fresh CI with `synchronize` (push a new head), `reopened`,
-`ready_for_review`, `converted_to_draft`, `labeled` or `unlabeled`; `opened` also
-starts CI. Rerunning a previous-base run retains its old event payload and is
+`ready_for_review` or `converted_to_draft`; `opened` also starts CI. Rerunning a previous-base run retains its old event payload and is
 insufficient. Per-pull-request concurrency uses `cancel-in-progress: false`, so a
 stale rerun cannot cancel a running guard. [GitHub concurrency semantics](https://docs.github.com/en/actions/using-jobs/using-concurrency)
 allow one running and one pending run per group, replacement of pending runs, and
@@ -758,7 +784,9 @@ re-triggered. The context is not yet required: after this lands, the owner adds
 CI run whose base matches the current pull-request base.
 Windows validation separately admits only same-repository PRs labelled
 `windows-proof`; admitted proof runs select full MSVC and UCRT64 validation,
-including for confirmed non-C++ changes. Their aggregates require successful
+including for confirmed non-C++ changes. Every other pull-request event of
+`windows-daily.yml` (no proof label, a fork, or adding an unrelated label) is a
+no-op run in its own concurrency group and cannot cancel a running proof. Their aggregates require successful
 native producers. Other workflows retain their existing event types.
 Maintainers must not merge until the `ready_for_review` run's required checks are green on the current head, and must
 wait again after any head update. This repository does not implement a separate

@@ -5,6 +5,7 @@
 #include "../passes/LightingPass.h"
 #include "../passes/PassGlHelpers.h"
 #include "../passes/StaticDrawPass.h"
+#include "../rhi/ReadPixels.h"
 #include <glad/glad.h>
 #include <luminumbra/rendering/StaticRenderer.h>
 #define GLFW_INCLUDE_NONE
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <filesystem>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <thread>
 #ifdef _WIN32
@@ -40,6 +42,43 @@ std::string GlText(GLenum name) {
 }
 std::filesystem::path Utf8Path(const std::string& text) {
     return std::filesystem::path(std::u8string(text.begin(), text.end()));
+}
+std::vector<float> ReadFloatPlane(const RenderResourceRegistry& resources,
+                                  Rhi::TextureHandle texture,
+                                  std::uint32_t width,
+                                  std::uint32_t height) {
+    std::vector<float> rgba(static_cast<size_t>(width) * height * 4);
+    const bool read = Rhi::read_pixels(Rhi::TextureSlice{resources, texture},
+                                       Rhi::PixelRegion{0, 0, {width, height}},
+                                       Rhi::PixelFormat::RGBA32F,
+                                       std::as_writable_bytes(std::span<float>(rgba)));
+    if (!read)
+        throw std::runtime_error("Static material plane readback failed");
+    return rgba;
+}
+StaticMaterialPlanes ReadMaterialPlanes(const RenderResourceRegistry& resources,
+                                        const GBuffer& gbuffer,
+                                        std::uint32_t width,
+                                        std::uint32_t height) {
+    // G-buffer image order: position, normal, albedo, material, motion, depth, authored.
+    const auto albedo = ReadFloatPlane(resources, gbuffer.images[2], width, height);
+    const auto material = ReadFloatPlane(resources, gbuffer.images[3], width, height);
+    const auto authored = ReadFloatPlane(resources, gbuffer.images[6], width, height);
+    const size_t pixels = static_cast<size_t>(width) * height;
+    StaticMaterialPlanes planes;
+    planes.albedo_rgb.resize(pixels * 3);
+    planes.emissive_rgb.resize(pixels * 3);
+    planes.roughness.resize(pixels);
+    planes.metallic.resize(pixels);
+    for (size_t i = 0; i < pixels; ++i) {
+        for (size_t c = 0; c < 3; ++c) {
+            planes.albedo_rgb[i * 3 + c] = albedo[i * 4 + c];
+            planes.emissive_rgb[i * 3 + c] = authored[i * 4 + c];
+        }
+        planes.roughness[i] = albedo[i * 4 + 3];
+        planes.metallic[i] = material[i * 4];
+    }
+    return planes;
 }
 } // namespace
 struct StaticRenderer::Impl {
@@ -181,7 +220,8 @@ std::string StaticRenderer::ModulePath() {
 #endif
 }
 StaticFrame StaticRenderer::Render(const RenderView& view,
-                                   const std::shared_ptr<const StaticDrawSnapshot>& scene) {
+                                   const std::shared_ptr<const StaticDrawSnapshot>& scene,
+                                   const StaticRenderOptions& options) {
     auto& impl = *m_impl;
     if (std::this_thread::get_id() != impl.owner)
         throw std::runtime_error("Static renderer must be used on its owning thread");
@@ -216,11 +256,29 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     context.gbuffer_material = adopt_texture(impl.gbuffer.material_texture);
     context.gbuffer_depth = adopt_texture(impl.gbuffer.depth_texture);
     context.authored_surface = adopt_texture(impl.gbuffer.authored_texture);
-    context.sun.direction = glm::normalize(glm::vec3(.35f, -.55f, -.75f));
-    context.sun.color = glm::vec3(1.0f);
-    context.sky_ambient_color = glm::vec3(.22f);
-    context.exposure = 1.0f;
-    context.moon_illumination = 0;
+    const auto& rig = options.rig;
+    const auto vector = [](const std::array<float, 3>& value) {
+        return glm::vec3(value[0], value[1], value[2]);
+    };
+    const auto finite = [](const std::array<float, 3>& value) {
+        return std::isfinite(value[0]) && std::isfinite(value[1]) && std::isfinite(value[2]);
+    };
+    if (!finite(rig.sun_direction) || !finite(rig.sun_color) || !finite(rig.sky_ambient) ||
+        !finite(rig.moon_direction) || !finite(rig.moon_radiance) ||
+        !std::isfinite(rig.sun_intensity) || !std::isfinite(rig.moon_illumination) ||
+        !std::isfinite(rig.exposure) || glm::length(vector(rig.sun_direction)) <= 0.0f)
+        throw std::invalid_argument("Static light rig needs finite values and a sun direction");
+    context.sun.direction = glm::normalize(vector(rig.sun_direction));
+    context.sun.color = vector(rig.sun_color);
+    context.sun.intensity = rig.sun_intensity;
+    context.sky_ambient_color = vector(rig.sky_ambient);
+    context.exposure = rig.exposure;
+    context.moon_illumination = rig.moon_illumination;
+    context.moon_radiance = vector(rig.moon_radiance);
+    if (glm::length(vector(rig.moon_direction)) > 0.0f) {
+        context.moon_light_dir = glm::normalize(vector(rig.moon_direction));
+        context.moon_direction = context.moon_light_dir;
+    }
     impl.lighting->execute(context);
     StaticFrame frame;
     frame.sequence = impl.sequence + 1;
@@ -239,6 +297,8 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     glReadPixels(0, 0, gl_width, gl_height, GL_DEPTH_COMPONENT, GL_FLOAT, frame.depth32f.data());
     if (glGetError() != GL_NO_ERROR)
         throw std::runtime_error("Static frame readback failed");
+    if (options.read_material_planes)
+        frame.material = ReadMaterialPlanes(impl.resources, impl.gbuffer, impl.width, impl.height);
     for (size_t i = 0; i < pixels; ++i) {
         const float depth = frame.depth32f[i];
         if (!std::isfinite(depth) || depth < 0 || depth > 1)
@@ -261,5 +321,9 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
             .count();
     ++impl.sequence;
     return frame;
+}
+StaticFrame StaticRenderer::Render(const RenderView& view,
+                                   const std::shared_ptr<const StaticDrawSnapshot>& scene) {
+    return Render(view, scene, StaticRenderOptions{});
 }
 } // namespace Luminumbra::Rendering

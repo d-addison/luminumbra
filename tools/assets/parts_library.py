@@ -255,7 +255,7 @@ def admit(kit, directory, checker, processor):
         report, status = report_for_path(directory / name, profile="kit")
         if status:
             raise ValueError(f"{name}: {report['findings']}")
-        profiles[name] = report["profile"]
+        profiles[name] = report["profile"], report.get("finishes")
 
     manifest = parse_json((directory / MANIFEST).read_bytes())
     compiled = None
@@ -279,7 +279,7 @@ def admit(kit, directory, checker, processor):
         if kit.part_sound is not None:
             command.extend(kit.part_sound)
         subprocess.run(command, check=True)
-    for name, profile in profiles.items():
+    for name, (profile, finishes) in profiles.items():
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.
         with tempfile.TemporaryDirectory(dir=directory.parent) as work:
@@ -291,6 +291,11 @@ def admit(kit, directory, checker, processor):
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
                     clip_info(clip.read_bytes(), info["joint_ids"])
+                if finishes is not None:
+                    table = output.with_suffix(".finishes.json")
+                    subprocess.run([processor, directory / name, table, "--kit"], check=True)
+                    if parse_json(table.read_bytes()) != finishes:
+                        raise ValueError("finish table differs from validated materials")
             except (OSError, ValueError) as error:
                 raise ValueError(f"{name}: compiled readback failed: {error}") from error
             print(f"{name}: {info['format']}, vertices={info['vertices']}, triangles={info['triangles']}")
