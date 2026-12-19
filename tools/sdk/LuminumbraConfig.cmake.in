@@ -1,7 +1,7 @@
 @PACKAGE_INIT@
 
 include("${CMAKE_CURRENT_LIST_DIR}/LuminumbraTargets.cmake")
-foreach(component IN ITEMS ABI ModuleContracts Runtime SimulationClock Commands)
+foreach(component IN ITEMS ABI ModuleContracts Runtime SimulationClock Commands Fields)
     if(TARGET Luminumbra::${component})
         set(Luminumbra_${component}_FOUND TRUE)
     endif()

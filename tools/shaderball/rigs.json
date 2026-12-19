@@ -1,0 +1,55 @@
+{
+  "schema": "luminumbra.shaderball.rigs.v1",
+  "comment": "Five pinned lighting rigs. Directions are the direction of light travel in the capture frame (camera at the origin looking down -z). A rig that needs an engine input that does not exist yet is declared pending with the input it waits for; the capture and the band check both refuse to skip a rig silently.",
+  "rigs": [
+    {
+      "id": "noon",
+      "sun_direction": [0.15, -0.85, -0.5],
+      "sun_color": [1.0, 0.98, 0.94],
+      "sun_intensity": 1.0,
+      "sky_ambient": [0.22, 0.26, 0.32],
+      "moon_illumination": 0.0,
+      "exposure": 1.0
+    },
+    {
+      "id": "overcast",
+      "sun_direction": [0.0, -1.0, -0.3],
+      "sun_color": [0.25, 0.26, 0.28],
+      "sun_intensity": 1.0,
+      "sky_ambient": [0.55, 0.58, 0.62],
+      "moon_illumination": 0.0,
+      "exposure": 1.0
+    },
+    {
+      "id": "golden_hour",
+      "sun_direction": [-0.7, -0.25, -0.65],
+      "sun_color": [1.0, 0.62, 0.30],
+      "sun_intensity": 1.0,
+      "sky_ambient": [0.12, 0.10, 0.14],
+      "moon_illumination": 0.0,
+      "exposure": 1.0
+    },
+    {
+      "id": "night_emissive",
+      "sun_direction": [0.15, -0.85, -0.5],
+      "sun_color": [0.0, 0.0, 0.0],
+      "sun_intensity": 0.0,
+      "sky_ambient": [0.02, 0.025, 0.05],
+      "moon_direction": [0.3, -0.6, -0.7],
+      "moon_radiance": [0.40, 0.52, 0.92],
+      "moon_illumination": 1.0,
+      "exposure": 1.6,
+      "emissive_sample": true
+    },
+    {
+      "id": "rain",
+      "pending": {
+        "requires": "runtime_wetness",
+        "reason": "the runtime wetness input does not exist yet; capture this rig once the wetness lane exposes it through the static light rig"
+      }
+    }
+  ],
+  "expectations": {
+    "emissive_min_mean_lit": 0.04
+  }
+}

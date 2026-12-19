@@ -670,6 +670,169 @@ class PathGateTests(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 self.assertEqual(output.read_text(encoding="utf-8"), f"needs_server_perf={expected}\n")
 
+    NATIVE_PATHS = (
+        "src/luminumbra_common/world/World.cpp", "include/shared.h", "res/shaders/water.frag",
+        "test/common/WorldTest.cpp", "data/common/systems.json", "vendor/new.cpp",
+        "CMakeLists.txt", "CMakePresets.json", "cmake/Options.cmake", "vcpkg.json",
+        "tools/ci/ci_paths.py", ".github/workflows/ci.yml", "scripts/check.py", "tools/sdk/tool.py",
+        "tools/assets/acquire.py", "tools/check_runtime_data_manifest.py", "tools/blender/validate_glb.py",
+        "test/tools/check_audio_shutdown_contract.py", "tools/new.py", "tools/gates/new_gate.sh", "unknown", ".gitattributes",
+    )
+    NATIVE_INERT_PATHS = (
+        "README.md", "CONTRIBUTING.md", "docs/development.md", "docs/new.md", "Doxyfile",
+        "tools/blender/test_validate_glb.py", "test/tools/check_profiler_contract.py",
+        "tools/assets/asset_kit.py", "tools/perf/far_budget.py", "tools/perf/test_perf.py",
+        "tools/persistence/save_receipt.py",
+    )
+
+    def test_native_route_skips_only_docs_and_reviewed_python(self):
+        # Static analysis, the GNS probe and ASan follow C++/CMake/shader inputs only.
+        for path in self.NATIVE_INERT_PATHS:
+            self.assertFalse(gate.needs_native(path), path)
+            self.assertTrue(path.endswith(".py") or not gate.needs_cpp(path), path)
+        for path in (*self.NATIVE_PATHS, *self.NATIVE_INERT_PATHS):
+            for paths in ([path], ["docs/development.md", path], [path, "tools/blender/test_validate_glb.py"]):
+                with self.subTest(paths=paths), patch.object(gate, "changed_paths", return_value=paths):
+                    self.assertEqual(gate.classify_native(
+                        ROOT, "pull_request", "base", "head", "owner/repo", "owner/repo", "devel"),
+                        path in self.NATIVE_PATHS)
+
+    def test_native_route_preserves_full_routes_and_fails_open(self):
+        for event, base_ref, repo, head_repo, base, head in (
+                ("push", "devel", "owner/repo", "owner/repo", "base", "head"),
+                ("schedule", "devel", "owner/repo", "owner/repo", "base", "head"),
+                ("workflow_dispatch", "devel", "owner/repo", "owner/repo", "base", "head"),
+                ("pull_request", "main", "owner/repo", "owner/repo", "base", "head"),
+                ("pull_request", "", "owner/repo", "owner/repo", "base", "head"),
+                ("pull_request", "devel", "owner/repo", "fork/repo", "base", "head"),
+                ("pull_request", "devel", "", "", "base", "head"),
+                ("pull_request", "devel", "owner/repo", "owner/repo", "", "head"),
+                ("pull_request", "devel", "owner/repo", "owner/repo", "base", "")):
+            with self.subTest(event=event, base_ref=base_ref, repo=repo), \
+                    patch.object(gate, "changed_paths", return_value=["README.md"]) as diff:
+                self.assertTrue(gate.classify_native(ROOT, event, base, head, repo, head_repo, base_ref))
+                diff.assert_not_called()
+        for outcome in ([], OSError("missing git"), subprocess.CalledProcessError(1, "git")):
+            with self.subTest(outcome=outcome), patch.object(gate, "changed_paths") as diff:
+                if isinstance(outcome, Exception):
+                    diff.side_effect = outcome
+                else:
+                    diff.return_value = outcome
+                self.assertTrue(gate.classify_native(
+                    ROOT, "pull_request", "base", "head", "owner/repo", "owner/repo", "devel"))
+        for shallow in ("true\n", "", "unknown\n"):
+            self.history.return_value = shallow
+            with patch.object(gate, "changed_paths", return_value=["README.md"]):
+                self.assertTrue(gate.classify_native(
+                    ROOT, "pull_request", "base", "head", "owner/repo", "owner/repo", "devel"))
+
+    def test_native_cli_emits_one_boolean_without_changing_shared_outputs(self):
+        for paths, expected in ((["README.md"], "false"), (["src/a.cpp"], "true")):
+            with tempfile.TemporaryDirectory() as directory, patch.object(gate, "changed_paths", return_value=paths):
+                output = Path(directory) / "output"
+                with patch.object(sys, "argv", [
+                    "ci_paths.py", "classify-native", "--event", "pull_request", "--base-ref", "devel",
+                    "--base", "base", "--head", "head", "--repository", "owner/repo",
+                    "--head-repository", "owner/repo", "--output", str(output),
+                ]):
+                    self.assertEqual(gate.main(), 0)
+                self.assertEqual(output.read_text(encoding="utf-8"), f"needs_native={expected}\n")
+
+    def test_cmake_named_python_keeps_native_lanes(self):
+        # A Python file named by a configure, build, generator or install rule
+        # (anything except add_test registration) can change compiled sources or
+        # native test data, so it must never route static analysis or ASan away.
+        sources = {ROOT / "CMakeLists.txt"}
+        for directory in ("cmake", "src", "test", "tools"):
+            sources.update((ROOT / directory).rglob("CMakeLists.txt"))
+            sources.update((ROOT / directory).rglob("*.cmake"))
+        named = set()
+        for source in sorted(sources):
+            text = re.sub(r"#[^\n]*", "", source.read_text(encoding="utf-8"))
+            position = 0
+            while command := re.compile(r"\b(\w+)\s*\(").search(text, position):
+                depth, end = 1, command.end()
+                while end < len(text) and depth:
+                    depth += {"(": 1, ")": -1}.get(text[end], 0)
+                    end += 1
+                position = end
+                if command[1].lower() == "add_test":
+                    continue
+                for match in re.findall(r"[\w./-]+\.py\b", text[command.end():end]):
+                    for base in (ROOT, source.parent):
+                        candidate = (base / match.split("}")[-1].lstrip("/")).resolve()
+                        if candidate.is_file() and candidate.is_relative_to(ROOT.resolve()):
+                            named.add(candidate.relative_to(ROOT.resolve()).as_posix())
+                            break
+        for path in ("tools/assets/acquire.py", "test/tools/check_audio_shutdown_contract.py",
+                     "test/fixtures/fracture/make_fracture_fixture.py", "tools/blender/validate_glb.py"):
+            self.assertIn(path, named)
+        self.assertNotIn("test/tools/check_profiler_contract.py", named)
+        for path in sorted(named):
+            with self.subTest(path=path):
+                self.assertTrue(gate.needs_native(path))
+
+    def test_native_workflow_bootstrap_uses_base_and_validates_outputs(self):
+        for name in ("ci.yml", "asan.yml"):
+            workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            script = run_block(workflow, "Classify native analysis paths")
+            for content, failed, missing, sensitive, event, expected in (
+                    ("needs_native=false\n", False, False, False, "pull_request", "false"),
+                    ("needs_native=true\n", False, False, False, "pull_request", "true"),
+                    ("needs_native=false\n", True, False, False, "pull_request", "true"),
+                    ("needs_native=false\n", False, True, False, "pull_request", "true"),
+                    ("needs_native=false\n", False, False, True, "pull_request", "true"),
+                    ("needs_native=false\n", False, False, False, "push", "true"),
+                    ("", False, False, False, "pull_request", "true"),
+                    ("needs_cpp=false\n", False, False, False, "pull_request", "true"),
+                    ("needs_native=FALSE\n", False, False, False, "pull_request", "true"),
+                    ("needs_native=false\nneeds_native=false\n", False, False, False, "pull_request", "true")):
+                with self.subTest(workflow=name, content=content, failed=failed, missing=missing,
+                                  sensitive=sensitive, event=event), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    base = root / "base.py"
+                    base.write_text(
+                        "import os, sys\nfrom pathlib import Path\n"
+                        "assert sys.argv[1:] == ['classify-native', '--root', os.environ['GITHUB_WORKSPACE']]\n"
+                        + ("raise SystemExit(1)\n" if failed else
+                           "Path(os.environ['GITHUB_OUTPUT']).write_text(" + repr(content) + ", encoding='utf-8')\n"),
+                        encoding="utf-8")
+                    head = root / "tools/ci/ci_paths.py"
+                    head.parent.mkdir(parents=True)
+                    marker = root / "head-executed"
+                    head.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n", encoding="utf-8")
+                    output = root / "output"
+                    fixtures = (
+                        'git() { case "$1" in\n'
+                        'diff) test "$FAKE_SENSITIVE" = false;;\n'
+                        'show) test "$FAKE_MISSING" = false || return 1; cat "$FAKE_BASE_SCRIPT";;\n'
+                        '*) return 1;;\nesac; }\n'
+                        'python3() { "$FAKE_PYTHON" "$@"; }\n'
+                    )
+                    env = dict(os.environ, CI_EVENT=event, CI_BASE_REF="devel", CI_BASE_SHA="base",
+                               CI_HEAD_SHA="head", CI_REPOSITORY="owner/repo", CI_HEAD_REPOSITORY="owner/repo",
+                               GITHUB_WORKSPACE=root.as_posix(), GITHUB_OUTPUT=output.as_posix(),
+                               RUNNER_TEMP=root.as_posix(), FAKE_BASE_SCRIPT=base.as_posix(),
+                               FAKE_PYTHON=Path(sys.executable).as_posix(),
+                               FAKE_MISSING=str(missing).lower(), FAKE_SENSITIVE=str(sensitive).lower())
+                    result = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", fixtures + script],
+                                            env=env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+                                            encoding="utf-8")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(output.read_text(encoding="utf-8"), f"needs_native={expected}\n")
+
+    def test_server_performance_skips_reviewed_python_outside_measurement_tools(self):
+        for path, expected in (("tools/blender/test_validate_glb.py", False), ("test/tools/check_profiler_contract.py", False),
+                               ("tools/blender/validate_glb.py", True),
+                               ("tools/assets/asset_kit.py", False), ("Doxyfile", False),
+                               ("tools/perf/far_budget.py", True), ("tools/perf/test_perf.py", True),
+                               ("tools/persistence/save_receipt.py", True), ("tools/assets/acquire.py", True),
+                               ("tools/new.py", True), ("tools/ci/ci_paths.py", True)):
+            with self.subTest(path=path), patch.object(gate, "changed_paths", return_value=[path]):
+                self.assertEqual(gate.classify_performance(
+                    ROOT, "pull_request", "base", "head", "owner/repo", "owner/repo", "devel"), expected)
+
     def test_paired_performance_job_routes_prs_and_preserves_pushes_and_caps(self):
         workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         job = workflow.split("  server-smoke-comparison:\n", 1)[1].split("\n  qualification-capture:", 1)[0]
@@ -1049,8 +1212,11 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
             body = re.split(r"\n  [\w-]+:\n", workflows[workflow].split(f"  {job}:\n", 1)[1])[0]
             condition = re.search(r"^    if: (.*)$", body, re.MULTILINE)[1]
             condition = condition.replace("(github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (", "(")
+            # Assume an admitted ci:asan event; the label grid lives in the workflow policy tests.
+            condition = condition.replace("(github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'ci:asan') && (github.event.action != 'labeled' || github.event.label.name == 'ci:asan'))) && (", "(")
             expression = condition.removeprefix("${{ ").removesuffix(" }}")
             # Missing/failed classifier output is represented by the empty string.
+            # Static analysis and the GNS probe read the narrower native route on the same axis.
             for event, action, base_changed in product(
                     ("pull_request", "push", "schedule", "workflow_dispatch"),
                     ("synchronize", "edited"), (False, True)):
@@ -1084,6 +1250,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                             ).replace("needs.tidy-shard.result", repr("success")
                             ).replace("needs.changes.outputs.head_sha", repr("a" * 40)
                             ).replace("needs.changes.outputs.needs_cpp", repr(cpp)).replace(
+                                "needs.changes.outputs.needs_native", repr(cpp)).replace(
                                 "needs.changes.outputs.needs_python", repr(python)).replace(
                                 "== false", "== False"
                             ).replace("!= false", "!= False").replace("&&", "and").replace("||", "or")
@@ -1167,6 +1334,8 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                     invalid = classification != "success" or result not in ("success", "skipped")
                     for workflow_cancelled in (False, True):
                         expression = condition.replace("(github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (", "(").removeprefix("${{ ").removesuffix(" }}")
+                        # The ASan admission is true on push; its label grid lives in test_workflow_policy.
+                        expression = expression.replace("(github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'ci:asan') && (github.event.action != 'labeled' || github.event.label.name == 'ci:asan'))) && (", "(")
                         expression = expression.replace("!cancelled()", repr(not workflow_cancelled))
                         expression = expression.replace("always()", "True").replace("failure()", repr("failure" in (classification, result)))
                         expression = expression.replace("needs.changes.result", repr(classification))
@@ -1177,6 +1346,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                         expression = expression.replace("needs.python-contracts.result", repr("success"))
                         expression = expression.replace("needs.anomaly-sweep.result", repr("success"))
                         expression = expression.replace("needs.changes.outputs.needs_cpp", repr("true"))
+                        expression = expression.replace("needs.changes.outputs.needs_native", repr("true"))
                         expression = expression.replace("needs.windows-msvc-python-contracts.result", repr("success"))
                         expression = expression.replace("github.event_name", repr("push"))
                         expression = expression.replace("github.event.pull_request.draft", "False")

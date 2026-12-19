@@ -243,7 +243,7 @@ struct Forest : DeferredScene {
                 const auto material = pixels.normal[i][3];
                 crowns += material == 19;
                 leaves += material == 23;
-                if (!pixels.depth[i] || (billboard && material == 19)) {
+                if (pixels.depth[i] == 0.0f || (billboard && material == 19)) {
                     EXPECT_EQ(pixels.ids[i], Id{});
                 } else {
                     const auto* id = table.resolve(pixels.ids[i][0]);
