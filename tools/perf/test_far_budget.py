@@ -585,7 +585,7 @@ class FarBudgetTests(unittest.TestCase):
             data['profile'].update(width=3840, height=1600)
             data['settings']['effective_render'].update(
                 width=3840, height=1600, window_mode='headless', window_visible=False,
-                graphics=dict(base_preset='high', preset_revision=4, saved_overrides={},
+                graphics=dict(base_preset='high', preset_revision=5, saved_overrides={},
                               session_overrides=dict(render_scale=1.0)))
             data['render_identity'] = render_contract.render_identity(data['settings'])
             template = far_capture()['far_world']['frames'][0]

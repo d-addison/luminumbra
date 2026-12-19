@@ -4,9 +4,9 @@
  "floor_ms": 16.67,
  "target_ms": 8.33,
  "preset_scenarios": {
-  "high":  {"preset_revision": 4, "target_fps": 120},
-  "ultra": {"preset_revision": 4, "target_fps": 120},
-  "low":   {"preset_revision": 4, "target_fps": 60}
+  "high":  {"preset_revision": 5, "target_fps": 120},
+  "ultra": {"preset_revision": 5, "target_fps": 120},
+  "low":   {"preset_revision": 5, "target_fps": 60}
  },
  "profiles": [
   {"id": "quality", "resolution_scale": 1.0},
