@@ -16,6 +16,7 @@ struct BrowserLod {
 
 struct BrowserKit {
     WorldContentKit manifest;
+    std::string pin; // SHA-256 of the pinned manifest.json member.
     std::map<std::string, BrowserLod> lods;
 };
 
@@ -28,6 +29,7 @@ struct KitViewControls {
 // never names game items; the host that supplies the handler owns that join.
 struct KitPlacement {
     std::string bundle, kit, part;
+    std::string pin; // The bundle's manifest pin, so the host joins against the same review.
     glm::dvec3 position{};
 };
 
