@@ -460,19 +460,29 @@ inline bool EncodePlantSnapshot(const ::Luminumbra::Ecs::EntityRegistrySnapshot&
             stream << ',';
         stream << R"({"components":[)";
         std::array<const E::EntityComponentSnapshot*, kPlantKinds> components{};
-        auto end = components.begin();
-        for (const auto& component : record->components)
-            *end++ = &component;
-        std::sort(components.begin(), end, [](const auto* a, const auto* b) {
-            return a->type < b->type;
-        });
-        for (auto it = components.begin(); it != end; ++it) {
-            const auto& component = **it;
+        std::size_t component_count = 0;
+        for (const auto& component : record->components) {
+            Require(component_count < components.size());
+            components[component_count++] = &component;
+        }
+        // Small fixed-array insertion sort avoids GCC 16 std::sort heap-fallback array-bounds false
+        // positives.
+        for (std::size_t i = 1; i < component_count; ++i) {
+            const auto* value = components[i];
+            std::size_t j = i;
+            while (j > 0 && value->type < components[j - 1]->type) {
+                components[j] = components[j - 1];
+                --j;
+            }
+            components[j] = value;
+        }
+        for (std::size_t i = 0; i < component_count; ++i) {
+            const auto& component = *components[i];
             std::string encoded;
             Require(P::BoundedJsonDump(component.data, Limits::kPlantComponentBytes, encoded) &&
                     encoded.size() <= Limits::kPlantComponentAggregateBytes - total);
             total += encoded.size();
-            if (it != components.begin())
+            if (i != 0)
                 stream << ',';
             // Component names come exclusively from the validated fixed inventory.
             stream << R"({"data":)" << encoded << R"(,"type":")" << component.type

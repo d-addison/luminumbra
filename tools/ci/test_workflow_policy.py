@@ -1534,7 +1534,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # #1856: git archive honors the candidate's .gitattributes, so `export-ignore` removed an
         # unsafe workflow from the tree the base-controlled checker scanned.
         workflow = (ROOT / ".github/workflows/workflow-trust-check.yml").read_text(encoding="utf-8")
-        script = value(steps(jobs(workflow)["workflow-trust"])[1], "run", 8)
+        script = ubuntu_workflow_script(value(steps(jobs(workflow)["workflow-trust"])[1], "run", 8))
         unsafe = textwrap.dedent('''\
             on: workflow_dispatch
             permissions:
@@ -1549,7 +1549,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             ''')
         identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
-                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+                    "MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
         env = dict(os.environ, **identity)
 
         def git(*arguments, cwd):
@@ -3257,6 +3258,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(linux, "CI_QUALIFICATION", 6),
                          "${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}")
 
+    @unittest.skipIf(os.name == "nt", "Linux GNU tar and POSIX mode bits")
     def test_gcc_qualification_checkpoint_preserves_incremental_inputs(self):
         builder = jobs((ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8"))["build"]
         named = {step.splitlines()[0].removeprefix("      - name: "): step for step in steps(builder)}

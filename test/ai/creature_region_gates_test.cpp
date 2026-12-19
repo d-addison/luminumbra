@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
 
 namespace {
 namespace A = luminumbra::ai;
@@ -35,7 +36,8 @@ TEST(CreatureRegionGates, FullCoarseAndOffDueMatrixUsesCapturedOwnerAndTier) {
             entt::registry registry;
             // Deliberately put the transform across the boundary from the sealed owner.
             const auto actor = Actor(registry, due ? 513.0f : 1.0f);
-            registry.emplace<C::CreatureRegionComponent>(actor, 1, due ? 0 : 1, 0, 0);
+            registry.emplace<C::CreatureRegionComponent>(
+                actor, std::uint64_t{1}, due ? 0 : 1, 0, std::uint64_t{0});
             auto& coarse = registry.get<C::CreatureCoarseComponent>(actor);
             coarse.tier = tier;
             const std::array owners{W::RegionKey{0, 0}};
@@ -103,7 +105,8 @@ TEST(CreatureRegionGates, ReducedOwnerSkipsAlreadySpentWindowAndFrozenOwnerSuspe
     const auto e = Actor(registry, 1);
     auto& state = registry.get<C::CreatureCoarseComponent>(e);
     state.tier = C::CreatureTier::Coarse;
-    auto& owner = registry.emplace<C::CreatureRegionComponent>(e, 1, 0, 0, 2);
+    auto& owner =
+        registry.emplace<C::CreatureRegionComponent>(e, std::uint64_t{1}, 0, 0, std::uint64_t{2});
     W::ActiveRegionLedger ledger({0, 2, 1});
     const W::RegionKey key{0, 0};
     ASSERT_EQ(W::ActiveRegionLedger::phase(key, 1), 1u);
