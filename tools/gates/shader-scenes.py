@@ -51,7 +51,7 @@ INPUTS = {'res/shaders/instanced_mesh.vert', 'res/shaders/static_asset.vert', 'r
           'test/rendering/shader_scene_render_test.cpp',
           # Included shader text is compiled with its includer, so it is pinned too.
           'res/shaders/specular_aa.glsl', 'res/shaders/far_world_position.glsl',
-          'res/shaders/config_constants.gen.glsl'}
+          'res/shaders/config_constants.gen.glsl', 'res/shaders/gbuffer_finish.glsl'}
 SHADER_SUFFIXES = ('.vert', '.frag', '.comp', '.geom', '.glsl')
 
 
