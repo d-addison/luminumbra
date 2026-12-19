@@ -122,6 +122,42 @@ std::array<double, N> Values(const nlohmann::json& value) {
     }
     return result;
 }
+StaticFinish DecodeFinish(const nlohmann::json& value) {
+    StaticFinish result;
+    const auto& kind = value.at("class");
+    if (kind == "polished_metal") {
+        result.kind = StaticFinishKind::Polished;
+    } else if (kind == "brushed_metal") {
+        result.kind = StaticFinishKind::Brushed;
+        result.anisotropy = value.at("anisotropyStrength").get<double>();
+        result.rotation = value.at("anisotropyRotation").get<double>();
+    } else {
+        const double ior = value.at("ior").get<double>();
+        const double amplitude = (ior - 1) / (ior + 1);
+        result.dielectric_f0 = amplitude * amplitude * value.at("specularFactor").get<double>();
+        if (kind == "glossy_dielectric") {
+            result.kind = StaticFinishKind::Glossy;
+        } else if (kind == "clearcoat" || kind == "eye") {
+            result.kind = StaticFinishKind::Coat;
+            result.coat = value.at("clearcoatFactor").get<double>();
+            result.coat_roughness = value.at("clearcoatRoughnessFactor").get<double>();
+        } else if (kind == "sheen") {
+            result.kind = StaticFinishKind::Sheen;
+            result.sheen = Values<3>(value.at("sheenColorFactor"));
+            result.sheen_roughness = value.at("sheenRoughnessFactor").get<double>();
+        } else if (kind == "pearlescent") {
+            result.kind = StaticFinishKind::Pearl;
+            result.iridescence = value.at("iridescenceFactor").get<double>();
+            result.film_ior = value.at("iridescenceIor").get<double>();
+            result.thickness_nm = value.at("iridescenceThicknessMaximum").get<double>();
+        } else {
+            Require(kind == "thin_translucent", "Unsupported static finish");
+            result.kind = StaticFinishKind::Thin;
+            result.transmission = value.at("diffuseTransmissionFactor").get<double>();
+        }
+    }
+    return result;
+}
 } // namespace
 
 struct StaticPrefab::Impl {
@@ -167,6 +203,8 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
                     "Static preview does not support BLEND");
             auto material = std::make_shared<StaticMaterial>();
             material->identity = manifest_sha256 + ":material:" + draw.material_id;
+            if (properties.contains("finish"))
+                material->finish = DecodeFinish(properties.at("finish"));
             material->base_color = Values<4>(properties.at("base_color"));
             material->emissive = Values<3>(properties.at("emissive"));
             material->metallic = properties.at("metallic").get<double>();

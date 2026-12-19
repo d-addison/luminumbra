@@ -176,7 +176,11 @@ class _Checker:
                 self.bands(acoustics[name], f"{path}/acoustics/{name}")
         self.burn(value["burn"], f"{path}/burn")
         wet = value["wetness"]
-        if self.obj(wet, f"{path}/wetness", ("darkening", "roughness_delta", "drying_rate_per_s")):
+        keys = ("darkening", "roughness_delta", "drying_rate_per_s")
+        if isinstance(wet, dict) and "retention" in wet:
+            keys += ("retention",)
+            self.number(wet["retention"], f"{path}/wetness/retention", 0.0, 1.0)
+        if self.obj(wet, f"{path}/wetness", keys):
             self.number(wet["darkening"], f"{path}/wetness/darkening", 0.0, 1.0)
             self.number(wet["roughness_delta"], f"{path}/wetness/roughness_delta", -1.0, 1.0)
             self.number(wet["drying_rate_per_s"], f"{path}/wetness/drying_rate_per_s", 0.0, 1.0, True)

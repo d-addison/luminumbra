@@ -83,6 +83,21 @@ class RefusalTests(unittest.TestCase):
         self.assertRefused(lambda d: d["materials"][0].update(break_energy_j=0), "below range")
         self.assertRefused(lambda d: d["materials"][0].update(albedo_linear_luminance=[0.9, 0.1]), "min exceeds max")
 
+    def test_water_retention(self) -> None:
+        for value in (0, 0.25, 1):
+            self.assertEqual(self.mutate(lambda d: d["materials"][0]["wetness"].update(retention=value)), [])
+        for value in (-0.01, 1.01, True, "high"):
+            self.assertRefused(lambda d: d["materials"][0]["wetness"].update(retention=value), "retention")
+        legacy = shipped()
+        legacy["materials"][0]["wetness"].pop("retention", None)
+        self.assertEqual(pm.validate(legacy), [])
+        registry = {row["id"]: row for row in shipped()["materials"]}
+        self.assertGreater(registry["soil"]["wetness"]["retention"], registry["steel"]["wetness"]["retention"])
+        finishes = json.loads((ROOT / "tools/blender/kit_finish.json").read_text(encoding="utf-8"))
+        defaults = finishes["water_retention"]
+        self.assertGreater(defaults["matte_dielectric"], defaults["painted_worn_metal"])
+        self.assertEqual(defaults["glass"], 0)
+
     def test_bad_burn_profiles(self) -> None:
         index = next(i for i, m in enumerate(shipped()["materials"]) if m["id"] == "wood_dry")
         self.assertRefused(lambda d: d["materials"][index]["burn"].update(fuel_milli=0), "out of range")

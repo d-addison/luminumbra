@@ -16,10 +16,10 @@ from urllib.request import Request, urlopen
 
 
 CI_EVENTS = frozenset(("opened", "synchronize", "reopened", "ready_for_review",
-                       "converted_to_draft", "labeled", "unlabeled"))
+                       "converted_to_draft"))
 CI_BASES = frozenset(("main", "devel"))
 RECOVERY = ("Re-trigger ci.yml with synchronize (push a new head), reopened, "
-            "ready_for_review, converted_to_draft, labeled or unlabeled "
+            "ready_for_review or converted_to_draft "
             "(opened also starts CI). Re-running an old run retains its old base. "
             "Guard reruns require the newest CI run to record the current base.")
 # The filtered Actions endpoint exposes at most 1,000 runs, 100 per page.
