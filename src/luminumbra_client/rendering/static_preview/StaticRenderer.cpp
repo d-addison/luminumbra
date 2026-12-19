@@ -338,7 +338,7 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     context.offscreen_active = true;
     context.offscreen_w = impl.width;
     context.offscreen_h = impl.height;
-    if (!impl.post.execute(context, impl.display, false))
+    if (!impl.post.execute(context, impl.display, false, 1))
         throw std::runtime_error("Static preview presentation failed");
     StaticFrame frame;
     frame.sequence = impl.sequence + 1;

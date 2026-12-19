@@ -131,15 +131,15 @@ protected:
     }
     // Mirrors the engine shader loader: a whole-line #include "name" is replaced by
     // the named file from the including file's directory.
-    static std::string ExpandIncludes(const std::string& filename, int depth = 0) {
+    static std::string ExpandIncludesText(const std::string& raw,
+                                          const std::string& directory,
+                                          const std::string& label,
+                                          int depth = 0) {
         if (depth > 8) {
-            ADD_FAILURE() << filename << ": shader includes nest too deeply";
+            ADD_FAILURE() << label << ": shader includes nest too deeply";
             return {};
         }
-        const std::string raw = RawSource(filename);
         constexpr std::string_view prefix = "#include \"";
-        const std::string directory =
-            std::filesystem::path(filename).parent_path().generic_string();
         std::string expanded;
         std::size_t begin = 0;
         while (begin < raw.size()) {
@@ -169,8 +169,16 @@ protected:
         }
         return expanded;
     }
-    static std::string Source(const std::string& filename) {
-        const std::string source = ExpandIncludes(filename);
+    static std::string ExpandIncludes(const std::string& filename, int depth = 0) {
+        const std::string raw = RawSource(filename);
+        const std::string directory =
+            std::filesystem::path(filename).parent_path().generic_string();
+        return ExpandIncludesText(raw, directory, filename, depth);
+    }
+    static std::string Source(const std::string& filename, bool expandIncludes = true) {
+        const bool isShader = filename.starts_with("res/shaders/");
+        const std::string source =
+            (expandIncludes && isShader) ? ExpandIncludes(filename) : RawSource(filename);
         if (source.empty()) {
             return {};
         }
@@ -557,7 +565,8 @@ void main() {
     // Without specular AA the G-buffer writes the authored roughness unchanged.
     void Begin(const char* shader, bool specularAa = true) {
         glDeleteProgram(program);
-        auto source = Source(std::string("res/shaders/") + shader);
+        const std::string path = std::string("res/shaders/") + shader;
+        auto source = Source(path, false);
         const std::string directive = "#include \"specular_aa.glsl\"";
         if (const auto pos = source.find(directive); !specularAa && pos != std::string::npos)
             source.replace(
@@ -565,6 +574,7 @@ void main() {
                 directive.size(),
                 "float filteredRoughness(float roughness, vec3 n, float length, bool mapped) "
                 "{ return roughness; }");
+        source = ExpandIncludesText(source, "res/shaders", path);
         program = Link(CompileSource(GL_VERTEX_SHADER, vertex, "HDR triangle"),
                        CompileSource(GL_FRAGMENT_SHADER, Expand(source), shader));
         ASSERT_NE(program, 0u);

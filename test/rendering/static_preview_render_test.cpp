@@ -443,7 +443,9 @@ TEST_F(StaticPreviewRender, MaskedHdrTileBloomsAcrossTheUnlitEdge) {
     EXPECT_GT(red(bright, 80), red(medium, 80) + 5);
     EXPECT_GT(halo, 20);
     EXPECT_GT(red(bright, 80), red(bright, 81));
-    EXPECT_EQ(red(bright, 88), red(off, 88));
+    EXPECT_GT(red(bright, 81), red(bright, 88));
+    // Three-level Dual-Kawase bloom in post.frag still reaches +8 px and decays by +28 px.
+    EXPECT_LE(red(bright, 108), red(off, 108) + 1);
     EXPECT_THROW(render(8.01), std::invalid_argument);
 }
 

@@ -769,7 +769,7 @@ TEST_F(WorldOpenRefusal, OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplac
                 revision.is_null() || (revision.is_number_integer() && revision.get<int>() >= 17 &&
                                        revision.get<int>() < 24);
             const auto reason = superseded       ? "Create a new world"
-                                : revision == 24 ? "future"
+                                : revision == 25 ? "future"
                                                  : "corrupt";
             EXPECT_NE(inspected.error.find("authority rules revision"), std::string::npos)
                 << inspected.error;

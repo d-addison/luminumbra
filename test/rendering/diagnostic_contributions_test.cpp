@@ -975,7 +975,7 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     // Re-pinned for the authored bloom and the masked authored glow response to the local
     // field, then when the display transform moved to post.frag and indirect specular
     // gained its own occlusion term.
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x5a8b9f97a8c2705eULL);
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x3a7b4fc66cedb1b9ULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap and the specular AA roughness widening of mapped normals.

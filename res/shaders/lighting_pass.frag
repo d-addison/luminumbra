@@ -740,27 +740,6 @@ float computeSkyVisibility(vec3 viewPosFrag, vec3 viewNrm) {
     return mix(1.0, u_caveAmbientFloor, clamp(occluded, 0.0, 1.0));
 }
 
-// Twelve neighbouring HDR texels, with twice the weight at distance one.
-// Extract only the portion above unit peak while preserving hue. Both the
-// source and its local bloom go through the same exposure and filmic curve.
-vec3 authoredBloom() {
-    ivec2 size = textureSize(u_authoredSurface, 0);
-    ivec2 center = ivec2(TexCoords * vec2(size));
-    vec3 sum = vec3(0.0);
-    for (int y = -2; y <= 2; ++y) {
-        for (int x = -2; x <= 2; ++x) {
-            int radius = abs(x) + abs(y);
-            if (radius == 0 || radius > 2) continue;
-            ivec2 p = clamp(center + ivec2(x, y), ivec2(0), size - 1);
-            vec4 source = texelFetch(u_authoredSurface, p, 0);
-            float peak = max(source.r, max(source.g, source.b));
-            if (source.a > .5 && peak > 1.0)
-                sum += source.rgb * (1.0 - 1.0 / peak) * float(3 - radius);
-        }
-    }
-    return sum * (.08 / 16.0);
-}
-
 void main() {
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
     {
@@ -1165,7 +1144,7 @@ void main() {
     // Finish tags (256 and above) carry no glow response.
     float response = authoredSurface.a < 256.0 ? clamp(authoredSurface.a - 1.0, 0.0, 1.0) : 0.0;
     vec3 authoredGlow = authored ? authoredSurface.rgb *
-        (1.0 + response * clamp(aetherLocal, 0.0, 1.0) * u_authoredModulation) + authoredBloom() : vec3(0.0);
+        (1.0 + response * clamp(aetherLocal, 0.0, 1.0) * u_authoredModulation) : vec3(0.0);
     vec3 color = ambient + Lo + crystalGlow + aetherGlow + markerGlow + authoredGlow;
 
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
