@@ -3071,6 +3071,10 @@ set_tests_properties(GeneratedHeaderTemplateContract PROPERTIES LABELS "ci;tools
 add_test(NAME Win32MacroNamesContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_check_win32_macro_names.py")
 set_tests_properties(Win32MacroNamesContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+# scripts/lint.sh --changed-from must format-check files directly under src/ and tools/.
+add_test(NAME LintChangedFormatContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_lint_changed_format.py")
+set_tests_properties(LintChangedFormatContract PROPERTIES LABELS "ci;tools" TIMEOUT 60)
 add_test(NAME InlineTextureQualification COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_inline_texture_qualification.py")
 set_tests_properties(InlineTextureQualification PROPERTIES LABELS "tools" TIMEOUT 30)
