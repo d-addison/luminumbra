@@ -19,6 +19,13 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def fast_compile_job():
+    """Return the fast-compile job of ci.yml, ending at the next job, whichever job follows it."""
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+    job = workflow.split('\n  fast-compile:\n', 1)[1]
+    following = re.search(r'^  [A-Za-z0-9_-]+:$', job, re.MULTILINE)
+    return job[:following.start()] if following else job
+
 def module(name, path):
     spec = importlib.util.spec_from_file_location(name, ROOT / path)
     loaded = importlib.util.module_from_spec(spec)
@@ -1394,7 +1401,7 @@ class ShaderScenesTests(unittest.TestCase):
         self.assertLess(block.index('CMAKE_CONFIGURE_DEPENDS'), block.index('string(SHA256 _shader_scene_hash'))
         self.assertIn('"${CMAKE_SOURCE_DIR}/test/rendering/shader_scene_render_test.cpp"', block)
         self.assertIn('LUMINUMBRA_SHADER_SCENE_CAMERA_HASH="${_shader_scene_camera_hash}"', block)
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8').split('  fast-compile:', 1)[1].split('  tidy-shard:', 1)[0]
+        workflow = fast_compile_job()
         demand = "steps.shader-scenes.outputs.needs_shader_scenes == 'true'"
         for step in ('Install fast validation dependencies', 'Restore fast dependency sources',
                      'Populate missing fast dependency sources',
@@ -1413,7 +1420,7 @@ class ShaderScenesTests(unittest.TestCase):
         self.assertIn('add_test(NAME ShaderScenesPython', cmake)
         self.assertIn('add_test(NAME ShaderSceneSoftwareGl', cmake)
         self.assertLess(cmake.index('add_test(NAME ShaderScenesPython'), cmake.index('add_test(NAME RenderBenchmarkAssets'))
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8').split('  fast-compile:', 1)[1].split('  tidy-shard:', 1)[0]
+        workflow = fast_compile_job()
         for step in ('Render and compare software shader scenes', 'Upload software shader scenes'):
             block = workflow.split('- name: ' + step, 1)[1].split('      - name:', 1)[0]
             self.assertIn("steps.shader-scenes.outputs.needs_shader_scenes == 'true'", block)

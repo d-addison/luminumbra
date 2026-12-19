@@ -190,7 +190,8 @@ private:
 private:
     static inline thread_local unsigned s_pending = 0;
     HANDLE m_file = INVALID_HANDLE_VALUE;
-    OVERLAPPED m_request{};
+    // GetOverlappedResult takes a non-const OVERLAPPED*, also from the const unchanged().
+    mutable OVERLAPPED m_request{};
     bool m_pending = false;
 #else
     bool arm(int) {
