@@ -50,7 +50,7 @@ def compile_lod(source, expected, processor, processor_digest, cache, morph):
         # The static material path owns the core PBR channels. Finish classes
         # survive separately, including when an optional finish extension is used.
         for material in document.get("materials", []):
-            for name in kit_finish.TABLE["extensions"]:
+            for name in kit_finish.extensions(document):
                 material.get("extensions", {}).pop(name, None)
         try:
             plan = PrefabPlan(encode_glb(document, binary), "kit_lod")
