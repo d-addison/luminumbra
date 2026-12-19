@@ -134,6 +134,24 @@ class ArgvAndArtifactTests(unittest.TestCase):
         self.assertIn("sub-hash-differs:terrain", drift)
         self.assertIn("sub-hashes-not-matching", drift)
 
+        document = np_.loads_strict(ns.synthetic_artifact(424242))
+        for section in ("sub_hashes", "sub_hashes_replay"):
+            document[section].update(regions="r", creatures="", items="", pages="p", plants="")
+        for run in document["runs"]:
+            run["sub_hashes"] = dict(document["sub_hashes"])
+        self.assertEqual(ns.artifact_problems(np_.canonical_bytes(document), 424242), [])
+        for key in ("regions", "creatures", "items", "pages", "plants"):
+            for section in (document["sub_hashes_replay"], document["runs"][0]["sub_hashes"]):
+                old = section.pop(key)
+                with self.subTest(missing=key):
+                    self.assertIn("sub-hash-differs:" + key,
+                                  ns.artifact_problems(np_.canonical_bytes(document), 424242))
+                section[key] = old + "changed"
+                with self.subTest(changed=key):
+                    self.assertIn("sub-hash-differs:" + key,
+                                  ns.artifact_problems(np_.canonical_bytes(document), 424242))
+                section[key] = old
+
     def test_the_render_only_mesh_hash_is_not_required_to_match(self):
         # The artifact writer states the mesh hash is non-deterministic; only sim hashes gate.
         raw = ns.synthetic_artifact(424242)

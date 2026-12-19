@@ -53,6 +53,7 @@ OWNER_COUNTERS = (
 )
 SUB_HASHES = ("terrain", "water", "entities", "wind", "weather", "aether",
               "aether_state", "scents", "ecology", "plants")
+REGIONAL_HASHES = ("regions", "creatures", "items", "pages")
 
 
 def require(condition, message):
@@ -189,13 +190,17 @@ def validate_diagnostics(data, ticks, anchors=8):
                     and all(owner[key] == 0 for key in (
                         "plant_services", "elapsed_steps", "water_services", "water_interior_windows")),
                     "unanchored frozen control advanced or unobserved")
+        require(owner["water_services"] <= min(data["water_publications"], owner["water_interior_windows"]),
+                "inconsistent water service")
         result["owners"].append({key: owner[key] for key in ("x", "z", *OWNER_COUNTERS)})
     require(data["water_completed_cells"] > 0 and data["water_granted_windows"] > 0,
             "missing water work")
-    # The visit counter includes interiors outside the bounded observed owners.
-    require(data["water_window_visits"] % participants == 0
-            and sum(owner["water_interior_windows"] for owner in owners) * participants
-            <= data["water_window_visits"], "inconsistent water visits")
+    # Each observer inspects every granted interior, including unobserved owners.
+    # Border reservations debit two endpoints and never enter the interior list.
+    require(data["water_border_windows"] % 2 == 0, "unpaired border water windows")
+    require(data["water_window_visits"] == data["water_granted_windows"] * participants
+            and sum(owner["water_interior_windows"] for owner in owners)
+            <= data["water_granted_windows"], "inconsistent water visits")
     return result
 
 
@@ -218,9 +223,12 @@ def validate_artifact(data, workload, preset, seed, anchors=8):
                 and run.get("world_hash") == data["world_hash"], "incomplete smoke run")
         sub = run.get("sub_hashes")
         # Native truth strings include empty-neutral systems and labelled water cursors.
-        require(isinstance(sub, dict)
-                and all(isinstance(sub.get(key), str) for key in SUB_HASHES), "missing truth hashes")
-        hashes.append({key: sub[key] for key in SUB_HASHES})
+        require(isinstance(sub, dict), "missing truth hashes")
+        keys = SUB_HASHES
+        if any(key in sub for key in REGIONAL_HASHES):
+            keys += REGIONAL_HASHES
+        require(all(isinstance(sub.get(key), str) for key in keys), "missing truth hashes")
+        hashes.append({key: sub[key] for key in keys})
     require(hashes[0] == hashes[1], "divergent deterministic sub-hashes")
     telemetry = data.get("sim_budget")
     require(isinstance(telemetry, dict) and telemetry.get("schema") == "luminumbra.sim_budget.v2"

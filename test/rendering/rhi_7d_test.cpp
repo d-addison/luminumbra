@@ -106,7 +106,8 @@ struct Trace {
         writes = 0;
     }
     explicit Trace(const ChunkGeometryPool& pool) {
-        arrays = {pool.blocks()[0].vao, pool.blocks()[1].vao};
+        arrays = {Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[0].geometry).vao,
+                  Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[1].geometry).vao};
         busy = false;
         created = deleted = polls = 0;
         reset();
@@ -448,16 +449,17 @@ TEST(RhiMigration, TerrainRejectsStaleBucketBeforeUpload) {
     Rhi::TerrainStream stream;
     Rhi::TerrainStream::Submission batch{commands, origins, residents, counts};
     const auto& block = pool.blocks()[0];
-    glBindVertexArray(block.vao);
-    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, block.ebo);
+    const auto objects = Rhi::Gl::Resources::terrain_names(pool, block.geometry);
+    glBindVertexArray(objects.vao);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, objects.ebo);
     const auto reject = [&] {
         EXPECT_THROW(stream.submit(pool, batch), std::invalid_argument);
         EXPECT_EQ(stream.cursor(), 0u);
         EXPECT_EQ(stream.buffer_count(), 0u);
         EXPECT_EQ(stream.diagnostics().submissions, 0u);
         EXPECT_FALSE(block.submitted);
-        EXPECT_EQ(binding(GL_VERTEX_ARRAY_BINDING), block.vao);
-        EXPECT_EQ(binding(GL_DRAW_INDIRECT_BUFFER_BINDING), block.ebo);
+        EXPECT_EQ(binding(GL_VERTEX_ARRAY_BINDING), objects.vao);
+        EXPECT_EQ(binding(GL_DRAW_INDIRECT_BUFFER_BINDING), objects.ebo);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     };
     counts[0] = 3;

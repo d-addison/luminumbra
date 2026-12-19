@@ -121,6 +121,7 @@ public:
     std::array<DiagnosticId, 4> identities{};
     int reads = 0;
     int fail_read = 0;
+    bool short_ids = false;
     bool invalid_material = false;
     bool throw_read = false;
     bool read_aov(DiagnosticAov aov, std::span<float> samples) override {
@@ -148,7 +149,11 @@ public:
         if (reads == fail_read) {
             return false;
         }
-        std::copy(identities.begin(), identities.end(), pixels.begin());
+        const auto available =
+            std::span(identities).first(identities.size() - (short_ids ? 1u : 0u));
+        if (available.size() != pixels.size())
+            return false;
+        std::copy(available.begin(), available.end(), pixels.begin());
         return true;
     }
 };
@@ -1163,6 +1168,27 @@ TEST_F(DiagnosticBundleTest, InvalidMaterialsAndUnresolvedOrMismatchedIdsRefuseB
         EXPECT_FALSE(write(output)) << variant;
         EXPECT_EQ(output.reservations, 0) << variant;
     }
+}
+
+TEST_F(DiagnosticBundleTest, ShortIdsRefuseBeforeReservationAndLastMaterialFailureRollsBack) {
+    source.short_ids = true;
+    MemoryOutput short_plane;
+    EXPECT_FALSE(write(short_plane));
+    EXPECT_EQ(source.reads, 5);
+    EXPECT_EQ(short_plane.reservations, 0);
+    EXPECT_FALSE(short_plane.published);
+    EXPECT_TRUE(short_plane.payloads.empty());
+
+    source.short_ids = false;
+    source.reads = 0;
+    source.fail_read = 9; // Material, after three closed files on the second pass.
+    MemoryOutput last_aov;
+    EXPECT_FALSE(write(last_aov));
+    EXPECT_EQ(source.reads, 9);
+    EXPECT_EQ(last_aov.reservations, 1);
+    EXPECT_EQ(last_aov.rollbacks, 1);
+    EXPECT_FALSE(last_aov.published);
+    EXPECT_TRUE(last_aov.payloads.empty());
 }
 
 TEST_F(DiagnosticBundleTest, EveryReadAndIoFailureLeavesNoPublishedBundle) {

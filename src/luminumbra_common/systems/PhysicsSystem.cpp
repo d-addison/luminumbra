@@ -2105,6 +2105,7 @@ void PhysicsSystem::shutdown() {
 }
 
 bool PhysicsSystem::step_solver(float delta_time) {
+    ++m_solver_steps;
     return m_jolt_system->Update(delta_time, 1, m_temp_allocator.get(), m_jolt_job_system.get()) ==
            JPH::EPhysicsUpdateError::None;
 }

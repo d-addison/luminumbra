@@ -1153,8 +1153,11 @@ class ShaderManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(shaders.ShaderError, "include locations differ.*basic.vert"):
             shaders.compile_units(added)
         removed = dict(sources)
-        removed["debug_view.frag"] = removed["debug_view.frag"].replace(
-            '#include "far_world_position.glsl"\n', "")
+        # Sources keep their checkout line endings (CRLF on Windows runners).
+        stripped = re.sub(r'#include "far_world_position\.glsl"\r?\n', "",
+                          removed["debug_view.frag"], count=1)
+        self.assertNotEqual(stripped, removed["debug_view.frag"], "include line not found")
+        removed["debug_view.frag"] = stripped
         with self.assertRaisesRegex(shaders.ShaderError, "include locations differ.*debug_view.frag"):
             shaders.compile_units(removed)
 
@@ -1187,7 +1190,7 @@ class ShaderManifestTests(unittest.TestCase):
 
     def test_manifest_define_order_matches_the_runtime(self):
         manifest = shaders.load_manifest()
-        targets = shaders.read_source(ROOT / "src/luminumbra_client/rendering/GBufferTargets.cpp")
+        targets = shaders.read_source(ROOT / "src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp")
         self.assertRegex(targets, r'defines\{zero_ids \? "LUMIN_DIAG_ZERO_IDS 1" : "LUMIN_DIAG_IDS 1"\};\s*'
                                   r'if \(ladder\) \{\s*defines.emplace_back\("LUMINUMBRA_FAR_WORLD_LADDER 1"\);')
         self.assertEqual(manifest.variants["ids_ladder"].defines, (*manifest.variants["ids"].defines,

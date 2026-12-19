@@ -157,7 +157,7 @@
     "res/shaders/tree_impostor.vert": "3448e60f012fc24a727f40b5dbb7b5dc2c544bf45366db714624a991e50f0591",
     "src/luminumbra_client/rendering/Camera.h": "344243b893587f9dbf5a471d21ddb9c7e8cbf78cd32b633b35dcfca423837403",
     "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "e8a00f5e3de65968c47d271612c2d049c19a47d8dc8e6df2869f81489acb0ef9",
-    "test/rendering/shader_scene_render_test.cpp": "691d37efcc7f59050bc80e17ddf749944262abe45cf024be69bdb4fd9dd16d79"
+    "test/rendering/shader_scene_render_test.cpp": "baf81b6007b86d548c1ee17c66682b1fee84aef757779f129a5ab58615662f45"
   },
   "reference_capture": {
     "material": {

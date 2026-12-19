@@ -80,8 +80,9 @@ patch rustle across bands and distance levels.
 | `sungourd` | `scrub` |
 | `wheat` | `tuft` |
 
-Until those variants arrive, the client uses procedural stand-ins from
-`plant_visual` in `data/common/foliage/scatter_set.json`. Each
+The client uses procedural stand-ins from `plant_visual` in the selected
+`scatter_set.json`. The [optional foliage pack](@ref optional-foliage-profiles)
+supplies authored mappings. The engine palette maps two synthetic species. Each
 `luminumbra.plant_visual.v1` row names a species and a cover profile.
 Its three scale factors apply to the plant's current growth stage. Standing
 biomass below 25% selects grazed, 25% to below 75% selects recovering, and
