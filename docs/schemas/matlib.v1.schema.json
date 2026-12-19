@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shared tile and trim library",
+  "description": "The validators also enforce the generation budget, ordered IDs, strip partition, map bytes, physical bands and enabled finish limits.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "edge", "materials"],
+  "properties": {
+    "schema": {"const": "luminumbra.matlib.v1"},
+    "version": {"type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"},
+    "edge": {"enum": [4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048]},
+    "materials": {"type": "array", "minItems": 1, "maxItems": 63, "items": {"$ref": "#/$defs/material"}}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "maps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_color", "normal", "orm"],
+      "properties": {
+        "base_color": {"$ref": "#/$defs/sha"},
+        "normal": {"$ref": "#/$defs/sha"},
+        "orm": {"$ref": "#/$defs/sha"},
+        "height": {"$ref": "#/$defs/sha"}
+      }
+    },
+    "strip": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "first_row", "rows"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "first_row": {"type": "integer", "minimum": 0},
+        "rows": {"type": "integer", "minimum": 2}
+      }
+    },
+    "material": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "family", "physical_material_id", "finish_class", "texels_per_m", "repeat_m", "maps"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "family": {"$ref": "#/$defs/id"},
+        "physical_material_id": {"$ref": "#/$defs/id"},
+        "finish_class": {"$ref": "#/$defs/id"},
+        "texels_per_m": {"type": "number", "exclusiveMinimum": 0},
+        "repeat_m": {"type": "number", "exclusiveMinimum": 0},
+        "maps": {"$ref": "#/$defs/maps"},
+        "strips": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/strip"}}
+      }
+    }
+  }
+}

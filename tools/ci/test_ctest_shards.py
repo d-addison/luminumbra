@@ -20,12 +20,19 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
 from hang_guard import CMAKE_CONFIGURE_GUARD_SECONDS, HANG_GUARD_SECONDS
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("ctest_shards", Path(__file__).with_name("ctest_shards.py"))
 shards = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(shards)
+
+# The live shard widths, captured before any test narrows a profile.
+LIVE_SHARD_COUNTS = dict(shards.SHARD_COUNTS)
+# Planner mechanics below use small synthetic rosters pinned to the historical
+# three-shard ASan width; LIVE_SHARD_COUNTS and the live-width tests cover five.
+SYNTHETIC_ASAN_SHARDS = 3
 
 # The heavy-only selection holds two tests, so any profile with more shards than
 # that cannot give every shard work and refuses the plan.
@@ -45,6 +52,9 @@ def test(name, **properties):
 
 class CTestShardTests(unittest.TestCase):
     def setUp(self):
+        width = patch.dict(shards.SHARD_COUNTS, asan=SYNTHETIC_ASAN_SHARDS)
+        width.start()
+        self.addCleanup(width.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -145,6 +155,7 @@ class CTestShardTests(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), sentinel)
 
     def test_policy_cli_publication_and_resolved_execution_preserve_fixture_contract(self):
+        self.use_live_asan_width()
         output = self.root / "step-output"
         sentinel = b"sentinel=retained\nprefab=true\n"
         resolved = self.root.resolve()
@@ -970,6 +981,7 @@ class CTestShardTests(unittest.TestCase):
             shards.asan_forecast(rows, parts, {"ChainA": 0})
 
     def test_asan_plan_cli_prints_the_predicted_wall_time_of_every_shard(self):
+        self.use_live_asan_width()
         rows = self.policy_roster("asan") + self.locked_chain_rows()
         timing_path = self.root / "timings.json"
         timing_path.write_text(json.dumps(self.LOCKED_CHAIN_TIMINGS), encoding="utf-8")
@@ -985,7 +997,7 @@ class CTestShardTests(unittest.TestCase):
             manifest = shards.read_json(self.root / "ctest.partition.json")
             expected = shards.asan_forecast_text(rows, manifest["partitions"], self.LOCKED_CHAIN_TIMINGS, shard)
             self.assertIn(expected, result.stdout)
-            self.assertEqual(result.stdout.count("predicted wall"), 3)
+            self.assertEqual(result.stdout.count("predicted wall"), LIVE_SHARD_COUNTS["asan"])
             self.assertIn("(this job)", result.stdout.splitlines()[shard])
         self.assertEqual(len({text.replace(" (this job)", "") for text in outputs.values()}), 1)
         gcc = self.write_plan(self.root / "gcc", 1, tests=self.policy_roster("gcc"), profile="gcc")
@@ -1081,6 +1093,7 @@ class CTestShardTests(unittest.TestCase):
         shards.validate_union(names, parts)
 
     def test_asan_workflow_timings_reach_cli_plans_and_evidence(self):
+        self.use_live_asan_width()
         workflow = (ROOT / ".github/workflows/asan.yml").read_text(encoding="utf-8")
         command = shlex.split(next(line.strip() for line in workflow.splitlines()
                                   if line.strip().startswith("python3 tools/ci/ctest_shards.py plan ")))
@@ -1351,7 +1364,9 @@ class CTestShardTests(unittest.TestCase):
             self.assertEqual({path: path.read_bytes() for path in self.root.iterdir()}, before)
 
     def test_every_profile_partitions_into_its_planned_count_of_nonempty_shards(self):
-        self.assertEqual(shards.SHARD_COUNTS, {"asan": 3, "gcc": 3, "msvc": 2, "ucrt64": 2})
+        # ASan runs five shards so the worst shard's test phase leaves the 90-minute job limit headroom.
+        self.assertEqual(LIVE_SHARD_COUNTS, {"asan": 5, "gcc": 3, "msvc": 2, "ucrt64": 2})
+        self.use_live_asan_width()
         for profile in shards.PROFILES:
             tests = self.policy_roster(profile)
             names = [row["name"] for row in tests]
@@ -1846,6 +1861,10 @@ class CTestShardTests(unittest.TestCase):
         self.assertNotIn("-I", invoke.call_args_list[1].args[0])
         self.assertIn("--show-only=json-v1", invoke.call_args_list[0].args[0])
 
+    def use_live_asan_width(self):
+        # Subprocess CLI runs always plan at the live width; keep in-process checks aligned.
+        shards.SHARD_COUNTS["asan"] = LIVE_SHARD_COUNTS["asan"]
+
     def test_cli_missing_suite_and_invalid_shard_refuse_without_mutation(self):
         for file in ("ctest.all.json", "ctest.inventory.json"):
             (self.root / file).write_text(json.dumps({"tests": self.tests}), encoding="utf-8")
@@ -1854,7 +1873,9 @@ class CTestShardTests(unittest.TestCase):
                                     (["--shard", "0", "--profile", "asan"], 1),
                                     (["--shard", "3", "--profile", "msvc"], 1),
                                     (["--shard", "3", "--profile", "ucrt64"], 1),
-                                    (["--shard", "4"], 2)):
+                                    (["--shard", "4"], 1),
+                                    # argparse admits shards up to the widest live profile.
+                                    (["--shard", str(max(LIVE_SHARD_COUNTS.values()) + 1)], 2)):
             result = subprocess.run([sys.executable, "-I", "-B", script, "plan", "--directory", str(self.root),
                                      *arguments], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
@@ -2633,7 +2654,7 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
         replace = Path.replace
 
         def refuse_report(source, target):
-            if target == output:
+            if same_path(target, output):
                 raise OSError("report publication failed")
             return replace(source, target)
 

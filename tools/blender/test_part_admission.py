@@ -89,6 +89,7 @@ class PartAdmission(unittest.TestCase):
                 self.assertIn(rule, {item["rule_id"] for item in report["findings"]})
                 if detail:
                     self.assertIn(detail, report["findings"][0]["message"])
+            return report
 
     def test_static_animation(self):
         doc, binary = part()
@@ -168,6 +169,125 @@ class PartAdmission(unittest.TestCase):
                 doc, binary = part(dict(surface(kind), extensions={key: value}))
                 doc["extensionsUsed"] = [key]
                 self.check((doc, binary), rule)
+
+    def test_finish_classes(self):
+        for kind, roughness, metallic, layer, factors in (
+            ("glossy_dielectric", .32, 0, "ior", {"ior": 1.45}),
+            ("clearcoat", .5, .4, "clearcoat", {"clearcoatFactor": .5, "clearcoatRoughnessFactor": .3}),
+            ("eye", .5, 0, "clearcoat", {"clearcoatFactor": 1, "clearcoatRoughnessFactor": .08}),
+            ("pearlescent", .25, 0, "iridescence", {"iridescenceFactor": .75, "iridescenceIor": 1.5,
+                                                  "iridescenceThicknessMaximum": 330}),
+            ("sheen", .8, 0, "sheen", {"sheenColorFactor": [.6, .4, .3], "sheenRoughnessFactor": .65}),
+            ("thin_translucent", .5, 0, "diffuse_transmission", {"diffuseTransmissionFactor": .45}),
+            ("polished_metal", .08, 1, None, {}),
+            ("brushed_metal", .28, 1, "anisotropy", {"anisotropyStrength": .8, "anisotropyRotation": 1.2}),
+        ):
+            with self.subTest(kind=kind):
+                material = surface(kind, roughness=roughness, metallic=metallic)
+                if layer:
+                    material["extensions"] = {"KHR_materials_" + layer: factors}
+                doc, binary = part(material)
+                doc["extensionsUsed"] = doc["extensionsRequired"] = list(material.get("extensions", {}))
+                report = self.check((doc, binary))
+                self.check(part(dict(material, name="glass_lens")), "material.class")
+                self.check(part(dict(material, extensions={"KHR_materials_transmission": {}})),
+                           "extension.unsupported")
+                self.check(part(dict(material, pbrMetallicRoughness=dict(
+                    material["pbrMetallicRoughness"], roughnessFactor=.01))), "material.roughness")
+                if PROCESSOR:
+                    with tempfile.TemporaryDirectory() as directory:
+                        source = Path(directory) / "part.glb"
+                        output = source.with_suffix(".finishes.json")
+                        write_glb(source, doc, binary)
+                        subprocess.run([PROCESSOR, source, output, "--kit"], check=True, capture_output=True)
+                        bindings = json.loads(output.read_bytes())
+                        self.assertEqual(bindings, report["finishes"])
+                        record, = bindings["materials"]
+                        self.assertEqual(record["class"], kind)
+                        for key, value in factors.items():
+                            self.assertEqual(record[key], value)
+
+    def test_tideback_without_extensions(self):
+        # Generator base roughness and texture extrema. The percentage of
+        # zero-valued texels is unknown, so exercise a zero fifth percentile.
+        chitin = surface("glossy_dielectric", roughness=.45)
+        joint = surface("glossy_dielectric", roughness=.47)
+        eye = surface("eye", roughness=.105, grey=.002)
+        pearl = surface("pearlescent", roughness=.23)
+        self.check(part(chitin, joint, eye, pearl))
+        for kind, middle, high in (("eye", 27, 76), ("pearlescent", 59, 108)):
+            with self.subTest(kind=kind):
+                samples = [0, middle, middle, middle, high]
+                self.check(texture(part(surface(kind, roughness=1)), "metallicRoughnessTexture",
+                                   [(0, green, 0) for green in samples]))
+
+    def test_prefab_finish_bindings(self):
+        sys.path.insert(0, str(HERE / "authoring/service"))
+        from luminumbra_author.contracts import Refusal
+        from luminumbra_author.prefab import PrefabPlan, encode_glb
+
+        coat = dict(surface("eye", roughness=.5), extensions={
+            "KHR_materials_clearcoat": {"clearcoatFactor": .9, "clearcoatRoughnessFactor": .08}})
+        doc, binary = part(surface(), coat, surface("pearlescent", roughness=.3))
+        doc["extensionsRequired"] = doc["extensionsUsed"] = list(coat["extensions"])
+        doc["nodes"][0]["extras"] = {"luminumbra.object_id": "test.node"}
+        doc["meshes"][0]["extras"] = {"luminumbra.asset_id": "test.mesh"}
+        for material, key in zip(doc["materials"], ("dry", "eye", "pearl")):
+            material.setdefault("extras", {})["luminumbra.material_id"] = key
+        data = encode_glb(doc, binary)
+        plan = PrefabPlan(data, "fixture")
+        self.assertTrue(plan.kit_finishes)
+        with self.assertRaises(Refusal):
+            plan.bind_finishes({"schema": "luminumbra.kit_finishes.v1", "materials": []})
+        if PROCESSOR:
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "part.glb"
+                output = source.with_suffix(".finishes.json")
+                source.write_bytes(data)
+                subprocess.run([PROCESSOR, source, output, "--kit"], check=True, capture_output=True)
+                records = json.loads(output.read_bytes())
+            plan.bind_finishes(records)
+            self.assertNotIn("finish", plan.materials["dry"])
+            self.assertEqual(plan.materials["eye"]["finish"]["clearcoatRoughnessFactor"], .08)
+            self.assertEqual(plan.materials["pearl"]["finish"]["iridescenceFactor"], .65)
+            records["materials"].reverse()
+            with self.assertRaises(Refusal):
+                plan.bind_finishes(records)
+
+    def test_finish_limits(self):
+        doc, binary = part(surface("glossy_dielectric", roughness=.5))
+        doc["extensionsRequired"] = ["KHR_materials_anisotropy"]
+        self.check((doc, binary), "extension.unsupported")
+        for kind, layer, factors in (
+            ("clearcoat", "clearcoat", {"clearcoatFactor": 1.01, "clearcoatRoughnessFactor": .15}),
+            ("eye", "clearcoat", {"clearcoatFactor": .69, "clearcoatRoughnessFactor": .12}),
+            ("eye", "clearcoat", {"clearcoatFactor": 1, "clearcoatRoughnessFactor": .19}),
+            ("sheen", "sheen", {"sheenColorFactor": [0, 0, 0], "sheenRoughnessFactor": .2}),
+            ("sheen", "sheen", {"sheenColorFactor": [1, .4, .5], "sheenRoughnessFactor": -.01}),
+            ("glossy_dielectric", "ior", {"ior": 2}),
+            ("glossy_dielectric", "specular", {"specularFactor": False}),
+            ("glossy_dielectric", "specular", {"specularColorFactor": [1, .8, 1]}),
+            ("glossy_dielectric", "clearcoat", {}),
+            ("thin_translucent", "diffuse_transmission", {"diffuseTransmissionFactor": .9}),
+            ("pearlescent", "iridescence", {"iridescenceFactor": .7, "iridescenceThicknessMaximum": 950}),
+            ("brushed_metal", "anisotropy", {"anisotropyStrength": 1.3}),
+        ):
+            with self.subTest(kind=kind, layer=layer, factors=factors):
+                material = surface(kind, roughness=.5, metallic=int(kind == "brushed_metal"))
+                material["extensions"] = {"KHR_materials_" + layer: factors}
+                self.check(part(material), "material." + layer)
+        self.check(part(surface("clearcoat", roughness=.5)), "material.clearcoat")
+        self.check(part(surface("sheen")), "material.sheen")
+        self.check(part(surface("polished_metal", roughness=.2, metallic=.9)), "material.metallic")
+        self.check(part(surface("glossy_dielectric", roughness=.65)), "material.roughness")
+        self.check(part(surface("glossy_dielectric", roughness=.5, grey=.002)), "material.luminance")
+        self.check(part(surface("thin_translucent"), morph=True), profile="morph")
+        self.check(part(surface("pearlescent", roughness=.3), surface("thin_translucent"), surface()))
+        self.check(part(dict(surface(), extensions={"KHR_materials_ior": {"ior": 1.5}})),
+                   "extension.unsupported")
+        for green, blue, rule in ((55, 255, None), (147, 255, "material.roughness"), (55, 254, "material.metallic")):
+            fixture = part(surface("polished_metal", roughness=.8, metallic=1))
+            self.check(texture(fixture, "metallicRoughnessTexture", [(0, green, blue)]), rule)
 
     def test_packed_percentiles(self):
         # A single row of 100 covered texels separates each percentile from the median.

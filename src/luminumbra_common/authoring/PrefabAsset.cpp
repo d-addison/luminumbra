@@ -28,8 +28,12 @@ using Detail::Require;
 constexpr std::size_t kDocumentLimit = 1024 * 1024;
 constexpr std::size_t kOutputLimit = 256 * 1024 * 1024;
 
-void Fields(const Json& value, std::initializer_list<std::string_view> names) {
-    Require(value.is_object() && value.size() == names.size(), "Unsupported prefab fields");
+void Fields(const Json& value,
+            std::initializer_list<std::string_view> names,
+            std::string_view optional = {}) {
+    const bool present = !optional.empty() && value.contains(optional);
+    Require(value.is_object() && value.size() == names.size() + (present ? 1u : 0u),
+            "Unsupported prefab fields");
     for (const auto name : names)
         Require(value.contains(std::string(name)), "Missing prefab field");
 }
@@ -204,6 +208,51 @@ void Enumerator(const Json& value, std::initializer_list<int> supported) {
             "Unsupported sampler enumerant");
 }
 
+// The compiled descriptor is closed even for callers loading an independently
+// produced generation. Source UV percentiles are checked during compilation.
+void Finish(const Json& value, const Json& material) {
+    Require(value.is_object() && value.contains("class") && value.at("class").is_string(),
+            "Invalid compiled finish");
+    const auto kind = value.at("class").get<std::string>();
+    const bool metal = kind == "polished_metal" || kind == "brushed_metal";
+    Require(material.at("alpha_mode") != "BLEND" &&
+                (kind == "clearcoat" || material.at("metallic") == (metal ? 1 : 0)),
+            "Finish and base material disagree");
+    std::size_t count = 1;
+    const auto field = [&](const char* key) -> const Json& {
+        Require(value.contains(key), "Missing compiled finish factor");
+        ++count;
+        return value.at(key);
+    };
+    if (!metal) {
+        Number(field("ior"), 1.3, 1.8);
+        Number(field("specularFactor"), .25, 1);
+        Vector(field("specularColorFactor"), 3, 1, 1);
+    }
+    if (kind == "clearcoat" || kind == "eye") {
+        Number(field("clearcoatFactor"), kind == "eye" ? .7 : .1, 1);
+        Number(field("clearcoatRoughnessFactor"), .05, kind == "eye" ? .18 : .45);
+    } else if (kind == "pearlescent") {
+        Number(field("iridescenceFactor"), .1, 1);
+        Number(field("iridescenceIor"), 1.2, 1.8);
+        Number(field("iridescenceThicknessMinimum"), 0, 800);
+        Number(field("iridescenceThicknessMaximum"), 100, 800);
+    } else if (kind == "sheen") {
+        const auto& color = field("sheenColorFactor");
+        Vector(color, 3, 0, 1);
+        Require(*std::max_element(color.begin(), color.end()) >= .05, "Empty sheen layer");
+        Number(field("sheenRoughnessFactor"), .1, 1);
+    } else if (kind == "thin_translucent") {
+        Number(field("diffuseTransmissionFactor"), .05, .8);
+    } else if (kind == "brushed_metal") {
+        Number(field("anisotropyStrength"), .1, 1);
+        Number(field("anisotropyRotation"), -6.283186, 6.283186);
+    } else {
+        Require(kind == "glossy_dielectric" || kind == "polished_metal", "Unknown compiled finish");
+    }
+    Require(count == value.size(), "Unexpected compiled finish field");
+}
+
 std::shared_ptr<const PrefabMaterial>
 Material(const Json& value,
          const std::map<std::string, std::shared_ptr<const PrefabTexture>>& textures,
@@ -218,7 +267,8 @@ Material(const Json& value,
             "double_sided",
             "textures",
             "normal_scale",
-            "occlusion_strength"});
+            "occlusion_strength"},
+           "finish");
     Vector(value.at("base_color"), 4, 0, 1);
     Vector(value.at("emissive"), 3, 0, 1);
     for (const auto key : {"metallic", "roughness", "alpha_cutoff", "occlusion_strength"})
@@ -227,6 +277,8 @@ Material(const Json& value,
     Require(value.at("double_sided").is_boolean(), "Invalid double-sided material flag");
     const auto mode = value.at("alpha_mode").get<std::string>();
     Require(mode == "OPAQUE" || mode == "MASK" || mode == "BLEND", "Unsupported alpha mode");
+    if (value.contains("finish"))
+        Finish(value.at("finish"), value);
     const auto& maps = value.at("textures");
     Require(maps.is_object() && maps.size() <= 5, "Invalid material texture map");
     auto material = std::make_shared<PrefabMaterial>();
