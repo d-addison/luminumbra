@@ -54,6 +54,12 @@ uniform sampler2D u_transmittanceLut;
 uniform float u_sunCosZenith = 1.0;   // dot(toward-sun, up)
 uniform float u_skyExposure = 38.0;   // LUT radiance -> HDR display scale
 uniform int u_useSkyLut = 1;          // 0 falls back to the legacy gradient
+// Sky light does not consume surface exposure (ExposureModel.h). post.frag
+// multiplies every texel by this value, so the dome divides it out here.
+uniform float u_displayExposure = 1.0;
+// 1 for the reduced-resolution dome. It keeps the display colour so the
+// bilinear upsample filters it as before; cloud_composite.frag then converts.
+uniform int u_displayEncoded = 0;
 
 // Twilight glow from the CPU twilight model (SkyTwilightModel.h): u_skyTwilight is 0 while the
 // sun is below -18 degrees, so deep night has no horizon glow. u_skyTwilightWarmth runs from
@@ -674,6 +680,19 @@ vec3 nightSkyFloor(vec3 viewDir) {
     return base * u_nightSkyGain + moonlight * scattering * (1.0 - u_skyTwilight);
 }
 
+// Inverse of post.frag's neutral presentation (fitted ACES curve, then gamma):
+// the HDR radiance that post.frag maps to this display colour. The curve reaches
+// one near 7.2, so display white stays finite and still feeds the bloom.
+// Each root uses the cancellation-free form for the sign of its linear term.
+vec3 radianceForDisplay(vec3 display) {
+    vec3 y = pow(clamp(display, 0.0, 1.0), vec3(2.2));
+    vec3 a = 2.43 * y - 2.51;
+    vec3 b = 0.59 * y - 0.03;
+    vec3 c = 0.14 * y;
+    vec3 root = sqrt(max(b * b - 4.0 * a * c, 0.0));
+    return mix((-b - root) / (2.0 * a), 2.0 * c / max(root - b, 1e-12), lessThan(b, vec3(0.0)));
+}
+
 // Preserve the input luminance, then reduce chroma along its constant-luminance
 // line until every channel fits inside the display gamut. Out-of-gamut chroma
 // rolls below the boundary instead of pinning a band to it. Normalizing the tint
@@ -829,9 +848,12 @@ void main()
     // --- 4. CLOUDS WITH ATMOSPHERIC LIGHTING ---
     skyColor = renderClouds(viewDir, skyColor, dayFactor);
 
-    // --- 7. HDR TONEMAPPING AND COLOR GRADE ---
-    // The filmic fit asymptotes above one. Bound its result before grading and
-    // fractional powers, including very bright LUT radiance and cloud highlights.
+    // --- 7. FILMIC CURVE AND COLOR GRADE ---
+    // The dome authors its display appearance on the same fitted curve that
+    // post.frag applies, then encodes it below as the radiance that curve maps
+    // back to that appearance. The filmic fit asymptotes above one. Bound its
+    // result before grading and fractional powers, including very bright LUT
+    // radiance and cloud highlights.
     skyColor = clamp(skyColor * (2.51 * skyColor + 0.03)
                      / (skyColor * (2.43 * skyColor + 0.59) + 0.14), 0.0, 1.0);
     vec3 graded = skyColor;
@@ -870,5 +892,9 @@ void main()
         skyColor = mix(skyColor, vec3(1.0), clamp(discCore, 0.0, 1.0));
     }
 
-    FragColor = vec4(skyColor, 1.0);
+    if (u_displayEncoded != 0) {
+        FragColor = vec4(skyColor, 1.0);
+        return;
+    }
+    FragColor = vec4(radianceForDisplay(skyColor) / max(u_displayExposure, 1e-4), 1.0);
 }

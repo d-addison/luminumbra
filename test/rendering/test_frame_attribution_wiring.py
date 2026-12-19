@@ -6188,7 +6188,10 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             self.assertLess(schedule.index('{"skybox"'), schedule.index('{"' + consumer + '"'))
         composite = read(ROOT / "res/shaders/cloud_composite.frag")
         self.assertIn("if (d > 0.0)", composite)
-        self.assertIn("FragColor = vec4(texture(u_cloudColor, TexCoords).rgb, 1.0);", composite)
+        # The reduced dome is display-encoded; the composite writes its radiance.
+        self.assertIn("vec3 display = texture(u_cloudColor, TexCoords).rgb;", composite)
+        self.assertIn("FragColor = vec4(radianceForDisplay(display) / max(u_displayExposure, 1e-4)"
+                      ", 1.0);", composite)
 
     def test_cascade_observation_matches_actual_selector_at_every_split(self):
         selector = block(self.lighting, "float CalculateShadow(")
