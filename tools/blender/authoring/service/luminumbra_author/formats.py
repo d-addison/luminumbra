@@ -14,7 +14,21 @@ def select_glb_scene(document, scenes):
     return scenes[index]
 
 
-def validate_glb(data):
+FINISH_EXTENSIONS = frozenset("KHR_materials_" + name for name in (
+    "specular", "ior", "clearcoat", "sheen", "iridescence", "diffuse_transmission", "anisotropy"))
+FINISH_KEY = "luminumbra_material_class"
+LEGACY_FINISHES = ("matte_dielectric", "painted_worn_metal", "glass")
+
+
+def has_kit_finishes(document):
+    materials = document.get("materials")
+    return isinstance(materials, list) and any(
+        isinstance(m, dict) and isinstance(m.get("extras"), dict)
+        and FINISH_KEY in m["extras"] and m["extras"][FINISH_KEY] not in LEGACY_FINISHES
+        for m in materials)
+
+
+def validate_glb(data, *, prefab=False):
     require(len(data) >= 20, "glb.header", "Truncated GLB header.")
     magic, version, length = struct.unpack_from("<4sII", data)
     require(magic == b"glTF" and version == 2 and length == len(data),
@@ -40,7 +54,8 @@ def validate_glb(data):
         for item in items:
             require("uri" not in item, "glb.external", "Embed all buffer/image data in the GLB.")
     required = document.get("extensionsRequired", [])
-    require(isinstance(required, list) and all(x == "KHR_texture_transform" for x in required),
+    allowed = FINISH_EXTENSIONS if prefab and has_kit_finishes(document) else {"KHR_texture_transform"}
+    require(isinstance(required, list) and all(isinstance(x, str) and x in allowed for x in required),
             "glb.extension", "Required extension is unavailable in the geometry profile.")
     # Extras carry correlation IDs only. Required engine metadata belongs in the
     # validated sidecar; never execute unknown namespaced payloads in GLB extras.
