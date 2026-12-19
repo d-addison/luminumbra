@@ -316,6 +316,11 @@ public:
     [[nodiscard]] world::SimulationTerrain::Admission
     AdmitSimulationTerrain(std::span<const world::SimulationTerrain::Key> keys);
     [[nodiscard]] const world::SimulationTerrain* simulation_terrain() const;
+
+    // Ground objects use the procedural surface outside full edited slabs. An
+    // unavailable durable edit must refuse settlement, even in a streamed column.
+    [[nodiscard]] world::SimulationTerrain::Result ground_object_surface(
+        std::int64_t x_mm, std::int64_t start_mm, std::int64_t z_mm, double procedural_mm) const;
     struct SimulationTerrainWork {
         std::size_t source_windows = 0;
         std::size_t generated_lattices = 0;
@@ -1517,6 +1522,8 @@ private:
     // Derived column membership; never serialized or hashed.
     static constexpr std::size_t kCollisionSamples = (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1);
     struct CollisionSlab {
+        // Owner-published edits only. Cold inventory is represented by pending keys.
+        std::shared_ptr<const world::SimulationTerrain> ground_edit;
         std::array<float, kCollisionSamples> surfaces{};
         u64 revision = 0;
         bool prepared = false;
@@ -1533,7 +1540,7 @@ private:
     };
     struct CollisionColumn {
         // Generated inputs are not staged before their first edit, unless
-        // retiring an existing authority slab. No SDF copies.
+        // retiring an existing authority slab.
         std::map<i32, CollisionSlab> slabs;
         std::set<i32> pending;
         // Disjoint inclusive runs of active slabs, for clearing baseline heights.

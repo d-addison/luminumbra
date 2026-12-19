@@ -708,6 +708,58 @@ TEST_F(BodyDeviceParity, ToggledHoldsLatch) {
     }
 }
 
+TEST_F(BodyDeviceParity, ControllerBackRestoresPauseBeforeReturningToPlay) {
+    OpenCallbacks();
+    if (HasFatalFailure())
+        return;
+    PadRig rig;
+    const auto poll = [&] {
+        const auto frame = rig.pad.Poll(Gate());
+        EXPECT_TRUE(frame.pressed.none());
+        EXPECT_TRUE(frame.held.none());
+        Luminumbra::Client::App::DispatchUiNavigation(window_, rig.pad);
+    };
+    Tap(GLFW_KEY_ESCAPE);
+    const auto pause = router_.Contexts().Focused();
+    Tap(GLFW_KEY_F1);
+    ASSERT_TRUE(console_.IsOpen());
+    rig.backend.Hold(GamepadButton::B);
+    poll();
+    EXPECT_FALSE(console_.IsOpen());
+    EXPECT_TRUE(app_.hud.paused);
+    EXPECT_EQ(router_.Contexts().Focused(), pause);
+    poll();
+    EXPECT_TRUE(app_.hud.paused);
+    rig.backend.Release(GamepadButton::B);
+    poll();
+    rig.backend.Hold(GamepadButton::B);
+    poll();
+    EXPECT_FALSE(app_.hud.paused);
+    EXPECT_TRUE(router_.GameplayAllowed());
+    poll();
+    EXPECT_TRUE(Seal().edges.empty());
+}
+
+TEST_F(BodyDeviceParity, DpiAndResizeReleaseASealedMouseHoldOnce) {
+    OpenCallbacks();
+    if (HasFatalFailure())
+        return;
+    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+    ExpectEdges(Seal().edges, {{InputAction::Use, body::EdgeDirection::Down, 1}}, "held");
+    Luminumbra::Client::App::content_scale_callback(window_, 1.5f, 2.0f);
+    EXPECT_FLOAT_EQ(router_.Contexts().Settings().dpi_x, 1.5f);
+    EXPECT_TRUE(router_.Contexts().TakeReleasedButtons().test(GLFW_MOUSE_BUTTON_LEFT));
+    Luminumbra::Client::App::framebuffer_size_callback(window_, 1920, 1080);
+    ExpectEdges(Seal().edges, {{InputAction::Use, body::EdgeDirection::Up, 2}}, "DPI release");
+    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+    EXPECT_TRUE(Seal().edges.empty());
+    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
+    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+    ExpectEdges(Seal().edges, {{InputAction::Use, body::EdgeDirection::Down, 3}}, "fresh press");
+    Luminumbra::Client::App::framebuffer_size_callback(window_, 800, 600);
+    ExpectEdges(Seal().edges, {{InputAction::Use, body::EdgeDirection::Up, 4}}, "resize release");
+}
+
 TEST_F(BodyDeviceParity, Ownership) {
     OpenCallbacks();
     if (HasFatalFailure())
@@ -934,11 +986,14 @@ TEST_F(BodyDeviceParity, Ownership) {
     Tap(KeyOf(InputAction::Shutter));
     EXPECT_TRUE(player_->consume_shutter_request());
     Tap(key_jump);
-    EXPECT_EQ(capture_.TakeFeedback(),
-              (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Jump, 18)}))
-        << "photo mode keeps hand verbs local but not motion";
+    EXPECT_TRUE(capture_.TakeFeedback().empty()) << "photo tools own both hands and motion";
+    EXPECT_FALSE(player_->CaptureReplaySnapshot().wantsToJump);
     Tap(KeyOf(InputAction::TogglePhotoMode));
     ASSERT_FALSE(player_->photo_mode_active());
+    Tap(key_jump);
+    EXPECT_EQ(capture_.TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Jump, 18)}))
+        << "a fresh jump works after leaving photo tools";
     (void)Seal();
 
     // 9. Capacity excess is refused visibly; nothing queued is evicted.

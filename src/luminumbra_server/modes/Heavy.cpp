@@ -38,6 +38,10 @@ HeavyHashes CaptureHashes(Luminumbra::Server::ServerWorldRunner& runner) {
         // Diagnostic checkpoint only: bounded by the existing field-store admission caps.
         // Capture full canonical authority independently of the consumers' ambient hashes.
         h.field_page_bytes = runner.Session()->GetFieldPages().canonical_bytes();
+        h.regional = Luminumbra::Server::RegionalHashes::Capture(
+            *runner.Session(), h.ledger_bytes, h.field_page_bytes);
+        h.ecology = runner.Session()->FoldClockIntoEcologyHash(h.regional.creatures);
+        h.plants = runner.Session()->ComputePlantSubHash();
     }
     if (runner.Session()) {
         h.ground_objects = CaptureGroundObjects(runner.Session()->GetGroundObjects());
@@ -109,6 +113,10 @@ nlohmann::json HeavyHashJson(const HeavyHashes& h) {
          }},
     };
     if (h.active_regions) {
+        auto& sub = result["sub_hashes"];
+        h.regional.AppendTo(sub);
+        sub["ecology"] = h.ecology;
+        sub["plants"] = h.plants;
         result["field_pages"] = {
             {"present", !h.field_page_bytes.empty()},
             {"canonical_byte_count", h.field_page_bytes.size()},
@@ -414,7 +422,12 @@ int RunHeavy(const ServerCliOptions& options,
         loaded_final.active_regions) {
         artifact["roundtrip_field_page_difference"] = roundtrip_field_page_difference;
         artifact["resim_field_page_difference"] = resim_field_page_difference;
-        artifact["authoritative_sections"].push_back("field_pages");
+        auto& sections = artifact["authoritative_sections"];
+        sections.clear();
+        for (const auto& row : Luminumbra::Server::HeavySubsystemTable()) {
+            if (row.compared)
+                sections.push_back(row.name);
+        }
     }
 
     // Tear down both and clean up the throwaway save directory.

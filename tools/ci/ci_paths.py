@@ -85,10 +85,12 @@ PYTHON_TESTS = (
     "tools/ci/test_job_headroom.py",
     "tools/ci/test_workflow_policy.py",
     "tools/ci/test_package_cache.py",
+    "tools/ci/test_ci_image.py",
     "tools/ci/test_devel_health.py",
     "tools/ci/test_devel_issue_sync.py",
     "tools/ci/test_checklist_xref.py",
     "tools/ci/test_self_hosted_admission.py",
+    "tools/ci/test_self_hosted_listener.py",
     "tools/ci/test_subprocess_env_inherit.py",
     "tools/ci/test_wallclock_waits.py",
     "tools/ci/test_load_sensitive_tests.py",
@@ -136,6 +138,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_tidy_suppressions.py",
     "tools/ci/test_check_pinned_source_links.py",
     "tools/ci/test_check_range_for_temporaries.py",
+    "tools/ci/test_check_json_string_view_compare.py",
     "tools/ci/test_check_relative_includes.py",
     "tools/ci/test_check_python_floor.py",
     "tools/ci/test_wmain_municode.py",
@@ -202,6 +205,7 @@ PYTHON_TESTS = (
     "tools/rendering/acceptance/test_scene_matrix.py",
     "tools/ci/test_vendor_hermetic.py",
     "test/static_preview/test_runtime_closure.py",
+    "test/static_preview/test_shader_install_closure.py",
     "test/tools/test_region_authority_wiring.py",
     "tools/blender/authoring/probes/test_probes.py",
 )
@@ -223,6 +227,8 @@ PYTHON_MODULES = {
     "tools/ci/check_client_hidden_window.py",
     "tools/ci/check_workflow_trusted_checkout.py",
     "tools/ci/self_hosted_admission.py",
+    "tools/ci/self_hosted_listener.py",
+    "tools/ci/qualify_self_hosted.py",
     "tools/ci/devel_health.py",
     "tools/ci/devel_issue_sync.py",
     "tools/ci/checklist_xref.py",
@@ -232,6 +238,7 @@ PYTHON_MODULES = {
     "tools/ci/strict_ratchet.py",
     "tools/ci/check_pinned_source_links.py",
     "tools/ci/check_range_for_temporaries.py",
+    "tools/ci/check_json_string_view_compare.py",
     "tools/ci/check_relative_includes.py",
     "tools/ci/check_python_floor.py",
     "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
@@ -426,6 +433,10 @@ def needs_server_perf(path: str) -> bool:
         return True
     if path.startswith(("docs/", "src/luminumbra_client/")):
         return False
+    # The comparison runs tools/perf and persistence receipts; other reviewed
+    # Python and documentation cannot change the server binary or its fixture.
+    if not needs_native(path) and not path.startswith(SERVER_PERF_PYTHON_PREFIXES):
+        return False
     if path in {"README.md", "CONTRIBUTING.md", "LICENSE", ".editorconfig"}:
         return False
     # Unknown inputs stay on the measurement path, including new tooling.
@@ -453,6 +464,30 @@ def needs_cpp(path: str) -> bool:
     if path in {"Doxyfile", "LICENSE", ".gitignore", ".editorconfig"}:
         return False
     return True
+
+
+# Reviewed Python that a native configure, build, generator or install step
+# names. These keep the native lanes even though their standalone suites cover
+# the logic: they can change compiled sources or the data native tests read.
+NATIVE_PYTHON_INPUTS = frozenset({
+    "tools/assets/acquire.py", "tools/check_runtime_data_manifest.py", "tools/blender/validate_glb.py",
+    "test/fixtures/fracture/make_fracture_fixture.py", "test/tools/check_audio_shutdown_contract.py",
+})
+SERVER_PERF_PYTHON_PREFIXES = ("tools/perf/", "tools/persistence/")
+
+
+def needs_native(path: str) -> bool:
+    """Whether a path can change C++ compilation, clang-tidy or sanitizer results.
+
+    needs_cpp() also sends reviewed Python suites to the Linux lane because CTest
+    registers them. Static analysis, the GNS compile probe and ASan add nothing for
+    those files, so covered Python outside CI inputs is native-inert here.
+    """
+    if path.startswith(CI_PREFIXES) or path in NATIVE_PYTHON_INPUTS:
+        return True
+    if path.endswith(".py") and covered_python(path):
+        return False
+    return needs_cpp(path)
 
 
 RMLUI_CALLER_INPUTS = frozenset({
@@ -550,6 +585,28 @@ def classify_performance(root: Path, event: str, base: str, head: str,
         print(f"Cannot classify PR diff; running server performance: {error}", file=sys.stderr)
         return True
     return any(needs_server_perf(path) for path in paths)
+
+
+def classify_native(root: Path, event: str, base: str, head: str,
+                    repository: str, head_repository: str, base_ref: str) -> bool:
+    """Route static analysis, GNS and ASan; fail open to the native lanes."""
+    if event != "pull_request" or base_ref != "devel":
+        return True
+    try:
+        if not repository or repository != head_repository or not base or not head:
+            raise ValueError("missing or untrusted PR identity")
+        shallow = subprocess.check_output(
+            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True, encoding="utf-8",
+        ).strip()
+        if shallow != "false":
+            raise ValueError("shallow repository or unknown history depth")
+        paths = changed_paths(root, base, head)
+        if not paths:
+            raise ValueError("empty PR diff")
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        print(f"Cannot classify PR diff; running native analysis lanes: {error}", file=sys.stderr)
+        return True
+    return any(needs_native(path) for path in paths)
 
 
 def needs_shader_scenes(path: str) -> bool:
@@ -1403,7 +1460,8 @@ def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("classify", "classify-performance", "classify-shader-scenes", "python-tests"))
+    parser.add_argument("mode", choices=("classify", "classify-performance", "classify-native",
+                                           "classify-shader-scenes", "python-tests"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--event", default=os.environ.get("CI_EVENT", ""))
     parser.add_argument("--base", default=os.environ.get("CI_BASE_SHA", ""))
@@ -1440,6 +1498,10 @@ def main() -> int:
         performance = classify_performance(root, args.event, args.base, args.head,
                                           args.repository, args.head_repository, args.base_ref)
         output = f"needs_server_perf={str(performance).lower()}\n"
+    elif args.mode == "classify-native":
+        native = classify_native(root, args.event, args.base, args.head,
+                                 args.repository, args.head_repository, args.base_ref)
+        output = f"needs_native={str(native).lower()}\n"
     else:
         cpp, python, heavy, reason = classify(root, args.event, args.base, args.head,
                                args.repository, args.head_repository, args.base_ref)

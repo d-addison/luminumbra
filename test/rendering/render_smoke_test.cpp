@@ -4760,6 +4760,62 @@ void SetSkyProbeSun(GLuint program, float degrees) {
         Luminumbra::Rendering::NightSkyRadianceGain(Luminumbra::Rendering::SkyTwilightGlow(sun_y)));
 }
 
+TEST(RenderSmokeTest, SkyDomeClearSkyAndLitCloudContrast) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    // Six fixed elevation rings through the actual density and scattering code.
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float az = gl_FragCoord.x * (2.0 * PI_SKY / 32.0);
+    float y = u_probe.x;
+    vec3 dir = vec3(sqrt(1.0-y*y)*cos(az), y, sqrt(1.0-y*y)*sin(az));
+    FragColor = vec4(renderClouds(dir, u_probe.yzw, u_skyDayFactor), 1.0);
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    for (const float coverage : {0.f, .35f}) {
+        glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+        for (const bool day : {true, false}) {
+            SCOPED_TRACE(::testing::Message() << "day=" << day << " coverage=" << coverage);
+            SetSkyProbeSun(program, day ? 55.f : -55.f);
+            const glm::vec3 sky = day ? glm::vec3(.80f, 1.f, 1.35f) : glm::vec3(.04f, .06f, .12f);
+            int changed = 0;
+            float deficit = 0;
+            for (int row = 1; row <= 6; ++row) {
+                glUniform4f(glGetUniformLocation(program, "u_probe"),
+                            .15f * static_cast<float>(row),
+                            sky.r,
+                            sky.g,
+                            sky.b);
+                for (const auto& pixel : probe.draw()) {
+                    const glm::vec3 delta = sky - glm::vec3(pixel);
+                    changed += glm::length(delta) > 1e-5f;
+                    deficit = std::max(deficit, SkyProbeLuma(delta) / SkyProbeLuma(sky));
+                }
+            }
+            const std::string name =
+                (coverage == 0 ? "clear" : "cloudy") + std::string(day ? "_day" : "_night");
+            RecordProperty(name + "_changed", changed);
+            RecordProperty(name + "_deficit", std::to_string(deficit));
+            if (coverage == 0) {
+                EXPECT_EQ(changed, 0) << "disabled coverage must leave every sky ray unchanged";
+            } else {
+                EXPECT_GT(changed, 10) << "the lighting check must see clouds";
+                if (day) {
+                    EXPECT_LE(deficit, .02f) << "sunlit cumulus underside against HDR sky";
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, SkyDomeFairWeatherCloudsReceiveTwilightTint) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -5999,6 +6055,30 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     }
     EXPECT_GE(colored_shallows, 16)
         << "quiet shallow water must retain bed/body color between broken shoreline foam";
+
+    // Resolve the shipping straight-alpha blend over a neutral pond bed. Keep
+    // the camera overhead and remove specular so only the reflected sky changes.
+    glUniform3f(glGetUniformLocation(program, "u_sun_color"), 0, 0, 0);
+    const auto pond = [&](float depth, const glm::vec3& bottom, float sky_blue) {
+        probe.texture(0, {glm::vec4(bottom, 1)});
+        glUniform3f(glGetUniformLocation(program, "u_sky_color"), .4f, .6f, sky_blue);
+        const auto surface = bed(-depth);
+        EXPECT_GT(surface.a, 0.f);
+        return glm::mix(bottom, glm::vec3(surface), surface.a);
+    };
+    const glm::vec3 grey(.35f);
+    const auto body = pond(3.f, grey, .9f);
+    const auto dim = pond(3.f, grey, .4f);
+    RecordProperty("sky_response", std::to_string(body.b - dim.b));
+    RecordProperty("pond_blue_minus_red", std::to_string(body.b - body.r));
+    EXPECT_GT(body.b - dim.b, .012f) << "absorption must not extinguish surface reflection";
+    EXPECT_GT(body.b - body.r, .14f) << "submerged neutral bed needs a depth tint";
+    EXPECT_GT(pond(3.f, grey + .1f, .9f).g - body.g, .01f) << "bed detail must transmit";
+    // Strong red soil under cool sky light. Measure after blending so an
+    // extra copy of the unfiltered bank cannot hide in the alpha channel.
+    const auto rim = pond(.45f, {.45f, .12f, .30f}, .9f);
+    RecordProperty("bank_pink", std::to_string(std::min(rim.r, rim.b) - rim.g));
+    EXPECT_LE(std::min(rim.r, rim.b) - rim.g, .015f) << "pink bank bleeds through the shallows";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
 }
@@ -10336,7 +10416,7 @@ private:
                               0};
         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, indirect_);
         glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(command), &command, GL_STREAM_DRAW);
-        glBindVertexArray(block.vao);
+        glBindVertexArray(Rhi::Gl::Resources::terrain_names(pool_, block.geometry).vao);
         glDisableVertexAttribArray(3);
         glVertexAttrib3f(3, origin.x, origin.y, origin.z);
         glUniform1i(Location("u_farWorldLadder"), 0);
@@ -12685,6 +12765,15 @@ TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
         return nullptr;
     };
     input.tree_impostor_enabled = true;
+    TextureDesc atlas;
+    atlas.width = atlas.height = 1;
+    atlas.internal_format = GL_RGBA8;
+    atlas.format = GL_RGBA;
+    atlas.type = GL_UNSIGNED_BYTE;
+    atlas.min_filter = GL_NEAREST;
+    input.tree_impostor_images = {resources.create_texture("tree_impostor_albedo", atlas),
+                                  resources.create_texture("tree_impostor_normal", atlas)};
+    ASSERT_TRUE(input.tree_impostor_images.albedo && input.tree_impostor_images.normal);
     input.tree_impostor_grid = 1;
     input.tree_impostor_radius = 1;
     const glm::vec3 root(200, 12, 0);
@@ -15498,7 +15587,8 @@ TEST(RenderSmokeTest, AllocationLedgerTracksCompleteTerrainBackingThroughRetirem
     ASSERT_NE(handle, ChunkGeometryPool::kInvalid);
     std::size_t backing = 0;
     for (const auto& block : pool.blocks()) {
-        for (const GLuint buffer : {block.vbo, block.ebo}) {
+        const auto objects = Rhi::Gl::Resources::terrain_names(pool, block.geometry);
+        for (const GLuint buffer : {objects.vbo, objects.ebo}) {
             GLint64 bytes = 0;
             glGetNamedBufferParameteri64v(buffer, GL_BUFFER_SIZE, &bytes);
             ASSERT_GT(bytes, 0);
@@ -16248,6 +16338,74 @@ AnalyzeControlledSky(const std::vector<unsigned char>& bytes, double sun_x = 0, 
 }
 
 } // namespace
+
+TEST(RenderSmokeTest, SkyClearDayBlueAndSunsetAzimuthFalloff) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    constexpr int width = ControlledSkyCapture::width;
+    constexpr int mid = ControlledSkyCapture::height / 2;
+    for (const bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        ControlledSkyCapture capture;
+        capture.Init(gpu);
+        ASSERT_FALSE(HasFatalFailure());
+        capture.camera.Zoom = 45.f;
+        capture.camera.Yaw = -90.f;
+        for (const float pitch : {8.f, 65.f}) {
+            capture.camera.Pitch = pitch;
+            capture.camera.updateCameraVectors();
+            for (const float time : {0.f, .08f, .18f}) {
+                SCOPED_TRACE(::testing::Message() << "pitch=" << pitch << " tod=" << time);
+                const auto pixels = capture.Draw(time, -kSeasonalTiltAmplitude, 0);
+                ASSERT_EQ(pixels.size(), ControlledSkyCapture::channels);
+                glm::dvec3 sum(0);
+                for (int y = mid - 4; y < mid + 4; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const auto i = static_cast<std::size_t>((y * width + x) * 3);
+                        sum += glm::dvec3(pixels[i], pixels[i + 1], pixels[i + 2]);
+                    }
+                }
+                const auto mean = sum / (8.0 * width);
+                const auto label = std::string(gpu ? "gpu" : "cpu") +
+                                   (pitch > 45 ? "_high" : "_low") +
+                                   (time == 0      ? "_noon"
+                                    : time == .08f ? "_pan"
+                                                   : "_vista");
+                RecordProperty(label + "_blue_minus_red", std::to_string(mean.b - mean.r));
+                RecordProperty(label + "_blue_minus_green", std::to_string(mean.b - mean.g));
+                EXPECT_GT(mean.b - mean.r, 12);
+                EXPECT_GT(mean.b - mean.g, 3);
+            }
+        }
+        // Cross the terminator perpendicular to the sun at the vista's frame 8.
+        // A 16-pixel window here spans about four degrees. Preserve the overall
+        // shift while limiting the fraction concentrated in any one window.
+        constexpr float sunset = .212f;
+        const auto sun = -ComputeSunGeometry(sunset, -kSeasonalTiltAmplitude).direction;
+        capture.camera.Yaw = glm::degrees(std::atan2(sun.z, sun.x)) + 90.f;
+        capture.camera.Pitch = 12.f;
+        capture.camera.updateCameraVectors();
+        const auto pixels = capture.Draw(sunset, -kSeasonalTiltAmplitude, 0);
+        ASSERT_EQ(pixels.size(), ControlledSkyCapture::channels);
+        const auto hue = [&](int x) {
+            int sum = 0;
+            for (int y = mid - 4; y < mid + 4; ++y) {
+                const auto i = static_cast<std::size_t>((y * width + x) * 3);
+                sum += pixels[i + 2] - pixels[i];
+            }
+            return sum / 8.0;
+        };
+        double peak = 0;
+        for (int x = 32; x < width - 48; ++x) {
+            peak = std::max(peak, std::abs(hue(x + 16) - hue(x)));
+        }
+        const double swing = hue(width - 32) - hue(32);
+        RecordProperty(gpu ? "gpu_swing" : "cpu_swing", std::to_string(swing));
+        RecordProperty(gpu ? "gpu_peak" : "cpu_peak", std::to_string(peak));
+        EXPECT_GT(swing, 40);
+        EXPECT_LT(peak, .25 * swing) << "sunset band, total swing " << swing;
+    }
+}
 
 TEST(RenderSmokeTest, SkyDiscSeparatesBrightDomeAcrossSeasonsAndFallback) {
     HiddenGlContext context;
@@ -18115,7 +18273,7 @@ TEST(RenderSmokeTest, MeshDrawCacheMissesDoNoFileReadsOrMeshUploads) {
     EXPECT_EQ(MeshLoader::file_read_count(), reads);
     EXPECT_EQ(calls.buffers, 0u);
     EXPECT_EQ(calls.uploads, 0u);
-    EXPECT_EQ(pass.cached_mesh(temporary.Path().filename().string()), nullptr);
+    EXPECT_EQ(pass.cached_mesh(temporary.Path().filename().string()), std::nullopt);
     bool prepared = false;
     for (std::size_t frame = 0; frame < count * (kTreeLodCount + 1) + 1; ++frame) {
         if (pass.prepare_meshes(entities, input.root_path, UploadPresentation::Settled).pending ==
@@ -18125,7 +18283,7 @@ TEST(RenderSmokeTest, MeshDrawCacheMissesDoNoFileReadsOrMeshUploads) {
         }
     }
     ASSERT_TRUE(prepared);
-    ASSERT_NE(pass.cached_mesh(temporary.Path().filename().string()), nullptr);
+    ASSERT_NE(pass.cached_mesh(temporary.Path().filename().string()), std::nullopt);
     // A negative draw memo must not pin a mesh that has since been adopted.
     TreeSubmissionCapture submissions;
     const auto resident_reads = MeshLoader::file_read_count();
@@ -18175,7 +18333,7 @@ TEST(RenderSmokeTest, MeshPreparationBoundsActualGlCallsAndDrainsSettledInventor
             for (std::size_t index = 0; index < count; ++index)
                 EXPECT_NE(
                     pass.cached_mesh("asset" + std::to_string(index) + ".lmesh", index % 2 != 0),
-                    nullptr);
+                    std::nullopt);
             settled = true;
             break;
         }
@@ -18213,7 +18371,8 @@ TEST(RenderSmokeTest, PreparedMeshPayloadsPreserveBuffersAndRejectPartialInputs)
         const auto vertex_bytes = skinned ? payload->skinnedVertices.size() * sizeof(SkinnedVertex)
                                           : payload->vertices.size() * sizeof(Vertex);
         std::vector<char> actual(vertex_bytes);
-        glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo);
+        glBindBuffer(GL_ARRAY_BUFFER,
+                     Luminumbra::Rendering::Rhi::Gl::Resources::mesh_names(mesh->geometry()).vbo);
         glGetBufferSubData(
             GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(actual.size()), actual.data());
         const auto* expected = skinned
@@ -18268,7 +18427,7 @@ TEST(RenderSmokeTest, MeshPreparationTracksOnlyChangedEntitiesAndSurvivesJobRefu
             break;
         ASSERT_LT(frame, kTreeLodCount);
     }
-    ASSERT_NE(pass.cached_mesh(temporary.Path().filename().string()), nullptr);
+    ASSERT_NE(pass.cached_mesh(temporary.Path().filename().string()), std::nullopt);
     ASSERT_TRUE(WritePreparedMesh(root / "replacement.lmesh"));
     jobs.startup(1);
     entities.patch<Luminumbra::Components::StaticMeshComponent>(
@@ -18287,8 +18446,8 @@ TEST(RenderSmokeTest, MeshPreparationTracksOnlyChangedEntitiesAndSurvivesJobRefu
         }
     }
     EXPECT_TRUE(complete);
-    EXPECT_NE(pass.cached_mesh("replacement.lmesh"), nullptr);
-    EXPECT_EQ(pass.cached_mesh("removed.lmesh"), nullptr);
+    EXPECT_NE(pass.cached_mesh("replacement.lmesh"), std::nullopt);
+    EXPECT_EQ(pass.cached_mesh("removed.lmesh"), std::nullopt);
     EXPECT_EQ(pass.prepare_meshes(entities, root, UploadPresentation::Settled).inventory_visits,
               0u);
     jobs.shutdown();

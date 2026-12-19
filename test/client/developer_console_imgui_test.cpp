@@ -1,3 +1,4 @@
+#include "app/RegionPanel.h"
 #include "app/RegisterDeveloperWidgets.h"
 #include "debug/DeveloperConsole.h"
 #include "debug/widgets/DeveloperWidgetUi.h"
@@ -216,6 +217,45 @@ std::string LoggedPerfHud(const std::optional<luminumbra::core::InspectorPanelSn
     return text;
 }
 
+TEST(RegionPanel, CaptureDrawsThePopulatedLedgerWithoutTakingInputOrChangingRows) {
+    using Row = Luminumbra::simulation::RegionDiagnosticRow;
+    ScopedImGuiContext context;
+    Luminumbra::simulation::RegionDiagnostics data;
+    data.tick = 91;
+    data.active = data.reduced = data.frozen = 1;
+    data.due = 1;
+    data.storms = 5;
+    data.rows.resize(3);
+    data.rows[0].x = -22;
+    data.rows[0].due = true;
+    data.rows[1].state = Row::State::Reduced;
+    data.rows[2].state = Row::State::Frozen;
+    const auto original = data;
+    std::size_t page = 0;
+    std::string text;
+    for (int i = 0; i < 3; ++i) {
+        context.NextFrame();
+        DrawRegionPanelCapture([&] {
+            EXPECT_NE(ImGui::GetCurrentWindow()->Flags & ImGuiWindowFlags_NoMouseInputs, 0);
+            ImGui::LogToBuffer();
+            DrawRegionPanelContents(data, page);
+            text = ImGui::GetCurrentContext()->LogBuffer.c_str();
+            ImGui::LogFinish();
+        });
+    }
+    EXPECT_EQ(data, original);
+    EXPECT_EQ(page, 0u);
+    for (const auto* value : {"Tick 91",
+                              "1 active",
+                              "Storms 5",
+                              "-22, 0",
+                              "Active (due)",
+                              "Reduced",
+                              "Frozen",
+                              "Water cursor"})
+        EXPECT_NE(text.find(value), std::string::npos) << text;
+}
+
 TEST(PerfHudInspector, PresentationReportsSourceAgeAndEveryAvailabilityWithoutFalseZeros) {
     using namespace luminumbra::core;
     ScopedImGuiContext context;
@@ -286,7 +326,8 @@ TEST_F(UiFixture, ShellListsCompleteInventoryAndDoesNotPollHiddenAdaptersEveryFr
     ASSERT_NE(shell, nullptr);
     EXPECT_TRUE(shell->Active);
     EXPECT_TRUE(console.HasInteraction());
-    EXPECT_EQ(console.Widgets().List().size(), 21u);
+    // Count from the built-in list: the pure test pins the exact ids; a literal here went stale.
+    EXPECT_EQ(console.Widgets().List().size(), BuiltinDeveloperWidgets().size());
     const auto hiddenQueries = queries["world.generation"];
     const auto unavailableQueries = queries["perf.gpu"];
     context.NextFrame();

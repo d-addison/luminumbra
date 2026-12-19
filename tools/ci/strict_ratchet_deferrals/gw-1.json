@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "a39af88809030e61fc3c3cdbe946a48550c70a957fb2af8e3279eeec34c57afd", "reason": "The revision layer changes the shared system config header and the world, water and session sources, so the selection fans out to 272 compiler-unit pairs. The pairs checked in the fast lane passed strict checks. The required GCC, clang and ASan builds compile every unit."}

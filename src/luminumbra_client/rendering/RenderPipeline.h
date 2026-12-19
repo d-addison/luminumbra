@@ -1995,12 +1995,6 @@ public:
     const ImpostorCoverage& tree_impostor_coverage() const {
         return m_treeImpostorCoverage;
     }
-    u32 tree_impostor_albedo() const {
-        return m_treeImpostorAlbedo;
-    }
-    u32 tree_impostor_normal() const {
-        return m_treeImpostorNormal;
-    }
     int tree_impostor_grid() const {
         return m_treeImpostorGrid;
     }
@@ -2015,8 +2009,7 @@ private:
     std::shared_ptr<const Canopy> m_canopy;
     bool m_treeImpostorsEnabled = false;
     ImpostorCoverage m_treeImpostorCoverage;
-    u32 m_treeImpostorAlbedo = 0;
-    u32 m_treeImpostorNormal = 0;
+    Rhi::ImpostorImages m_treeImpostorImages;
     int m_treeImpostorGrid = 0;
     int m_treeImpostorAtlasSize = 0;
     float m_treeImpostorRadius = 0.0f;

@@ -1587,7 +1587,7 @@ TEST(PassContext, ShadowTreeCasterLeafCardCastsDappledShadowAndRespectsGates) {
         }
     } cleanup{pass, registry, matrixVbo, texture};
     glm::mat4 model(1.0f);
-    glBindVertexArray(mesh->vao);
+    glBindVertexArray(Luminumbra::Rendering::Rhi::Gl::Resources::mesh_names(mesh->geometry()).vao);
     glBindBuffer(GL_ARRAY_BUFFER, matrixVbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(model), glm::value_ptr(model), GL_STATIC_DRAW);
     for (GLuint column = 0; column < 4; ++column) {
@@ -1622,7 +1622,8 @@ TEST(PassContext, ShadowTreeCasterLeafCardCastsDappledShadowAndRespectsGates) {
         caster.setFloat("u_windStrength", 0.0f);
         caster.setFloat("u_time", 0.0f);
         glDisable(GL_CULL_FACE);
-        glBindVertexArray(mesh->vao);
+        glBindVertexArray(
+            Luminumbra::Rendering::Rhi::Gl::Resources::mesh_names(mesh->geometry()).vao);
         glDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr, 1);
         glBindVertexArray(0);
     };
