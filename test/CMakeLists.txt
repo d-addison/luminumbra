@@ -4839,6 +4839,9 @@ set_tests_properties(PythonFloorContract PROPERTIES TIMEOUT 120)
 add_test(NAME StaticPreviewRuntimeClosureContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/static_preview/test_runtime_closure.py)
 set_tests_properties(StaticPreviewRuntimeClosureContract PROPERTIES TIMEOUT 30)
+add_test(NAME StaticPreviewShaderInstallClosure COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/static_preview/test_shader_install_closure.py)
+set_tests_properties(StaticPreviewShaderInstallClosure PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
 add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
 set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
