@@ -1549,8 +1549,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             ''')
         identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
-                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
-                    "MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
         env = dict(os.environ, **identity)
 
         def git(*arguments, cwd):
@@ -1576,7 +1575,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             temp = Path(directory) / "runner temp"
             temp.mkdir()
             result = run_bash_script(script, env=dict(env, HEAD_SHA=head, RUNNER_TEMP=str(temp),
-                GITHUB_WORKSPACE=str(ROOT)), cwd=work, capture_output=True, text=True, timeout=60)
+                GITHUB_WORKSPACE=str(ROOT), MSYS_NO_PATHCONV="1", MSYS2_ARG_CONV_EXCL="*"),
+                cwd=work, capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("unsafe.yml", result.stdout)
             self.assertTrue((temp / "pr-tree/.github/workflows/unsafe.yml").is_file())

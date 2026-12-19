@@ -67,7 +67,8 @@ TEST(DecalManifest, ShippedBytesParseIdentically) {
 
 TEST(DecalManifest, SchemaFileMirrorsLimits) {
     const auto schema = Json::parse(Read(root / "docs/schemas/decal-stamps.v1.schema.json"));
-    EXPECT_EQ(schema.at("properties").at("schema").at("const"), kDecalStampsSchema);
+    EXPECT_EQ(schema.at("properties").at("schema").at("const").get<std::string>(),
+              kDecalStampsSchema);
     EXPECT_EQ(schema.at("properties").at("classes").at("maxItems"), kMaxDecalClasses);
     EXPECT_EQ(schema.at("properties").at("stamps").at("maxItems"), kMaxDecalStamps);
     EXPECT_EQ(schema.at("properties").at("rules").at("maxItems"), kMaxStampRules);
