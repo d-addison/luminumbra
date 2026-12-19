@@ -1,0 +1,57 @@
+"""Stage the reviewed Atlas fixture and an independent two-LOD prop with an explicit finish."""
+
+from pathlib import Path
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tools/assets"))
+import prepare_kit_browser as browser
+from luminumbra_author.contracts import canonical, digest, parse_json
+from luminumbra_author.prefab import encode_glb
+
+
+def stage(root, processor):
+    parts = browser.parts
+    installed = root / "installed"
+    # An explicit local archive keeps the test independent of developer caches.
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        atlas = parts.fetch(parts.catalog()[parts.FIXTURE], installed, root / "zip", offline=True,
+                            archive=parts.fixture_archive(Path(work)))
+    document, binary = browser.parse_glb(atlas / "near.glb")
+    document["materials"] = [{
+        "extras": {"luminumbra_material_class": "painted_worn_metal"},
+        "pbrMetallicRoughness": {"metallicFactor": 1, "roughnessFactor": 0.6,
+                                 "baseColorFactor": [0.45, 0.45, 0.45, 1]},
+    }]
+    document["meshes"][0]["primitives"][0]["material"] = 0
+    files = {"near.glb": encode_glb(document, binary), "far.glb": (atlas / "far.glb").read_bytes()}
+    document["materials"] = [{
+        "name": "glass", "alphaMode": "BLEND",
+        "pbrMetallicRoughness": {"baseColorFactor": [0.7, 0.9, 1, 0.3]},
+    }]
+    files["glass.glb"] = encode_glb(document, binary)
+    manifest = parse_json(Path(__file__).with_name("prop_kit.json").read_bytes())
+    del manifest["parts"][0]["prop"]["fracture"]
+    manifest["parts"].append(dict(manifest["parts"][0], id="glass_cup",
+                                  lods=[{"level": 0, "glb": "glass.glb"}]))
+    manifest["glbs"] = {name: digest(data) for name, data in files.items()}
+    files["manifest.json"] = canonical(manifest)
+    members = {name: dict(size=len(data), sha256=digest(data)) for name, data in files.items()}
+    key = "salvage-v1"
+    archive = digest(canonical(members))
+    directory = installed / key / archive
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, data in files.items():
+        (directory / name).write_bytes(data)
+    library = root / "library"
+    library.mkdir(exist_ok=True)
+    for name, record in (("bundles.json", dict(sha256=archive)), ("pins.json", dict(members=members))):
+        reviewed = parse_json((parts.LIBRARY / name).read_bytes())
+        (library / name).write_bytes(canonical({parts.FIXTURE: reviewed[parts.FIXTURE], key: record}))
+    browser.prepare(library, installed, root / "cache", processor)
+
+
+if __name__ == "__main__":
+    stage(Path(sys.argv[1]), Path(sys.argv[2]))

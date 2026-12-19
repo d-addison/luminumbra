@@ -104,6 +104,35 @@ ctest --preset release -L manual \
 
 ## Dependency caches and offline builds
 
+### Linux CI image {#linux-ci-image}
+
+`tools/ci/image/digest` controls all Linux build, test and analysis jobs. An
+empty file uses the dependency caches below. With a digest, the runner pulls
+once after checkout and runs build scripts without network access. A pull
+failure reports `external dependency outage (image)` and uses the same caches.
+An invalid pin or a failing build fails the job. Checkout, cache transfers,
+asset downloads and publication stay on the host.
+
+1. Update the pinned bases and signed Ubuntu snapshot in `tools/ci/image/` as
+   needed. Review the full amd64 `dpkg-query` package and version set in
+   `apt.lock`, including the base and transitive packages. Update the hashed
+   lists in `tools/ci/packages/pip/`, interpreter bootstrap versions in
+   `pip.lock` and resolved commits including submodules in `git.lock` alongside
+   any changed dependency declarations. Clear the digest for an incompatible
+   dependency change until the replacement is available.
+2. After merge, check the **Linux CI image** push run on `devel`, or run
+   `gh workflow run ci-image.yml --ref devel` once the workflow is on `main`.
+   The weekly build also checks apt, `pip freeze --all` and Git revisions
+   before publishing. Inspect any reported differences before revising pins.
+3. Verify the full `ghcr.io/<owner>/<repository>-ci@sha256:…` reference from
+   the successful run summary with an anonymous `docker pull`. The package
+   must allow public reads. Copy only the `sha256:` prefix and its 64 lowercase
+   hex digits into `tools/ci/image/digest` on one line. Run
+   `python3 -I -B tools/ci/test_ci_image.py` and open a digest-only PR to
+   `devel`. Check that the package steps were skipped. Empty the file to revert.
+
+### Layered dependency caches
+
 CI restores exact keys. An intact hit skips the upstream request. A miss
 downloads the closure, installs or verifies it locally, then saves it on
 eligible runs. A failed download or invalid cache fails the step. For a failed
@@ -168,7 +197,8 @@ RmlUi's pack to its normal ownership and patch checks.
 
 Linux/GCC and Diligent RHI each use a 500M ccache on the runner during
 compilation. Before saving to Actions they trim to 400M and 350M respectively.
-ASan uses 1200M, and preview-frame and paired performance use 250M each.
+ASan uses 3G during compilation and trims to 1500M before saving.
+Preview-frame and paired performance use 250M each.
 UCRT64 uses 1200M (1.2 GB) and MSVC 4G on the daily runner's disk, outside
 the repository cache limit. Qualification captures bypass the cache.
 Hosted lanes' immutable save keys include
@@ -176,9 +206,9 @@ the commit SHA; restores prefer the matching CMake configuration prefix where
 available, then the lane prefix. Caches are trimmed with `ccache --cleanup`
 before saving, and cache-save failures cannot
 fail a job. At the five hosted lanes' save caps, one generation per branch totals
-400 + 1200 + 350 + 250 + 250 = 2450 MB (2.45 GB), or 4.9 GB across
-main/devel, fitting within the 9.5 GB cleanup budget with 4.6 GB to spare. That
-leaves 5.1 GB of the repository's 10 GB cache limit for package and analysis
+400 + 1500 + 350 + 250 + 250 = 2750 MB (2.75 GB), or 5.5 GB across
+main/devel, fitting within the 9.5 GB cleanup budget with 4.0 GB to spare. That
+leaves 4.5 GB of the repository's 10 GB cache limit for package and analysis
 caches, grace-window generations and saves in progress. Devel receives frequent pushes; main rarely
 does. Main's newest caches remain reserved even when old, so infrequent main
 pushes do not create more headroom. The hosted lanes use standard runners and the
@@ -207,8 +237,12 @@ On `18e2328468` with GCC 13.3, ccache 4.9.1 and Jolt LTO off, those entries
 used 64.2 MB after eviction. Rebuilding both targets from the warm cache
 gave 324 direct hits with identical output hashes. Allowing 70 MB for these
 entries brings the budgets to 211 MB and 227.2 MB. The 500M runner cap
-holds two full builds in each lane. `tools/ci/test_cache_retention.py`
-checks both the build and save caps.
+holds two full builds in both lanes. A debug ASan tree is at least 1.3 GB:
+at the old 1200M cap, each shard of devel run 50288743536 ended at 109.6% of
+the cap after 701 cleanups, with under 20% hits and 46-54 minute builds.
+The 3G ASan cap holds two such builds and its 1500M save cap holds one.
+`tools/ci/test_cache_retention.py` checks the build and save caps of all
+three lanes, and fails on the old ASan workflow.
 
 Before cleanup, `tools/ci/ccache_report.py cleanups` warns if ccache evicted
 entries during compilation. If that happens, measure a full build again.
@@ -218,8 +252,8 @@ the smaller save cap.
 
 Fast compile also saves verified FetchContent sources under an exact dependency
 key, with a 500 MB uncompressed save cap and one retained generation per branch.
-Those two source generations add at most 1 GB to the 4.9 GB compiler-cache total,
-leaving 3.6 GB within the unchanged 9.5 GB cleanup budget for other caches and
+Those two source generations add at most 1 GB to the 5.5 GB compiler-cache total,
+leaving 3.0 GB within the unchanged 9.5 GB cleanup budget for other caches and
 protected generations. See [fast hosted validation](ci/local-checks.md).
 
 The Linux/GCC and Diligent RHI lanes configure with
@@ -259,9 +293,9 @@ cache whose key ends in one of their SHAs, so queued or running reruns of older
 pushes keep their caches. If that listing fails, cleanup deletes nothing. It also
 targets 9.5 GB total repository cache storage, including package and other caches,
 when reserved caches fit that budget. Both branches' newest compiler generations
-at the hosted save caps total 4.9 GB, leaving cleanup room to retire obsolete generations outside
+at the hosted save caps total 5.5 GB, leaving cleanup room to retire obsolete generations outside
 the grace window. Extra protected or grace-window caches can exceed the budget
-and force cleanup to skip deletion. The 5.1 GB margin below the 10 GB
+and force cleanup to skip deletion. The 4.5 GB margin below the 10 GB
 repository limit must accommodate all other caches and grace-window generations;
 GitHub's free least-recently-used eviction can still apply at that limit. Frequent
 devel saves within the one-hour grace window can retain more than one generation;

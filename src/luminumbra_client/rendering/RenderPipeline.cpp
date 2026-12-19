@@ -1205,7 +1205,7 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.registry = &m_render_registry;
     ctx.time_seconds = m_wall_clock_time;
     ctx.sun = m_sun;
-    ctx.sky_ambient_color = m_skyAmbientColor;
+    ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
     ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
     ctx.moon_illumination = m_moonIllumination;
@@ -1288,7 +1288,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
 
     // Group H — light/atmosphere scalars & vectors.
     ctx.sun = m_sun;
-    ctx.sky_ambient_color = m_skyAmbientColor;
+    ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
     ctx.moon_illumination = m_moonIllumination; //  rendering (): lunar phase / two night modes
     ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
@@ -7110,67 +7110,13 @@ void RenderPipeline::update_time_of_day(float deltaTime,
     m_moonIllumination = celestial.moon.illumination;
     (void)season_tilt_z; // consumed inside the seam's moon evaluation now
 
-    // Ambient scales by the same PI as SUN_IRRADIANCE_SCALE (lighting_pass
-    // exposure audit): these values were tuned against the pre-audit sun, so
-    // without the matching scale the sun:ambient balance collapses from ~30%
-    // shadow luminance to ~4% (shadowed slopes read near-black, LodGround/
-    // LodSeamRisk near_black_ratio regressions on DEM-realistic terrain).
-    constexpr float kAmbientIrradianceScale = 3.14159265f;
-    //  rendering ( /  MAGNITUDE): the DAYTIME ambient magnitude is now
-    // coupled to the sky-view hemisphere-irradiance LUT (sky_ambient) instead of a fixed
-    // authored constant, so shadowed surfaces dim + warm PHYSICALLY as the sun lowers, not
-    // just in hue. kSkyAmbientRenderScale is CALIBRATED (measured noon sky_ambient luminance
-    // 0.05291 -> the prior authored noon ambient luminance 0.449) so NOON ambient is
-    // preserved (the LodGround/RenderHealth baseline holds) while lower-sun frames get a
-    // genuinely lower ambient. Falls back to the authored constant if the LUT isn't ready.
-    constexpr float kSkyAmbientRenderScale = 8.49f;
-    glm::vec3 dayAmbient = m_sky_lut.ready()
-                               ? m_sky_lut.sky_ambient() * kSkyAmbientRenderScale
-                               : glm::vec3(0.1f, 0.15f, 0.2f) * kAmbientIrradianceScale;
-    const glm::vec3 nightAmbient = NightAmbientColor(m_moonIllumination, m_moonUpFactor);
-    m_skyAmbientColor = glm::mix(nightAmbient, dayAmbient, m_sun.intensity);
-    //  tint the daytime ambient HUE toward the sky-view scattering
-    // ambient (the same LUT integral) while preserving the calibrated ambient
-    // LUMINANCE, so shadowed surfaces pick up the coherent sky color without
-    // moving the noon ambient level that LodGround/LodSeamRisk depend on.
-    if (m_sky_lut.ready()) {
-        const float scatter_lum = m_skyScatterAmbient.r * 0.2126f +
-                                  m_skyScatterAmbient.g * 0.7152f + m_skyScatterAmbient.b * 0.0722f;
-        if (scatter_lum > 1e-6f) {
-            const glm::vec3 scatter_hue =
-                m_skyScatterAmbient / scatter_lum; // luminance-normalized hue
-            const float amb_lum = m_skyAmbientColor.r * 0.2126f + m_skyAmbientColor.g * 0.7152f +
-                                  m_skyAmbientColor.b * 0.0722f;
-            const glm::vec3 tinted = scatter_hue * amb_lum;
-            //  rendering ( / ): couple the ambient HUE more fully to
-            // the sky-view scattering LUT (was 0.5) so shadowed surfaces physically pick
-            // up the atmosphere's color across the day (cool noon, warm golden hour). The
-            // calibrated ambient LUMINANCE is preserved (tinted = scatter_hue * amb_lum),
-            // so the LodGround/RenderHealth noon-ambient baselines do not move — only the
-            // ambient hue tracks the LUT. (Magnitude coupling stays in m_scene_exposure.)
-            m_skyAmbientColor = glm::mix(m_skyAmbientColor, tinted, 0.9f * m_sun.intensity);
-        }
-    }
-    // carry the seasonal palette tint into the DAYTIME ambient too
-    // (luminance-preserving, scaled by sun intensity) so shadowed foliage/terrain
-    // picks up the season cast, not just sunlit surfaces. Night ambient is left
-    // untouched (tint folds out as m_sun.intensity -> 0).
-    {
-        const float amb_lum = m_skyAmbientColor.r * 0.2126f + m_skyAmbientColor.g * 0.7152f +
-                              m_skyAmbientColor.b * 0.0722f;
-        const glm::vec3 season_tinted = m_skyAmbientColor * m_seasonPaletteTint;
-        m_skyAmbientColor = glm::mix(m_skyAmbientColor, season_tinted, m_sun.intensity);
-        // Restore the calibrated ambient luminance after the hue rotation.
-        const float new_lum = m_skyAmbientColor.r * 0.2126f + m_skyAmbientColor.g * 0.7152f +
-                              m_skyAmbientColor.b * 0.0722f;
-        if (new_lum > 1e-6f) {
-            m_skyAmbientColor *= (amb_lum / new_lum);
-        }
-    }
-
-    // Combine twilight and the rising lunar fill after all ambient hue tints.
-    m_skyAmbientColor =
-        glm::max(m_skyAmbientColor, Rendering::TwilightAmbientFloor(sun_up_factor, nightAmbient));
+    const auto skyIrradiance =
+        m_sky_lut.ready() ? std::optional{m_skyScatterAmbient} : std::nullopt;
+    m_skyAmbientColor = ComputeSkyAmbient(skyIrradiance,
+                                          NightAmbientColor(m_moonIllumination, m_moonUpFactor),
+                                          m_seasonPaletteTint,
+                                          m_sun.intensity,
+                                          sun_up_factor);
 
     // Deterministic time-of-day exposure fallback. GPU metering and manual
     // photo EV override it when enabled. The shared day anchor keeps toggling

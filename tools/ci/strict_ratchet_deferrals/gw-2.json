@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "7ab33238e153ef4bad3c1b97dee6cd3469ebd7a3e409a257d4cdaf7cf532e46f", "reason": "The cover change edits the shared foliage ground work and ground cover headers, so the selection fans out to 118 compiler-unit pairs. The pairs checked in the fast lane passed strict checks. The required GCC, clang and ASan builds compile every unit."}

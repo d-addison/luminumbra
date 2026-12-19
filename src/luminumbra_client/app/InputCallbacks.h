@@ -1,7 +1,7 @@
 #pragma once
 
-// Application-owned GLFW callbacks feed UI backends once, then route through
-// explicit ownership. The bindings hold addresses of current-service owners so
+// Application-owned GLFW callbacks route presses to the focused backend and
+// forward releases for cleanup. The bindings hold addresses of current-service owners so
 // callbacks remain valid across world transitions.
 
 #include "app/ClientAppContext.h"
@@ -15,6 +15,9 @@
 struct GLFWwindow;
 
 namespace Luminumbra::Client {
+namespace Input {
+class GamepadInput;
+}
 class BodyCapture;
 class LocalBodyHost;
 class PlayerController;
@@ -58,6 +61,9 @@ struct InputCallbackBindings {
 void CloseCodexScreen(ClientAppContext& app, Luminumbra::Client::RmlUiManager* uiManager);
 void InstallInputCallbacks(GLFWwindow* window);
 void RefreshInputOwnership(GLFWwindow* window);
+void RefreshInputSettings(GLFWwindow* window);
+void DispatchUiNavigation(GLFWwindow* window, const Input::GamepadInput& pad);
+void content_scale_callback(GLFWwindow* window, float xscale, float yscale);
 void char_callback(GLFWwindow* window, unsigned int codepoint);
 void mouse_button_callback(GLFWwindow* window, int button, int action, int mods);
 void window_focus_callback(GLFWwindow* window, int focused);
