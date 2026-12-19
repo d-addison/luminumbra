@@ -394,6 +394,7 @@ TEST_F(GraphicsRuntime, UltraRendererSnapshotMatchesShippingConstants) {
                                      .far_outer_clip_m = 3050.0f,
                                      .shadow_resolution = 2048,
                                      .volumetric_quality = 1,
+                                     .bloom_quality = 2,
                                      .grass_enabled = true,
                                      .ui_blur = UiBlurQuality::Full}));
     EXPECT_FLOAT_EQ(v.far_radius_m, FarLodSystem::kF2OuterRangeMeters);
@@ -504,6 +505,7 @@ TEST_F(GraphicsRuntime, EveryPresetReachesPassesAndUnchangedApplicationDoesNotAl
                                                     .far_outer_clip_m = 2300,
                                                     .shadow_resolution = 1536,
                                                     .volumetric_quality = 0,
+                                                    .bloom_quality = 1,
                                                     .grass_enabled = true,
                                                     .ui_blur = UiBlurQuality::Half},
                               GraphicsRuntimeConfig{.render_scale = 1,
@@ -514,9 +516,10 @@ TEST_F(GraphicsRuntime, EveryPresetReachesPassesAndUnchangedApplicationDoesNotAl
                                                     .far_outer_clip_m = 3050,
                                                     .shadow_resolution = 2048,
                                                     .volumetric_quality = 1,
+                                                    .bloom_quality = 2,
                                                     .grass_enabled = true,
                                                     .ui_blur = UiBlurQuality::Full},
-                              GraphicsRuntimeConfig{}};
+                              GraphicsRuntimeConfig{.bloom_quality = 2}};
     RenderPipeline pipeline;
     for (std::size_t i = 0; i < expected.size(); ++i) {
         const auto resolved = Resolve(static_cast<GraphicsPreset>(i));
@@ -543,6 +546,9 @@ TEST_F(GraphicsRuntime, NewSelectionsApplyApprovedPassValues) {
         settings.preset_revision = 1;
         ResolvedGraphics expected;
         ASSERT_TRUE(ResolveGraphics(settings, {}, expected, resolution_error));
+        expected.values.bloom_quality = preset == GraphicsPreset::Low      ? 0
+                                        : preset == GraphicsPreset::Medium ? 1
+                                                                           : 2;
         EXPECT_EQ(pipeline.graphics_runtime_config(), GraphicsRuntimeValues(expected));
     }
     EXPECT_EQ(state().allocations, 0);

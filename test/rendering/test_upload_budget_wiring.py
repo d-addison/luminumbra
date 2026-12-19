@@ -4355,10 +4355,10 @@ class NightLightingSourceTests(unittest.TestCase):
                 'RenderContext RenderPipeline::' + following + '(', 1)[0]
             self.assertIn('ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor)', body)
             self.assertIn('ctx.moon_illumination = m_moonIllumination', body)
-            self.assertIn('m_auto_exposure_metered && m_metered_valid', body)
-            self.assertIn('ctx.exposure = SelectRenderExposure(', body)
-            self.assertIn('MoonScaledAutoExposure(', body)
-            self.assertIn('-m_sun.direction.y, m_moonIllumination, m_moonUpFactor)', body)
+        self.assertIn('m_auto_exposure_metered && m_metered_valid', body)
+        self.assertIn('ctx.exposure = SelectRenderExposure(', body)
+        self.assertIn('MoonScaledAutoExposure(', body)
+        self.assertIn('-m_sun.direction.y, m_moonIllumination, m_moonUpFactor)', body)
         self.assertIn('NightAmbientColor(m_moonIllumination, m_moonUpFactor)', source)
         self.assertNotIn('kStarlightFrac', source)
 
