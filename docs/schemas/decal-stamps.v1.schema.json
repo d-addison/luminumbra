@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra decal stamp manifest",
+  "description": "Receiver classes, the procedural decal atlas, stamp definitions and per-role placement slots. The C++ DecalManifest enforces the same rules and additionally checks cross-field rules this schema cannot express: sorted unique ids, declared receiver classes, resolvable stamp references, more stamps than atlas cells, and angle_fade_deg start below end.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "summary", "classes", "atlas", "stamps", "rules"],
+  "properties": {
+    "schema": {"const": "luminumbra.decal_stamps.v1"},
+    "summary": {"type": "string", "minLength": 1},
+    "classes": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+    "atlas": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cell_px", "columns"],
+      "properties": {
+        "cell_px": {"enum": [16, 32, 64, 128, 256]},
+        "columns": {"type": "integer", "minimum": 1, "maximum": 8}
+      }
+    },
+    "stamps": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/stamp"}},
+    "rules": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/rule"}}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "vec3": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "stamp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "layer", "receivers", "size_m", "depth_m", "tint", "opacity", "normal_strength", "roughness_delta", "angle_fade_deg", "edge_fade"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "kind": {"enum": ["maker_mark", "glyph", "crack", "repair", "scorch", "splatter"]},
+        "layer": {"enum": ["maker", "trade", "damage", "repair"]},
+        "receivers": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "size_m": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0.005, "maximum": 4}},
+        "depth_m": {"type": "number", "minimum": 0.005, "maximum": 2},
+        "tint": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": 0, "maximum": 4}},
+        "opacity": {"type": "number", "minimum": 0, "maximum": 1},
+        "normal_strength": {"type": "number", "minimum": 0, "maximum": 4},
+        "roughness_delta": {"type": "number", "minimum": -1, "maximum": 1},
+        "angle_fade_deg": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 90}},
+        "edge_fade": {"type": "number", "minimum": 0, "maximum": 0.5}
+      }
+    },
+    "slot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "stamps", "anchor", "normal", "jitter_m", "roll_deg", "chance_milli", "state"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "stamps": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "anchor": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": -64, "maximum": 64}},
+        "normal": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": -1, "maximum": 1}},
+        "jitter_m": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 8}},
+        "roll_deg": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": -180, "maximum": 180}},
+        "chance_milli": {"type": "integer", "minimum": 0, "maximum": 1000},
+        "state": {"description": "Empty is always active; otherwise the retained part state key that enables the slot.", "type": "string", "pattern": "^([a-z][a-z0-9_]{0,63})?$"}
+      }
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "slots"],
+      "properties": {
+        "role": {"$ref": "#/$defs/id"},
+        "slots": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/slot"}}
+      }
+    }
+  }
+}
