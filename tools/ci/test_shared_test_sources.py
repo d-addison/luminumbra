@@ -70,9 +70,9 @@ ALLOWLIST = {
         "Device bringup is conditional on LUMINUMBRA_ENABLE_DILIGENT and inherits "
         "Diligent backend definitions; the parser target has no backend dependency."),
     "src/luminumbra_common/core/FilesystemPath.cpp": (
-        frozenset({"morph_asset_test", "filesystem_path_test", "game_assets_test",
+        frozenset({"asset_import_test_support", "filesystem_path_test", "game_assets_test",
                    "shader_reflection_test", "created_world_artifacts_test"}),
-        "Morph pins FP and first-party policy; path defines LUMINUMBRA_SOURCE_ROOT; "
+        "The shared importer pins FP and first-party policy; path defines LUMINUMBRA_SOURCE_ROOT; "
         "assets inherits JSON definitions; reflection defines source/artifact roots "
         "and inherits GL exports; created-world interception uses first-party "
         "policy without those definitions. Keep interception isolated."),
@@ -149,6 +149,14 @@ def violations(targets, allowance):
 class SharedTestSourcesTests(unittest.TestCase):
     def test_repository(self):
         self.assertEqual(violations(test_targets(), ALLOWLIST), [])
+
+    def test_importer_consumers_share_one_filesystem_owner(self):
+        targets = test_targets()
+        filesystem = Path("src/luminumbra_common/core/FilesystemPath.cpp")
+        for name in ("morph_asset_test", "client_body_kit_test"):
+            with self.subTest(target=name):
+                self.assertIn("asset_import_test_support", targets[name]["links"])
+                self.assertEqual(source_closure(targets, name)[filesystem], 1)
 
     def fixture(self, body, files=None):
         directory = tempfile.TemporaryDirectory()

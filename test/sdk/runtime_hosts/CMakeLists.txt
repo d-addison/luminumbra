@@ -3,11 +3,11 @@ project(InstalledRuntimeHosts LANGUAGES CXX)
 
 set(CMAKE_FIND_USE_PACKAGE_REGISTRY FALSE)
 set(CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY FALSE)
-find_package(Luminumbra CONFIG REQUIRED COMPONENTS Runtime SimulationClock Commands)
+find_package(Luminumbra CONFIG REQUIRED COMPONENTS Runtime SimulationClock Commands Fields)
 
 # Check the exported graph as seen by a consumer, including any changes
 # applied by the package configuration after importing the targets.
-foreach(component IN ITEMS Runtime SimulationClock Commands)
+foreach(component IN ITEMS Runtime SimulationClock Commands Fields)
     set(target Luminumbra::${component})
     get_target_property(imported ${target} IMPORTED)
     get_target_property(type ${target} TYPE)
@@ -20,7 +20,7 @@ foreach(component IN ITEMS Runtime SimulationClock Commands)
 endforeach()
 
 add_executable(headless headless.cpp)
-target_link_libraries(headless PRIVATE Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands)
+target_link_libraries(headless PRIVATE Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
 
 option(BUILD_GRAPHICAL_HOST "Build the X11 display host" ON)
 if(BUILD_GRAPHICAL_HOST)
