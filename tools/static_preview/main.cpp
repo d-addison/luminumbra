@@ -217,6 +217,7 @@ int main(int argc, char** argv) {
                                  "static_asset.frag",
                                  "lighting_pass.vert",
                                  "lighting_pass.frag",
+                                 "surface_weather.glsl",
                                  "config_constants.gen.glsl"})
             receipt["resources"][name] =
                 Hash(Read(resources / "res/shaders" / name, 2 * 1024 * 1024));

@@ -5644,7 +5644,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_weather_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "ca5f5ebbfc1f0d0336155606ecd8e9220164bc868cd954dbae1e5c907e03adad")
+                         "3bb69638de5d081e3284b8bb22415cfc80ac72c4e428ea58e575db65a08aacdb")
 
     def test_inactive_weather_and_missing_resources_skip_before_capture_setup(self):
         source = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
@@ -6538,7 +6538,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0x9a69fc8b0b8cfe6f)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x3d5ca3de53de73d2)
+                         0xfa93adfc31c57ab0)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -6972,7 +6972,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
     def test_plant_and_decal_keep_shipping_shaders_when_disabled(self):
         import hashlib
         for name, expected in (
-                ("plant_procgen", "97a57f4bf781d8007157aa28bdde3efd6cc4cbd5b81d5b52a3e799727678d7b1"),
+                ("plant_procgen", "928d599df7e233bd8382ab41b4349145b89574b671c84a4d37d30f71eecff172"),
                 ("scent_decal", "00536af5f2a9d77d493e4ebbe4accfd3bf0301d9882e9c36a5cba1a75d4d755e")):
             path = f"res/shaders/{name}.frag"
             source = read(ROOT / path)
@@ -6983,7 +6983,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
 
     def test_disabled_submissions_preserve_original_uniforms_and_draw_arguments(self):
         # Pin the entire immediate writer, including both diagnostic and ordinary paths.
-        for name, expected in (("PlantProcgenPass", 0xf2dfb2dd852d2f41),
+        for name, expected in (("PlantProcgenPass", 0xe3221074e12d5be0),
                                ("GroundDecalPass", 0x89f53aa5090b2348)):
             source = read(CLIENT / f"rendering/passes/{name}.cpp")
             draw = "{" + block(source, f"void {name}::execute(") + "}"

@@ -30,6 +30,7 @@
 #include "ShadowMap.h"              // ShadowMap (extracted)
 #include "SkyAtmosphereLut.h"       //  Hillaire 2020 scattering LUTs
 #include "StaticModelTex.h"         // StaticModelTex hoisted to namespace scope
+#include "SurfaceWeatherFrame.h"
 #include "TerrainStreamRing.h"
 #include "TerrainSubmit.h"       // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "TransientTargetPool.h" // transient render-target plan + diagnostic
@@ -1686,6 +1687,9 @@ private:
     float m_weather_intensity = 0.0f;
     // SIM-DRIVEN weather render state (one-way from WeatherSystem).
     WeatherRenderState m_weather_state;
+    SurfaceWeatherFrame m_surfaceWeather;
+    void prepare_surface_weather(const Camera& camera);
+    void load_surface_profiles();
     // render-only cloud layer state + the wind-advection scroll
     // phase. Live scroll integrates negative wind velocity; captures replace it
     // using m_cloud_phase from the presentation clock. Both are render-only

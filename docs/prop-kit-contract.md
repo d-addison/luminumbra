@@ -785,3 +785,17 @@ A producer disables the effect by omitting `wear`, by writing `"enabled": false`
 or by not passing `--bake-wear`. It overrides a class default by naming the key,
 for example `{"finish_class": "painted_worn_metal", "edge_gain": 0.4}`. Unknown keys
 and out-of-range values are refused at load time like every other material key.
+
+## Surface weather at runtime {#prop-kit-surface-weather}
+
+Author kit textures for a clean, dry surface. Keep intrinsic colour, grain and
+permanent wear. Leave rain, standing water, accumulated dust and living moss to
+the [runtime surface model](@ref surface-weather). The physical material's
+optional `wetness.retention` runs from 0 for sealed surfaces to 1 for absorbent
+surfaces. Omitted values in a v1 registry default to 0.5.
+
+The `water_retention` table in `tools/blender/kit_finish.json` supplies defaults
+for surfaces without a physical binding. The initial values are 0.65 for
+`matte_dielectric`, 0.08 for `painted_worn_metal` and 0 for `glass`.
+The client reads these defaults at configure time. Changing the registry
+changes its content digest. Regenerate any kit pin that covers the edited data.

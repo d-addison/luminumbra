@@ -1,4 +1,5 @@
 #version 450 core
+#include "surface_weather.glsl"
 
 // ===========================================================================
 // instanced foliage scatter fragment stage.
@@ -165,6 +166,7 @@ float bladeDistance(vec2 p, float root, float lean, float height) {
     return max(abs(p.x - center) - halfWidth, p.y - height);
 }
 
+uniform vec3 u_cameraPos;
 void main() {
     vec2 p = vec2(fs_in.texCoord.x * 2.0 - 1.0, fs_in.texCoord.y);
     // Three separated blades per card instead of one full-width conical taper.
@@ -190,6 +192,9 @@ void main() {
     float ao = mix(0.45, 1.0, fs_in.heightT); // darker root, fully lit tip
 
     vec3 N = normalize(fs_in.worldNormal);
+    vec4 surface = vec4(albedo, 0.85);
+    applySurfaceWeather(surface, fs_in.worldPos, N.y, ao, u_surfaceResponse, 1.0, false);
+    albedo = surface.rgb;
     float ndl = max(dot(N, -normalize(u_sunDirection)), 0.0);
 
     // STORM / OVERCAST darkening. Two combined terms so the blades go genuinely
@@ -258,6 +263,11 @@ void main() {
     vec3 direct = (albedo / PI) * sunRadiance * ndl * (1.0 - lightLoss) * 0.6;
 
     vec3 color = (ambient + direct) * ao;
+    if (surface.a < 0.85) {
+        vec3 V = normalize(u_cameraPos - fs_in.worldPos);
+        float glint = max(dot(reflect(normalize(u_sunDirection), N), V), 0.0);
+        color += (0.85 - surface.a) * 0.1 * pow(glint, 24.0) * sunRadiance * ndl * (1.0 - lightLoss);
+    }
 
     // Share the deferred key's radiance and scale, including phase and elevation.
     // Dim lunar irradiance preserves ground detail without a daylight wash.

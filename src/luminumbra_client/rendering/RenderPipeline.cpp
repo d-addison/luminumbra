@@ -37,6 +37,7 @@
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
+#include "luminumbra_common/materials/PhysicalMaterial.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
@@ -439,6 +440,7 @@ bool RenderPipeline::startup(u32 screen_width,
         m_ground_decal_pass->init_buffers();  // decal VAO + lazy scent texture
         m_debug_view_pass->init_buffers();    // render-only debug-view VAO (default-OFF)
         load_material_texture_lut();
+        load_surface_profiles();
         init_terrain_textures();
         init_skinned_texture_array();
         if (m_staticModelContentEnabled)
@@ -1162,6 +1164,7 @@ RenderContext RenderPipeline::make_ground_decal_context(const Camera& camera) {
 // per-frame wall-clock snapshot that feeds u_time leaf sway). Render-only.
 RenderContext RenderPipeline::make_plant_context() {
     RenderContext ctx;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
@@ -1207,6 +1210,7 @@ RenderContext RenderPipeline::make_particle_context(const Camera& camera) {
 // sun/ambient/moon/cloud light state, screen, per-frame time for shader sway).
 RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     RenderContext ctx;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
@@ -1350,6 +1354,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
 // skybox_draws bump rides ctx.skybox_draw_counter (Group M out-pointer).
 RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     RenderContext ctx;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
@@ -1518,6 +1523,7 @@ RenderContext RenderPipeline::make_luminance_meter_context() {
 RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
                                                    const glm::vec4 frustum_planes[6]) {
     RenderContext ctx;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
@@ -3685,7 +3691,75 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
                static_cast<GLsizei>(m_internal_height)); // scene renders at internal res
 }
 
+void RenderPipeline::load_surface_profiles() {
+    auto& frame = m_surfaceWeather;
+    frame.profiles.clear();
+    const auto finish = [&](const char* name, double retention) {
+        frame.profiles[name] = glm::vec4(static_cast<float>(retention), 0.32f, -0.20f, 0.004f);
+    };
+    finish("matte_dielectric", LUMINUMBRA_RETENTION_matte_dielectric);
+    finish("painted_worn_metal", LUMINUMBRA_RETENTION_painted_worn_metal);
+    finish("glass", LUMINUMBRA_RETENTION_glass);
+    Filesystem::ContentInput input(m_root_path / "data/common/physical_materials.json");
+    if (input) {
+        const std::string bytes(std::istreambuf_iterator<char>(input), {});
+        const auto registry = Materials::PhysicalMaterialRegistry::Parse(bytes);
+        for (const auto& material : registry.Materials()) {
+            const auto& wet = material.wetness;
+            frame.profiles[material.id] = {
+                wet.retention, wet.darkening, wet.roughnessDelta, wet.dryingRatePerS};
+        }
+    }
+    frame.ground = glm::mat4(frame.Profile("stone"),
+                             frame.Profile("soil"),
+                             frame.Profile("fibre"),
+                             frame.Profile("soil"));
+}
+
+void RenderPipeline::prepare_surface_weather(const Camera& camera) {
+    const auto weather =
+        ResolveWeatherOverlayState(m_weather_state, m_weather_type, m_weather_intensity);
+    auto& frame = m_surfaceWeather;
+    frame.Prepare(weather.surface, weather.wetness);
+    frame.roof = glm::vec4(0);
+    if (!weather.surface.tick && !weather.wetness)
+        return;
+
+    // Coarse top-down sky visibility near the viewer. World-space samples
+    // stay registered as the camera rotates. AO handles smaller crevices.
+    constexpr float step = 3.0f;
+    const float left = (std::floor(camera.Position.x / step) - 1.5f) * step;
+    const float top = (std::floor(camera.Position.z / step) - 1.5f) * step;
+    frame.roof = {left, top, 1 / step, 1};
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            const float x = left + step * static_cast<float>(col);
+            const float z = top + step * static_cast<float>(row);
+            frame.heights[row][col] = m_frame_prepared.world_system->GetTerrainHeightAt(x, z);
+        }
+    }
+    if (m_authored_draws) {
+        for (const auto& draw : m_authored_draws->draws) {
+            const auto& box = draw.world_bounds;
+            if (box.maximum[0] < left || box.maximum[2] < top || box.minimum[0] > left + 3 * step ||
+                box.minimum[2] > top + 3 * step)
+                continue;
+            for (int row = 0; row < 4; ++row) {
+                for (int col = 0; col < 4; ++col) {
+                    const float x = left + step * static_cast<float>(col);
+                    const float z = top + step * static_cast<float>(row);
+                    if (box.minimum[0] <= x && x <= box.maximum[0] && box.minimum[2] <= z &&
+                        z <= box.maximum[2])
+                        frame.heights[row][col] =
+                            std::max(frame.heights[row][col], static_cast<float>(box.maximum[1]));
+                }
+            }
+        }
+    }
+}
+
 void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
+    prepare_surface_weather(camera);
     entt::registry& registry = *m_frame_prepared.registry;
     glm::vec4 frustum_planes[6];
     std::memcpy(frustum_planes, m_frame_prepared.frustum_planes, sizeof(frustum_planes));
@@ -6617,6 +6691,9 @@ void RenderPipeline::register_static_model_textures() {
             tex.alphaTest = m.value("alpha_test", false);
             tex.doubleSided = m.value("double_sided", tex.alphaTest);
             tex.metallicFactor = std::clamp(m.value("metallic_factor", 1.0f), 0.0f, 1.0f);
+            tex.physicalMaterial = m.value("physical_material",
+                                           m.value("finish", tex.alphaTest ? "fibre" : "wood_dry"));
+            tex.retentionMask = m.value("retention_mask", false);
             m_staticModelTextures[mesh] = tex;
         }
         LUMINUMBRA_CORE_INFO("Static-model textures registered ({} models).",

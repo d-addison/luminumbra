@@ -977,7 +977,7 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0x3d5ca3de53de73d2ULL);
+              0xfa93adfc31c57ab0ULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {

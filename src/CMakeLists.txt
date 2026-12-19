@@ -16,6 +16,16 @@ add_library(luminumbra_client STATIC
     ${CLIENT_VENDOR_SOURCES}
 )
 
+# Bake only the finish defaults into the client. Packaged games do not need Blender tools.
+set(_finish_file "${CMAKE_CURRENT_SOURCE_DIR}/../tools/blender/kit_finish.json")
+# tools/CMakeLists.txt already registers this file as a configure dependency.
+file(READ "${_finish_file}" _finish_contract)
+foreach(_finish IN ITEMS matte_dielectric painted_worn_metal glass)
+    string(JSON _retention GET "${_finish_contract}" water_retention "${_finish}")
+    set_property(SOURCE luminumbra_client/rendering/RenderPipeline.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS "LUMINUMBRA_RETENTION_${_finish}=${_retention}")
+endforeach()
+
 # Set up include directories for the client
 target_include_directories(luminumbra_client PUBLIC
     # The client's own root directory

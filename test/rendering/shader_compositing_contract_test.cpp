@@ -2,6 +2,7 @@
 
 #include "luminumbra_client/app/GroundCoverHull.h"
 #include "luminumbra_client/core/scenarios/ScenarioCommon.h"
+#include "luminumbra_client/rendering/SurfaceWeatherFrame.h"
 #include "luminumbra_client/rendering/TerrainAnchor.h"
 #include "luminumbra_client/rendering/WeatherOverlayModel.h"
 #include "luminumbra_client/rendering/WeatherRenderBridge.h"
@@ -400,6 +401,32 @@ TEST(WeatherFrameContract, CloudScrollDriftsDownwindFromTheSampledWind) {
     EXPECT_EQ(BuildCloudRenderState(sample, 100).scroll_offset, fallback);
 }
 
+TEST(WeatherFrameContract, DryWeatherKeepsResidualWaterAndWorldAlignedRegions) {
+    namespace R = Luminumbra::Rendering;
+    Luminumbra::Systems::SurfaceWeather history;
+    history.Advance(1, 0, 0, [](float x, float z) {
+        return Luminumbra::Systems::SurfaceClimate{.rain = x > 0 && z < 0 ? 1.0f : 0.0f};
+    });
+    history.global.pores = .6f;
+    const auto state = R::WeatherBridge::BuildWeatherRenderState({}, &history);
+    EXPECT_EQ(state.rain_intensity, 0);
+    EXPECT_EQ(state.wetness, .6f);
+    R::SurfaceWeatherFrame frame;
+    frame.Prepare(state.surface, state.wetness);
+    EXPECT_EQ(frame.history.y, .6f);
+    EXPECT_EQ(frame.history.x, 0);
+    EXPECT_GT(frame.film[0][3], 0);
+    EXPECT_EQ(frame.film[3][0], 0);
+    EXPECT_EQ(frame.grid.x, history.originX);
+    EXPECT_EQ(frame.grid.y, history.originZ);
+    EXPECT_EQ(frame.grid.z, 1 / history.spacing);
+
+    // Scenario overrides must not inherit the last live region.
+    frame.Prepare({}, .25f);
+    EXPECT_EQ(frame.grid.z, 0);
+    EXPECT_EQ(frame.history, glm::vec4(.25f, .25f, 0, 0));
+}
+
 TEST(WeatherFrameContract, LiveRainReachesSkyAndOverlayWithoutANearbyStorm) {
     namespace R = Luminumbra::Rendering;
     using Luminumbra::Systems::WeatherCategory;
@@ -588,6 +615,7 @@ TEST(WeatherFrameContract, ComparisonAtmosphereHasExplicitClearAndRainInputs) {
 
 TEST(WeatherFrameContract, FinalScenarioPinsAndConsumersShareTheResolvedFrame) {
     const auto main = ReadShader("src/luminumbra_client/main_client.cpp");
+    ExpectContains(main, "&live_weather->SurfaceState()");
     const auto live = main.find("renderPipeline.set_weather_state(weather_state);");
     const auto pins = main.find("scenario_runner->onPreRenderCapturePins();");
     ASSERT_NE(live, std::string::npos);
@@ -634,6 +662,9 @@ TEST(WeatherFrameContract, FinalScenarioPinsAndConsumersShareTheResolvedFrame) {
     ExpectContains(sky, "glm::clamp(ResolveWeatherOvercast(weather), 0.0f, 1.0f)");
     ExpectContains(sky, "setFloat(\"u_stormIntensity\", ResolveWeatherOvercast(weather))");
     ExpectContains(sky, "setFloat(\"u_fogDensity\", weather.fog_density)");
+    ExpectContains(context, "ctx.surface_weather = &m_surfaceWeather;");
+    ExpectContains(sky, "if (ctx.surface_weather)");
+    ExpectContains(sky, "setFloat(\"u_wetness\", 0.0f)");
     ExpectContains(sky, "setFloat(\"u_wetness\", weather.wetness)");
 }
 

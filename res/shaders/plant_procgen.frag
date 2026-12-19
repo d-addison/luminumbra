@@ -1,4 +1,5 @@
 #version 450 core
+#include "surface_weather.glsl"
 
 #ifdef LUMIN_DIAG_IDS
 layout (location = 6) out uvec4 gDiagnosticIds;
@@ -32,6 +33,7 @@ vec2 encode_octahedral(vec3 n) {
 // Keep the existing marker material and glow on zero-UV beacon geometry.
 const int kLeafMaterial = 201;
 const int kBarkMaterial = 202;
+uniform mat4 u_view;
 uniform int u_plantMaterialId = 3;
 uniform float u_markerEmissive = 0.0;
 
@@ -92,6 +94,10 @@ void main()
     gPosition = fs_in.FragPos;
     gNormalMaterial = vec4(encode_octahedral(normal) * 0.5 + 0.5, emissive, float(material) / 255.0);
     gAlbedoRoughness = vec4(albedo, roughness);
+    if (leaf || bark)
+        applySurfaceWeather(gAlbedoRoughness, transpose(mat3(u_view)) * (fs_in.FragPos - u_view[3].xyz),
+                            (transpose(mat3(u_view)) * normal).y, 1.0,
+                            leaf ? u_surfaceGround[2] : u_surfaceResponse, 1.0, false);
     gMetallicAO = vec2(0.0, 1.0);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

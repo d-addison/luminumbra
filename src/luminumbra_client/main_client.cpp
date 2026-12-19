@@ -6882,7 +6882,7 @@ int main(int argc, char* argv[]) {
                                 const auto wsample = live_weather->SampleAt(cam_pos);
                                 const auto weather_state =
                                     Luminumbra::Rendering::WeatherBridge::BuildWeatherRenderState(
-                                        wsample);
+                                        wsample, &live_weather->SurfaceState());
                                 renderPipeline.set_weather_state(weather_state);
                                 if (auto* particles = renderPipeline.particles()) {
                                     particles->set_precipitation(root_dir / "data/common/particles",
