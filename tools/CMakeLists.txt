@@ -60,6 +60,20 @@ target_link_libraries(kit_finish PRIVATE stb_headers nlohmann_json::nlohmann_jso
 luminumbra_configure_first_party_target(kit_finish)
 luminumbra_pin_fp_determinism(kit_finish)
 
+# The simplifier itself computes collapse costs, including tie breaks.
+if(MSVC)
+    target_compile_options(meshoptimizer PRIVATE /fp:precise)
+else()
+    target_compile_options(meshoptimizer PRIVATE -ffp-contract=off)
+endif()
+add_library(kit_lod STATIC kit/KitLod.cpp kit/KitLodManifest.cpp
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_client/app/WorldContentKit.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp")
+target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(kit_lod PRIVATE meshoptimizer nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(kit_lod)
+luminumbra_pin_fp_determinism(kit_lod)
+
 add_executable(asset_processor
     asset_processor.cpp
     morph_asset_processor.cpp
@@ -80,7 +94,7 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 )
 # Vendor headers are SYSTEM includes: third-party code (stb, meshoptimizer)
 # is not held to the project's -Werror warning policy.
-target_link_libraries(asset_processor PRIVATE kit_finish meshoptimizer stb_headers nlohmann_json::nlohmann_json)
+target_link_libraries(asset_processor PRIVATE kit_lod kit_finish meshoptimizer stb_headers nlohmann_json::nlohmann_json)
 
 # CPU-only station discovery uses the common query surface without a server lifecycle.
 add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)

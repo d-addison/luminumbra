@@ -13,12 +13,13 @@ test operation with no startup, simulation or save dependency.
 
 ## Stored inputs
 
-Each version has a distinct key such as `atlas-v1.0.0`. Its manifest still
-uses `kit_id` of `atlas` to match `data/common/atlas_content.json`.
+Each version has a distinct key such as `atlas-v1.0.0`. Atlas manifests
+use `kit_id` of `atlas` to match `data/common/atlas_content.json`. A standalone
+prop kit has its own ID.
 
 | Path | Reviewed contents |
 | --- | --- |
-| `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` manifest |
+| `parts-library/manifests/<key>.json` | Exact LF bytes of the closed `luminumbra.asset_kit.v1` or static prop `luminumbra.asset_kit.v2` manifest |
 | `parts-library/manifests/<key>.sound.json` | Optional producer bindings with a separate `part_sound` byte size and SHA-256 in `parts-library/pins.json` |
 | `parts-library/bundles.json` | Per-key luminumbra-game release URL ending in `/releases/download/parts-<key>/<key>.zip`, byte size and SHA-256 |
 | `parts-library/pins.json` | Independent `world_content_sha256` and a `members` map of relative names to byte sizes and SHA-256 values |
@@ -30,6 +31,47 @@ The unpublished `atlas-fixture-v1` uses the same URL convention on the
 engine repository; `parts_library.py` refuses any other host for either kind.
 Its local source is generated from `test/fixtures/world_content/` without
 network access.
+
+## Export a static prop once {#parts-static-lods}
+
+1. Keep the Blender LOD0 pass, material extras, split UV islands and atlas
+   bake. Disable the LOD1–3 decimation, unwrap, bake and GLB export passes.
+   Keep only the authored rows and measurements described in the
+   [static prop contract](@ref prop-kit-generated-lods). To retain a custom
+   level, export through that level and list each file in order from LOD0.
+2. Validate each exported GLB and preview the generated meshes. Use an
+   output directory outside the delivery. Run these commands from the
+   engine root with the processor on the path and an existing `build/preview`
+   directory.
+
+   ```sh
+   python3 -B tools/blender/validate_glb.py --profile kit export/parts/cup/lod0.glb
+   asset_processor export/parts/cup/lod0.glb build/preview/cup.lmesh --kit --emit-lods
+   python3 -B tools/assets/asset_kit.py export/manifest.json --glb-dir export \
+     --materials data/common/physical_materials.json
+   ```
+
+   Single-file preview assumes there are no overrides. For mixed or fully
+   authored chains use the manifest command below. Inspect boundaries and
+   the shared atlas at each level. A refusal for a locked mesh requires
+   topology changes or authored levels.
+3. Package and pin the source as usual. For standalone static prop bundles,
+   `world_content_sha256` holds `AssetKitDigest(manifest)`, the SHA-256 of the
+   engine's compact key-sorted v2 document. Props obtain sound from physical
+   materials and have no `part_sound` file. Keep the separate exact file pins.
+   `parts_library.py admit` calls the native `LoadAssetKit` path, checks the
+   compiled hashes, triangle counts, errors and material ranges and prints the
+   compiled manifest. To keep the files, compile the verified snapshot into
+   a fresh directory using the independently reviewed digest.
+
+   ```sh
+   python3 -B tools/assets/parts_library.py admit "$key" --archive "$zip" --offline --processor "$processor"
+   asset_processor "$verified_dir" build/compiled-props --kit-manifest \
+     "$world_content_sha256" data/common/physical_materials.json
+   ```
+
+   Only use a successful build with its `kit.lods.json`. Keep it and all
+   compiled meshes out of the producer ZIP.
 
 ## Part sounds
 
@@ -124,7 +166,7 @@ fails unless an explicit `--archive` supplies the ZIP. Each hit is verified.
 Extraction stages under `--root` (default `build/parts-library/`) and publishes
 `<key>/<sha256>/` only after the exact inventory and hashes pass.
 
-CTest runs the bundle controls and admits every kit. It validates each distinct
+CTest runs the bundle controls and admits every kit. For Atlas it validates each distinct
 GLB against the [kit GLB profile](@ref prop-kit-glb-profiles) with
 `tools/blender/validate_glb.py --profile kit`, calls `LoadWorldContentKit` with the
 shipping Atlas table, bindings and reviewed pin, then reads back the mesh and

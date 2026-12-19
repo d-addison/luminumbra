@@ -214,7 +214,7 @@ if(TARGET AssetProcessor)
 endif()
 
 target_link_libraries(asset_processor_round_trip_test PRIVATE
-    kit_finish
+    kit_lod kit_finish
     gtest_main
     stb_headers
     luminumbra_common
@@ -237,7 +237,7 @@ add_library(asset_import_test_support STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
 target_include_directories(asset_import_test_support PRIVATE ../src)
 target_include_directories(asset_import_test_support SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(asset_import_test_support PRIVATE kit_finish nlohmann_json meshoptimizer stb_headers
+target_link_libraries(asset_import_test_support PRIVATE kit_lod kit_finish nlohmann_json meshoptimizer stb_headers
     prefab_digest_test_support)
 luminumbra_configure_first_party_target(asset_import_test_support)
 luminumbra_pin_fp_determinism(asset_import_test_support)
@@ -772,6 +772,8 @@ luminumbra_configure_first_party_target(physical_material_test)
 add_test(NAME PhysicalMaterial COMMAND physical_material_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+add_test(NAME WorldContentKitLodGeneration COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_lods.py" --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME WorldContentKitPartAdmission COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_part_admission.py" --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
