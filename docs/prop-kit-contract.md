@@ -131,7 +131,7 @@ geometry and material checks on decoded data, including texture coverage
 with decoded UVs. Ordinary validation stays standalone. See the
 [release procedure](@ref parts-meshopt) for packing and pins.
 
-### Interim finish limits {#prop-kit-finish}
+### Surface finishes {#prop-kit-finish}
 
 Declare each surface class in the part's GLB at
 `materials[i].extras.luminumbra_material_class` on every LOD. A part may combine
@@ -156,18 +156,72 @@ one failing material refuse the whole part. Emission is an additional property
 of the chosen surface and keeps the emission checks below. The physical
 `material_id` and kit manifest are unchanged.
 
-| Class | Metallic | Effective roughness | Linear base luminance | Finish extensions |
+The ranges below are inclusive authoring limits. In the roughness column
+`a–b / c` means median in [a,b] and fifth percentile at least c. Y is linear
+base luminance, including textures. These bands separate diffuse reflectors,
+bright conductor reflectance and dark pupils or joints. They are guardrails for authoring. Compare the reflectance sources
+in `data/common/physical_materials.json`. A class never assigns a terrain ID.
+
+| Class and intent | Metallic | Effective roughness | Y | Allowed material extensions and rendering |
 | --- | --- | --- | --- | --- |
-| `matte_dielectric` | Set `metallicFactor` to 0. Texture blue p99 at most 0.05 | Median at least 0.65 and p5 at least 0.50 | 0.03 through 0.80 | No clearcoat or sheen. If present, `KHR_materials_specular.specularFactor` at most 0.5 |
-| `painted_worn_metal` | At most 1 | Median at least 0.45 and p5 at least 0.30 | At least 0.35 wherever effective metallic exceeds 0.5 | No clearcoat |
-| `glass` | Glass rules below | Exempt | Exempt | Exempt from matte limits |
+| `matte_dielectric` for dry wood, earth and stone | 0, texture blue p99 ≤ 0.05 | 0.65–1 / 0.50 | 0.03–0.80 | Optional specular factor ≤ 0.5 when present. Existing base GGX |
+| `painted_worn_metal` for exposed patches under paint | 0–1 | 0.45–1 / 0.30 | ≥ 0.35 where effective metallic > 0.5 | Optional specular and sheen. Existing metallic blend |
+| `glass` for transparent shells | Glass rules below | Exempt | Exempt | Legacy specular, sheen and clearcoat admission. Separate glass OIT |
+| `glossy_dielectric` for polished stone, ceramic, chitin and dark joints | 0 | 0.08–0.64 / 0.05 | 0.005–0.92 | S. Smooth dielectric GGX and sky reflection |
+| `clearcoat` for varnish, lacquer, wet glaze or car paint | 0–1 | 0.10–1 / 0.05 | 0.005–0.95 | S and required clearcoat, weight 0.10–1, roughness 0.05–0.45. Second GGX reflection attenuates the base |
+| `eye` for iris, pupil and cornea together | 0 | 0.05–0.85 / 0 | 0–0.95 | S and optional clearcoat, weight 0.70–1, roughness 0.05–0.18. Narrow catchlight over opaque pigment |
+| `pearlescent` for pearl, nacre or iridescent shell | 0 | 0.10–0.55 / 0 | 0.02–0.95 | S and optional iridescence. Angle-dependent three-wavelength interference tint in the reflection |
+| `sheen` for cloth, velvet, moss and dust | 0 | 0.40–1 / 0.25 | 0.005–0.90 | S and required sheen. Linear RGB in [0,1] with peak ≥ 0.05, roughness 0.10–1. Tinted grazing fibre lobe |
+| `thin_translucent` for leaves, petals, skin and wax | 0 | 0.20–0.95 / 0.10 | 0.005–0.90 | S and optional diffuse transmission. Share diffuse energy between front and back hemispheres |
+| `polished_metal` for buffed bare conductors | 1 | 0.05–0.35 / 0.05 | 0.35–1 | No extensions. Base RGB is the normal-incidence reflection colour, no diffuse lobe |
+| `brushed_metal` for directional tool marks | 1 | 0.15–0.65 / 0.10 | 0.35–1 | Optional anisotropy. Stretch the direct GGX highlight along the rotated UV tangent, use average roughness for sky light |
+
+Extension names in the table omit the `KHR_materials_` prefix. S permits
+optional [specular](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular)
+(`specularFactor` 0.25–1, default 1) and `ior` (`ior` 1.30–1.80,
+default 1.5). Dielectric normal reflectance is
+`specularFactor * ((ior - 1) / (ior + 1))²`. The
+[clearcoat](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_clearcoat)
+uses IOR 1.5 and the base normal. Only the class with
+[sheen](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_sheen)
+in its name adds the fibre response. Existing classes keep their original
+rendering even when a legacy extension was accepted. For legacy painted
+metal and glass, a supplied specular factor must be in [0,1]. Their
+admitted sheen and glass coat fields still have no effect on lighting.
+
+For new finishes use constant extension factors only. Leave specular colour
+white. Omit all extension maps and unlisted fields. A missing optional layer
+uses the class preset below. Inside a supplied extension glTF defaults apply,
+so zero strength or zero layer roughness fails the corresponding lower bound.
+
+- Eye preset uses clearcoat weight 1 and roughness 0.08. On eyes and
+  pearls a map may include mirror-smooth patches down to zero. The median
+  still has a floor and the renderer clamps individual samples to 0.05
+  to keep the specular peak finite.
+- [Iridescence](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_iridescence)
+  uses `iridescenceFactor` 0.10–1, `iridescenceIor` 1.2–1.8 and
+  `iridescenceThicknessMaximum` 100–800 nm. Preset 0.65, 1.3 and 400 nm.
+  Without a map only the maximum contributes. The minimum may be 0–800 nm.
+- [Anisotropy](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_anisotropy)
+  uses `anisotropyStrength` 0.10–1 and `anisotropyRotation` within one
+  turn either way in radians. Preset 0.65 and 0. Use non-degenerate UVs.
+- [Diffuse transmission](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_diffuse_transmission)
+  uses `diffuseTransmissionFactor` 0.05–0.80, preset 0.35. Base colour
+  tints both sides. Use MASK for holes. The sheet still writes depth.
+
+The eye and general coat share a shader because the deferred surface has one
+normal and one depth. There is no second refracting iris plane. Wax and soft
+tissue use the sheet approximation because there is no thickness or subsurface
+diffusion buffer. Nacre uses one effective film to approximate stacked
+layers. The sky is hemispherical, so no class promises a mirrored scene.
 
 Use explicit factors. glTF defaults metallic and roughness to 1 and base colour
 to white. For textures, multiply the factors by the green (roughness) and blue
-(metallic) channels of `metallicRoughnessTexture`. The dielectric blue-channel
-limit checks the texture itself. Decode base colour from sRGB before multiplying
-by the linear RGB factors and taking luminance with weights 0.2126, 0.7152 and
-0.0722. Without a texture use the factors directly.
+(metallic) channels of `metallicRoughnessTexture`. The matte blue-channel
+limit checks the texture itself. Bare metals require blue 1 on every used
+texel. Decode base colour from sRGB before multiplying by the linear RGB
+factors and taking luminance with weights 0.2126, 0.7152 and 0.0722.
+Without a texture use the factors directly.
 
 Embed non-interlaced 8-bit RGB or RGBA PNGs in buffer views for these two maps
 (up to 16,777,216 pixels each). Use the named UV set for each map. Each texel
@@ -176,12 +230,61 @@ Unused atlas regions do not count. Percentiles use nearest rank and an even
 median averages the middle two samples. Keep coverage within 67,108,864 texel
 visits per material, including repeated triangles and colour checks.
 
-Only the kit and morph profiles admit the material extensions
-`KHR_materials_specular`, `KHR_materials_sheen` and `KHR_materials_clearcoat`
-where the table allows them. Other material extensions, including transmission and
-emissive strength, remain outside these profiles. Keep `tools/blender/kit_finish.py`
-and `tools/blender/kit_finish.json` beside the validator for kit checks. The
-processor embeds the same JSON limits at build time.
+Only the kit and morph admission profiles allow the listed material
+extensions. Other material extensions, including
+`KHR_materials_transmission` and `KHR_materials_emissive_strength`, remain
+outside these profiles. Keep
+`tools/blender/kit_finish.py` and `tools/blender/kit_finish.json` beside
+the validator for kit checks. The processor embeds the same JSON limits
+at build time.
+
+### Authoring finishes in Blender {#prop-kit-finish-blender}
+
+Set the string custom property `luminumbra_material_class` on the **material**
+and enable Custom Properties on GLB export. Check the resulting material
+`extras` on each LOD. Apply the [surface limits](@ref prop-kit-finish) to the
+exported data, including the texels covered by the actual mesh. The following
+are starting values for Principled BSDF. M means Metallic, R means Roughness.
+Leave unused layers at zero and IOR at 1.5. Where S is allowed, Specular IOR
+Level 0.5 gives the default weight. To reduce it, use 0.125–0.5 and check the
+exported `specularFactor`. See the
+[Blender glTF exporter guide](https://docs.blender.org/manual/en/latest/addons/scene_gltf2.html)
+for supported node connections.
+
+| Material class | Blender starting point and export checks |
+| --- | --- |
+| `matte_dielectric` | Bark or shale, M 0, R 0.82. Keep the median at least 0.65. Leave coat and sheen off. Omit the specular extension or keep its factor at most 0.5 |
+| `painted_worn_metal` | Weathered copper, M 1 on exposed patches, R 0.60. Keep R p5 at least 0.30 and every exposed metal texel at Y ≥ 0.35 |
+| `glass` | Name the closed shell `glass_lamp`, use Alpha 0.35, enable backface culling and export BLEND. Keep Transmission Weight zero |
+| `glossy_dielectric` | Chitin, polished stone or glazed ceramic, M 0, R 0.08–0.64 median. Use 0.45 for tideback shell and 0.47 for joints |
+| `clearcoat` | Wet pith, varnish or car paint, R 0.50, M 0 for wood or 1 for a metal base. Set Coat Weight 0.10–1 and Coat Roughness 0.05–0.45, with no coat normal map |
+| `eye` | M 0, R 0.105 for tideback. Leave coat off for the engine preset or use Coat Weight 0.70–1 and Coat Roughness 0.05–0.18. Paint the pupil in the opaque base |
+| `pearlescent` | Nacre, M 0, R 0.23 for tideback. Use the preset or export a constant iridescence layer with maximum thickness 100–800 nm |
+| `sheen` | Velvet, dust or moss, M 0, R 0.80. Use Sheen Weight 1, a coloured Sheen Tint and Sheen Roughness 0.10–1. Check the exported linear RGB peak is at least 0.05 |
+| `thin_translucent` | Leaf, petal or soft wax, M 0, R 0.55. Disable backface culling for a sheet. Use the 0.35 preset when the exporter lacks diffuse transmission. Leave volume and specular transmission off |
+| `polished_metal` | Buffed metal, M 1, R 0.05–0.35, Y ≥ 0.35. Use the conductor reflection colour for Base Color |
+| `brushed_metal` | Satin metal, M 1, R 0.15–0.65, Y ≥ 0.35. Align UV +U with the highlight stretch. Use the preset or set Anisotropic 0.10–1 and verify the exported rotation in radians |
+
+The four tideback materials can use their existing roughness maps with just
+the class declarations, subject to the measured limits. The legacy default
+still applies if a declaration is missing. Use core emission on any of these
+surfaces for a lamp. A separate emissive class would prevent combining a
+light source with a finish. For smoked or coloured glass use core BLEND and
+the glass profile. OIT composites colour and coverage without simulating
+refraction, dispersion or a participating volume. Subsurface portraits and
+wax can only approximate backlighting with `thin_translucent`.
+
+For a static prefab, retain persistent IDs in `extras` on nodes
+(`luminumbra.object_id`), meshes (`luminumbra.asset_id`) and materials
+(`luminumbra.material_id`). Use one UV set across the material's maps and
+bake texture transforms into the UVs. A new finish opts the entire GLB into
+kit material checks. Inspect the resolved defaults in material index order
+with `asset_processor part.glb part.finishes.json --kit`. For parts using
+new finishes, the parts library compares this `luminumbra.kit_finishes.v1`
+table against the validator's `finishes` report and refuses a mismatch.
+The `glb-static-prefab-v1` compiler runs the processor on the original GLB before
+splitting primitives and binds each new finish to its persistent material
+ID in `prefab.json`. This keeps the mesh and morph byte formats unchanged.
 
 ### Glass
 
@@ -380,7 +483,17 @@ processor drops it; format checks and the renderer consumer are planned.
 
 ## What the renderer draws today {#prop-kit-renderer-status}
 
-Admission is not rendering. As of this contract:
+The static prefab pass supports all eight new finishes on OPAQUE and MASK
+draws. It packs the layer into the two spare static normal channels and the
+half-float authored tag. Tags 256–2047 identify the finish and carry one
+byte of data. World tag 0 and legacy static tag 1 keep their encodings.
+The lighting pass decodes the layer before interpreting marker or terrain
+fields. It uses the surface normal for direct and hemispherical lighting.
+Layer values are quantised for shading, including five bits per sheen
+component and four to eight bits for dielectric reflectance. Emissive RGB,
+motion vectors, existing attachments and mesh layouts stay unchanged.
+
+The following integration limits still apply.
 
 - The world content kit loader has no renderer consumer yet; only its tests call it.
 - Alpha-blended meshes are not drawn. The weighted blended OIT glass pipeline
