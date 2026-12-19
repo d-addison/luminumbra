@@ -42,9 +42,9 @@
 #include "stb_image_resize2.h"
 
 #include "kit/KitFinish.h"
+#include "kit/KitLibrary.h"
 #include "kit/KitLod.h"
 #include "kit/KitMeshCodec.h"
-#include "kit/KitLibrary.h"
 #include "kit/KitTextures.h"
 #include "kit/MorphImport.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
