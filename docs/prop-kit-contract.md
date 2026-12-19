@@ -462,3 +462,6 @@ The following integration limits still apply.
   needs the emission route described in the world content layers plan.
 - Morph targets are compiled by `asset_processor` into `.lmorph` and evaluated on
   the CPU, but no kit part is wired to that path yet.
+- Deferred decals and prop stamps (maker marks, glyphs, cracks, repairs, scorch,
+  splatter) have a renderer pass and a placement contract, described in
+  [deferred decals](@ref decals). Nothing feeds live part state to that pass yet.

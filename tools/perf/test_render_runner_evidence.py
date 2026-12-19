@@ -1125,7 +1125,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/gl-targets.txt" "${{LUMINUMBRA_GL_GTEST_TARGET
                         'async_readback_ring_test', 'dual_backend_flip_test',
                         'registry_ownership_test', 'environment_brdf_test',
                         'pass_context_test', 'canopy_render_test',
-                        'reversed_z_depth_test',
+                        'reversed_z_depth_test', 'decal_box_gl_test',
                         'shader_reflection_test', 'waterfall_visual_test',
                         'particle_determinism_test', 'far_lod_worker_test',
                         'ui_smoke_test', 'ui_page_load_test', 'worldgen_preview_test',
