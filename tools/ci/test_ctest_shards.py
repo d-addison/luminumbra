@@ -20,6 +20,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
 from hang_guard import CMAKE_CONFIGURE_GUARD_SECONDS, HANG_GUARD_SECONDS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2653,7 +2654,7 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
         replace = Path.replace
 
         def refuse_report(source, target):
-            if target == output:
+            if same_path(target, output):
                 raise OSError("report publication failed")
             return replace(source, target)
 
