@@ -1573,7 +1573,13 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
 ../src
 ../src/luminumbra_client
     )
+    add_dependencies(rhi_device_bringup_test asset_processor)
+    add_test(NAME WorldContentKitDiligent COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tools/blender/test_kit_textures.py" --processor "$<TARGET_FILE:asset_processor>"
+        --diligent "$<TARGET_FILE:rhi_device_bringup_test>")
+    set_tests_properties(WorldContentKitDiligent PROPERTIES RESOURCE_LOCK luminumbra_gl_context)
     target_link_libraries(rhi_device_bringup_test PRIVATE
+        kit_texture
         gtest_main
         glfw
         Diligent-GraphicsEngineOpenGL-static
