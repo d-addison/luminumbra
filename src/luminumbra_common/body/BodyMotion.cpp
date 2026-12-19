@@ -172,6 +172,12 @@ FromSupportFrame(const SweepCandidate& candidate, const Frame& frame, const Vec3
     return frame.origin + RotateYaw(RotationOf(frame.yaw), local);
 }
 
+bool LayerContact(const SweepTarget& target) {
+    return target.kind == CandidateKind::Triangle &&
+           target.geometry.kind == GeometryKind::TerrainFace &&
+           target.geometry.generation == kLayerGeneration;
+}
+
 struct StepAttempt {
     bool accepted = false;
     Vec3i landing;
@@ -256,7 +262,7 @@ struct StepAttempt {
         fault != SweepFault::None) {
         return fault;
     }
-    if (!land.hit || !Walkable(land.normal) || land.y_mm - start.y_mm > step) {
+    if (!land.hit || !WalkableContact(land.target, land.normal) || land.y_mm - start.y_mm > step) {
         return SweepFault::None;
     }
     out.accepted = true;
@@ -279,6 +285,18 @@ bool Walkable(const std::array<std::int16_t, 3>& normal) {
     const std::int64_t y = normal[1];
     const std::int64_t z = normal[2];
     return y > 0 && y * y >= x * x + z * z;
+}
+
+bool WalkableTerrain(const std::array<std::int16_t, 3>& normal) {
+    // tan(50 degrees)^2, rounded down in millionths. All products fit i64.
+    const std::int64_t x = normal[0];
+    const std::int64_t y = normal[1];
+    const std::int64_t z = normal[2];
+    return y > 0 && y * y * 1'420'276 >= (x * x + z * z) * 1'000'000;
+}
+
+bool WalkableContact(const SweepTarget& target, const std::array<std::int16_t, 3>& normal) {
+    return LayerContact(target) ? WalkableTerrain(normal) : Walkable(normal);
 }
 
 std::uint64_t TargetDigest(const SweepTarget& target) {
@@ -341,12 +359,14 @@ SweepFault IntegrateAndConstrain(BodyState& state,
     // Carry by a moving support: the stored anchor posed at the tick's end.
     Vec3i carry;
     std::int64_t carry_yaw = 0;
+    bool on_layer = false;
     Vec3i pos = FromArray(state.position_mm);
     if (was_grounded) {
         for (const auto& candidate : view) {
             if (TargetDigest(candidate.target) != state.support.support_id) {
                 continue;
             }
+            on_layer = LayerContact(candidate.target);
             const bool moving =
                 candidate.delta_mm != std::array<std::int32_t, 3>{} || candidate.delta_yaw != 0;
             if (moving) {
@@ -446,13 +466,16 @@ SweepFault IntegrateAndConstrain(BodyState& state,
         yaw_left = 0;
         window += static_cast<std::uint32_t>(AtFraction(kToiOne - window, hit->toi));
 
-        const bool walkable = Walkable(hit->normal);
+        const bool walkable = WalkableContact(hit->target, hit->normal);
         const Vec3i flat{remaining.x, 0, remaining.z};
         if (!walkable && was_grounded && flat != Vec3i{} && !result.stepped &&
             hit->target.kind != CandidateKind::BodyShape) {
             StepAttempt attempt;
-            if (const auto f =
-                    TryStep(shapes, view, pos, yaw, flat, window, profile, budget, result, attempt);
+            auto step_profile = profile;
+            if (LayerContact(hit->target) && profile.step_up_mm == kStepUpMm)
+                step_profile.step_up_mm = kLayerStepMm;
+            if (const auto f = TryStep(
+                    shapes, view, pos, yaw, flat, window, step_profile, budget, result, attempt);
                 f != SweepFault::None) {
                 fault = f;
                 break;
@@ -516,8 +539,9 @@ SweepFault IntegrateAndConstrain(BodyState& state,
     // body follows the ground down by the snap distance. A steep first contact
     // is an edge under the capsule: it supports when a walkable surface lies
     // at the contact's height right below it (one probe).
-    const std::int64_t snap =
-        was_grounded ? profile.snap_down_mm : kContactGapMm + kDistanceSlackMm + 1;
+    std::int64_t snap = was_grounded ? profile.snap_down_mm : kContactGapMm + kDistanceSlackMm + 1;
+    if (on_layer && snap == kStepUpMm)
+        snap = kLayerStepMm;
     const auto stop = [&](SweepFault f) {
         state.position_mm = ToArray(pos);
         state.yaw = static_cast<std::int32_t>(WrapYaw(yaw));
@@ -544,7 +568,7 @@ SweepFault IntegrateAndConstrain(BodyState& state,
         }
         if (ground.hit()) {
             const auto& first = ground.hits.front();
-            if (Walkable(first.normal)) {
+            if (WalkableContact(first.target, first.normal)) {
                 supported = true;
                 support_target = first.target;
                 support_normal = first.normal;
@@ -561,7 +585,7 @@ SweepFault IntegrateAndConstrain(BodyState& state,
                     f != SweepFault::None) {
                     return stop(f);
                 }
-                if (perch.hit && Walkable(perch.normal)) {
+                if (perch.hit && WalkableContact(perch.target, perch.normal)) {
                     supported = true;
                     support_target = perch.target;
                     support_normal = perch.normal;

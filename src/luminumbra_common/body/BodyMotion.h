@@ -16,9 +16,8 @@
 //
 // Every failure (a budget, an overflowing sum, a refused candidate set) stops
 // the body at the last certified position and names the reason; nothing is
-// truncated silently. The legacy character controller's constants are not
-// used here: it keeps its 50 degree slope and 0.7 m step until a later batch
-// switches callers over.
+// truncated silently. On SDF terrain the default profile matches the
+// character controller's 50 degree slope and 0.7 m step.
 
 #include "BodyState.h"
 #include "BodySweep.h"
@@ -33,6 +32,7 @@ namespace luminumbra::body {
 // Standard biped capabilities: step to 0.35 m and walk slopes to 45 degrees
 // inclusive.
 inline constexpr std::int32_t kStepUpMm = 350;
+inline constexpr std::int32_t kLayerStepMm = 700;
 // 9.81 m/s^2 for one 30 Hz tick, in mm/s, rounded.
 inline constexpr std::int32_t kGravityPerTickMmS = 327;
 // The landing probe looks this far past the step contact along the motion.
@@ -69,6 +69,11 @@ struct MotionResult {
 // A surface is walkable when its upward normal is within 45 degrees of +Y,
 // inclusive: ny >= 0 and ny^2 >= nx^2 + nz^2 on the Q15 normal.
 [[nodiscard]] bool Walkable(const std::array<std::int16_t, 3>& normal);
+
+// Layered terrain uses the standing controller's inclusive 50 degree limit.
+[[nodiscard]] bool WalkableTerrain(const std::array<std::int16_t, 3>& normal);
+[[nodiscard]] bool WalkableContact(const SweepTarget& target,
+                                   const std::array<std::int16_t, 3>& normal);
 
 // FNV-1a over every field of a target: the SupportFrame::support_id.
 [[nodiscard]] std::uint64_t TargetDigest(const SweepTarget& target);

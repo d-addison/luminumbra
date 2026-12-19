@@ -8660,8 +8660,16 @@ void SHIELD_WorldSystem::invalidate_collision_samples(const IVec3& coords,
     }
     if ((source && source->has_terrain_authority()) ||
         !m_durable_chunks.contains(Chunk::calculate_id(coords))) {
-        update_collision_slab(coords, source, changed);
         const auto key = World::ActivationResidencyIndex::column_key(coords.x, coords.z);
+        // A pristine render slab neither contributes nor retires authority.
+        // Keep the collision cache warm across LOD changes and edit remeshing.
+        if (!source || !source->has_terrain_authority()) {
+            const auto prior = m_collision_columns.find(key);
+            if (prior == m_collision_columns.end() || (!prior->second.slabs.contains(coords.y) &&
+                                                       !prior->second.pending.contains(coords.y)))
+                return;
+        }
+        update_collision_slab(coords, source, changed);
         const auto existing = m_collision_columns.find(key);
         if (existing != m_collision_columns.end()) {
             auto& column = existing->second;
@@ -8888,10 +8896,106 @@ std::size_t SHIELD_WorldSystem::simulation_collision_projection_bytes() const {
     return bytes;
 }
 
-bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
-                                                     i32 chunk_z,
-                                                     std::span<float> heights,
-                                                     std::span<const float> baseline) const {
+// The same bounded column cache serves the body view and Jolt. Build only on
+// misses. Generated render residency (including coarse placeholders) is never
+// an input, so promotion, eviction and worker order cannot change contacts.
+bool SHIELD_WorldSystem::sample_collision_layers(
+    CollisionSamples& cached,
+    std::span<const float> heights,
+    ::luminumbra::body::TerrainLayerPtr& layers,
+    std::span<const std::shared_ptr<Chunk>> resolved) const {
+    using Layers = ::luminumbra::body::TerrainLayers;
+    if (cached.layers_ready && std::ranges::equal(cached.layer_heights, heights)) {
+        layers = cached.layers;
+        return true;
+    }
+    layers.reset();
+    if (!m_params.caves_enabled && !cached.sdf)
+        return true;
+
+    // Cover at least 64 m below the highest sample, allowing another three
+    // slabs for relief. The surface slab is included to capture cave mouths.
+    const auto [low, high] = std::minmax_element(heights.begin(), heights.end());
+    const auto slab = [](float h) {
+        return static_cast<i32>(std::floor(h / CHUNK_SIZE_Y));
+    };
+    const i32 last = slab(*high);
+    const i32 first = std::max(
+        {Chunk::kPackedMinY, slab(*low) - 4, last + 1 - static_cast<i32>(Layers::kSlabBudget)});
+    std::array<std::shared_ptr<const Chunk>, Layers::kSlabBudget> slabs;
+    std::size_t count = 0;
+    const auto key = World::ActivationResidencyIndex::column_key(cached.x, cached.z);
+    const auto column = m_collision_columns.find(key);
+    for (i32 y = first; y <= last; ++y) {
+        const IVec3 coords(cached.x, y, cached.z);
+        bool authoritative = false;
+        if (column != m_collision_columns.end()) {
+            const auto found = column->second.slabs.find(y);
+            authoritative = found != column->second.slabs.end() && found->second.active;
+        }
+        if (authoritative) {
+            auto source = find_streamed_chunk(coords);
+            if (!source) {
+                const auto parked = m_parked.find(Chunk::calculate_id(coords));
+                if (parked != m_parked.end())
+                    source = parked->second.chunk;
+            }
+            if ((!source || !source->has_terrain_authority()) && !resolved.empty()) {
+                const auto& slab_source = resolved[static_cast<u32>(y) % resolved.size()];
+                if (slab_source && slab_source->get_coords() == coords)
+                    source = slab_source;
+            }
+            if (!source || !source->has_terrain_authority())
+                source = read_committed_chunk(coords);
+            if (!source || !source->has_terrain_authority() || source->sdf_data.empty())
+                return false;
+            slabs[count++] = std::move(source);
+        } else {
+            // A resident record without a lattice (heightmap-only authority)
+            // defines its surface through the samples. When the generator's
+            // lattice would contradict them, keep the heights.
+            auto resident = find_streamed_chunk(coords);
+            if (!resident) {
+                const auto parked = m_parked.find(Chunk::calculate_id(coords));
+                if (parked != m_parked.end())
+                    resident = parked->second.chunk;
+            }
+            if ((!resident || !resident->has_terrain_authority()) && !resolved.empty()) {
+                const auto& slab_source = resolved[static_cast<u32>(y) % resolved.size()];
+                if (slab_source && slab_source->get_coords() == coords)
+                    resident = slab_source;
+            }
+            const bool heights_only =
+                resident && resident->has_terrain_authority() && resident->sdf_data.empty();
+            auto generated = std::make_shared<Chunk>(coords);
+            GenerateChunkData(*generated);
+            if (heights_only && !std::ranges::equal(generated->heightmap_data, heights)) {
+                cached.layer_heights.assign(heights.begin(), heights.end());
+                cached.layers.reset();
+                cached.layers_ready = true;
+                return true;
+            }
+            slabs[count++] = std::move(generated);
+        }
+    }
+    std::array<const Chunk*, Layers::kSlabBudget> sources;
+    for (std::size_t i = 0; i < count; ++i)
+        sources[i] = slabs[i].get();
+    if (!World::BuildTerrainLayers(std::span(sources).first(count), heights, layers))
+        return false;
+    cached.layer_heights.assign(heights.begin(), heights.end());
+    cached.layers = layers;
+    cached.layers_ready = true;
+    ++m_collision_layer_rebuilds;
+    return true;
+}
+
+bool SHIELD_WorldSystem::sample_simulation_collision(
+    i32 chunk_x,
+    i32 chunk_z,
+    std::span<float> heights,
+    std::span<const float> baseline,
+    ::luminumbra::body::TerrainLayerPtr* layers) const {
     constexpr std::size_t kSide = CHUNK_SIZE_X + 1;
     static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z);
     if (m_durable_read_failed || heights.size() != kSide * kSide ||
@@ -8943,6 +9047,8 @@ bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
         cached.saved = false;
         cached.sdf = false;
         cached.projected = false;
+        cached.layers_ready = false;
+        cached.layers.reset();
         cached.x = chunk_x;
         cached.z = chunk_z;
         cached.generation = generation;
@@ -8975,6 +9081,8 @@ bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
     if (expected && !resident_terrain) {
         if (cached.valid && cached.complete && cached.saved) {
             std::copy(cached.heights.begin(), cached.heights.end(), heights.begin());
+            if (layers && !sample_collision_layers(cached, heights, *layers))
+                return false;
             return true;
         }
         // A render or water-only placeholder cannot mask committed terrain.
@@ -9012,6 +9120,12 @@ bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
     }
     if (!baseline.empty())
         std::copy(baseline.begin(), baseline.end(), heights.begin());
+    // Reuse cold reads from the scalar projection while constructing the mesh.
+    // A contiguous band of eight slabs has distinct slots even across Y = 0.
+    // Never retain full disk records in the long-lived projection cache.
+    std::array<std::shared_ptr<Chunk>, ::luminumbra::body::TerrainLayers::kSlabBudget> resolved;
+    if (layers && chunk && chunk->has_terrain_authority())
+        resolved[static_cast<u32>(coords.y) % resolved.size()] = chunk;
     if (cached.valid && cached.complete && cached.sdf) {
         std::copy(cached.heights.begin(), cached.heights.end(), heights.begin());
     } else if (!cached.projected) {
@@ -9041,6 +9155,8 @@ bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
                     (layer_expected && (!authority || !authority->has_simulation_authority())))
                     return false;
                 update_collision_slab(layer_coords, authority);
+                if (layers && authority && authority->has_terrain_authority())
+                    resolved[static_cast<u32>(slab_y) % resolved.size()] = authority;
                 // A partial/nonfinite SDF is retryable authority. Keep its
                 // membership pending so a corrected record can replace it.
                 const auto projected = column.slabs.find(slab_y);
@@ -9095,7 +9211,7 @@ bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
     } else if (valid && !(chunk && chunk->has_terrain_authority())) {
         cached.complete = true;
     }
-    return valid;
+    return valid && (!layers || sample_collision_layers(cached, heights, *layers, resolved));
 }
 
 std::shared_ptr<Luminumbra::Chunk>

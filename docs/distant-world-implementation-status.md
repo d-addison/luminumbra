@@ -28,7 +28,7 @@ The packaged `data/common/systems.json` enables `sim.active_regions`. In
 `src/luminumbra_common/world/GameSession.cpp`, `GameSession::GameSession`
 selects regional water, host integration and elapsed-time consumers.
 `TickSimulation` runs the regional schedule. Idle retention ignores streamed
-residency under [authority rules revision 23](@ref simulation-authority-compatibility).
+residency under [authority rules revision 24](@ref simulation-authority-compatibility).
 Profiling is deferred to v0.8.0 ([#610](https://github.com/d-addison/luminumbra/issues/610)).
 
 - **Clock, cadence and hashes.** `GameSession::RunRegionScheduler` calls

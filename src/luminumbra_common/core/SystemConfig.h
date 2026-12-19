@@ -129,12 +129,15 @@ struct SimulationIdentityValues {
     // Revision 22 settles objects on edited terrain. Both profiles include source
     // injection in water activity, advancing the independent off profile from 18.
     // Revision 23 adds prop container state hashing and replication.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 23;
+    // Revision 24 (20 without active regions) adds SDF cave floor, wall and
+    // roof contacts. Both hosts simulate these contacts, including after edits.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 24;
     // Every revision 18, 19, 21 and 23 rule is gated on active regions; sessions without
     // them advance and hash exactly as under revision 17, except that revision 18
     // adds indexed plant persistence in both region modes. Revision 22 water
-    // activity applies in both region modes and advances this profile to 19.
-    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 19;
+    // activity applies in both region modes and advances this profile to 19;
+    // revision 24 cave contacts apply in both modes and advance it to 20.
+    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 20;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
     // Historical issue #136/#138 activation revision; applies only with active regions.

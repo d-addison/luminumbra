@@ -31,7 +31,7 @@ def capture(indexed=False):
         region = (b"LMR1" + bytes([2, 0, 1, 0]) + bytes(9) + bytes([1])
                   + (1).to_bytes(4, "little") * 2 + b"x")
     manifest = {"container": "LMR1", "container_version": 2,
-                "authorityRulesRevision": 23, "terrainGenerationRevision": 1,
+                "authorityRulesRevision": 24, "terrainGenerationRevision": 1,
                 "schema": "luminumbra.persistence.world_manifest.v2" if indexed
                 else "luminumbra.persistence.world_manifest.v1"}
     scenarios = {}
@@ -61,6 +61,19 @@ def capture(indexed=False):
 
 
 class RegionFixtureRegeneratorTests(unittest.TestCase):
+    def test_indexed_fixtures_bind_current_authority_revisions(self):
+        for scenario in REGEN.SCENARIOS:
+            with self.subTest(scenario=scenario):
+                root = ROOT / "test/fixtures/active-regions" / scenario / "v2"
+                index = json.loads((root / "snapshot.json").read_bytes())
+                for member, field in ((REGEN.MANIFEST, "authorityRulesRevision"),
+                                      (REGEN.PLANTS, "authority_revision")):
+                    data = (root / Path(member).name).read_bytes()
+                    record, = (item for item in index["members"] if item["path"] == member)
+                    self.assertEqual(json.loads(data)[field], 24)
+                    self.assertEqual(record["bytes"], len(data))
+                    self.assertEqual(record["fnv64"], REGEN.fnv64(data))
+
     def test_indexed_region_binds_logical_record_and_requires_indexed_manifest(self):
         value = capture(indexed=True)
         REGEN.artifacts(REGEN.canonical_json(value))
@@ -121,7 +134,7 @@ class RegionFixtureRegeneratorTests(unittest.TestCase):
             value["scenarios"]["devel-off"]["members"][REGEN.INDEX]["hex"]))
 
     def test_current_save_revisions_are_required(self):
-        for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 23)):
+        for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 24)):
             for revision in (None, current - 1, True, float(current), current + 1):
                 with self.subTest(field=field, revision=revision):
                     value = capture()

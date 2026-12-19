@@ -2561,8 +2561,11 @@ add_test(NAME FractureContractPython COMMAND "${Python3_EXECUTABLE}" -B
 # material seam (SurfaceVertexMaterial vs the legacy Y-band fallback). Drives
 # the real PhysicsSystem + a headless SHIELD_WorldSystem -- no GL needed.
 add_executable(surface_query_test
+    physics/CaveCollision_test.cpp
     physics/surface_query_test.cpp
 )
+
+target_compile_definitions(surface_query_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 
 target_include_directories(surface_query_test PRIVATE
 ../src
