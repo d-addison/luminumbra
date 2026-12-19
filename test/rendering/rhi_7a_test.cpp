@@ -1,12 +1,12 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "core/IsolationConfig.h"
 #include "rendering/Camera.h"
-#include "rendering/FarWorldReplayGl.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/GBufferPass.h"
 #include "rendering/passes/StaticDrawPass.h"
 #include "rendering/rhi/DebugGroups.h"
+#include "rendering/rhi/Replay.h"
 #include "rhi_7a_fixture.h"
 
 #include <utility>
@@ -188,8 +188,8 @@ TEST(RhiMigration, StaticAlphaAndIsolation) {
     scene.frame(capture, "ladder", true);
     scene.ctx.frozen_replay = true;
     {
-        auto access = MakeFarWorldReplayGlAccess();
-        ReplayGlGuard guard(*access);
+        auto access = Rhi::make_replay_state();
+        ReplayStateGuard guard(*access);
         scene.frame(capture, "replay", false);
     }
     scene.ctx.frozen_replay = false;

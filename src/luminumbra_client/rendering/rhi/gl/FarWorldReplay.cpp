@@ -1,4 +1,4 @@
-#include "FarWorldReplayGl.h"
+#include "../Replay.h"
 #include "rendering/AttributedGl.h"
 #include <array>
 #include <glad/glad.h>
@@ -6,36 +6,45 @@
 #include <string_view>
 #include <vector>
 
-namespace Luminumbra::Rendering {
+namespace Luminumbra::Rendering::Rhi {
 namespace {
+// Integer queries return signed values even for object names and enum tokens.
+constexpr GLuint object(GLint value) noexcept {
+    return static_cast<GLuint>(value);
+}
+constexpr GLenum token(GLint value) noexcept {
+    return static_cast<GLenum>(value);
+}
+
 class GlAccess final : public ReplayStateAccess {
-    static constexpr std::array<GLenum, 9> kBufferTargets = {GL_ARRAY_BUFFER,
-                                                             GL_ELEMENT_ARRAY_BUFFER,
-                                                             GL_DRAW_INDIRECT_BUFFER,
-                                                             GL_DISPATCH_INDIRECT_BUFFER,
-                                                             GL_SHADER_STORAGE_BUFFER,
-                                                             GL_UNIFORM_BUFFER,
-                                                             GL_COPY_READ_BUFFER,
-                                                             GL_COPY_WRITE_BUFFER,
-                                                             GL_PIXEL_PACK_BUFFER};
-    static constexpr std::array<GLenum, 9> kBufferBindings = {GL_ARRAY_BUFFER_BINDING,
-                                                              GL_ELEMENT_ARRAY_BUFFER_BINDING,
-                                                              GL_DRAW_INDIRECT_BUFFER_BINDING,
-                                                              GL_DISPATCH_INDIRECT_BUFFER_BINDING,
-                                                              GL_SHADER_STORAGE_BUFFER_BINDING,
-                                                              GL_UNIFORM_BUFFER_BINDING,
-                                                              GL_COPY_READ_BUFFER_BINDING,
-                                                              GL_COPY_WRITE_BUFFER_BINDING,
-                                                              GL_PIXEL_PACK_BUFFER_BINDING};
-    static constexpr std::array<GLenum, 9> kEnables = {GL_DEPTH_TEST,
-                                                       GL_CULL_FACE,
-                                                       GL_SCISSOR_TEST,
-                                                       GL_POLYGON_OFFSET_FILL,
-                                                       GL_POLYGON_OFFSET_LINE,
-                                                       GL_RASTERIZER_DISCARD,
-                                                       GL_FRAMEBUFFER_SRGB,
-                                                       GL_CLIP_DISTANCE0,
-                                                       GL_CLIP_DISTANCE1};
+    static constexpr auto kBufferTargets = std::to_array<GLenum>({GL_ARRAY_BUFFER,
+                                                                  GL_ELEMENT_ARRAY_BUFFER,
+                                                                  GL_DRAW_INDIRECT_BUFFER,
+                                                                  GL_DISPATCH_INDIRECT_BUFFER,
+                                                                  GL_SHADER_STORAGE_BUFFER,
+                                                                  GL_UNIFORM_BUFFER,
+                                                                  GL_COPY_READ_BUFFER,
+                                                                  GL_COPY_WRITE_BUFFER,
+                                                                  GL_PIXEL_PACK_BUFFER});
+    static constexpr auto kBufferBindings =
+        std::to_array<GLenum>({GL_ARRAY_BUFFER_BINDING,
+                               GL_ELEMENT_ARRAY_BUFFER_BINDING,
+                               GL_DRAW_INDIRECT_BUFFER_BINDING,
+                               GL_DISPATCH_INDIRECT_BUFFER_BINDING,
+                               GL_SHADER_STORAGE_BUFFER_BINDING,
+                               GL_UNIFORM_BUFFER_BINDING,
+                               GL_COPY_READ_BUFFER_BINDING,
+                               GL_COPY_WRITE_BUFFER_BINDING,
+                               GL_PIXEL_PACK_BUFFER_BINDING});
+    static constexpr auto kEnables = std::to_array<GLenum>({GL_DEPTH_TEST,
+                                                            GL_CULL_FACE,
+                                                            GL_SCISSOR_TEST,
+                                                            GL_POLYGON_OFFSET_FILL,
+                                                            GL_POLYGON_OFFSET_LINE,
+                                                            GL_RASTERIZER_DISCARD,
+                                                            GL_FRAMEBUFFER_SRGB,
+                                                            GL_CLIP_DISTANCE0,
+                                                            GL_CLIP_DISTANCE1});
     struct Range {
         GLint name = 0;
         GLint64 start = 0, size = 0;
@@ -91,14 +100,14 @@ class GlAccess final : public ReplayStateAccess {
     GLint unpack_ = 0, parameter_ = 0;
     bool has_parameter_buffer_ = false;
     static constexpr GLenum kParameterBuffer = 0x80EE, kParameterBinding = 0x80EF;
-    static constexpr std::array<GLenum, 8> kUnpackNames = {GL_UNPACK_ALIGNMENT,
-                                                           GL_UNPACK_ROW_LENGTH,
-                                                           GL_UNPACK_SKIP_ROWS,
-                                                           GL_UNPACK_SKIP_PIXELS,
-                                                           GL_UNPACK_IMAGE_HEIGHT,
-                                                           GL_UNPACK_SKIP_IMAGES,
-                                                           GL_UNPACK_SWAP_BYTES,
-                                                           GL_UNPACK_LSB_FIRST};
+    static constexpr auto kUnpackNames = std::to_array<GLenum>({GL_UNPACK_ALIGNMENT,
+                                                                GL_UNPACK_ROW_LENGTH,
+                                                                GL_UNPACK_SKIP_ROWS,
+                                                                GL_UNPACK_SKIP_PIXELS,
+                                                                GL_UNPACK_IMAGE_HEIGHT,
+                                                                GL_UNPACK_SKIP_IMAGES,
+                                                                GL_UNPACK_SWAP_BYTES,
+                                                                GL_UNPACK_LSB_FIRST});
     std::array<GLint, kUnpackNames.size()> unpack_values_{};
     std::array<GLint, 4> viewport_{}, scissor_{};
     std::array<GLint, 2> polygon_{};
@@ -127,9 +136,9 @@ class GlAccess final : public ReplayStateAccess {
         for (GLuint i = 0; i < ranges.size(); ++i) {
             const auto& r = ranges[i];
             if (r.name && r.size > 0)
-                glBindBufferRange(target, i, r.name, r.start, r.size);
+                glBindBufferRange(target, i, object(r.name), r.start, r.size);
             else
-                glBindBufferBase(target, i, r.name);
+                glBindBufferBase(target, i, object(r.name));
         }
     }
 
@@ -160,22 +169,25 @@ class GlAccess final : public ReplayStateAccess {
             glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_BINDING, &a.binding);
             glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_RELATIVE_OFFSET, &a.relative_offset);
         }
-        glBindVertexArray(previous);
+        glBindVertexArray(object(previous));
         return state;
     }
     static void RestoreVao(GLuint name, const VaoState& state) noexcept {
         glBindVertexArray(name);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, state.element);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, object(state.element));
         for (GLuint i = 0; i < state.attributes.size(); ++i) {
             const auto& a = state.attributes[i];
             if (a.wide)
-                glVertexAttribLFormat(i, a.size, a.type, a.relative_offset);
+                glVertexAttribLFormat(i, a.size, token(a.type), object(a.relative_offset));
             else if (a.integer)
-                glVertexAttribIFormat(i, a.size, a.type, a.relative_offset);
+                glVertexAttribIFormat(i, a.size, token(a.type), object(a.relative_offset));
             else
-                glVertexAttribFormat(
-                    i, a.size, a.type, static_cast<GLboolean>(a.normalized), a.relative_offset);
-            glVertexAttribBinding(i, a.binding);
+                glVertexAttribFormat(i,
+                                     a.size,
+                                     token(a.type),
+                                     static_cast<GLboolean>(a.normalized),
+                                     object(a.relative_offset));
+            glVertexAttribBinding(i, object(a.binding));
             if (a.enabled)
                 glEnableVertexAttribArray(i);
             else
@@ -183,8 +195,8 @@ class GlAccess final : public ReplayStateAccess {
         }
         for (GLuint i = 0; i < state.vertices.size(); ++i) {
             const auto& v = state.vertices[i];
-            glBindVertexBuffer(i, v.name, v.offset, v.stride);
-            glVertexBindingDivisor(i, v.divisor);
+            glBindVertexBuffer(i, object(v.name), v.offset, v.stride);
+            glVertexBindingDivisor(i, object(v.divisor));
         }
     }
     FboState SaveFbo(GLuint name, bool layer_textures) const {
@@ -194,7 +206,7 @@ class GlAccess final : public ReplayStateAccess {
         GLint colors = 0;
         glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &colors);
         if (name)
-            state.attachments.resize(colors + 2);
+            state.attachments.resize(static_cast<std::size_t>(colors) + 2);
         GLint draw = 0, read = 0;
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
@@ -203,7 +215,7 @@ class GlAccess final : public ReplayStateAccess {
         for (GLuint i = 0; i < state.draws.size(); ++i) {
             GLint value = 0;
             glGetIntegerv(GL_DRAW_BUFFER0 + i, &value);
-            state.draws[i] = value;
+            state.draws[i] = static_cast<GLenum>(value);
         }
         for (std::size_t i = 0; i < state.attachments.size(); ++i) {
             auto& a = state.attachments[i];
@@ -225,26 +237,30 @@ class GlAccess final : public ReplayStateAccess {
             get(GL_FRAMEBUFFER_ATTACHMENT_LAYERED, a.layered);
             get(GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE, a.face);
         }
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, object(draw));
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, object(read));
         return state;
     }
     static void RestoreFbo(GLuint name, const FboState& state) noexcept {
         glBindFramebuffer(GL_FRAMEBUFFER, name);
         for (const auto& a : state.attachments) {
             if (a.type == GL_RENDERBUFFER)
-                glFramebufferRenderbuffer(GL_FRAMEBUFFER, a.point, GL_RENDERBUFFER, a.name);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, a.point, GL_RENDERBUFFER, object(a.name));
             else if (a.type == GL_NONE || a.layered)
-                glFramebufferTexture(GL_FRAMEBUFFER, a.point, a.name, a.level);
+                glFramebufferTexture(GL_FRAMEBUFFER, a.point, object(a.name), a.level);
             else if (state.layer_textures)
-                glFramebufferTextureLayer(GL_FRAMEBUFFER, a.point, a.name, a.level, a.layer);
+                glFramebufferTextureLayer(
+                    GL_FRAMEBUFFER, a.point, object(a.name), a.level, a.layer);
             else
                 // All non-shadow attachments reachable from replay are 2D (or renderbuffers).
-                glFramebufferTexture2D(
-                    GL_FRAMEBUFFER, a.point, a.face ? a.face : GL_TEXTURE_2D, a.name, a.level);
+                glFramebufferTexture2D(GL_FRAMEBUFFER,
+                                       a.point,
+                                       a.face ? token(a.face) : GL_TEXTURE_2D,
+                                       object(a.name),
+                                       a.level);
         }
         glDrawBuffers(static_cast<GLsizei>(state.draws.size()), state.draws.data());
-        glReadBuffer(state.read);
+        glReadBuffer(token(state.read));
     }
     static std::vector<Uniform> SaveProgram(GLuint name) {
         GLint count = 0, maximum = 0;
@@ -460,19 +476,19 @@ public:
     void Save() override {
         GLint n = 0;
         glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &n);
-        ssbo_.resize(n);
+        ssbo_.resize(static_cast<std::size_t>(n));
         glGetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &n);
-        ubo_.resize(n);
+        ubo_.resize(static_cast<std::size_t>(n));
         glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &n);
-        textures_.resize(n);
+        textures_.resize(static_cast<std::size_t>(n));
         glGetIntegerv(GL_MAX_IMAGE_UNITS, &n);
-        images_.resize(n);
+        images_.resize(static_cast<std::size_t>(n));
         glGetIntegerv(GL_MAX_DRAW_BUFFERS, &n);
-        blends_.resize(n);
+        blends_.resize(static_cast<std::size_t>(n));
         glGetIntegerv(GL_MAX_VERTEX_ATTRIB_BINDINGS, &n);
-        vertices_.resize(n);
+        vertices_.resize(static_cast<std::size_t>(n));
         glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &n);
-        attributes_.resize(n);
+        attributes_.resize(static_cast<std::size_t>(n));
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_);
         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_);
         draw_buffers_.resize(draw_ ? blends_.size() : 1);
@@ -484,7 +500,7 @@ public:
         for (GLuint i = 0; i < draw_buffers_.size(); ++i) {
             GLint value = 0;
             glGetIntegerv(GL_DRAW_BUFFER0 + i, &value);
-            draw_buffers_[i] = value;
+            draw_buffers_[i] = static_cast<GLenum>(value);
         }
         glGetIntegerv(GL_VIEWPORT, viewport_.data());
         glGetIntegerv(GL_SCISSOR_BOX, scissor_.data());
@@ -572,7 +588,7 @@ public:
                 glGetIntegerv(queries[j], &textures_[i].names[j]);
             glGetIntegeri_v(GL_SAMPLER_BINDING, i, &textures_[i].sampler);
         }
-        glActiveTexture(active_);
+        glActiveTexture(token(active_));
         for (GLuint i = 0; i < images_.size(); ++i) {
             auto& v = images_[i];
             glGetIntegeri_v(GL_IMAGE_BINDING_NAME, i, &v.name);
@@ -588,23 +604,26 @@ public:
         vaos_.Restore(RestoreVao);
         fbos_.Restore(RestoreFbo);
         programs_.Restore(RestoreProgram);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, object(draw_));
         glDrawBuffers(static_cast<GLsizei>(draw_buffers_.size()), draw_buffers_.data());
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_);
-        glReadBuffer(read_buffer_);
-        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, program_);
-        glBindVertexArray(vao_);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, object(read_));
+        glReadBuffer(token(read_buffer_));
+        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, object(program_));
+        glBindVertexArray(object(vao_));
         if (vao_)
             for (GLuint i = 0; i < attributes_.size(); ++i) {
                 const auto& a = attributes_[i];
                 if (a.wide)
-                    glVertexAttribLFormat(i, a.size, a.type, a.relative_offset);
+                    glVertexAttribLFormat(i, a.size, token(a.type), object(a.relative_offset));
                 else if (a.integer)
-                    glVertexAttribIFormat(i, a.size, a.type, a.relative_offset);
+                    glVertexAttribIFormat(i, a.size, token(a.type), object(a.relative_offset));
                 else
-                    glVertexAttribFormat(
-                        i, a.size, a.type, static_cast<GLboolean>(a.normalized), a.relative_offset);
-                glVertexAttribBinding(i, a.binding);
+                    glVertexAttribFormat(i,
+                                         a.size,
+                                         token(a.type),
+                                         static_cast<GLboolean>(a.normalized),
+                                         object(a.relative_offset));
+                glVertexAttribBinding(i, object(a.binding));
                 if (a.enabled)
                     glEnableVertexAttribArray(i);
                 else
@@ -613,18 +632,18 @@ public:
         if (vao_)
             for (GLuint i = 0; i < vertices_.size(); ++i) {
                 const auto& v = vertices_[i];
-                glBindVertexBuffer(i, v.name, v.offset, v.stride);
-                glVertexBindingDivisor(i, v.divisor);
+                glBindVertexBuffer(i, object(v.name), v.offset, v.stride);
+                glVertexBindingDivisor(i, object(v.divisor));
             }
         RestoreRanges(ssbo_, GL_SHADER_STORAGE_BUFFER);
         RestoreRanges(ubo_, GL_UNIFORM_BUFFER);
         for (std::size_t i = 0; i < buffers_.size(); ++i) {
             if (kBufferTargets[i] != GL_ELEMENT_ARRAY_BUFFER || vao_)
-                glBindBuffer(kBufferTargets[i], buffers_[i]);
+                glBindBuffer(kBufferTargets[i], object(buffers_[i]));
         }
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack_);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, object(unpack_));
         if (has_parameter_buffer_)
-            glBindBuffer(kParameterBuffer, parameter_);
+            glBindBuffer(kParameterBuffer, object(parameter_));
         for (std::size_t i = 0; i < kUnpackNames.size(); ++i)
             glPixelStorei(kUnpackNames[i], unpack_values_[i]);
         constexpr std::array<GLenum, 5> targets = {GL_TEXTURE_2D,
@@ -635,14 +654,19 @@ public:
         for (GLuint i = 0; i < textures_.size(); ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             for (std::size_t j = 0; j < targets.size(); ++j)
-                glBindTexture(targets[j], textures_[i].names[j]);
-            glBindSampler(i, textures_[i].sampler);
+                glBindTexture(targets[j], object(textures_[i].names[j]));
+            glBindSampler(i, object(textures_[i].sampler));
         }
-        glActiveTexture(active_);
+        glActiveTexture(token(active_));
         for (GLuint i = 0; i < images_.size(); ++i) {
             const auto& v = images_[i];
-            glBindImageTexture(
-                i, v.name, v.level, static_cast<GLboolean>(v.layered), v.layer, v.access, v.format);
+            glBindImageTexture(i,
+                               object(v.name),
+                               v.level,
+                               static_cast<GLboolean>(v.layered),
+                               v.layer,
+                               token(v.access),
+                               token(v.format));
         }
         glViewport(viewport_[0], viewport_[1], viewport_[2], viewport_[3]);
         glScissor(scissor_[0], scissor_[1], scissor_[2], scissor_[3]);
@@ -658,27 +682,28 @@ public:
                 glEnablei(GL_BLEND, i);
             else
                 glDisablei(GL_BLEND, i);
-            glBlendFuncSeparatei(i, b.src_rgb, b.dst_rgb, b.src_alpha, b.dst_alpha);
-            glBlendEquationSeparatei(i, b.eq_rgb, b.eq_alpha);
+            glBlendFuncSeparatei(
+                i, token(b.src_rgb), token(b.dst_rgb), token(b.src_alpha), token(b.dst_alpha));
+            glBlendEquationSeparatei(i, token(b.eq_rgb), token(b.eq_alpha));
             glColorMaski(i, b.mask[0], b.mask[1], b.mask[2], b.mask[3]);
         }
-        glDepthFunc(depth_func_);
+        glDepthFunc(token(depth_func_));
         glDepthMask(depth_mask_);
         glClearDepth(clear_depth_);
         glDepthRange(depth_range_[0], depth_range_[1]);
         glClearColor(clear_color_[0], clear_color_[1], clear_color_[2], clear_color_[3]);
         glBlendColor(blend_color_[0], blend_color_[1], blend_color_[2], blend_color_[3]);
         // Core profile accepts FRONT_AND_BACK only; both modes are equal there.
-        glPolygonMode(GL_FRONT_AND_BACK, polygon_[0]);
+        glPolygonMode(GL_FRONT_AND_BACK, token(polygon_[0]));
         glLineWidth(line_);
         glPolygonOffset(offset_factor_, offset_units_);
-        glCullFace(cull_);
-        glFrontFace(front_);
-        glClipControl(clip_origin_, clip_depth_);
+        glCullFace(token(cull_));
+        glFrontFace(token(front_));
+        glClipControl(token(clip_origin_), token(clip_depth_));
     }
 };
 } // namespace
-std::unique_ptr<ReplayStateAccess> MakeFarWorldReplayGlAccess() {
+std::unique_ptr<ReplayStateAccess> make_replay_state() {
     return std::make_unique<GlAccess>();
 }
-} // namespace Luminumbra::Rendering
+} // namespace Luminumbra::Rendering::Rhi

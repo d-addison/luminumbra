@@ -1867,7 +1867,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("u_farRecords[fs_in.FarRecord]", legacy)
         self.assertEqual(fragment.count("u_farRecords["), 2)
         self.assertIn("flat out", vertex)
-        self.assertIn("PerfLever::FarPoolSplit", read(RENDERING / "FarVolumeGlBackend.cpp"))
+        self.assertIn("PerfLever::FarPoolSplit", read(RENDERING / "rhi/gl/FarUpload.cpp"))
 
     def test_waiting_ladder_defers_only_worker_drain_until_source_can_advance(self):
         session = read(ROOT / "src/luminumbra_common/world/GameSession.cpp")
@@ -1914,6 +1914,21 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn("s." + field, self.main)
             self.assertIn('"' + field + '"', report)
         self.assertNotIn("skybox/water/foliage/lighting/aerial submit", self.main)
+
+    def test_fresh_world_reports_only_drawn_frames_and_preserves_regional_water(self):
+        # A request made before startup has no world or immutable snapshot yet.
+        current = body(self.main, "static bool HasCurrentFarFrame(")
+        self.assertIn("diagnostic.captured && diagnostic.frame == pipeline.far_world_render_frame()", current)
+        self.assertIn("HasCurrentFarFrame(pipeline)", body(self.main, "ObserveWorldPresentation("))
+        self.assertEqual(self.main.count("report_far_transition();"), 1)
+        self.assertIn("HasCurrentFarFrame(renderPipeline); if (far_frame_drawn) report_far_transition();",
+                      compact(self.main))
+        call = self.main.index("PrepareInitialWaterPresentationNear(", self.main.index(
+            "timelapse_presentation_gate.restart_for_view();"))
+        water = compact(self.main[call:self.main.index(";", call)])
+        self.assertIn("InitializeTimelapseWater(", water)
+        self.assertIn("scenario_config.networked_session_smoke()", water)
+        self.assertIn("gameSession->ActiveRegionsEnabled()", water)
 
     def test_normal_play_attaches_and_pumps_session_authority(self):
         enabled = "renderPipeline.enable_far_world_session(jobSystem, far_session_host);"
@@ -2341,7 +2356,7 @@ class UploadBudgetWiring(unittest.TestCase):
 
     def test_unmeasured_benchmark_waits_drain_before_drawing(self):
         prepare = body(self.pipeline, "void RenderPipeline::prepare_frame(")
-        guard = "if (!draw_upload_frame(presentation, render_uploads_settled()))"
+        guard = "if (!draw_upload_frame(presentation, render_uploads_settled()) || waiting_for_authority)"
         self.assertLess(prepare.index("m_frame_prepared.valid = false;"),
                         prepare.index("manage_chunk_gpu_resources("))
         self.assertLess(prepare.index("manage_water_gpu_resources("), prepare.index(guard))

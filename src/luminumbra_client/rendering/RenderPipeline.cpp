@@ -5,9 +5,7 @@
 #include "DiagnosticReadback.h"
 #include "ExposureModel.h" //  rendering: SelectRenderExposure (manual EV precedence)
 #include "FarLodSystem.h"
-#include "FarVolumeGlBackend.h"
 #include "FarWorldReplay.h"
-#include "FarWorldReplayGl.h"
 #include "FarWorldSessionController.h"
 #include "FroxelGrid.h" // froxel volume extent for the transient target plan
 #include "GBufferTargets.h"
@@ -69,6 +67,8 @@
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
 #include "rendering/rhi/gl/Resources.h"
+#include "rhi/FarDraw.h"
+#include "rhi/Replay.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
 #include <array>
@@ -109,6 +109,12 @@ namespace {
 constexpr size_t kMaxFreeChunkRenderSlots = 2048;
 constexpr size_t kMaxFreeWaterRenderSlots = 1024;
 constexpr int kTerrainFallbackTileSize = 32;
+
+// Match startup's pixel rounding on every resize path. Promoting only the
+// runtime product to double can move a half pixel just below the tie.
+u32 scaled_extent(u32 extent, float scale) {
+    return static_cast<u32>(std::llround(static_cast<float>(extent) * scale));
+}
 
 void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {
     shadow_map.cascade_splits.resize(ShadowMap::CASCADE_COUNT + 1);
@@ -208,6 +214,14 @@ struct RenderPipeline::FarSessionState {
     bool pumped_while_settling = false;
     FarStreamWait stream_wait;
     double wait_ms = 0, pump_ms = 0;
+
+    bool awaiting_authority() const {
+        if (!controller)
+            return !attempted;
+        using Phase = FarWorldSessionController::Phase;
+        const auto phase = controller->phase();
+        return phase == Phase::Source || phase == Phase::Planning || phase == Phase::Admission;
+    }
 };
 
 RenderPipeline::RenderPipeline()
@@ -383,11 +397,8 @@ bool RenderPipeline::startup(u32 screen_width,
         if (Core::ParseNumber(*value, scale) && scale > 0.0f)
             m_render_scale = std::clamp(scale, 0.5f, 1.0f);
     }
-    // Internal (scaled) render extent = round(output * scale); at 1.0, lround(N*1.0f)==N.
-    m_internal_width =
-        static_cast<u32>(std::lround(static_cast<float>(m_screen_width) * m_render_scale));
-    m_internal_height =
-        static_cast<u32>(std::lround(static_cast<float>(m_screen_height) * m_render_scale));
+    m_internal_width = scaled_extent(m_screen_width, m_render_scale);
+    m_internal_height = scaled_extent(m_screen_height, m_render_scale);
     // log the resolved scale so the active render resolution is observable (which of
     // resolved graphics / LUMIN_RENDER_SCALE won, and the internal extent the scene renders at).
     LUMINUMBRA_CORE_INFO(" render_scale {} -> internal {}x{} (output {}x{})",
@@ -401,7 +412,7 @@ bool RenderPipeline::startup(u32 screen_width,
     try {
         // startup runs after successful GL loading, with the client context
         // current. Never capture a GL context in the independent constructor.
-        m_far_world->InstallBackend(std::make_unique<FarVolumeGlDriver>());
+        m_far_world->InstallBackend(Rhi::make_far_volume_driver());
         set_default_shadow_cascade_splits(m_shadow_pass->shadow_map());
 
         init_shaders();
@@ -1711,11 +1722,13 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
         state.controller = std::move(controller);
         m_far_ladder_binding.attached = true;
     }
-    // Bind at the first safe boundary, but wait for the world camera before
-    // starting a capture. Upload retries share one pump with the frame they
-    // hold, even though each render call has a distinct diagnostic frame ID.
-    if (presentation == UploadPresentation::Loading ||
-        (presentation == UploadPresentation::Settled && state.pumped_while_settling))
+    // Upload retries share the held frame's pump. Normal entry already has
+    // the spawn camera and waits for the horizon. Benchmarks select their
+    // starting pose later, so defer only their capture until that point.
+    if (presentation == UploadPresentation::Settled && state.pumped_while_settling)
+        return;
+    const bool benchmark = state.host.benchmark_warmup && state.host.benchmark_warmup();
+    if (presentation == UploadPresentation::Loading && benchmark)
         return;
 
     // Preparation runs even while effective selection is still Legacy. Refresh
@@ -1745,7 +1758,7 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
         drain();
     if (wanted_changed && state.controller->Request(state.wanted))
         state.previous = state.wanted;
-    const bool warmup = state.host.benchmark_warmup && state.host.benchmark_warmup();
+    const bool warmup = presentation == UploadPresentation::Loading || benchmark;
     const auto pump_begin = std::chrono::steady_clock::now();
     state.controller->Pump(m_far_world_frame + 1, warmup, [&] {
         if (copy_only)
@@ -3167,7 +3180,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                        history_matches) != FarReplayRefusal::None)
         return false;
     static_assert(std::is_nothrow_swappable_v<RenderContext>);
-    auto gl = MakeFarWorldReplayGlAccess();
+    auto state = Rhi::make_replay_state();
     std::unique_ptr<RenderView> authored_view;
     bool replay_ready = false;
     const ReplayRollback release_replay(
@@ -3182,7 +3195,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
         }
     });
     RunFarWorldReplay(
-        *gl,
+        *state,
         [this, &authored_view] {
             // Allocate/copy before begin. Rollback uses swaps and scalar assignments only.
             return [this,
@@ -3335,7 +3348,13 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
             .count();
     manage_chunk_gpu_resources(renderable_chunk_snapshots, camera, snapshot_ms, presentation);
     manage_water_gpu_resources(renderable_chunk_snapshots, camera, presentation);
-    if (!draw_upload_frame(presentation, render_uploads_settled())) {
+    // Keep draining near uploads while the first immutable source is being
+    // prepared. A terminal refusal still advances and draws the fallback.
+    const bool waiting_for_authority =
+        presentation == UploadPresentation::Loading && m_far_session && m_far_world_submission &&
+        m_frame_far_selection.refusal == FarWorldRefusal::ImmutableAuthorityUnavailable &&
+        m_far_session->awaiting_authority();
+    if (!draw_upload_frame(presentation, render_uploads_settled()) || waiting_for_authority) {
         // No consumer is submitted while a hidden entry or capture wait drains.
         // Do not advance temporal history, far-world scheduling, particles or
         // the legacy render-call GPU query ring.
@@ -4607,11 +4626,8 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     }
     m_screen_width = new_width;
     m_screen_height = new_height;
-    // recompute the internal (scaled) extent from the new output size.
-    m_internal_width =
-        static_cast<u32>(std::lround(static_cast<float>(m_screen_width) * m_render_scale));
-    m_internal_height =
-        static_cast<u32>(std::lround(static_cast<float>(m_screen_height) * m_render_scale));
+    m_internal_width = scaled_extent(m_screen_width, m_render_scale);
+    m_internal_height = scaled_extent(m_screen_height, m_render_scale);
     // Reallocate the screen-sized targets, preserving formats (each init_*
     // rebuilds with the same internal formats it used at startup). The shadow
     // map is a fixed-resolution cascade array and the water caustics texture is
@@ -4671,10 +4687,8 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_screen_width == 0 || m_screen_height == 0 || m_screen_width > max_extent ||
                 m_screen_height > max_extent)
                 return false;
-            const auto width =
-                static_cast<u32>(std::lround(static_cast<double>(m_screen_width) * clamped));
-            const auto height =
-                static_cast<u32>(std::lround(static_cast<double>(m_screen_height) * clamped));
+            const auto width = scaled_extent(m_screen_width, clamped);
+            const auto height = scaled_extent(m_screen_height, clamped);
             const u32 half_width = std::max(1u, width / 2u);
             const u32 half_height = std::max(1u, height / 2u);
             using Extent = RenderResourceRegistry::TargetExtent;

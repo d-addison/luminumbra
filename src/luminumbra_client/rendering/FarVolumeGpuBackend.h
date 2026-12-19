@@ -108,7 +108,7 @@ public:
         (void)slot;
         return false;
     }
-    // Owner thread only; returns a successfully acquired slot without GL work.
+    // Owner thread only. CPU-only rollback is valid even after context loss.
     virtual void ReleasePooledTile(const FarVolumePoolSlot& slot) noexcept {
         (void)slot;
     }
