@@ -418,6 +418,13 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets() {
         false,
         -1,
         false);
+    add("assets.kits",
+        "Kit browser",
+        "Assets",
+        "Preview pinned parts, LODs and finish classes in the current world",
+        false,
+        -1,
+        false);
     add("render.environment",
         "Lighting, sky and weather",
         "Rendering",
