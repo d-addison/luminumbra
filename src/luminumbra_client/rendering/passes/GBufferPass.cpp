@@ -3,13 +3,13 @@
 #include "../DiagnosticDrawTable.h"
 #include "../FarTileVisibility.h"
 #include "../FarWorldReplay.h"
-#include "../GBufferInstanceData.h"
 #include "../GBufferTargets.h"
+#include "../rhi/DrawResources.h"
+#include "../rhi/GBufferDraw.h"
 #include "DebugViewPass.h"
 #include "ShadowPass.h"
 #include "StaticDrawPass.h"
 #include "core/Profiler.h"
-#include "rendering/AttributedGl.h"
 #include "rendering/PerfLeverEnvironment.h"
 #include <luminumbra/rendering/StaticScene.h>
 #include <stdexcept>
@@ -180,18 +180,6 @@ private:
     std::vector<Entry> m_frontier;
 };
 
-// capacity of the shared per-(mesh,material) instance-matrix VBO. The draw
-// path clamps uploads + draw counts to this so a group larger than capacity can
-// never run glBufferSubData past the buffer end (GL_INVALID_VALUE -> garbage /
-// dropped instances). Must exceed the largest single instance group.
-//
-// the old 16384 cap SILENTLY CLAMPED below the dense forest's
-// per-group visible count (~28k tree parts / ~40k bushes -> dropped props on the
-// budget-dense pose). Sized to cover the full scattered set in a single group
-// (worst case ~84k); the GPU-driven path replaces this with a
-// per-instance SSBO sized for the total set + growth.
-static constexpr GLsizei kStaticInstanceCapacity = 131072;
-
 GBufferPass::ShadowCasterMaterial
 GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
                                     const ShadowCasterView& view) {
@@ -278,14 +266,16 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
     m_shadowCasterPositions.clear();
     m_shadowCasterPreparedVisits = 0;
     m_bodyCaster = nullptr;
-    if (m_bodyFrame && !ctx.frozen_replay && registry.valid(m_bodyOwner) && m_jointPaletteSSBO &&
+    if (m_bodyFrame && !ctx.frozen_replay && registry.valid(m_bodyOwner) && m_palette.handle() &&
         m_bodyShader) {
         const auto* info = registry.try_get<Components::SkinnedMeshComponent>(m_bodyOwner);
-        const auto* mesh = info ? cached_mesh(info->meshPath, true) : nullptr;
+        const auto found =
+            info ? m_skinnedMeshCache.find(info->meshPath) : m_skinnedMeshCache.end();
+        const Mesh* mesh = found != m_skinnedMeshCache.end() ? found->second.get() : nullptr;
         if (mesh &&
             !PlanBodyDraw(*m_bodyFrame, BodyPass::Shadow, mesh->jointCount, mesh->indexCount)
                  .palette.empty() &&
-            m_bodyFrame->palette.size() * sizeof(float) <= m_jointPaletteSSBOCapacityBytes) {
+            m_bodyFrame->palette.size() * sizeof(float) <= m_palette.capacity_bytes()) {
             if (m_bodyShader->IsValid())
                 m_bodyCaster = mesh;
         }
@@ -335,7 +325,8 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                     probe(lod + offset);
             }
             if (!mesh || !drawPath ||
-                mesh->indexCount > static_cast<std::uint32_t>(std::numeric_limits<GLsizei>::max()))
+                mesh->indexCount >
+                    static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
                 return true;
             auto batch = std::find_if(
                 m_shadowCasterGroups.begin(), m_shadowCasterGroups.end(), [&](const auto& group) {
@@ -368,56 +359,29 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
 
 void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& view) {
     m_shadowCasterWork = {};
-    if (view.cascade < 0 || view.cascade >= kTreeCasterCascades || !caster.IsValid() ||
-        m_instanceMatrixVBO == 0)
+    if (view.cascade < 0 || view.cascade >= kTreeCasterCascades || !caster.IsValid())
         return;
-    constexpr std::size_t kCascadeInstanceBudget = kTreeCasterInstanceBudget / kTreeCasterCascades;
-    static_assert(kCascadeInstanceBudget <= static_cast<std::size_t>(kStaticInstanceCapacity));
-    static_assert(kCascadeInstanceBudget <=
-                  static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()) /
-                      sizeof(glm::mat4));
-    caster.setFloat("u_time", view.time_seconds);
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, view.static_model_texture_array);
+    const auto albedo = m_instances.caster_texture(view.static_model_texture_array);
+    if (!Rhi::bind_casters(caster.handle(), m_instances.handle(), view.time_seconds, albedo))
+        return;
+    static_assert(kTreeCasterInstanceBudget / kTreeCasterCascades <= kStaticInstanceCapacity);
     m_shadowCasterWork.candidate_visits = m_shadowCasterPreparedVisits;
-    for (const auto& batchValue : m_shadowCasterGroups) {
-        const auto* batch = &batchValue;
-        const auto material = classify_shadow_caster(*batch, view);
-        caster.setInt("u_alphaTest", material.alpha_test);
-        caster.setInt("u_albedoLayer", material.albedo_layer);
-        caster.setFloat("u_windStrength", material.wind_strength);
-        if (material.two_sided)
-            glDisable(GL_CULL_FACE);
-        else
-            glEnable(GL_CULL_FACE);
-        glCullFace(GL_FRONT);
-        glBindVertexArray(batch->mesh->vao);
-        glBindBuffer(GL_ARRAY_BUFFER, m_instanceMatrixVBO);
-        glBufferSubData(GL_ARRAY_BUFFER,
-                        0,
-                        static_cast<GLsizeiptr>(batch->mats.size() * sizeof(glm::mat4)),
-                        batch->mats.data());
-        for (GLuint column = 0; column < 4; ++column) {
-            glEnableVertexAttribArray(3 + column);
-            glVertexAttribPointer(3 + column,
-                                  4,
-                                  GL_FLOAT,
-                                  GL_FALSE,
-                                  sizeof(glm::mat4),
-                                  reinterpret_cast<void*>(sizeof(glm::vec4) * column));
-            glVertexAttribDivisor(3 + column, 1);
-        }
-        AttributedGl::Submit(glDrawElementsInstanced,
-                             GLenum{GL_TRIANGLES},
-                             static_cast<GLsizei>(batch->mesh->indexCount),
-                             GLenum{GL_UNSIGNED_INT},
-                             nullptr,
-                             static_cast<GLsizei>(batch->mats.size()));
-        m_shadowCasterWork.submitted_instances += batch->mats.size();
+    auto& encoder = Rhi::current_device().graphics();
+    for (const auto& batch : m_shadowCasterGroups) {
+        const auto material = classify_shadow_caster(batch, view);
+        const Rhi::InstanceBatch instances{
+            m_instances.handle(), batch.mesh->geometry(), batch.mesh->indexCount, batch.mats};
+        if (encoder.draw_casters({caster.handle(),
+                                  albedo,
+                                  instances,
+                                  material.alpha_test,
+                                  material.albedo_layer,
+                                  material.wind_strength,
+                                  material.two_sided}))
+            m_shadowCasterWork.submitted_instances += batch.mats.size();
     }
-    glBindVertexArray(0);
     // ShadowPass restores its known caller enable state after this callback.
-    glEnable(GL_CULL_FACE);
+    Rhi::finish_casters();
 }
 
 namespace {
@@ -533,13 +497,12 @@ FarWorldSelection GBufferPass::SelectFarWorldRenderer(FarWorldSelection selectio
 }
 
 namespace {
-bool UseDrawProgram(const Shader* shader, GBufferDrawStats& stats) {
+bool ValidDrawProgram(const Shader* shader, GBufferDrawStats& stats) {
     if (!shader || !shader->IsValid()) {
         stats.refusal = FarWorldRefusal::ShaderProgramUnavailable;
         ++stats.invalid_program_refusals;
         return false;
     }
-    shader->use();
     return true;
 }
 
@@ -556,60 +519,6 @@ Shader* RefusedImpostorProgram(Shader* base, GBufferDiagnosticCapture* capture) 
     return base;
 }
 
-// Uniforms written for every static-prop batch. Order matches the name table.
-enum StaticBatchUniform : std::size_t {
-    kBatchMaterialId,
-    kBatchAlbedoLayer,
-    kBatchNormalLayer,
-    kBatchAlphaTest,
-    kBatchNormalsBound,
-    kBatchSurfaceLayer,
-    kBatchDoubleSided,
-    kBatchMetallicFactor,
-    kBatchWindStrength,
-    kBatchForceFlat,
-    kBatchLeafSurface,
-};
-constexpr std::array<const char*, kStaticBatchUniformCount> kStaticBatchUniformNames{
-    "u_materialId",
-    "u_skinnedAlbedoLayer",
-    "u_skinnedNormalLayer",
-    "u_alphaTest",
-    "u_staticNormalsBound",
-    "u_staticSurfaceLayer",
-    "u_staticDoubleSided",
-    "u_staticMetallicFactor",
-    "u_windStrength",
-    "u_forceFlat",
-    "u_leafSurface",
-};
-static_assert(kBatchLeafSurface + 1 == kStaticBatchUniformNames.size());
-
-// Uniforms written for every skinned creature draw. Order matches the name table.
-enum SkinnedDrawUniform : std::size_t {
-    kSkinnedModel,
-    kSkinnedMaterialId,
-    kSkinnedAlbedoTint,
-};
-constexpr std::array<const char*, kSkinnedDrawUniformCount> kSkinnedDrawUniformNames{
-    "model",
-    "u_materialId",
-    "u_albedo_tint",
-};
-static_assert(kSkinnedAlbedoTint + 1 == kSkinnedDrawUniformNames.size());
-
-// Resolves the uniform locations of the program that will draw. glGetUniformLocation
-// runs only when the Shader object, program name or program generation changes.
-template<std::size_t Count>
-const std::array<std::int32_t, Count>&
-ResolveUniformLocations(PassUniformLocations<Count>& cache,
-                        const Shader& shader,
-                        const std::array<const char*, Count>& names) {
-    const GLuint program = shader.Id();
-    return cache.Get(&shader, program, shader.ProgramGeneration(), [&](std::size_t index) {
-        return static_cast<std::int32_t>(glGetUniformLocation(program, names[index]));
-    });
-}
 } // namespace
 
 void GBufferPass::bind_canopy(std::shared_ptr<const Canopy> tree) {
@@ -670,10 +579,13 @@ bool GBufferPass::has_cached_mesh(const std::string& key) const {
     return m_meshCache.find(key) != m_meshCache.end();
 }
 
-const Mesh* GBufferPass::cached_mesh(const std::string& key, bool skinned) const {
+std::optional<GBufferPass::MeshResidency> GBufferPass::cached_mesh(const std::string& key,
+                                                                   bool skinned) const {
     const auto& cache = skinned ? m_skinnedMeshCache : m_meshCache;
     const auto found = cache.find(key);
-    return found == cache.end() ? nullptr : found->second.get();
+    if (found == cache.end() || !found->second)
+        return std::nullopt;
+    return MeshResidency{found->second->geometry(), found->second->jointCount};
 }
 
 void GBufferPass::attach_mesh_jobs(JobSystem* jobs) {
@@ -853,7 +765,6 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
 }
 
 void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_path) {
-    m_static_batch_locations.Reset();
     std::string instanced_vert_path = (root_path / "res/shaders/instanced_mesh.vert").string();
     std::string gbuffer_frag_path = (root_path / "res/shaders/g_buffer.frag").string();
     m_instanced_static_mesh_shader =
@@ -880,28 +791,6 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
             m_instanced_static_mesh_shader.reset();
         }
     }
-    glGenBuffers(1, &m_instanceMatrixVBO);
-
-    glBindBuffer(GL_ARRAY_BUFFER, m_instanceMatrixVBO);
-    PassGl::label_gl_object(GL_BUFFER, m_instanceMatrixVBO, "static_mesh.instance_matrices");
-    // capacity must cover the largest single (mesh, material) instance group
-    // after frustum culling; glBufferSubData does NOT resize, so the draw path
-    // also clamps to kStaticInstanceCapacity.
-    glBufferData(
-        GL_ARRAY_BUFFER, kStaticInstanceCapacity * sizeof(glm::mat4), nullptr, GL_DYNAMIC_DRAW);
-    // Per-instance albedo tint VBO (vast-forest genetic/seasonal leaf+bark colour variation).
-    glGenBuffers(1, &m_instanceTintVBO);
-
-    glBindBuffer(GL_ARRAY_BUFFER, m_instanceTintVBO);
-    PassGl::label_gl_object(GL_BUFFER, m_instanceTintVBO, "static_mesh.instance_tints");
-    glBufferData(
-        GL_ARRAY_BUFFER, kStaticInstanceCapacity * sizeof(glm::vec3), nullptr, GL_DYNAMIC_DRAW);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-
-    //  far-field tree impostors: a camera-facing billboard (quad corners from gl_VertexID) with a
-    // single per-instance vec4 (xyz=tree base pos, w=scale) at location 0, divisor 1. Writes the
-    // same G-buffer attachments as g_buffer.frag so impostors light + depth-sort like real tree
-    // geometry.
     m_tree_impostor_shader =
         std::make_unique<Shader>((root_path / "res/shaders/tree_impostor.vert").string().c_str(),
                                  (root_path / "res/shaders/tree_impostor.frag").string().c_str());
@@ -911,32 +800,7 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
             m_tree_impostor_shader.reset();
         }
     }
-    glGenBuffers(1, &m_impostorInstanceVBO);
-    glBindBuffer(GL_ARRAY_BUFFER, m_impostorInstanceVBO);
-    Luminumbra::Rendering::PassGl::label_gl_object(
-        GL_BUFFER, m_impostorInstanceVBO, "tree_impostors.instances");
-    glBufferData(GL_ARRAY_BUFFER,
-                 kStaticInstanceCapacity * sizeof(ImpostorInstance),
-                 nullptr,
-                 GL_DYNAMIC_DRAW);
-    glGenVertexArrays(1, &m_impostorVAO);
-    glBindVertexArray(m_impostorVAO);
-    Luminumbra::Rendering::PassGl::label_gl_object(
-        GL_VERTEX_ARRAY, m_impostorVAO, "tree_impostors.vao");
-    glBindBuffer(GL_ARRAY_BUFFER, m_impostorInstanceVBO);
-    for (GLuint column = 0; column < 5; ++column) {
-        glEnableVertexAttribArray(column);
-        glVertexAttribPointer(
-            column,
-            4,
-            GL_FLOAT,
-            GL_FALSE,
-            sizeof(ImpostorInstance),
-            reinterpret_cast<void*>(static_cast<size_t>(column) * sizeof(glm::vec4)));
-        glVertexAttribDivisor(column, 1);
-    }
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    m_instances.create();
 }
 
 void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool body_caster) {
@@ -948,7 +812,6 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool
             std::vector<std::string>{},
             std::vector<std::string>{"LUMIN_SHADOW_CASTER 1", "LUMIN_BODY_CASTER 1"});
     }
-    m_skinned_draw_locations.Reset();
     std::string skinned_vert_path = (root_path / "res/shaders/skinned_mesh.vert").string();
     std::string gbuffer_frag_path = (root_path / "res/shaders/g_buffer.frag").string();
     m_skinned_mesh_shader =
@@ -975,17 +838,7 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool
             m_skinned_mesh_shader.reset();
         }
     }
-    glGenBuffers(1, &m_jointPaletteSSBO);
-
-    // 256 joints (the LMS2 skeleton cap) of column-major mat4.
-    m_jointPaletteSSBOCapacityBytes = 256u * sizeof(glm::mat4);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
-    PassGl::label_gl_object(GL_BUFFER, m_jointPaletteSSBO, "skinned_mesh.joint_palette");
-    glBufferData(GL_SHADER_STORAGE_BUFFER,
-                 static_cast<GLsizeiptr>(m_jointPaletteSSBOCapacityBytes),
-                 nullptr,
-                 GL_DYNAMIC_DRAW);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    m_palette.create();
 }
 
 void GBufferPass::init_gbuffer(RenderResourceRegistry& registry, u32 width, u32 height) {
@@ -997,24 +850,14 @@ void GBufferPass::destroy_gbuffer(RenderResourceRegistry& registry) {
 }
 
 void GBufferPass::destroy_instanced_static_mesh() {
-    if (m_instanceMatrixVBO) {
-        glDeleteBuffers(1, &m_instanceMatrixVBO);
-        m_instanceMatrixVBO = 0;
-    }
-    if (m_instanceTintVBO) {
-        glDeleteBuffers(1, &m_instanceTintVBO);
-        m_instanceTintVBO = 0;
-    }
+    m_instances.reset();
 }
 
 void GBufferPass::destroy_skinned_mesh() {
+    m_palette.reset();
     m_bodyCaster = nullptr;
     m_bodyFrame.reset();
-    if (m_jointPaletteSSBO) {
-        glDeleteBuffers(1, &m_jointPaletteSSBO);
-        m_jointPaletteSSBO = 0;
-    }
-    m_jointPaletteSSBOCapacityBytes = 0;
+    m_bodyOwner = entt::null;
     std::erase_if(m_mesh_preparation->pending, [](const auto& pending) { return pending.skinned; });
     m_mesh_preparation->inventory.reset();
     m_mesh_preparation->changes.reset();
@@ -1032,10 +875,9 @@ void GBufferPass::reset_shaders() {
     m_geometry_ladder_uniforms.Cache(0);
     m_static_ladder_uniforms.Cache(0);
     m_skinned_ladder_uniforms.Cache(0);
-    m_static_batch_locations.Reset();
-    m_skinned_draw_locations.Reset();
     m_geometry_shader.reset();
     m_instanced_static_mesh_shader.reset();
+    m_tree_impostor_shader.reset();
     m_skinned_mesh_shader.reset();
     m_geometry_ladder_shader.reset();
     m_instanced_static_mesh_ladder_shader.reset();
@@ -1043,7 +885,7 @@ void GBufferPass::reset_shaders() {
 }
 
 GBufferPass::CallerState GBufferPass::CallerState::QueryExternal() {
-    return {.cull_enabled = glIsEnabled(GL_CULL_FACE)};
+    return {.cull_enabled = Rhi::culling_enabled()};
 }
 
 GBufferDrawStats GBufferPass::execute_external(const RenderContext& ctx,
@@ -1062,37 +904,13 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     // Only diagnostic captures save caller state. Ordinary frames retain the
     // normal pass bindings without capture-only driver queries or restore binds.
     const bool diagnostic_capture = GBufferDiagnosticCapture::Current() != nullptr;
-    GLint previous_vao = 0, previous_draw_fbo = 0, previous_read_fbo = 0;
-    GLuint previous_gbuffer_fbo = 0;
-    const GLboolean previous_cull = caller.cull_enabled;
+    Rhi::GBufferCaller previous;
     if (diagnostic_capture) {
-        previous_gbuffer_fbo = m_gbuffer.fbo_id;
-        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &previous_vao);
-        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_fbo);
-        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_fbo);
+        previous.save(m_gbuffer, caller.cull_enabled);
     }
     ReplayRollback restore_gl([=, this]() noexcept {
-        if (!diagnostic_capture) {
-            return;
-        }
-        glBindVertexArray(static_cast<GLuint>(previous_vao));
-        // Authored submissions can recreate the targets. Restore the caller's
-        // logical G-buffer binding rather than its deleted framebuffer name.
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
-                          previous_gbuffer_fbo != 0 &&
-                                  static_cast<GLuint>(previous_draw_fbo) == previous_gbuffer_fbo
-                              ? m_gbuffer.fbo_id
-                              : static_cast<GLuint>(previous_draw_fbo));
-        glBindFramebuffer(GL_READ_FRAMEBUFFER,
-                          previous_gbuffer_fbo != 0 &&
-                                  static_cast<GLuint>(previous_read_fbo) == previous_gbuffer_fbo
-                              ? m_gbuffer.fbo_id
-                              : static_cast<GLuint>(previous_read_fbo));
-        if (previous_cull) {
-            glEnable(GL_CULL_FACE);
-        } else {
-            glDisable(GL_CULL_FACE);
-        }
+        if (diagnostic_capture)
+            previous.restore(m_gbuffer);
     });
     // ON already populated persistent mesh caches. Keep reused per-dispatch
     // scratch exactly as ON left it, including when a later stage throws.
@@ -1112,6 +930,18 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         };
     ReplayRollback rollback(std::move(restore));
     GBufferDrawStats stats;
+    // Direct pass hosts need not populate ctx.registry. Never let a missing
+    // or retired offscreen target fall through to a window draw.
+    auto* resources = ctx.registry ? ctx.registry : m_gbuffer.owner;
+    const auto refuse_target = [&] {
+        stats.refusal = FarWorldRefusal::HostAttachFailed;
+        if (auto* capture = GBufferDiagnosticCapture::Current())
+            capture->abort();
+        return stats;
+    };
+    if (!resources || (m_gbuffer.owner && m_gbuffer.owner != resources) ||
+        (m_gbuffer.target && !resources->valid(m_gbuffer.target)))
+        return refuse_target();
     const bool authored = input.authored_draws && !input.authored_draws->draws.empty();
     if (authored) {
         if (!input.authored_view || input.authored_temporal_enabled ||
@@ -1123,31 +953,25 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         if (!m_authored_pass)
             m_authored_pass = std::make_unique<StaticDrawPass>(input.root_path);
         if (!m_gbuffer.authored_texture) {
-            DestroyGBufferTargets(m_gbuffer, *ctx.registry);
-            CreateGBufferTargets(
-                m_gbuffer, *ctx.registry, ctx.internal_w(), ctx.internal_h(), true);
+            DestroyGBufferTargets(m_gbuffer, *resources);
+            CreateGBufferTargets(m_gbuffer, *resources, ctx.internal_w(), ctx.internal_h(), true);
         }
+    } else if (!ctx.frozen_replay) {
+        // Closing the kit browser must release the last snapshot and its GPU resources.
+        m_authored_pass.reset();
     }
+    // An authored view can create the first target on entry.
+    if (!m_gbuffer.fbo_id)
+        return refuse_target();
     const Camera& camera = *ctx.camera;
 
-    glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer.fbo_id);
-    PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer.fbo_id);
-    {
-        GLenum buffers[6] = {GL_COLOR_ATTACHMENT0,
-                             GL_COLOR_ATTACHMENT1,
-                             GL_COLOR_ATTACHMENT2,
-                             GL_COLOR_ATTACHMENT3,
-                             GL_COLOR_ATTACHMENT4,
-                             GL_COLOR_ATTACHMENT5};
-        // Plant/decal stages narrow the draw buffers; restore the full set before the clear so
-        // attachments 4 (motion) and 5 (authored surface) are cleared and written every frame.
-        glDrawBuffers(m_gbuffer.authored_texture ? 6 : 5, buffers);
-    }
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_GREATER);
-    glDepthMask(GL_TRUE);
-    glClearDepth(0.0);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    const Rhi::GBufferBegin stage{*resources,
+                                  m_gbuffer.target,
+                                  {ctx.internal_w(), ctx.internal_h()},
+                                  m_gbuffer.authored_texture != 0,
+                                  ctx.gbuffer_samples(*resources)};
+    if (!Rhi::current_device().graphics().begin_gbuffer(stage))
+        return refuse_target();
 
     GBufferDiagnosticAttachment diagnostic_attachment(m_gbuffer,
                                                       {ctx.internal_w(), ctx.internal_h()});
@@ -1184,16 +1008,14 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         if (input.session_visibility && input.tree_impostor_enabled && ctx.far_world_ladder &&
             PerformanceLevers().Enabled(PerfLever::FarVisibility))
             prepare_static_props(registry, ctx.frozen_replay);
-        geometry_pass_chunks(ctx, input, camera, fp, stats);
+        geometry_pass_chunks(ctx, input, stage, camera, fp, stats);
 
         // Pass 2: Render all instanced static meshes
-        geometry_pass_static_meshes(ctx, input, registry, camera, fp, stats, caller);
+        geometry_pass_static_meshes(ctx, input, stage, registry, camera, fp, stats, caller);
         if (authored) {
             DebugViewPass::unsupported_surface();
             // Established above; mesh subpasses only change bindings/culling.
-            const StaticDrawPass::CallerState authored_caller{
-                .depth = {.function = GL_GREATER, .write_mask = GL_TRUE, .test_enabled = GL_TRUE},
-                .draw_framebuffer = m_gbuffer.fbo_id};
+            const auto authored_caller = Rhi::authored_caller(m_gbuffer);
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
             stats.authored_draws += authored_stats.draws;
@@ -1204,7 +1026,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     // Pass 3: non-instanced skinned meshes (CPU-sampled joint
     // palettes from the fixed-tick animation runtime, GPU skinning).
     if (iso.renders(SH::IsolationLayer::Skinned)) {
-        geometry_pass_skinned_meshes(ctx, input, registry, camera, fp, stats);
+        geometry_pass_skinned_meshes(ctx, input, stage, registry, camera, fp, stats);
     }
 
     if (DebugViewPass::geometry_requested() &&
@@ -1220,26 +1042,28 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         if (replay.ready()) {
             GBufferDrawStats replay_stats;
             if (iso.renders(SH::IsolationLayer::Terrain)) {
-                geometry_pass_chunks(ctx, input, camera, fp, replay_stats);
-                geometry_pass_static_meshes(ctx, input, registry, camera, fp, replay_stats, caller);
+                geometry_pass_chunks(ctx, input, stage, camera, fp, replay_stats);
+                geometry_pass_static_meshes(
+                    ctx, input, stage, registry, camera, fp, replay_stats, caller);
                 if (authored) {
                     DebugViewPass::unsupported_surface();
                 }
             }
             if (iso.renders(SH::IsolationLayer::Skinned)) {
-                geometry_pass_skinned_meshes(ctx, input, registry, camera, fp, replay_stats);
+                geometry_pass_skinned_meshes(ctx, input, stage, registry, camera, fp, replay_stats);
             }
         }
     }
 
     if (!diagnostic_capture) {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        Rhi::finish_gbuffer();
     }
     return stats;
 }
 
 void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
                                        const GBufferPassInput& input,
+                                       const Rhi::GBufferBegin& stage,
                                        const Camera& camera,
                                        const glm::vec4 (&frustum_planes)[6],
                                        GBufferDrawStats& stats) {
@@ -1265,8 +1089,15 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
                          ? m_geometry_ladder_uniforms
                          : m_geometry_far_uniforms;
 
-    if (!UseDrawProgram(shader, stats))
+    if (!ValidDrawProgram(shader, stats))
         return;
+    if (!Rhi::current_device().graphics().bind_gbuffer(
+            {stage, shader->handle(), capture || surface})) {
+        stats.refusal = FarWorldRefusal::HostAttachFailed;
+        if (capture)
+            capture->abort();
+        return;
+    }
     glm::mat4 projection = ctx.gbuffer_projection;
     glm::mat4 view = camera.GetViewMatrix();
     // Ladder writers share the exact projection inverted by the depth readers.
@@ -1310,30 +1141,8 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     uniforms.UseInstanceOrigin(true);
     // Reset above makes the clip band inert for live chunks.
 
-    // Bind material LUT + triplanar terrain arrays for the G-Buffer pass.
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx.material_lut.id);
-    shader->setInt("u_materialLUT", 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.terrain_textures.id);
-    shader->setInt("u_terrainTextures", 1);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.terrain_normals.id);
-    shader->setInt("u_terrainNormals", 2);
-    // u_skinnedTextures must point at a distinct unit (3) even though terrain
-    // never samples it: a sampler2DArray sharing unit 0 with the sampler2D LUT is
-    // undefined (black draws on some drivers). Bind a valid 2D array there.
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  ctx.skinned_textures.id ? ctx.skinned_textures.id : ctx.terrain_textures.id);
-    shader->setInt("u_skinnedTextures", 3);
-    shader->setInt("u_skinnedAlbedoLayer", -1); // terrain uses triplanar, not UV
+    shader->setInt("u_skinnedAlbedoLayer", -1);
     shader->setInt("u_skinnedNormalLayer", -1);
-    // terrain PBR roughness-map: per-texel terrain roughness map (unit 4).
-    glActiveTexture(GL_TEXTURE4);
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  ctx.terrain_roughness.id ? ctx.terrain_roughness.id : ctx.terrain_textures.id);
-    shader->setInt("u_terrainRoughness", 4);
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
     shader->setInt("u_macroRockOverlay", 1); // terrain keeps the macro rock overlay
 
@@ -1400,7 +1209,7 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     stats.far_indices += far_stats.indices;
     stats.far_water_indices += far_stats.water_indices;
 
-    glBindVertexArray(0);
+    Rhi::finish_terrain();
 }
 
 namespace {
@@ -1742,6 +1551,7 @@ GBufferPass::static_prop_candidates(const RenderContext& ctx,
 
 void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                               const GBufferPassInput& input,
+                                              const Rhi::GBufferBegin& stage,
                                               entt::registry& registry,
                                               const Camera& camera,
                                               const glm::vec4 (&frustum_planes)[6],
@@ -1772,16 +1582,24 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     const auto _sp_t0 = std::chrono::steady_clock::now(); // CPU submit cost
     if (!ctx.frozen_replay)
         m_last_static_prop_cpu_ms = 0.0;
-    if (!UseDrawProgram(shader, stats))
+    if (!ValidDrawProgram(shader, stats))
         return;
+    const auto refuse = [&] {
+        stats.refusal = FarWorldRefusal::HostAttachFailed;
+        if (capture)
+            capture->abort();
+    };
+    const Rhi::GBufferProgram pipeline{stage,
+                                       shader->handle(),
+                                       capture || surface,
+                                       Rhi::GBufferProducer::Static,
+                                       Rhi::static_samples(*m_gbuffer.owner, input)};
+    auto& encoder = Rhi::current_device().graphics();
+    if (!encoder.bind_gbuffer(pipeline)) {
+        refuse();
+        return;
+    }
     uniforms.Reset();
-    // Per-batch locations: cached on the pass for the shipping shader, call-local for
-    // diagnostic variants. A reload bumps the generation and re-resolves them.
-    PassUniformLocations<kStaticBatchUniformCount> diagnostic_batch_locations;
-    const auto& batch_loc = ResolveUniformLocations(
-        (capture || surface) ? diagnostic_batch_locations : m_static_batch_locations,
-        *shader,
-        kStaticBatchUniformNames);
     const glm::mat4 static_view = camera.GetViewMatrix();
     const glm::vec2 static_taau_jit = ctx.taau_jitter_ndc; //  TAAU (0 when off)
     glm::mat4 static_proj = ctx.gbuffer_projection;
@@ -1805,29 +1623,6 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                          ? std::log2((float)ctx.internal_w() / (float)ctx.screen_width)
                          : 0.0f);
     shader->setMat3("u_normalViewMatrix", glm::mat3(static_view));
-    // Triplanar terrain arrays + LUT: a static mesh tagged with a
-    // textured material id (e.g. grass props) reuses the terrain triplanar path.
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx.material_lut.id);
-    shader->setInt("u_materialLUT", 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.terrain_textures.id);
-    shader->setInt("u_terrainTextures", 1);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.terrain_normals.id);
-    shader->setInt("u_terrainNormals", 2);
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  ctx.skinned_textures.id ? ctx.skinned_textures.id : ctx.terrain_textures.id);
-    shader->setInt("u_skinnedTextures", 3);
-    glActiveTexture(GL_TEXTURE5);
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  input.static_model_normal_array ? input.static_model_normal_array
-                                                  : ctx.terrain_normals.id);
-    glActiveTexture(GL_TEXTURE6);
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  input.static_model_surface_array ? input.static_model_surface_array
-                                                   : ctx.terrain_textures.id);
     shader->setInt("u_skinnedAlbedoLayer", -1);
     shader->setInt("u_skinnedNormalLayer", -1);
     shader->setInt("u_alphaTest", 0); // Overridden per group below.
@@ -1842,12 +1637,6 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     // ghost).
     shader->setFloat("u_prevTime", ctx.prev_time);
     shader->setFloat("u_windStrength", 0.0f); // per-group override below
-    // terrain PBR roughness-map: per-texel terrain roughness map (unit 4) — g_buffer.frag is
-    // shared, so every program using it must bind a valid array to unit 4.
-    glActiveTexture(GL_TEXTURE4);
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  ctx.terrain_roughness.id ? ctx.terrain_roughness.id : ctx.terrain_textures.id);
-    shader->setInt("u_terrainRoughness", 4);
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
     prepare_static_props(registry, ctx.frozen_replay);
     // groups carry the material id (per-group uniform). tree rendering: each
@@ -1985,7 +1774,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     }
     if (m_impostorSelection.Finish())
         impostorInstances.resize(m_impostorSelection.size());
-    const GLboolean cull_was_enabled = caller.cull_enabled;
+    const bool cull_was_enabled = caller.cull_enabled;
     const auto submitBatch = [&](const InstanceBatchCached& batch) {
         const std::vector<glm::mat4>& matrices = batch.mats;
         Mesh* mesh = batch.mesh;
@@ -1996,7 +1785,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         bool identity_path_unrecordable = false;
         if (capture) {
             if (mesh->indexCount >
-                static_cast<std::uint32_t>(std::numeric_limits<GLsizei>::max())) {
+                static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
                 capture->unsupported("diagnostic_static_mesh_index_count");
                 return;
             }
@@ -2004,144 +1793,69 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             identity_path_unrecordable =
                 batch.basePath.size() > 1024 || batch.drawPath.size() > 1024;
         }
-        glUniform1i(batch_loc[kBatchMaterialId], static_cast<int>(batch.materialId));
-        bool two_sided = false;
-        //  static-model UV texture lane: if this mesh has registered bark/leaf
-        // textures, bind the static-model array to unit 3 and set its albedo/normal
-        // layers (+ alpha-test) so g_buffer.frag's UV branch samples the model's own
-        // texture by mesh UV instead of the world-projected terrain triplanar.
-        // tree rendering: texture lookup uses the BASE path so LOD variants keep textures.
-        {
-            const auto* smt = input.static_model_tex(batch.basePath);
-            glActiveTexture(GL_TEXTURE3);
-            if (smt && input.static_model_texture_array != 0) {
-                glBindTexture(GL_TEXTURE_2D_ARRAY, input.static_model_texture_array);
-                glUniform1i(batch_loc[kBatchAlbedoLayer], smt->albedoLayer);
-                glUniform1i(batch_loc[kBatchNormalLayer], smt->normalLayer);
-                glUniform1i(batch_loc[kBatchAlphaTest], smt->alphaTest ? 3 : 0);
-                glUniform1i(batch_loc[kBatchNormalsBound], 1);
-                glUniform1i(batch_loc[kBatchSurfaceLayer], smt->surfaceLayer);
-                two_sided = smt->doubleSided;
-                glUniform1i(batch_loc[kBatchDoubleSided], two_sided ? 1 : 0);
-                glUniform1f(batch_loc[kBatchMetallicFactor], smt->metallicFactor);
-                // textured tree parts sway in the wind (rigid props stay at 0).
-                glUniform1f(batch_loc[kBatchWindStrength], batch.windStrength);
-                glUniform1i(batch_loc[kBatchForceFlat], 0);
-                glUniform1i(batch_loc[kBatchLeafSurface], 0);
-            } else {
-                glBindTexture(GL_TEXTURE_2D_ARRAY,
-                              ctx.skinned_textures.id ? ctx.skinned_textures.id
-                                                      : ctx.terrain_textures.id);
-                glUniform1i(batch_loc[kBatchAlbedoLayer], -1);
-                glUniform1i(batch_loc[kBatchNormalLayer], -1);
-                glUniform1i(batch_loc[kBatchNormalsBound], 0);
-                glUniform1i(batch_loc[kBatchDoubleSided], 0);
-                glUniform1i(batch_loc[kBatchSurfaceLayer], -1);
-                glUniform1i(batch_loc[kBatchAlphaTest], 0);
-                // VAST-FOREST: the procedural LEAF submeshes (no texture lane) still sway in the
-                // wind (height-scaled); bark/trunk + rigid props stay at 0. Keyed on the palette
-                // key suffix so only procgen leaves flutter.
-                const bool isLeaf = batch.basePath.size() >= 5 &&
-                                    batch.basePath.rfind("_leaf") == batch.basePath.size() - 5;
-                const bool isBush = batch.basePath.starts_with("procgen://bush_");
-                const bool isFarLod = batch.drawPath.find(".lod") != std::string::npos;
-                const bool leafCards = isLeaf || (isBush && !isFarLod);
-                glUniform1i(batch_loc[kBatchAlphaTest], leafCards ? 2 : 0);
-                two_sided = leafCards;
-                // Near bush leaf cards sway like procgen leaves; far hulls and bark stay rigid.
-                glUniform1f(batch_loc[kBatchWindStrength], leafCards ? 0.85f : 0.0f);
-                // Shrubs are foliage at every distance, never opaque grass-textured stone.
-                // Distant shrubs keep the closed hull; only their near mesh uses leaf cards.
-                glUniform1i(batch_loc[kBatchForceFlat], (isBush || (isLeaf && isFarLod)) ? 1 : 0);
-                // Near cards and distant hulls share the leaf reflectance, not grass.
-                glUniform1i(batch_loc[kBatchLeafSurface], isBush ? 1 : 0);
-            }
-        }
-        if (two_sided || !cull_was_enabled)
-            glDisable(GL_CULL_FACE);
-        else
-            glEnable(GL_CULL_FACE);
-        // Submit every instance in bounded batches; large stands can exceed one VBO.
-        for (size_t offset = 0; offset < matrices.size(); offset += kStaticInstanceCapacity) {
-            const GLsizei instance_count = static_cast<GLsizei>(std::min<std::size_t>(
-                matrices.size() - offset, static_cast<std::size_t>(kStaticInstanceCapacity)));
-            glBindVertexArray(mesh->vao);
-            PreserveReplayObject(ReplayObjectKind::VertexArray, mesh->vao);
-            glBindBuffer(GL_ARRAY_BUFFER, m_instanceMatrixVBO);
-            glBufferSubData(GL_ARRAY_BUFFER,
-                            0,
-                            static_cast<GLsizeiptr>(static_cast<std::size_t>(instance_count) *
-                                                    sizeof(glm::mat4)),
-                            matrices.data() + offset);
-            for (GLuint i = 0; i < 4; ++i) {
-                glEnableVertexAttribArray(3 + i);
-                glVertexAttribPointer(3 + i,
-                                      4,
-                                      GL_FLOAT,
-                                      GL_FALSE,
-                                      sizeof(glm::mat4),
-                                      (void*)(sizeof(glm::vec4) * i));
-                glVertexAttribDivisor(3 + i, 1);
-            }
-            // Per-instance albedo tint at location 7 (divisor 1).
-            glBindBuffer(GL_ARRAY_BUFFER, m_instanceTintVBO);
-            glBufferSubData(GL_ARRAY_BUFFER,
-                            0,
-                            static_cast<GLsizeiptr>(static_cast<std::size_t>(instance_count) *
-                                                    sizeof(glm::vec3)),
-                            batch.tints.data() + offset);
-            glEnableVertexAttribArray(7);
-            glVertexAttribPointer(7, 3, GL_FLOAT, GL_FALSE, sizeof(glm::vec3), (void*)nullptr);
-            glVertexAttribDivisor(7, 1);
-            if (capture) {
-                std::uint32_t resolved_lod = 0;
-                for (int level = 1; !identity_path_unrecordable && level < kTreeLodCount; ++level) {
-                    if (batch.drawPath == LodMeshPath(batch.basePath, level)) {
-                        resolved_lod = static_cast<std::uint32_t>(level);
-                        break;
-                    }
+        // Look up the base material even on a coarser mesh. Procedural cards
+        // and distant shrub hulls keep distinct wind and reflectance policies.
+        const auto* texture = input.static_model_tex && pipeline.models.albedo
+                                  ? input.static_model_tex(batch.basePath)
+                                  : nullptr;
+        const bool leaf = batch.basePath.ends_with("_leaf");
+        const bool bush = batch.basePath.starts_with("procgen://bush_");
+        const bool distant = batch.drawPath.find(".lod") != std::string::npos;
+        const bool cards = leaf || (bush && !distant);
+        const bool two_sided = texture ? texture->doubleSided : cards;
+        const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);
+        const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);
+
+        DiagnosticSubmission submission{};
+        std::string generated_key;
+        if (capture) {
+            std::uint32_t resolved_lod = 0;
+            for (int level = 1; !identity_path_unrecordable && level < kTreeLodCount; ++level) {
+                if (batch.drawPath == LodMeshPath(batch.basePath, level)) {
+                    resolved_lod = static_cast<std::uint32_t>(level);
+                    break;
                 }
-                const bool generated = batch.drawPath.starts_with("procgen://");
-                const bool unattributed = identity_path_unrecordable;
-                const std::string generated_key = generated && !identity_path_unrecordable
-                                                      ? "procedural/" + batch.drawPath.substr(10)
-                                                      : std::string{};
-                const std::string_view variant =
-                    identity_path_unrecordable ? "static_mesh_identity_path_limit"
-                    : input.far_selection.effective == FarWorldMode::Ladder
-                        ? "instanced_static_mesh_ladder"
-                        : "instanced_static_mesh";
-                for (GLsizei instance = 0; instance < instance_count; ++instance) {
-                    capture->write(*shader,
-                                   {.mesh_path = unattributed || generated ? std::string_view{}
-                                                                           : batch.drawPath,
-                                    .shader_variant = variant,
-                                    .chunk = {},
-                                    .lod = resolved_lod,
-                                    .ownership = DiagnosticOwnership::Live,
-                                    .pass = DiagnosticPass::GBuffer,
-                                    .provenance = unattributed ? DiagnosticProvenance::Unsupported
-                                                               : DiagnosticProvenance::Mesh,
-                                    .generated_mesh = generated_key});
-                    Luminumbra::Rendering::AttributedGl::Submit(
-                        glDrawElementsInstancedBaseInstance,
-                        GLenum{GL_TRIANGLES},
-                        static_cast<GLsizei>(mesh->indexCount),
-                        GLenum{GL_UNSIGNED_INT},
-                        nullptr,
-                        1,
-                        static_cast<GLuint>(instance));
-                }
-            } else {
-                Luminumbra::Rendering::AttributedGl::Submit(glDrawElementsInstanced,
-                                                            GLenum{GL_TRIANGLES},
-                                                            static_cast<GLsizei>(mesh->indexCount),
-                                                            GLenum{GL_UNSIGNED_INT},
-                                                            nullptr,
-                                                            instance_count);
             }
-            glBindVertexArray(0);
+            const bool generated = batch.drawPath.starts_with("procgen://");
+            const bool unattributed = identity_path_unrecordable;
+            generated_key = generated && !identity_path_unrecordable
+                                ? "procedural/" + batch.drawPath.substr(10)
+                                : std::string{};
+            const std::string_view variant = identity_path_unrecordable
+                                                 ? "static_mesh_identity_path_limit"
+                                             : input.far_selection.effective == FarWorldMode::Ladder
+                                                 ? "instanced_static_mesh_ladder"
+                                                 : "instanced_static_mesh";
+            submission = {.mesh_path =
+                              unattributed || generated ? std::string_view{} : batch.drawPath,
+                          .shader_variant = variant,
+                          .chunk = {},
+                          .lod = resolved_lod,
+                          .ownership = DiagnosticOwnership::Live,
+                          .pass = DiagnosticPass::GBuffer,
+                          .provenance = unattributed ? DiagnosticProvenance::Unsupported
+                                                     : DiagnosticProvenance::Mesh,
+                          .generated_mesh = generated_key};
         }
+        const auto join = [&](Rhi::ProgramHandle) {
+            if (capture)
+                capture->write(*shader, submission);
+        };
+        const Rhi::InstanceBatch instances{
+            m_instances.handle(), mesh->geometry(), mesh->indexCount, matrices};
+        if (!encoder.draw_instances({.pipeline = pipeline,
+                                     .batch = instances,
+                                     .tints = batch.tints,
+                                     .material = static_cast<int>(batch.materialId),
+                                     .texture = texture,
+                                     .wind = wind,
+                                     .alpha_test = alpha,
+                                     .flat = !texture && (bush || (leaf && distant)),
+                                     .leaf_surface = !texture && bush,
+                                     .cull = cull_was_enabled && !two_sided,
+                                     .split_ids = capture != nullptr,
+                                     .identity = Rhi::ParameterWriter(join)}))
+            refuse();
     };
     // Draw nearer canopy bands first so their depth occludes the more
     // distant crowns. Visit only the batches, preserving instance order
@@ -2154,10 +1868,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 submitBatch(batch);
         }
     }
-    if (cull_was_enabled)
-        glEnable(GL_CULL_FACE);
-    else
-        glDisable(GL_CULL_FACE);
+    Rhi::finish_instances(cull_was_enabled);
 
     //  far-field tree impostors: one camera-facing billboard per collected far tree, sampling the
     // octahedral atlas into the same G-buffer attachments. ONE instanced draw + one shared atlas
@@ -2167,44 +1878,37 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         PassGl::ScopedDebugGroup impostor_group("tree_impostors");
         Shader* impostor_program = RefusedImpostorProgram(m_tree_impostor_shader.get(), capture);
         DebugViewPass::unsupported_surface();
-        if (!UseDrawProgram(impostor_program, stats)) {
+        if (!ValidDrawProgram(impostor_program, stats)) {
             return;
         }
-        impostor_program->setMat4("u_view", static_view);
-        impostor_program->setMat4("u_proj", static_proj);
-        impostor_program->setMat4("u_prev_view_proj", ctx.prev_view_proj);
-        impostor_program->setVec2("u_jitter_ndc",
-                                  ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
-        impostor_program->setVec2("u_quadExtent", m_canopy ? m_canopy->quadExtent : glm::vec2(1));
-        impostor_program->setVec3("u_cameraPos", cameraPos);
-        impostor_program->setFloat("u_radius", input.tree_impostor_radius);
-        impostor_program->setVec3("u_center", input.tree_impostor_center);
-        impostor_program->setFloat("u_grid", static_cast<float>(input.tree_impostor_grid));
-        impostor_program->setFloat("u_materialId", static_cast<float>(impostorMatId) / 255.0f);
-        impostor_program->setInt("u_albedo", 0);
-        impostor_program->setInt("u_normal", 1);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, input.tree_impostor_albedo);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, input.tree_impostor_normal);
-        for (size_t offset = 0; offset < impostorInstances.size();
-             offset += kStaticInstanceCapacity) {
-            const GLsizei count = static_cast<GLsizei>(
-                std::min<size_t>(impostorInstances.size() - offset, kStaticInstanceCapacity));
-            glBindBuffer(GL_ARRAY_BUFFER, m_impostorInstanceVBO);
-            glBufferSubData(
-                GL_ARRAY_BUFFER,
-                0,
-                static_cast<GLsizeiptr>(static_cast<std::size_t>(count) * sizeof(ImpostorInstance)),
-                impostorInstances.data() + offset);
-            glBindVertexArray(m_impostorVAO);
-            glDisable(GL_CULL_FACE);
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glDrawArraysInstanced, GLenum{GL_TRIANGLE_STRIP}, 0, 4, count);
-            glBindVertexArray(0);
+        const auto parameters = [&](Rhi::ProgramHandle) {
+            impostor_program->setMat4("u_view", static_view);
+            impostor_program->setMat4("u_proj", static_proj);
+            impostor_program->setMat4("u_prev_view_proj", ctx.prev_view_proj);
+            impostor_program->setVec2("u_jitter_ndc",
+                                      ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
+            impostor_program->setVec2("u_quadExtent",
+                                      m_canopy ? m_canopy->quadExtent : glm::vec2(1));
+            impostor_program->setVec3("u_cameraPos", cameraPos);
+            impostor_program->setFloat("u_radius", input.tree_impostor_radius);
+            impostor_program->setVec3("u_center", input.tree_impostor_center);
+            impostor_program->setFloat("u_grid", static_cast<float>(input.tree_impostor_grid));
+            impostor_program->setFloat("u_materialId", static_cast<float>(impostorMatId) / 255.0f);
+            impostor_program->setInt("u_albedo", 0);
+            impostor_program->setInt("u_normal", 1);
+        };
+        if (!encoder.draw_impostors({stage,
+                                     impostor_program->handle(),
+                                     capture != nullptr,
+                                     m_instances.handle(),
+                                     input.tree_impostor_images,
+                                     input.tree_impostor_grid,
+                                     impostorInstances,
+                                     Rhi::ParameterWriter(parameters)})) {
+            refuse();
+            return;
         }
-        if (cull_was_enabled)
-            glEnable(GL_CULL_FACE);
+        Rhi::finish_instances(cull_was_enabled);
     }
 
     if (!ctx.frozen_replay)
@@ -2213,74 +1917,33 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 .count();
 }
 
-namespace {
-// Shared by the colour and shadow skinned submissions: upload the joint
-// palette, submit every non-empty range from the mesh VAO, then unbind.
-// Only the colour pass can grow the storage, and replay never grows it.
-void SubmitSkinned(GLuint ssbo,
-                   std::size_t& capacity_bytes,
-                   const BodyDrawPlan& plan,
-                   GLuint vao,
-                   bool frozen_replay,
-                   GBufferDrawStats* stats) {
-    const std::size_t palette_bytes = plan.palette.size_bytes();
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-    if (palette_bytes > capacity_bytes) {
-        if (frozen_replay)
-            throw std::logic_error("Replay cannot grow joint storage");
-        capacity_bytes = palette_bytes;
-        glBufferData(GL_SHADER_STORAGE_BUFFER,
-                     static_cast<GLsizeiptr>(palette_bytes),
-                     plan.palette.data(),
-                     GL_DYNAMIC_DRAW);
-    } else {
-        glBufferSubData(GL_SHADER_STORAGE_BUFFER,
-                        0,
-                        static_cast<GLsizeiptr>(palette_bytes),
-                        plan.palette.data());
-    }
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
-    glBindVertexArray(vao);
-    for (const auto range : plan.ranges) {
-        if (!range.count)
-            continue;
-        const auto offset = static_cast<std::uintptr_t>(range.first) * sizeof(std::uint32_t);
-        AttributedGl::Submit(glDrawElements,
-                             GLenum{GL_TRIANGLES},
-                             static_cast<GLsizei>(range.count),
-                             GLenum{GL_UNSIGNED_INT},
-                             reinterpret_cast<const void*>(offset));
-        if (stats) {
-            stats->skinned_draws++;
-            stats->skinned_indices += range.count;
-        }
-    }
-    glBindVertexArray(0);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-}
-} // namespace
-
 void GBufferPass::draw_shadow_casters(const glm::mat4& light_space) {
-    if (!m_bodyCaster)
+    if (!m_bodyCaster || !m_bodyShader)
         return;
     const auto plan = PlanBodyDraw(
         *m_bodyFrame, BodyPass::Shadow, m_bodyCaster->jointCount, m_bodyCaster->indexCount);
+    std::array<Rhi::IndexRange, plan.ranges.size()> ranges;
+    std::ranges::transform(plan.ranges, ranges.begin(), [](const BodyIndexRange& range) {
+        return Rhi::IndexRange{range.first, range.count};
+    });
     m_bodyShader->use();
-    m_bodyShader->setMat4("u_lightSpaceMatrix", light_space);
-    m_bodyShader->setMat4("u_model", m_bodyFrame->model);
-    m_bodyShader->setInt("u_alphaTest", 0);
     // prepare_shadow_casters admitted this caster outside replay with a
     // palette that already fits, so the shared upload never grows here.
-    SubmitSkinned(m_jointPaletteSSBO,
-                  m_jointPaletteSSBOCapacityBytes,
-                  plan,
-                  m_bodyCaster->vao,
-                  false,
-                  nullptr);
+    const auto& model = m_bodyFrame->model;
+    (void)Rhi::current_device().graphics().draw_skinned_caster({m_bodyShader->handle(),
+                                                                m_bodyCaster->geometry(),
+                                                                m_palette.handle(),
+                                                                m_bodyCaster->indexCount,
+                                                                m_bodyCaster->jointCount,
+                                                                plan.palette,
+                                                                light_space,
+                                                                model,
+                                                                ranges});
 }
 
 void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                                                const GBufferPassInput& input,
+                                               const Rhi::GBufferBegin& stage,
                                                entt::registry& registry,
                                                const Camera& camera,
                                                const glm::vec4 (&frustum_planes)[6],
@@ -2314,17 +1977,18 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
     if (view.begin() == view.end()) {
         return;
     }
-    if (!UseDrawProgram(shader, stats)) {
+    if (!ValidDrawProgram(shader, stats))
+        return;
+    const Rhi::GBufferProgram pipeline{
+        stage, shader->handle(), capture || surface, Rhi::GBufferProducer::Skinned};
+    auto& encoder = Rhi::current_device().graphics();
+    if (!encoder.bind_gbuffer(pipeline)) {
+        stats.refusal = FarWorldRefusal::HostAttachFailed;
+        if (capture)
+            capture->abort();
         return;
     }
     uniforms.Reset();
-    // Per-creature locations: cached on the pass for the shipping shader, call-local for
-    // diagnostic variants. A reload bumps the generation and re-resolves them.
-    PassUniformLocations<kSkinnedDrawUniformCount> diagnostic_draw_locations;
-    const auto& draw_loc = ResolveUniformLocations((capture || surface) ? diagnostic_draw_locations
-                                                                        : m_skinned_draw_locations,
-                                                   *shader,
-                                                   kSkinnedDrawUniformNames);
     const glm::mat4 skinned_view = camera.GetViewMatrix();
     const glm::vec2 skinned_taau_jit = ctx.taau_jitter_ndc; //  TAAU (0 when off)
     glm::mat4 skinned_proj = ctx.gbuffer_projection;
@@ -2347,34 +2011,10 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                          ? std::log2((float)ctx.internal_w() / (float)ctx.screen_width)
                          : 0.0f);
     shader->setMat3("u_normalViewMatrix", glm::mat3(skinned_view));
-    // Triplanar terrain arrays + LUT.
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx.material_lut.id);
-    shader->setInt("u_materialLUT", 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.terrain_textures.id);
-    shader->setInt("u_terrainTextures", 1);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.terrain_normals.id);
-    shader->setInt("u_terrainNormals", 2);
-    // UV-mapped skinned-mesh texture array on unit 3. Skinned creatures
-    // take the UV-sampled path (precedence over the terrain LUT triplanar path).
-    glActiveTexture(GL_TEXTURE3);
-    // Match the terrain/static paths: when no skinned texture array is loaded,
-    // bind the terrain array as a valid fallback so unit 3's sampler2DArray is
-    // never left referencing an empty unit (GL_INVALID_OPERATION "program
-    // texture usage" otherwise — fires once per skinned draw). The albedo/normal
-    // layers below resolve to -1 in that case, so the fallback is never sampled.
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  ctx.skinned_textures.id ? ctx.skinned_textures.id : ctx.terrain_textures.id);
-    shader->setInt("u_skinnedTextures", 3);
-    shader->setInt("u_skinnedAlbedoLayer", ctx.skinned_textures.id ? ctx.skinned_albedo_layer : -1);
-    shader->setInt("u_skinnedNormalLayer", ctx.skinned_textures.id ? ctx.skinned_normal_layer : -1);
-    // terrain PBR roughness-map: per-texel terrain roughness map (unit 4) — shared g_buffer.frag.
-    glActiveTexture(GL_TEXTURE4);
-    glBindTexture(GL_TEXTURE_2D_ARRAY,
-                  ctx.terrain_roughness.id ? ctx.terrain_roughness.id : ctx.terrain_textures.id);
-    shader->setInt("u_terrainRoughness", 4);
+    // Unit 3 falls back to terrain to keep the sampler type valid. Only
+    // a real skin array may select UV layers.
+    shader->setInt("u_skinnedAlbedoLayer", stage.samples.skin ? ctx.skinned_albedo_layer : -1);
+    shader->setInt("u_skinnedNormalLayer", stage.samples.skin ? ctx.skinned_normal_layer : -1);
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
 
     for (auto entity : view) {
@@ -2386,8 +2026,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         if (!mesh || mesh->jointCount == 0)
             continue;
 
-        // The  runtime emits 16 floats per joint; a palette that does
-        // not match the mesh skeleton is a wiring bug, skip the draw.
+        // Skip actors whose current pose belongs to a different skeleton.
         const std::size_t expected_floats = static_cast<std::size_t>(mesh->jointCount) * 16u;
         const bool body = m_bodyFrame && entity == m_bodyOwner;
         BodyDrawPlan plan;
@@ -2411,31 +2050,50 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
                                  frustum_planes))
             continue;
-        glUniformMatrix4fv(draw_loc[kSkinnedModel], 1, GL_FALSE, &model[0][0]);
-        glUniform1i(draw_loc[kSkinnedMaterialId], static_cast<int>(mesh_info.materialId));
-        //  per-creature albedo tint from the species base_color (white = no-op).
-        glUniform3f(
-            draw_loc[kSkinnedAlbedoTint], mesh_info.tintR, mesh_info.tintG, mesh_info.tintB);
-
-        if (capture) {
-            capture->write(*shader,
-                           {.mesh_path = mesh_info.meshPath,
-                            .shader_variant = input.far_selection.effective == FarWorldMode::Ladder
-                                                  ? "skinned_mesh_ladder"
-                                                  : "skinned_mesh",
-                            .chunk = {},
-                            .lod = 0,
-                            .ownership = DiagnosticOwnership::Live,
-                            .pass = DiagnosticPass::GBuffer,
-                            .provenance = DiagnosticProvenance::Mesh});
+        const auto identity = [&](Rhi::ProgramHandle) {
+            if (capture) {
+                capture->write(
+                    *shader,
+                    {.mesh_path = mesh_info.meshPath,
+                     .shader_variant = input.far_selection.effective == FarWorldMode::Ladder
+                                           ? "skinned_mesh_ladder"
+                                           : "skinned_mesh",
+                     .chunk = {},
+                     .lod = 0,
+                     .ownership = DiagnosticOwnership::Live,
+                     .pass = DiagnosticPass::GBuffer,
+                     .provenance = DiagnosticProvenance::Mesh});
+            }
+        };
+        std::array<Rhi::IndexRange, plan.ranges.size()> ranges;
+        std::ranges::transform(plan.ranges, ranges.begin(), [](const BodyIndexRange& range) {
+            return Rhi::IndexRange{range.first, range.count};
+        });
+        if (!encoder.draw_skinned({pipeline,
+                                   mesh->geometry(),
+                                   m_palette.handle(),
+                                   mesh->indexCount,
+                                   mesh->jointCount,
+                                   plan.palette,
+                                   model,
+                                   static_cast<int>(mesh_info.materialId),
+                                   {mesh_info.tintR, mesh_info.tintG, mesh_info.tintB},
+                                   ctx.frozen_replay,
+                                   Rhi::ParameterWriter(identity),
+                                   ranges})) {
+            stats.refusal = FarWorldRefusal::HostAttachFailed;
+            if (capture)
+                capture->abort();
+            continue;
         }
-        SubmitSkinned(m_jointPaletteSSBO,
-                      m_jointPaletteSSBOCapacityBytes,
-                      plan,
-                      mesh->vao,
-                      ctx.frozen_replay,
-                      &stats);
+        for (const auto& range : ranges) {
+            if (!range.count)
+                continue;
+            stats.skinned_draws++;
+            stats.skinned_indices += range.count;
+        }
     }
+    Rhi::finish_skinned();
 }
 
 } // namespace Luminumbra::Rendering

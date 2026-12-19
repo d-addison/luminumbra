@@ -1,6 +1,7 @@
 #include "CaptureManifestLive.h"
 
 #include "RenderPipeline.h"
+#include "WeatherOverlayModel.h"
 #include "core/EngineVersion.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/world/GameSession.h"
@@ -110,7 +111,11 @@ CaptureManifestInput ObserveCaptureManifest(const world::GameSession& session,
     input.render_settings.emplace("aerial_max_distance", double(atmosphere.aerial_max_distance));
     input.render_settings.emplace("inscatter_strength", double(atmosphere.inscatter_strength));
     input.render_settings.emplace("atmosphere_warmth", double(atmosphere.warmth));
-    const auto& weather = pipeline.get_weather_state();
+    // A direct scene pin leaves the previous simulation payload available for
+    // restoration. Record the weather seen by the overlay and capture verdict.
+    const auto weather = ResolveWeatherOverlayState(pipeline.get_weather_state(),
+                                                    pipeline.get_weather_type(),
+                                                    pipeline.get_weather_intensity());
     input.render_settings.emplace("weather_driven", weather.driven);
     input.render_settings.emplace("rain_intensity", double(weather.rain_intensity));
     input.render_settings.emplace("snow_intensity", double(weather.snow_intensity));

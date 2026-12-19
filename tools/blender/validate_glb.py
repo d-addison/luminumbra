@@ -20,8 +20,8 @@ BIN_CHUNK = 0x004E4942
 MAX_JOINTS_PER_SKELETON = 128
 WEIGHT_SUM_TOLERANCE = 1.0e-4
 
-# Validation profiles. "ordinary" is the asset processor's mesh profile and stays unchanged.
-# "kit" adds the prop-kit material rules (glass blending, emission). "morph" is "kit" plus the
+# Validation profiles. "ordinary" is the asset processor's mesh profile.
+# "kit" adds the prop-kit material rules (glass, emission, finish). "morph" is "kit" plus the
 # bounded static morph target subset documented in docs/static-morph-assets.md.
 PROFILES = ("ordinary", "kit", "morph")
 MAX_MORPH_TARGETS = 64
@@ -78,6 +78,16 @@ class Validator:
         if profile not in PROFILES:
             raise ValueError(f"unknown validation profile {profile!r}")
         self.profile = profile
+        self.finish = None
+        self.finish_records: list[dict[str, Any]] = []
+        if profile in ("kit", "morph"):
+            # Keep ordinary validation standalone, including vendored exporter copies.
+            if not getattr(globals().get("__loader__"), "archive", None):
+                here = str(Path(__file__).resolve().parent)
+                if here not in sys.path:
+                    sys.path.insert(0, here)
+            import kit_finish
+            self.finish = kit_finish
         self.source = source
         self.document = document
         self.binary = binary
@@ -145,12 +155,89 @@ class Validator:
 
         if skinned:
             self._validate_skin_profile(skins)
+        elif self.profile != "morph":
+            self._validate_static_scene()
         self._validate_animations(skinned, skins)
-        if self.profile in ("kit", "morph"):
+        if not skinned or self.profile in ("kit", "morph"):
             self._validate_materials()
         if self.profile == "morph":
             self._validate_morph_document(skinned)
         return "skinned" if skinned else "static"
+
+    def _validate_static_scene(self) -> None:
+        nodes = self.document.get("nodes", [])
+        scenes = self.document.get("scenes", [])
+        if not isinstance(nodes, list) or not isinstance(scenes, list):
+            self.add("scene.hierarchy", "nodes and scenes must be arrays")
+            return
+        if not scenes and not nodes and "scene" not in self.document:
+            return  # Native mesh-only library fallback.
+        parents = set()
+        for node in nodes:
+            if not isinstance(node, dict) or not isinstance(node.get("children", []), list):
+                self.add("scene.hierarchy", "expected a node with a child index array")
+                return
+            for child in node.get("children", []):
+                if type(child) is not int or not 0 <= child < len(nodes) or child in parents:
+                    self.add("scene.hierarchy", "invalid or multiply parented child node")
+                    return
+                parents.add(child)
+        if scenes or "scene" in self.document:
+            scene = self.document.get("scene", 0 if len(scenes) == 1 else None)
+            if type(scene) is not int or not 0 <= scene < len(scenes) or not isinstance(scenes[scene], dict):
+                self.add("scene.ambiguous", "select a valid default scene")
+                return
+            roots = scenes[scene].get("nodes", [])
+        else:
+            roots = [i for i in range(len(nodes)) if i not in parents]
+        if not isinstance(roots, list) or any(
+            type(i) is not int or not 0 <= i < len(nodes) or i in parents for i in roots
+        ):
+            self.add("scene.hierarchy", "invalid scene root")
+            return
+        pending = list(reversed(roots))
+        seen = set()
+        meshes = self.document.get("meshes", [])
+        while pending:
+            index = pending.pop()
+            if index in seen:
+                self.add("scene.hierarchy", f"repeated or cyclic node {index}")
+                return
+            seen.add(index)
+            node = nodes[index]
+            if "mesh" in node and (type(node["mesh"]) is not int or not isinstance(meshes, list)
+                                   or not 0 <= node["mesh"] < len(meshes)):
+                self.add("scene.mesh", f"node {index} has an invalid mesh index")
+                return
+            self._validate_static_transform(index, node)
+            pending.extend(reversed(node.get("children", [])))
+        if not any("mesh" in nodes[i] for i in seen):
+            self.add("scene.empty", "selected scene contains no mesh instances")
+
+    def _validate_static_transform(self, index: int, node: dict[str, Any]) -> None:
+        for name, size in (("translation", 3), ("rotation", 4), ("scale", 3), ("matrix", 16)):
+            if name not in node:
+                continue
+            values = node[name]
+            if (not isinstance(values, list) or len(values) != size or
+                    any(type(x) not in (int, float) or not abs(x) <= 3.4028234663852886e38 for x in values)):
+                self.add("scene.transform", f"node {index} needs {size} finite floats for {name}")
+                return
+        if "matrix" in node:
+            m = node["matrix"]
+            if node.keys() & {"translation", "rotation", "scale"} or m[3::4] != [0, 0, 0, 1]:
+                self.add("scene.transform", f"node {index} needs an affine matrix without TRS")
+                return
+            # Static LMSH bakes any invertible affine matrix, including shear.
+            determinant = (m[0] * (m[5]*m[10] - m[6]*m[9]) - m[4] * (m[1]*m[10] - m[2]*m[9])
+                           + m[8] * (m[1]*m[6] - m[2]*m[5]))
+            singular = determinant == 0
+        else:
+            if "rotation" in node and abs(sum(x*x for x in node["rotation"]) - 1) > 1e-4:
+                self.add("scene.rotation", f"normalize the rotation quaternion on node {index}")
+            singular = 0 in node.get("scale", [])
+        if singular:
+            self.add("scene.singular_transform", f"remove singular transform on node {index}")
 
     def _validate_morph(self, mesh: int, primitive: int, row: dict[str, Any]) -> None:
         context = {"mesh": mesh, "primitive": primitive}
@@ -177,23 +264,26 @@ class Validator:
 
     def _validate_extensions(self) -> None:
         names: set[str] = set()
+        allowed = self.finish.extensions(self.document) if self.finish else ()
+        materials = self.document.get("materials", [])
         for field in ("extensionsUsed", "extensionsRequired"):
             value = self.document.get(field, [])
             if isinstance(value, list):
-                names.update(item for item in value if isinstance(item, str))
+                names.update(item for item in value if isinstance(item, str) and item not in allowed)
 
-        def visit(value: Any) -> None:
+        def visit(value: Any, *, material: bool = False) -> None:
             if isinstance(value, dict):
                 extensions = value.get("extensions")
                 if isinstance(extensions, dict):
-                    names.update(str(name) for name in extensions)
+                    names.update(name for name, payload in extensions.items()
+                                 if not material or name not in allowed or not isinstance(payload, dict))
                 elif "extensions" in value:
                     self.add("extension.unsupported", "extensions must be an object")
                 for child in value.values():
                     visit(child)
             elif isinstance(value, list):
                 for child in value:
-                    visit(child)
+                    visit(child, material=value is materials)
 
         visit(self.document)
         for name in sorted(names):
@@ -270,13 +360,13 @@ class Validator:
 
         position = self._required_attribute(attributes, "POSITION", mesh_index, primitive_index)
         normal = self._required_attribute(attributes, "NORMAL", mesh_index, primitive_index)
-        texcoord_name = self._selected_texcoord(primitive, attributes)
+        texcoord_name = self._selected_texcoord(primitive)
         texcoord = None
-        if texcoord_name is None:
+        if texcoord_name not in attributes:
             self.add(
                 "attribute.texcoord",
-                "primitive is missing a TEXCOORD attribute",
-                attribute="TEXCOORD",
+                f"primitive is missing {texcoord_name} required by the base colour (default set 0)",
+                attribute=texcoord_name,
                 **context,
             )
         else:
@@ -346,14 +436,13 @@ class Validator:
             )
             self._validate_influences(joints, weights, position_count, **context)
 
-    # ----- kit material rules ("kit" and "morph" profiles) -------------------------------------
-
     def _validate_materials(self) -> None:
         materials = self.document.get("materials", [])
         if not isinstance(materials, list):
             self.add("material.invalid", "materials must be an array")
             return
-        texture_count = len(self.document.get("textures", []) or [])
+        textures = self.document.get("textures", [])
+        texture_count = len(textures) if isinstance(textures, list) else 0
         for index, material in enumerate(materials):
             if not isinstance(material, dict):
                 self.add("material.invalid", f"material {index} must be an object")
@@ -364,6 +453,12 @@ class Validator:
             mode = material.get("alphaMode", "OPAQUE")
             if mode not in ALPHA_MODES:
                 self.add("material.alpha_mode", f"{label}: alphaMode must be one of {ALPHA_MODES}")
+            if mode == "MASK":
+                cutoff = material.get("alphaCutoff", 0.5)
+                if type(cutoff) not in (int, float) or not 0 <= cutoff <= 1:
+                    self.add("material.alpha_cutoff", f"{label}: alphaCutoff must be a number in [0, 1]")
+            if self.profile == "ordinary":
+                continue  # Glass and emission rules belong to the kit profiles.
             if mode == "BLEND" and not glass:
                 self.add(
                     "material.blend_not_glass",
@@ -373,6 +468,8 @@ class Validator:
             if glass:
                 self._validate_glass(label, material, mode)
             self._validate_emission(label, material, texture_count)
+            if self.finish:
+                self.finish.validate(self, index, label, material, glass)
 
     def _validate_glass(self, label: str, material: dict[str, Any], mode: Any) -> None:
         # Glass is real alpha blending, never an opaque or masked stand-in. The renderer blends
@@ -443,7 +540,7 @@ class Validator:
         if not isinstance(extras, dict):
             return
         for key in sorted(extras):
-            if key.startswith("luminumbra_") and key != EMISSION_SIDECAR_KEY:
+            if key.startswith("luminumbra_") and key not in (EMISSION_SIDECAR_KEY, self.finish.CLASS_KEY):
                 self.add("material.extras_unknown", f"{label}: unknown sidecar field {key!r}")
         if EMISSION_SIDECAR_KEY not in extras:
             return
@@ -611,25 +708,23 @@ class Validator:
             return None
         return index, accessor
 
-    def _selected_texcoord(
-        self, primitive: dict[str, Any], attributes: dict[str, Any]
-    ) -> str | None:
-        available = sorted(name for name in attributes if name.startswith("TEXCOORD_"))
-        if not available:
-            return None
+    def _selected_texcoord(self, primitive: dict[str, Any]) -> str:
         material_index = primitive.get("material")
         materials = self.document.get("materials", [])
-        if isinstance(material_index, int) and isinstance(materials, list) and 0 <= material_index < len(materials):
-            material = materials[material_index]
-            if isinstance(material, dict):
-                pbr = material.get("pbrMetallicRoughness", {})
-                if isinstance(pbr, dict):
-                    texture = pbr.get("baseColorTexture", {})
-                    if isinstance(texture, dict):
-                        preferred = f"TEXCOORD_{texture.get('texCoord', 0)}"
-                        if preferred in attributes:
-                            return preferred
-        return available[0]
+        if "material" not in primitive:
+            return "TEXCOORD_0"
+        if (type(material_index) is not int or not isinstance(materials, list)
+                or not 0 <= material_index < len(materials)):
+            self.add("material.slot", "primitive must reference an existing material")
+            return "TEXCOORD_0"
+        material = materials[material_index]
+        pbr = material.get("pbrMetallicRoughness", {}) if isinstance(material, dict) else {}
+        texture = pbr.get("baseColorTexture", {}) if isinstance(pbr, dict) else {}
+        coord = texture.get("texCoord", 0) if isinstance(texture, dict) else None
+        if type(coord) is not int or not 0 <= coord <= 2147483647:
+            self.add("attribute.texcoord", "baseColorTexture.texCoord must be a nonnegative integer")
+            return "TEXCOORD_0"
+        return f"TEXCOORD_{coord}"
 
     def _check_accessor_shape(
         self,
@@ -984,10 +1079,17 @@ class Validator:
 
     def _validate_animations(self, skinned: bool, skins: Any) -> None:
         animations = self.document.get("animations", [])
-        if not isinstance(animations, list) or not animations:
+        if not isinstance(animations, list):
+            self.add("animation.invalid", "animations must be an array")
+            return
+        if not animations:
+            return
+        if not skinned:
+            if self.profile != "morph":
+                self.add("animation.static", "bake a static pose and remove animations before export")
             return
         joint_nodes: set[int] = set()
-        if skinned and isinstance(skins, list) and skins and isinstance(skins[0], dict):
+        if isinstance(skins, list) and skins and isinstance(skins[0], dict):
             raw_joints = skins[0].get("joints", [])
             if isinstance(raw_joints, list):
                 joint_nodes = {value for value in raw_joints if isinstance(value, int)}
@@ -1016,7 +1118,7 @@ class Validator:
                         "animation.path",
                         f"animation {animation_index} channel {channel_index} uses unsupported path {path!r}",
                     )
-                if skinned and node not in joint_nodes:
+                if node not in joint_nodes:
                     self.add(
                         "animation.target",
                         f"animation {animation_index} channel {channel_index} targets a node outside skin 0",
@@ -1067,7 +1169,7 @@ class Validator:
         if not isinstance(views, list) or not 0 <= view_index < len(views):
             raise ValueError("invalid bufferView reference")
         view = views[view_index]
-        if not isinstance(view, dict) or view.get("buffer", 0) != 0:
+        if not isinstance(view, dict) or type(view.get("buffer")) is not int or view["buffer"] != 0:
             raise ValueError("only the GLB binary buffer is supported")
         component_type = accessor.get("componentType")
         accessor_type = accessor.get("type")
@@ -1192,15 +1294,24 @@ def report_for_path(path: Path, profile: str = "ordinary") -> tuple[dict[str, An
             "validation_profile": profile,
             "findings": [finding],
         }, 1
-    validator = Validator(path, document, binary, profile)
+    return report_for_validator(Validator(path, document, binary, profile))
+
+
+def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
+    """Run the CLI profile on already decoded bytes, preserving the accessor cache."""
     detected = validator.validate()
     report = {
-        "path": os.fspath(path),
+        "path": os.fspath(validator.source),
         "valid": not validator.findings,
         "profile": detected,
-        "validation_profile": profile,
+        "validation_profile": validator.profile,
         "findings": validator.findings,
     }
+    # Keep legacy reports stable. A layered kit also supplies an independent
+    # expected readback for every slot, including class-only legacy slots.
+    if report["valid"] and any("layers" in validator.finish.TABLE["classes"][record["class"]]
+                               for record in validator.finish_records):
+        report["finishes"] = {"schema": "luminumbra.kit_finishes.v1", "materials": validator.finish_records}
     return report, 0 if report["valid"] else 1
 
 

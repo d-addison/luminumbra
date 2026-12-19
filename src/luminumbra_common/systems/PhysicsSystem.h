@@ -76,6 +76,10 @@ public:
     void startup();
     void shutdown();
     void update(float delta_time);
+    // Owner-thread diagnostic across all callers, including the outer host.
+    [[nodiscard]] std::uint64_t solver_steps() const noexcept {
+        return m_solver_steps;
+    }
     struct WorkItems {
         std::uint64_t bodies = 0;
         std::uint64_t characters = 0;
@@ -141,7 +145,8 @@ public:
     static constexpr std::size_t kSimulationColliderBudget = 128;
     bool
     prepare_simulation_collisions(std::span<const Vec3> anchors,
-                                  std::uint64_t tick = std::numeric_limits<std::uint64_t>::max());
+                                  std::uint64_t tick = std::numeric_limits<std::uint64_t>::max(),
+                                  std::span<const Vec3> creatures = {});
     // Refresh edited geometry without retiring any previously admitted columns.
     // Refuse if the edit's complete ring does not fit the retained horizon.
     bool refresh_simulation_collisions(const Vec3& edit_anchor);
@@ -273,6 +278,15 @@ public:
     glm::vec3 get_avatar_position(std::size_t index) const;
     glm::vec3 get_avatar_velocity(std::size_t index) const;
     bool is_avatar_grounded(std::size_t index) const;
+
+    // Persistent creatures use separate runtime handles. They never consume a
+    // network player slot or take part in the all-player step / owner snapshot.
+    std::size_t create_creature_avatar(const Vec3& position, const Vec3& velocity, bool grounded);
+    void reset_creature_avatar(std::size_t handle,
+                               const Vec3& position,
+                               const Vec3& velocity,
+                               bool grounded);
+    void step_creature_avatar(std::size_t handle, glm::vec2 wish, float dt);
 
     // Internal, owner-thread continuation between ticks. The optional saved
     // continuation envelope retains these values without changing hash inputs.
@@ -438,7 +452,8 @@ private:
     [[nodiscard]] bool step_solver(float delta_time);
     bool prepare_simulation_collisions_impl(std::span<const Vec3> anchors,
                                             std::uint64_t tick,
-                                            bool retain_horizon);
+                                            bool retain_horizon,
+                                            std::span<const Vec3> creatures = {});
     bool add_chunk_collision_impl(Chunk& chunk,
                                   JPH::BodyID restored_id,
                                   std::span<const float> restored_heights,
@@ -462,6 +477,7 @@ private:
     void record_body_allocation(JPH::BodyID id);
     void record_body_release(JPH::BodyID id);
     WorkItems m_work_items{};
+    std::uint64_t m_solver_steps = 0;
     // Independent ownership, released only after all Jolt resources.
     std::unique_ptr<JoltRuntimeLease> m_runtime_lease;
     // Jolt core components
@@ -491,6 +507,14 @@ private:
         std::size_t previous = kNoAvatar;
         std::size_t next = kNoAvatar;
     };
+    const JPH::CharacterVirtual* avatar_character(std::size_t index) const;
+    void step_character(JPH::CharacterVirtual& character, glm::vec2 wish, bool grounded, float dt);
+    struct CreatureAvatar {
+        std::unique_ptr<JPH::CharacterVirtual> character;
+        bool grounded;
+    };
+    std::unordered_map<std::size_t, CreatureAvatar> m_creatureAvatars;
+    std::size_t m_nextCreatureHandle = kInvalidAvatar / 2;
     std::vector<AvatarState> m_avatars;
     // Min-heap, at most one entry per retired slot. Capacity is reserved before
     // publishing avatars so removal (including registry destruction) cannot allocate.

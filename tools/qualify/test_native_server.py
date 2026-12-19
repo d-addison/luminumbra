@@ -134,12 +134,62 @@ class ArgvAndArtifactTests(unittest.TestCase):
         self.assertIn("sub-hash-differs:terrain", drift)
         self.assertIn("sub-hashes-not-matching", drift)
 
+        document = np_.loads_strict(ns.synthetic_artifact(424242))
+        for section in ("sub_hashes", "sub_hashes_replay"):
+            document[section].update(regions="r", creatures="", items="", pages="p", plants="")
+        for run in document["runs"]:
+            run["sub_hashes"] = dict(document["sub_hashes"])
+        self.assertEqual(ns.artifact_problems(np_.canonical_bytes(document), 424242), [])
+        for key in ("regions", "creatures", "items", "pages", "plants"):
+            for section in (document["sub_hashes_replay"], document["runs"][0]["sub_hashes"]):
+                old = section.pop(key)
+                with self.subTest(missing=key):
+                    self.assertIn("sub-hash-differs:" + key,
+                                  ns.artifact_problems(np_.canonical_bytes(document), 424242))
+                section[key] = old + "changed"
+                with self.subTest(changed=key):
+                    self.assertIn("sub-hash-differs:" + key,
+                                  ns.artifact_problems(np_.canonical_bytes(document), 424242))
+                section[key] = old
+
     def test_the_render_only_mesh_hash_is_not_required_to_match(self):
         # The artifact writer states the mesh hash is non-deterministic; only sim hashes gate.
         raw = ns.synthetic_artifact(424242)
         document = np_.loads_strict(raw)
         self.assertNotEqual(document["sub_hashes"]["mesh"], document["sub_hashes_replay"]["mesh"])
         self.assertEqual(ns.artifact_problems(raw, 424242), [])
+
+    def test_neutral_subsystems_must_be_explicit_and_match_both_runs(self):
+        document = np_.loads_strict(ns.synthetic_artifact(424242))
+        for run, key in zip(document["runs"], ("sub_hashes", "sub_hashes_replay")):
+            document[key].update(aether_state="", scents="")
+            run["sub_hashes"].update(aether_state="", scents="")
+        self.assertEqual(ns.artifact_problems(np_.canonical_bytes(document), 424242), [])
+        for key in ("aether_state", "scents", "plants", "terrain"):
+            with self.subTest(missing=key):
+                changed = np_.loads_strict(np_.canonical_bytes(document))
+                del changed["runs"][0]["sub_hashes"][key]
+                self.assertTrue(ns.artifact_problems(np_.canonical_bytes(changed), 424242))
+        del document["runs"][0]["sub_hashes"]
+        self.assertIn("run-sub-hashes-absent", ns.artifact_problems(np_.canonical_bytes(document), 424242))
+
+    def test_consistent_summaries_cannot_mask_changed_or_invalid_per_run_hashes(self):
+        for key in ("plants", "scents", "water", "aether_state", "ecology", "world_hash"):
+            document = np_.loads_strict(ns.synthetic_artifact(424242))
+            if key == "world_hash":
+                for run in document["runs"]:
+                    run[key] = "f" * 16
+            else:
+                document["runs"][1]["sub_hashes"][key] = "f" * 16
+            with self.subTest(drift=key):
+                self.assertTrue(ns.artifact_problems(np_.canonical_bytes(document), 424242))
+        for key, bad in (("water", "bad"), ("weather", ""), ("aether_state", True), ("scents", "x")):
+            document = np_.loads_strict(ns.synthetic_artifact(424242))
+            for run, name in zip(document["runs"], ("sub_hashes", "sub_hashes_replay")):
+                document[name][key] = bad
+                run["sub_hashes"][key] = bad
+            with self.subTest(invalid=key):
+                self.assertTrue(ns.artifact_problems(np_.canonical_bytes(document), 424242))
 
 
 class PlanTests(unittest.TestCase):
@@ -442,6 +492,19 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(set(reduced["jobs"].values()), {"pass"})
         self.assertTrue(reduced["gates"][LANE]["complete"])
         self.assertEqual(ns.join_qualification(clean_campaign(), reduced)[LANE]["verdict"], "qualified")
+
+    def test_reloaded_plan_imports_history_without_prior_adapter_registration(self):
+        plan = np_.Plan.load(self.plan.to_bytes())
+        job = job_of(plan, "history-import")
+        shard = next(name for name, members in plan.document["shards"][LANE].items() if job.id in members)
+        # The CLI runs a saved plan in a new interpreter, without calling recipes().
+        with mock.patch.dict(np_._FAMILY_CACHE, clear=True), mock.patch.dict(np_.INPROC_HANDLERS, clear=True), \
+                mock.patch.dict(sys.modules):
+            receipt = proc.run_job(plan, job, self.root, shard, self.bindings)
+            self.assertEqual(receipt["status"], "completed", receipt["reason"])
+            self.assertIn("server_ci_receipt", np_.INPROC_HANDLERS)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.files_of(job)["history-cmd.txt"], self.history["cmd"])
 
     def test_a_rejected_producer_fails_both_ci_jobs_and_the_join(self):
         def refuse(document):

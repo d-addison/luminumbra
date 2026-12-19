@@ -100,6 +100,49 @@ class ValidateGlbTests(unittest.TestCase):
         self.assertEqual(report["findings"], [])
         self.assert_report_shape(report)
 
+    def test_static_placement_checks_selected_ancestors_before_export(self) -> None:
+        validator = load_validator_module()
+        path = self.fixture_dir / "clean_static.glb"
+        for ancestor, rule in (
+            ({"scale": [0, 2, 3]}, "scene.singular_transform"),
+            ({"rotation": [0, 0, 0, .75]}, "scene.rotation"),
+            ({"matrix": [1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]}, "scene.transform"),
+            ({"matrix": [1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]}, "scene.singular_transform"),
+            ({"matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+              "scale": [2, 3, 4]}, "scene.transform"),
+            ({"children": [1, 1]}, "scene.hierarchy"),
+            ({"children": []}, "scene.empty"),
+            ({"mesh": 99}, "scene.mesh"),
+            ({"mesh": False}, "scene.mesh"),
+            ({"matrix": [-1, 0, 0, 0, .5, 2, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1]}, None),
+        ):
+            with self.subTest(ancestor=ancestor):
+                document, binary = validator.parse_glb(path)
+                document["nodes"] = [{"children": [1], **ancestor}, {"mesh": 0}, {"scale": [0, 0, 0]}]
+                document["scenes"].append({"nodes": [2]})
+                check = validator.Validator(path, document, binary)
+                check.validate()
+                self.assertEqual([f["rule_id"] for f in check.findings], [rule] if rule else [])
+
+    def test_static_mask_cutoff_and_required_storage(self) -> None:
+        validator = load_validator_module()
+        path = self.fixture_dir / "clean_static.glb"
+        for cutoff in (0, .37, 1, -.1, 1.1, True, "0.5", float("nan")):
+            with self.subTest(cutoff=cutoff):
+                document, binary = validator.parse_glb(path)
+                document["materials"] = [{"alphaMode": "MASK", "alphaCutoff": cutoff}]
+                document["meshes"][0]["primitives"][0]["material"] = 0
+                check = validator.Validator(path, document, binary)
+                check.validate()
+                valid = type(cutoff) in (int, float) and 0 <= cutoff <= 1
+                self.assertEqual([f["rule_id"] for f in check.findings],
+                                 [] if valid else ["material.alpha_cutoff"])
+        document, binary = validator.parse_glb(path)
+        del document["bufferViews"][0]["buffer"]
+        check = validator.Validator(path, document, binary)
+        check.validate()
+        self.assertEqual([f["rule_id"] for f in check.findings], ["accessor.data"])
+
     def test_clean_skinned(self) -> None:
         result, report = self.validate("clean_skinned.glb")
         self.assertEqual(result.returncode, 0, result.stdout)

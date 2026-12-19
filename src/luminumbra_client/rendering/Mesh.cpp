@@ -3,7 +3,6 @@
 #include "core/Log.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
-#include "rhi/gl/Resources.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -212,13 +211,7 @@ std::unique_ptr<Mesh> MeshLoader::Load(const std::string& path) {
 }
 
 Mesh::Mesh(Rhi::SceneGeometry geometry)
-    : Mesh(std::move(geometry), Rhi::Gl::Resources::mesh_names(geometry.handle())) {}
-
-Mesh::Mesh(Rhi::SceneGeometry&& geometry, Rhi::Gl::MeshNames names)
-    : geometry_(std::move(geometry))
-    , vao(names.vao)
-    , vbo(names.vbo)
-    , ebo(names.ebo) {}
+    : geometry_(std::move(geometry)) {}
 
 std::unique_ptr<Mesh> MeshLoader::CreateFromArrays(const std::vector<Vertex>& vertices,
                                                    const std::vector<uint32_t>& indices) {

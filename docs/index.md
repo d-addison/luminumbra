@@ -43,6 +43,8 @@ See [world format compatibility](engine-guide.md).
   the commands and default-seed findings for prop, roof and terrain seam checks.
 - [Installed static prefab preview](static-preview.md) describes the neutral
   production renderer, supported materials, camera and capture evidence.
+- [Shader-ball look-dev suite](@ref shaderball-lookdev) shows every finish class under
+  five pinned rigs and fails a finish that leaves its class bands.
 - [Persistent viewport host](persistent-viewport.md) describes authenticated
   complete-state updates and installed-host acceptance, with remaining Blender work.
 - [SHIELD signed-distance-field contract](shield/sdf-contract.md) defines the
@@ -52,6 +54,8 @@ See [world format compatibility](engine-guide.md).
 - [Distant world and distant simulation contract](distant-world.md) defines
   the 16 km volumetric far representation, persistent active regions, the
   per-system distant policy, format additions and the performance contract.
+- [Pristine terrain pages and the 16 km ladder](@ref far-pristine-pages) covers
+  count-bounded cave depth extensions and the remaining work for issue 131.
 - [Far authority overlay](far-authority-overlay.md) documents the FSV1 byte
   layout, limits and refusal table for edit-baked far bricks.
 - [Generated roadmap](roadmap-generated.md) maps issue dependencies across

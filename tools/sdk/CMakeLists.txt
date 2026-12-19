@@ -3,6 +3,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/engine_version.cmake")
     luminumbra_read_version()
     project(Luminumbra VERSION "${LUMINUMBRA_VERSION_NUMERIC}" LANGUAGES NONE)
+    option(LUMINUMBRA_SDK_RUNTIME "Build the C++20 runtime and optional services" ON)
+    if(LUMINUMBRA_SDK_RUNTIME)
+        enable_language(CXX)
+    endif()
+else()
+    set(LUMINUMBRA_SDK_RUNTIME ON)
 endif()
 
 get_filename_component(SDK_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
@@ -31,6 +37,68 @@ set_target_properties(luminumbra_module_contracts PROPERTIES EXPORT_NAME ModuleC
 target_link_libraries(luminumbra_module_contracts INTERFACE luminumbra_abi)
 target_compile_features(luminumbra_module_contracts INTERFACE cxx_std_20)
 
+# Keep native plugins on the C ABI. These archives use the host C++ toolchain.
+if(LUMINUMBRA_SDK_RUNTIME)
+    set(core "${SDK_ROOT}/src/luminumbra_common/core")
+    add_library(luminumbra_runtime STATIC
+        "${core}/LifecycleGraph.cpp" "${core}/ModuleRegistry.cpp" "${core}/PhaseScheduler.cpp")
+    add_library(luminumbra_simulation_clock STATIC "${core}/SimulationClock.cpp")
+    add_library(luminumbra_commands STATIC "${core}/CommandRegistry.cpp")
+    add_library(luminumbra_fields STATIC "${core}/FieldService.cpp")
+
+    add_library(Luminumbra::Runtime ALIAS luminumbra_runtime)
+    add_library(Luminumbra::SimulationClock ALIAS luminumbra_simulation_clock)
+    add_library(Luminumbra::Commands ALIAS luminumbra_commands)
+    add_library(Luminumbra::Fields ALIAS luminumbra_fields)
+    set_target_properties(luminumbra_runtime PROPERTIES EXPORT_NAME Runtime)
+    set_target_properties(luminumbra_simulation_clock PROPERTIES EXPORT_NAME SimulationClock)
+    set_target_properties(luminumbra_commands PROPERTIES EXPORT_NAME Commands)
+    set_target_properties(luminumbra_fields PROPERTIES EXPORT_NAME Fields)
+    foreach(target IN ITEMS luminumbra_runtime luminumbra_simulation_clock luminumbra_commands luminumbra_fields)
+        set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_EXTENSIONS OFF)
+        target_link_libraries(${target} PUBLIC luminumbra_module_contracts)
+        # Match the composed build's FP contract, including inline clock operations.
+        if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+            if(MSVC)
+                target_compile_options(${target} PUBLIC /fp:precise)
+            else()
+                target_compile_options(${target} PUBLIC -ffp-contract=off)
+            endif()
+        endif()
+        install(TARGETS ${target} EXPORT LuminumbraTargets ARCHIVE DESTINATION lib COMPONENT SDK)
+    endforeach()
+
+    foreach(header IN ITEMS SimulationClock.h CommandRegistry.h Behavior.h OrderedEventBus.h FieldService.h)
+        configure_file("${core}/${header}" "${SDK_INCLUDE_DIR}/luminumbra/core/${header}" COPYONLY)
+        install(FILES "${SDK_INCLUDE_DIR}/luminumbra/core/${header}"
+            DESTINATION include/luminumbra/core COMPONENT SDK)
+    endforeach()
+else()
+    set(sdk_version_options ARCH_INDEPENDENT)
+endif()
+
+# The source contract audits this directory, including inactive branches.
+# Also reject changes made later by other directories of the composed build.
+function(luminumbra_sdk_dependencies mode)
+    get_property(targets DIRECTORY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(target IN LISTS targets)
+        foreach(property IN ITEMS SOURCES INTERFACE_SOURCES LINK_LIBRARIES INTERFACE_LINK_LIBRARIES
+                                  INCLUDE_DIRECTORIES INTERFACE_INCLUDE_DIRECTORIES)
+            get_property(actual TARGET ${target} PROPERTY ${property})
+            if(mode STREQUAL "record")
+                set_property(TARGET ${target} PROPERTY SDK_${property} "${actual}")
+            else()
+                get_property(expected TARGET ${target} PROPERTY SDK_${property})
+                if(NOT "${actual}" STREQUAL "${expected}")
+                    message(FATAL_ERROR "External SDK dependency on ${target} (${property}): ${actual}")
+                endif()
+            endif()
+        endforeach()
+    endforeach()
+endfunction()
+luminumbra_sdk_dependencies(record)
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL luminumbra_sdk_dependencies check)
+
 install(TARGETS luminumbra_abi luminumbra_module_contracts EXPORT LuminumbraTargets
     COMPONENT SDK)
 install(EXPORT LuminumbraTargets NAMESPACE Luminumbra::
@@ -50,7 +118,7 @@ configure_package_config_file("${CMAKE_CURRENT_LIST_DIR}/LuminumbraConfig.cmake.
     "${CMAKE_CURRENT_BINARY_DIR}/LuminumbraConfig.cmake"
     INSTALL_DESTINATION lib/cmake/Luminumbra)
 write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/LuminumbraConfigVersion.cmake"
-    VERSION "${Luminumbra_VERSION}" COMPATIBILITY SameMinorVersion ARCH_INDEPENDENT)
+    VERSION "${Luminumbra_VERSION}" COMPATIBILITY SameMinorVersion ${sdk_version_options})
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/LuminumbraConfig.cmake"
               "${CMAKE_CURRENT_BINARY_DIR}/LuminumbraConfigVersion.cmake"
     DESTINATION lib/cmake/Luminumbra COMPONENT SDK)

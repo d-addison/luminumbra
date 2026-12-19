@@ -2,6 +2,7 @@
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/DiagnosticTargets.h"
 
+#include <glad/glad.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 

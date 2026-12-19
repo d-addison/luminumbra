@@ -15,7 +15,7 @@ The current milestone is [v0.3.3 — Distant creatures and far-world binding](ht
 - **Diagnostics-only binding** can connect Ladder to a running session.
   Ordinary supported sessions still need production binding in v0.3.3.
 - **Creature simulation** covers the regional transaction, retention,
-  policy identity, coarse steps and AI admission. Population activation and
+  policy identity, coarse steps, session tiers and controller continuation. Population activation and
   deterministic promotion and demotion remain in v0.3.3.
 - **Deferred native qualification** belongs to v0.3.4. The tests below identify
   what can be checked in isolation. They confer no native or visual approval.
@@ -28,7 +28,7 @@ The packaged `data/common/systems.json` enables `sim.active_regions`. In
 `src/luminumbra_common/world/GameSession.cpp`, `GameSession::GameSession`
 selects regional water, host integration and elapsed-time consumers.
 `TickSimulation` runs the regional schedule. Idle retention ignores streamed
-residency under [authority rules revision 20](@ref simulation-authority-compatibility).
+residency under [authority rules revision 22](@ref simulation-authority-compatibility).
 Profiling is deferred to v0.8.0 ([#610](https://github.com/d-addison/luminumbra/issues/610)).
 
 - **Clock, cadence and hashes.** `GameSession::RunRegionScheduler` calls
@@ -194,14 +194,16 @@ The [coarse kernel](@ref creature-coarse) in
 creatures. `test/common/CreatureCoarse_test.cpp` checks the ecology hash
 across worker counts and reload. `test/ai/creature_region_gates_test.cpp`
 checks the captured tier for actors and neighbors.
+`test/common/GameSessionCreatures_test.cpp` covers session tier selection,
+controller reconstruction across reload, sealed corners in both movement
+lanes and the plant cadence, resume and uptake overrides.
 
 **Remaining work for v0.3.3.** [#137](https://github.com/d-addison/luminumbra/issues/137)
 and [#251](https://github.com/d-addison/luminumbra/issues/251) track the distant
 simulation work (DS S8).
 
-- Complete session tiers, controller and physics reconstruction, frozen
-  border traversal and deterministic promotion and demotion.
-- Activate population and exercise populated replay and a 30-minute
+- Activate population and exercise deterministic promotion and demotion.
+- Exercise populated replay and a 30-minute
   headless comparison of uninterrupted and save/load runs with matching
   persistent IDs, references and hashes, recorded travel and promotion, and
   failing controls for missing transitions, empty rosters and altered state.
@@ -501,45 +503,26 @@ The complete engine-linked headless/save tests, including the new integration
 cases and original flaky test, and pinned engine hash tests remain unexecuted.
 Acceptance contract documents and fixture bytes are unchanged.
 
-### Ground settling uses procedural height only
+### Ground settling on edited terrain
 
-Ground settling is a function of the persisted object state, the due tick and the
-seed-derived procedural heightfield. Both spawn-time and due-tick settling use
-`SHIELD_WorldSystem::GetTerrainHeightAt`; neither path reads chunks, parked data,
-the durable inventory or files. The world-system terrain preparation and probe
-APIs have been removed. Resident and reloaded terrain can contain different
-columns, and full SDF and coarse heightmap chunks can represent different surfaces;
-none of those representations chooses a ground object's permanent height.
+At spawn and on due ticks an unsettled object searches downwards from its
+millimetre position. A full edited slab replaces the seed-derived surface in
+its vertical interval. The first air-to-solid crossing supports the object.
+This includes cave floors and the tops of structures. An underside cannot
+support an object and a cut can remove the original surface entirely.
+Elsewhere the procedural heightfield is authoritative, including in columns
+with generated caves, generated structures or water-only records.
 
-The existing finite position and horizontal/vertical bounds still apply. A finite,
-in-range procedural surface at or below the requested position settles the object
-in millimetres. A surface above it leaves the object unsettled. Due-region heights
-remain keyed by object id; the store still settles first, ages next and despawns
-last in ascending id order.
+The owner publishes immutable edit lattices with the collision column index.
+Committed records can be read by chunk key from the saved generation. Missing
+or malformed authority fails the operation before a spawn or age change.
+The query never samples a streamed mesh or chooses a representation by LOD.
+Existing bounds, rounding, active-age and despawn order are unchanged.
 
-Terrain-edit-aware settling is a documented limitation: terrain edits, caves and
-structures do not affect settling. An object can therefore settle somewhere that
-differs from the visible or edited surface. Supporting those surfaces requires a
-separate deterministic simulation terrain contract.
-
-Headless regressions cover:
-
-- A persisted unsettled object outside the boot area has pristine resident terrain
-  in the original session and no resident, parked or durable column after reopening.
-  Five identical pinned-region ticks compare exact serialized ground stores, world
-  hashes, schedules and notifications. A second object despawns on its first tick
-  with the settled height in its notification. Subsequent spawns and final saved
-  ground-file bytes also match.
-- Fractional positions settle to the same procedural height with an absent column,
-  full generated SDF, a coarse heightmap, an edited column and a nearby edit.
-  Restored unsettled objects settle to that height on their next due tick.
-- Spawn publication uses the procedural height; quantization, position refusal and
-  generated cave/structure independence remain covered. An unavailable committed
-  terrain loader receives zero calls during spawn and due-tick settling.
-
-Tests solely for missing-band probing, batch probing and committed terrain
-acquisition were removed with those APIs. The completed-work, despawn/reopen,
-consumer-fault and storm-epoch regressions remain.
+Headless regressions compare the serialized object store and world hash after
+reopening an edited column with a suspended slab and a lower floor. They also
+cover generated full and coarse terrain, unavailable committed records,
+out-of-range positions, notification heights and despawn on the first due tick.
 
 The sibling sweep found these residency-dependent water paths, left unchanged:
 `SHIELD_WorldSystem::update` passes its streaming map to `WaterSystem::update`.

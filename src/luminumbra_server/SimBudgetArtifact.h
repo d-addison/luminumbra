@@ -140,28 +140,29 @@ inline void AppendSimBudgetPassArtifact(nlohmann::json& artifact,
     artifact["sim_budget"] = SimBudgetBlockJson(run);
 }
 
-// Evaluates a budget profile against the collector's stage ticks. The engine emits no residency
-// samples yet, so every profile residency class is reported as unevaluated. Disabled collectors
-// yield a passing verdict without evaluation.
+// Both timed stages and deterministic work counters use inclusive per-tick limits.
 inline luminumbra::simulation::BudgetVerdict
 EvaluateSimBudgetProfile(const luminumbra::simulation::SimBudgetProfile& profile,
                          const luminumbra::simulation::SimBudgetTelemetry& telemetry) {
     using namespace luminumbra::simulation;
-    if (!telemetry.Enabled())
-        return BudgetVerdict{};
     std::vector<StageTick> ticks;
-    const auto& by_stage = telemetry.SamplesByStage();
-    for (std::size_t i = 0; i < kSimBudgetStageNames.size(); ++i) {
-        for (const auto& sample : by_stage[i]) {
-            StageTick tick;
-            tick.stage = std::string(kSimBudgetStageNames[i]);
-            tick.tick = sample.tick;
-            tick.work = sample.work;
-            ticks.push_back(std::move(tick));
+    const auto append = [&](const auto& names, const auto& traces) {
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const std::string name(names[i]);
+            if (profile.stage_max_work.contains(name))
+                for (const auto& sample : traces[i])
+                    ticks.push_back({name, sample.tick, sample.work});
         }
+    };
+    append(kSimBudgetStageNames, telemetry.SamplesByStage());
+    append(kSimWorkNames, telemetry.WorkItems());
+    std::vector<ResidencySample> residency;
+    for (std::size_t i = 0; i < kSimResidencyNames.size(); ++i) {
+        const auto& stats = telemetry.Residency()[i];
+        if (stats.observed)
+            residency.push_back({std::string(kSimResidencyNames[i]), stats.peak_bytes});
     }
-    const std::vector<ResidencySample> no_residency;
-    return EvaluateSimBudget(profile, ticks, no_residency);
+    return EvaluateSimBudget(profile, ticks, residency);
 }
 
 // Additive enforcement block under artifact["sim_budget"]["enforcement"]. Does nothing (and
@@ -176,6 +177,20 @@ AppendSimBudgetEnforcement(nlohmann::json& artifact,
     if (!first.Enabled() || !artifact.contains("sim_budget"))
         return luminumbra::simulation::BudgetVerdict{};
     const luminumbra::simulation::BudgetVerdict verdict = EvaluateSimBudgetProfile(profile, first);
+    if (!profile.residency_max_bytes.empty()) {
+        auto& rows = artifact["residency"] = nlohmann::json::array();
+        for (const auto& [name, limit] : profile.residency_max_bytes) {
+            for (std::size_t i = 0; i < luminumbra::simulation::kSimResidencyNames.size(); ++i) {
+                const auto& stats = first.Residency()[i];
+                if (stats.observed && name == luminumbra::simulation::kSimResidencyNames[i])
+                    rows.push_back({{"class", name},
+                                    {"resident_bytes", stats.resident_bytes},
+                                    {"peak_bytes", stats.peak_bytes},
+                                    {"count", stats.count},
+                                    {"budget_bytes", limit}});
+            }
+        }
+    }
     nlohmann::json violations = nlohmann::json::array();
     for (const auto& violation : verdict.violations) {
         const bool is_stage = violation.kind == BudgetViolation::Kind::Stage;

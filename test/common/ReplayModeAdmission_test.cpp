@@ -411,8 +411,8 @@ TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentity
     ASSERT_EQ(RunRecord(options), 0) << logs.str();
     // Two consecutive little-endian length-prefixed identities, with the new-world
     // calendar and the original preset/species hash, even with an authored policy.
-    // Revision 18 plant persistence replaced the revision 17 identity 00ada289355652b6.
-    const std::string pinned = std::string("\x10\0\0\0", 4) + "7b722d49f1a418bd" +
+    // Revision 19 source activity replaced the revision 18 identity 7b722d49f1a418bd.
+    const std::string pinned = std::string("\x10\0\0\0", 4) + "018fcb6984d41804" +
                                std::string("\x10\0\0\0", 4) + "a6863d1779c2f6b9";
     EXPECT_NE(std::string(hello.begin(), hello.end()).find(pinned), std::string::npos);
     EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);
@@ -1133,12 +1133,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 20u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 22u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 15; ++mutation) {
+    for (unsigned mutation = 0; mutation < 17; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1202,11 +1202,21 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "c77b015c7d1db61a";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 18;
-        } else {
+        } else if (mutation == 14) {
             // Revision 19 predates stable plant persistence and checkpoint identity.
             changed.header.system_config_identity = "817f21186553d7c7";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 19;
+        } else if (mutation == 15) {
+            // Revision 20 predates creature tier selection and coarse steps.
+            changed.header.system_config_identity = "85ad75eb0241b724";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 20;
+        } else {
+            // Revision 21 predates source-inclusive water activity and edited-terrain settling.
+            changed.header.system_config_identity = "150e44861315f399";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 21;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {

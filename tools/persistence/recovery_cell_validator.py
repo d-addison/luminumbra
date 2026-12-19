@@ -148,19 +148,34 @@ def ordering_check(events, phases):
         before = model.durable_image(events[:start])
         tail = events[:end]
         after = model.durable_image(tail)
-        if before.get(INDEX) == after.get(INDEX) or INDEX not in after:
+        restore = phase["kind"] in ("restore", "abort")
+        matching = before.get(INDEX) == after.get(INDEX)
+        if not restore and (matching or INDEX not in after):
             continue
-        index_sequence = model.first_durable_sequence(tail, INDEX, after[INDEX], after=start)
-        for path, data in after.items():
-            if path == INDEX or path.startswith("journal") or before.get(path) == data:
-                continue
+        paths = before.keys() | after.keys() if restore else after.keys()
+        changed = sorted(path for path in paths if path != INDEX and not path.startswith("journal")
+                         and before.get(path) != after.get(path))
+        if not changed:
+            continue
+        if matching:
+            index_sequence = model.first_parent_sync(tail, INDEX, after.get(INDEX), after=start)
+        else:
+            index_sequence = model.first_durable_sequence(tail, INDEX, after.get(INDEX), after=start)
+        for path in changed:
+            data = after.get(path)
             payload_sequence = model.first_durable_sequence(tail, path, data, after=start)
-            if payload_sequence is None or index_sequence is None:
-                continue
+            if index_sequence is None or payload_sequence is None:
+                raise ValueError(f"{phase['kind']}: missing index parent or payload barrier for {path}")
             applicable += 1
-            restore = phase["kind"] == "restore"
-            if (restore and index_sequence > payload_sequence) or (not restore and payload_sequence >= index_sequence):
-                raise ValueError(f"{phase['kind']}: {path} durable at {payload_sequence}, index at {index_sequence}")
+            # A cut after unlink can leave a live absence and a durable name.
+            # Syncing their shared parent then confirms both at once. A new
+            # removal during this retry still needs a strictly earlier barrier.
+            already_unlinked = (phase["kind"] == "restore" and data is None
+                                and path not in phase.get("live_paths", before))
+            if ((restore and (index_sequence > payload_sequence
+                              or (index_sequence == payload_sequence and not already_unlinked)))
+                    or (not restore and payload_sequence >= index_sequence)):
+                raise ValueError(f"{phase['kind']}: {path} durable at {payload_sequence}, index parent at {index_sequence}")
     return applicable
 
 
@@ -196,8 +211,11 @@ def validate(directory, expected=None, events=None, phases=(), completed=True,
             checks[-1].update(status="not_applicable", reason="one side never changes in the phase", count=1)
 
     def durable():
-        if model.durable_image(events) != image:
+        identities = {}
+        if model.durable_image(events, identities=identities) != image:
             raise ValueError("completion left live bytes or namespace entries that were not durable")
+        if expected is not None and "journal" in identities:
+            raise ValueError("completed tree retains a durable journal directory")
     if events is not None and completed:
         check("durable_at_completion", durable)
     else:

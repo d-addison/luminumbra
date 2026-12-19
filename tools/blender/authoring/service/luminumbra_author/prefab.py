@@ -4,7 +4,7 @@ import struct
 import hashlib
 
 from .contracts import ID, MAX_DOCUMENT, MAX_OUTPUT, MAX_SNAPSHOT, PREFAB_PROFILE, canonical, digest, require
-from .formats import validate_glb
+from .formats import FINISH_EXTENSIONS, FINISH_KEY, LEGACY_FINISHES, has_kit_finishes, validate_glb
 
 PROFILE = PREFAB_PROFILE
 SCHEMA = "luminumbra.asset.prefab.v1"
@@ -112,7 +112,8 @@ def image_size(data, mime):
 
 class PrefabPlan:
     def __init__(self, data, asset_id):
-        self.document = validate_glb(data)
+        self.document = validate_glb(data, prefab=True)
+        self.kit_finishes = has_kit_finishes(self.document)
         document = self.document
         json_size = struct.unpack_from("<I", data, 12)[0]
         require(json_size <= MAX_DOCUMENT, "prefab.document_budget", "Prefab JSON exceeds 1 MiB.")
@@ -124,6 +125,9 @@ class PrefabPlan:
         self.binary = self.binary[:buffers[0]["byteLength"]]
         require(not document.get("skins") and not document.get("animations"),
                 "prefab.static", "Use the character profile for skins or animation.")
+        # Only direct material dictionaries may carry finish extensions. The
+        # native kit validator checks class limits on the original UV coverage.
+        materials = {id(m) for m in document["materials"]} if self.kit_finishes else set()
         pending = [document]
         while pending:
             value = pending.pop()
@@ -131,9 +135,10 @@ class PrefabPlan:
                 pending.extend(value)
             elif isinstance(value, dict):
                 extensions = value.get("extensions", {})
-                require(isinstance(extensions, dict) and extensions.keys() <= {"KHR_texture_transform"}
+                allowed = FINISH_EXTENSIONS if id(value) in materials else {"KHR_texture_transform"}
+                require(isinstance(extensions, dict) and extensions.keys() <= allowed
                         and all(isinstance(extension, dict) for extension in extensions.values()),
-                        "prefab.extension", "This prefab profile supports only texture-transform extensions.")
+                        "prefab.extension", "Unsupported extension or location in this prefab profile.")
                 pending.extend(value.values())
         self.tasks, self.materials, self.meshes = {}, {}, {}
         self.material_cache, self.mesh_cache = {}, {}
@@ -150,6 +155,34 @@ class PrefabPlan:
                             "meshes": dict(sorted(self.meshes.items())),
                             "materials": dict(sorted(self.materials.items())),
                             "runtime_components": False}
+
+    def bind_finishes(self, compiled):
+        """Join the full GLB readback before publication, independent of primitive order."""
+        sources = self.document["materials"]
+        records = compiled.get("materials") if isinstance(compiled, dict) else None
+        require(isinstance(records, list) and len(records) == len(sources)
+                and compiled.get("schema") == "luminumbra.kit_finishes.v1",
+                "output.finish", "Invalid compiled finish table.")
+        bindings = {}
+        for index, key in self.material_cache.items():
+            if index is None:
+                continue
+            source, record = sources[index], records[index]
+            kind = source["extras"].get(FINISH_KEY)
+            require(isinstance(record, dict) and "class" in record
+                    and (record["class"] == kind if kind is not None
+                         else record["class"] in ("matte_dielectric", "glass")),
+                    "output.finish", "Compiled finish class differs from source.", key)
+            if kind not in LEGACY_FINISHES and kind is not None:
+                for layer in source.get("extensions", {}).values():
+                    require(all(record.get(k) == v for k, v in layer.items()),
+                            "output.finish", "Compiled layer differs from source.", key)
+            require(key not in bindings or record == bindings[key],
+                    "prefab.identity", "Different finishes share one persistent ID.", key)
+            bindings[key] = record
+        for key, record in bindings.items():
+            if record["class"] not in LEGACY_FINISHES:
+                self.materials[key]["finish"] = record
 
     def add_task(self, identity_data, kind, payload, arguments, signature=None):
         key = digest(canonical(identity_data))
@@ -181,8 +214,10 @@ class PrefabPlan:
         require(type(view.get("buffer")) is int and view["buffer"] == 0
                 and all(type(v) is int for v in (stride, count, start, offset, length))
                 and count > 0 and width <= stride <= 252 and start >= 0 and offset >= 0
+                and start % sizes[component] == offset % sizes[component] == 0
+                and ("byteStride" not in view or stride % 4 == 0)
                 and start + length <= len(self.binary) and offset + (count-1)*stride + width <= length,
-                "prefab.accessor", "Attribute data exceeds its embedded buffer view.")
+                "prefab.accessor", "Check attribute alignment, stride and embedded buffer view bounds.")
         normalized = accessor.get("normalized", False)
         require(type(normalized) is bool, "prefab.accessor", "normalized must be boolean.")
         self.accessor_bytes += count * width
@@ -357,8 +392,11 @@ class PrefabPlan:
             local = transform(node)
             world = multiply(parent_world, local)
             require(all(math.isfinite(v) and abs(v) <= 1e30 for v in world), "prefab.transform", "World transform overflow.")
+            # Match the runtime's affine check before compiling any members.
+            world_det = determinant(world)
+            require(abs(world_det) > 1e-12, "prefab.transform", "World transform is singular.", key)
             record = {"id": key, "label": node.get("name", ""), "parent": parent, "local_matrix": local,
-                      "reverse_front_face": determinant(world) < 0}
+                      "reverse_front_face": world_det < 0}
             require(isinstance(record["label"], str), "prefab.label", "Node labels must be strings.")
             if "mesh" in node:
                 record["mesh"] = self.mesh(node["mesh"])

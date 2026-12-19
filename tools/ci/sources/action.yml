@@ -14,17 +14,25 @@ runs:
   using: composite
   steps:
     - id: sources
+      if: env.CI_TOOLCHAIN_IMAGE == ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.checkout }}scratch/fast-deps
         key: sources-v1-${{ runner.os }}-${{ inputs.profile }}-${{ github.workflow == 'Daily Windows' && 'daily-' || '' }}${{ hashFiles(format('{0}CMakeLists.txt', inputs.checkout), format('{0}vendor/CMakeLists.txt', inputs.checkout), format('{0}tools/ci/deps-lock.json', inputs.checkout), format('{0}tools/ci/offline_deps.py', inputs.checkout), format('{0}tools/ci/path_safety.py', inputs.checkout), format('{0}tools/ci/jolt_startup.py', inputs.checkout), format('{0}cmake/jolt_startup.cmake', inputs.checkout), format('{0}cmake/patches/jolt-startup.*', inputs.checkout), format('{0}vendor/rmlui/rmlui-6.1-source.json', inputs.checkout)) }}
+    - if: env.CI_TOOLCHAIN_IMAGE != ''
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        CHECKOUT: ${{ inputs.checkout }}
+      run: |
+        python3 -I -B "$GITHUB_ACTION_PATH/../image/runner.py" seed --profile "$PROFILE" --root "${CHECKOUT:-.}"
     - id: stage
       shell: bash
       env:
         PROFILE: ${{ inputs.profile }}
         RUNTIME: ${{ inputs.python }}
         CHECKOUT: ${{ inputs.checkout }}
-        HIT: ${{ steps.sources.outputs.cache-hit }}
+        HIT: ${{ env.CI_TOOLCHAIN_IMAGE != '' && 'true' || steps.sources.outputs.cache-hit }}
       run: |
         if [[ "$RUNNER_OS" == Windows ]]; then RUNTIME=$(cygpath -u "$RUNTIME"); fi
         helper="$GITHUB_ACTION_PATH/../offline_deps.py"
@@ -42,7 +50,7 @@ runs:
           fi
         fi
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: success() && steps.stage.outputs.oversize != 'true' && steps.sources.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'schedule') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')
+      if: success() && env.CI_TOOLCHAIN_IMAGE == '' && steps.stage.outputs.oversize != 'true' && steps.sources.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'schedule') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')
       with:
         path: ${{ inputs.checkout }}scratch/fast-deps
         key: ${{ steps.sources.outputs.cache-primary-key }}

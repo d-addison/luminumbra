@@ -8,7 +8,6 @@ src/luminumbra_client/rendering/FarWorldReplayGl.cpp kBufferBindings
 src/luminumbra_client/rendering/FarWorldReplayGl.cpp kBufferTargets
 src/luminumbra_client/rendering/FarWorldReplayGl.cpp kEnables
 src/luminumbra_client/rendering/FarWorldReplayGl.cpp kUnpackNames
-src/luminumbra_client/rendering/ImpostorBake.cpp pack_names
 src/luminumbra_client/rendering/ProgramBinaryCache.cpp constants
 src/luminumbra_client/rendering/ProgramBinaryCache.cpp m_state
 src/luminumbra_client/rendering/RenderPipeline.cpp required_passes
@@ -21,7 +20,6 @@ src/luminumbra_common/body/BodyIntent.h kVerbTable
 src/luminumbra_common/core/DeterministicScriptMath.cpp coefficients
 src/luminumbra_common/core/DeterministicScriptMath.cpp coefficients
 src/luminumbra_server/HeavyComparison.h fields
-src/luminumbra_server/HeavyComparison.h kTable
 test/ai/creature_identity_test.cpp expected
 test/audio/audio_physics_binding_test.cpp wave
 test/audio/audio_physics_binding_test.cpp wave

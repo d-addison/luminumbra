@@ -50,6 +50,41 @@ import math
 import sys
 
 
+# Render-only material IDs in plant_procgen.frag. The grass and marker ID (3)
+# is shared by unrelated surfaces and must never enter the leaf measurements.
+PROCGEN_LEAF = 201
+PROCGEN_BARK = 202
+
+
+def measure_plants(stream, rgb):
+    """Read native top-down P5 material IDs and measure the aligned display pixels."""
+    height, width = rgb.shape[:2]
+    header = f"P5\n{width} {height}\n255\n".encode("ascii")
+    if stream.read(len(header)) != header:
+        raise ValueError("expected a frame-sized P5 plant material mask")
+    materials = stream.read(width * height + 1)
+    if len(materials) != width * height:
+        raise ValueError("wrong plant material mask length")
+    frame = memoryview(rgb.reshape(-1, 3))
+    red = green = saturation = 0.0
+    leaves = plants = 0
+    for i, material in enumerate(materials):
+        if material != PROCGEN_LEAF and material != PROCGEN_BARK:
+            continue
+        r, g, b = frame[i, 0], frame[i, 1], frame[i, 2]
+        peak = max(r, g, b)
+        saturation += (peak - min(r, g, b)) / peak if peak else 0.0
+        plants += 1
+        if material == PROCGEN_LEAF:
+            leaves += 1
+            red += r
+            green += g
+    if not plants:
+        raise ValueError("no visible procedural plants")
+    return {"leaf_pixels": leaves, "leaf_rg": red / green if green else None,
+            "plant_pixels": plants, "plant_mean_saturation": saturation / plants}
+
+
 THRESHOLDS = {
     # --- shared analysis scale (FrameHealthThresholds::analysis_reference_height) ---
     "analysis_reference_height": 800,

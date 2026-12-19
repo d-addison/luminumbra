@@ -322,6 +322,10 @@ protected:
         EXPECT_EQ(manifest.at("complete"), true);
         EXPECT_EQ(manifest.at("gbuffer_dimensions"), (nlohmann::json{kExtent, kExtent}));
         EXPECT_EQ(manifest.at("lighting_sources").at("aerial-opacity").at("status"), "captured");
+        const auto& weather = manifest.at("weather");
+        EXPECT_EQ(weather.at("driven"), false);
+        EXPECT_FLOAT_EQ(weather.at("rain_intensity").get<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(weather.at("fog_density").get<float>(), 0.05f);
         ASSERT_NO_FATAL_FAILURE(ExpectLightingEvidence(directory, manifest));
     }
 
@@ -410,6 +414,11 @@ private:
 
 TEST_F(TerrainCoverageCaptureGl, SyntheticPlanesAndCallerStateSurviveReadback) {
     RenderPipeline pipeline;
+    // A snow scene can override a simulated storm just before capture.
+    WeatherRenderState storm;
+    storm.rain_intensity = storm.storm_intensity = 1.0f;
+    pipeline.set_weather_state(storm);
+    pipeline.set_weather(WeatherType::Snow, 1.0f);
     Systems::TerrainGenParams params;
     params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
     Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);

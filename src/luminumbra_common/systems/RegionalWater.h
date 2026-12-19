@@ -165,8 +165,7 @@ public:
                std::uint64_t tick,
                std::span<const std::shared_ptr<Chunk>> participants,
                std::span<const RegionPlan> regions);
-    // Explicit production entry for source-inclusive activity. Shipping callers select
-    // it only through kSourceInclusiveActivity; Begin retains the existing contract.
+    // Production steps finalize activity once, at publication after all staged seams.
     // Preparation must precede the first source/interior/face on each target.
     void BeginSourceActivity(world::ActiveRegionLedger& ledger,
                              std::uint64_t tick,

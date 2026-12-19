@@ -6,6 +6,12 @@ target_include_directories(frame_attribution_test_support PRIVATE ../src)
 target_link_libraries(frame_attribution_test_support PRIVATE gtest_main)
 luminumbra_configure_first_party_target(frame_attribution_test_support)
 
+# The registry and the CPU cache tests use the same binary format implementation.
+add_library(program_binary_cache_test_support STATIC
+    ../src/luminumbra_client/rendering/ProgramBinaryCache.cpp
+)
+target_include_directories(program_binary_cache_test_support PRIVATE ../src)
+
 add_library(gl_debug_groups_test_support STATIC
     ../src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp
 )
@@ -171,9 +177,6 @@ add_executable(asset_processor_round_trip_test
     tools/asset_processor_round_trip_test.cpp
     tools/alpha_cutoff_qualification_test.cpp
     tools/skeletal_asset_round_trip_test.cpp
-    authoring/BodyRootPath_test.cpp
-    rendering/BodyPalette_test.cpp
-    ../src/luminumbra_client/app/BodyKit.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
 )
@@ -211,6 +214,7 @@ if(TARGET AssetProcessor)
 endif()
 
 target_link_libraries(asset_processor_round_trip_test PRIVATE
+    kit_finish
     gtest_main
     stb_headers
     luminumbra_common
@@ -223,21 +227,37 @@ elseif(TARGET meshoptimizer::meshoptimizer)
 endif()
 luminumbra_pin_fp_determinism(asset_processor_round_trip_test)
 
-# This geometry-only compiler/runtime target does not build or start the client.
-add_executable(morph_asset_test
-    tools/morph_asset_test.cpp
+# Import test support shared by the geometry and client staging tests.
+add_library(asset_import_test_support STATIC
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/MorphMesh.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/RigCompanion.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
-target_include_directories(morph_asset_test PRIVATE ../src)
-target_include_directories(morph_asset_test SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(morph_asset_test PRIVATE gtest_main nlohmann_json meshoptimizer stb_headers
+target_include_directories(asset_import_test_support PRIVATE ../src)
+target_include_directories(asset_import_test_support SYSTEM PRIVATE ../vendor/cgltf)
+target_link_libraries(asset_import_test_support PRIVATE kit_finish nlohmann_json meshoptimizer stb_headers
     prefab_digest_test_support)
+luminumbra_configure_first_party_target(asset_import_test_support)
+luminumbra_pin_fp_determinism(asset_import_test_support)
+
+add_executable(morph_asset_test tools/morph_asset_test.cpp)
+target_include_directories(morph_asset_test PRIVATE ../src)
+target_link_libraries(morph_asset_test PRIVATE gtest_main nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(morph_asset_test)
 luminumbra_pin_fp_determinism(morph_asset_test)
+
+# Client admission of generated kits without the game, window system or a GPU.
+add_executable(client_body_kit_test
+    authoring/BodyRootPath_test.cpp
+    rendering/BodyPalette_test.cpp
+    ../src/luminumbra_client/app/BodyKit.cpp
+    ../src/luminumbra_common/animation/BodyPalette.cpp)
+target_include_directories(client_body_kit_test PRIVATE ../src)
+target_link_libraries(client_body_kit_test PRIVATE gtest_main nlohmann_json asset_import_test_support)
+luminumbra_configure_first_party_target(client_body_kit_test)
+luminumbra_pin_fp_determinism(client_body_kit_test)
 
 # The palette primitive has no client or world-service dependency.
 add_executable(palette_table_test
@@ -334,6 +354,7 @@ add_test(NAME MovingResidencyContract
 set_tests_properties(MovingResidencyContract PROPERTIES LABELS "streaming")
 
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
+    common/GameSessionCreatures_test.cpp
     common/CreatureCoarse_test.cpp
     common/RegionRng_test.cpp
     ai/creature_region_gates_test.cpp
@@ -400,7 +421,6 @@ add_executable(common_tests
     rendering/ShaderSource_test.cpp
     ../src/luminumbra_client/rendering/ShaderSource.cpp
     rendering/ProgramBinaryCache_test.cpp
-    ../src/luminumbra_client/rendering/ProgramBinaryCache.cpp
     ../src/luminumbra_client/rendering/FarWorldDiagnostics.cpp
     ../src/luminumbra_client/rendering/FarWorldRenderer.cpp
     ../src/luminumbra_client/rendering/FarVolumeHandoff.cpp
@@ -436,6 +456,7 @@ add_executable(common_tests
     common/DeterministicWorkBudget_test.cpp
     common/HeavyComparison_test.cpp
     common/SimBudgetProfile_test.cpp
+    common/SimBudgetEnforcement_test.cpp
     common/JobSystem_test.cpp
     common/JobWatchdog_test.cpp
     audio/AudioBankIntegrity_test.cpp
@@ -489,6 +510,7 @@ add_executable(common_tests
     physics/BodyCollisionAdmission_test.cpp
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
+    physics/BodyContactCourse_test.cpp
     physics/BipedFeelOracle_test.cpp
     physics/HeldObjectCustody_test.cpp
     common/BodyAimTrace_test.cpp
@@ -586,6 +608,7 @@ target_include_directories(common_tests PRIVATE
 )
 
 target_link_libraries(common_tests PRIVATE
+    program_binary_cache_test_support
     meshoptimizer
     gtest_main
     luminumbra_common
@@ -711,6 +734,35 @@ target_link_libraries(world_content_kit_test PRIVATE gtest luminumbra_client)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 
+# Use the same static geometry and lighting passes as the live developer panel.
+set(_browser_fixture "${CMAKE_CURRENT_BINARY_DIR}/kit-browser")
+add_executable(kit_browser_test client/kit_browser_test.cpp
+    ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
+target_include_directories(kit_browser_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(kit_browser_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_BROWSER_FIXTURE="${_browser_fixture}")
+target_link_libraries(kit_browser_test PRIVATE gtest_main luminumbra_client)
+add_dependencies(kit_browser_test asset_processor)
+luminumbra_configure_first_party_target(kit_browser_test)
+add_test(NAME KitBrowserFixture COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/kit_browser.py"
+    "${_browser_fixture}" "$<TARGET_FILE:asset_processor>")
+set_tests_properties(KitBrowserFixture PROPERTIES FIXTURES_SETUP kit_browser)
+add_test(NAME KitBrowserModel COMMAND kit_browser_test --gtest_filter=KitBrowser.*)
+set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser)
+if(UNIX AND NOT APPLE)
+    find_program(KIT_BROWSER_XVFB_RUN xvfb-run)
+    if(KIT_BROWSER_XVFB_RUN)
+        # -noreset keeps the private server up between clients, as for the other Xvfb tests.
+        add_test(NAME KitBrowserCapture COMMAND "${KIT_BROWSER_XVFB_RUN}" -a
+            -s "-screen 0 640x480x24 -noreset"
+            "$<TARGET_FILE:kit_browser_test>" --gtest_filter=KitBrowserCapture.*)
+        set_tests_properties(KitBrowserCapture PROPERTIES FIXTURES_REQUIRED kit_browser
+            ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe;LP_NUM_THREADS=2"
+            RESOURCE_LOCK luminumbra_gl_context)
+    endif()
+endif()
+
 # Physical material registry: strict data load, bank-backed audio fallbacks, burn seeds.
 add_executable(physical_material_test materials/physical_material_test.cpp)
 target_compile_definitions(physical_material_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
@@ -720,6 +772,10 @@ luminumbra_configure_first_party_target(physical_material_test)
 add_test(NAME PhysicalMaterial COMMAND physical_material_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+add_test(NAME WorldContentKitPartAdmission COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_part_admission.py" --processor "$<TARGET_FILE:asset_processor>")
+add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>")
 
 # Discover kits from the reviewed catalog at test time. Keep acquisition out
 # of configure, the default build and the game startup path.
@@ -751,7 +807,7 @@ target_link_libraries(tree_lod_test PRIVATE
 # Rendering defaults and override parsing are pure headers (no client/GL link).
 add_executable(rendering_defaults_test rendering/RenderingDefaults_test.cpp)
 target_include_directories(rendering_defaults_test PRIVATE ../src)
-target_link_libraries(rendering_defaults_test PRIVATE gtest_main)
+target_link_libraries(rendering_defaults_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
 # Render-owned history and reconstruction contracts need no client or graphics device.
@@ -809,6 +865,7 @@ luminumbra_configure_first_party_target(frame_health_test)
 add_executable(capture_manifest_test
     rendering/capture_manifest_test.cpp
     rendering/diagnostic_capture_test.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/DiagnosticStorage.cpp
     rendering/temporal_audit_test.cpp
     rendering/temporal_sequence_test.cpp
     ../src/luminumbra_client/rendering/CaptureManifest.cpp)
@@ -1051,6 +1108,9 @@ endif()
 add_executable(render_smoke_test
     ${GPU_FRAME_ARENA_TEST_SOURCES}
     rendering/diagnostic_attribution_test.cpp
+    rendering/rhi_8r_test.cpp
+    rendering/rhi_8d_test.cpp
+    rendering/rhi_8b_test.cpp
     rendering/RuntimeBootShaderCache_test.cpp
     rendering/RuntimeRecorderArtifactWrite_test.cpp
     rendering/render_smoke_test.cpp
@@ -1238,11 +1298,21 @@ add_executable(pass_context_test
     rendering/rhi_7l_test.cpp
     rendering/rhi_7a_test.cpp
     rendering/rhi_7o_test.cpp
+    rendering/rhi_7i_test.cpp
+    rendering/rhi_7f_test.cpp
+    rendering/rhi_7p_test.cpp
+    rendering/rhi_7w_test.cpp
+    rendering/rhi_7g1_test.cpp
+    rendering/rhi_7g2_test.cpp
+    rendering/rhi_7g3_test.cpp
+    rendering/rhi_7g4_test.cpp
+    rendering/synthetic_mesh_fixture.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
     rendering/foliage_rebuild_test.cpp
     rendering/ground_cover_test.cpp
+    rendering/plant_bake_test.cpp
     rendering/plant_visual_test.cpp
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.
@@ -1251,7 +1321,7 @@ add_executable(pass_context_test
     rendering/hiz_pyramid_test.cpp
 )
 
-add_dependencies(pass_context_test world_content_fixture)
+add_dependencies(pass_context_test world_content_fixture canopy_fixture)
 target_compile_definitions(pass_context_test PRIVATE
     KIT_FIXTURE_DIR="${kit_fixture_dir}"
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
@@ -1356,12 +1426,30 @@ else()
     target_link_libraries(dual_backend_flip_test PRIVATE OpenGL::GL)
 endif()
 
+# Generate the test mirror at configure time so syntax-only jobs see it too.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_shader_layouts.py"
+    "${CMAKE_SOURCE_DIR}/tools/ci/generate_shader_layouts.py"
+    "${CMAKE_SOURCE_DIR}/tools/ci/reflect_shader.py"
+    "${CMAKE_SOURCE_DIR}/tools/ci/shader_layout.schema.json")
+execute_process(COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_shader_layouts.py"
+    --generate-fixture "${CMAKE_CURRENT_BINARY_DIR}/ShaderFixture.gen.h"
+    COMMAND_ERROR_IS_FATAL ANY)
+
 # shader-resource reflection + layout validation. Compiles small
 # known programs in a hidden GL context and asserts the introspected layout +
 # pass-expectation validation (incl. the hot-reload rollback predicate). Links the
 # reflection TU under test directly (GL-only, no luminumbra_client dependency).
 add_executable(shader_reflection_test
     rendering/shader_reflection_test.cpp
+    rendering/rhi_shader_abi_test.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/ShaderBlock.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/GpuFrameArena.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/Program.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/ProgramBinaryCache.cpp
+    ../src/luminumbra_common/core/Log.cpp
+    ../src/luminumbra_common/core/BoundedConsoleSink.cpp
     ../src/luminumbra_common/core/FilesystemPath.cpp
 ../src/luminumbra_client/rendering/ShaderReflection.cpp
 ../src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp
@@ -1374,11 +1462,20 @@ target_compile_definitions(shader_reflection_test PRIVATE
 )
 
 target_include_directories(shader_reflection_test PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ../include
+    ../src/luminumbra_common
 ../src
 ../src/luminumbra_client
 )
 
 target_link_libraries(shader_reflection_test PRIVATE
+    program_binary_cache_test_support
+    gl_debug_groups_test_support
+    frame_attribution_test_support
+    spdlog::spdlog
+    entt
+    glm::glm
     gtest_main
     glfw
     glad
@@ -2501,10 +2598,10 @@ luminumbra_configure_first_party_target(inspector_registry_test)
 
 # Developer foundations compile directly, without the client or graphics libraries.
 add_library(command_registry_test_support STATIC
-    ../src/luminumbra_common/core/CommandRegistry.cpp
     ../src/luminumbra_client/app/UiInputService.cpp
     ../src/luminumbra_client/app/UiInputRouter.cpp
 )
+target_link_libraries(command_registry_test_support PRIVATE Luminumbra::Commands)
 target_include_directories(command_registry_test_support
     PUBLIC ../src/luminumbra_common
     PRIVATE ../src/luminumbra_client)
@@ -2847,6 +2944,9 @@ set_tests_properties(DevelIssueSyncContract PROPERTIES LABELS "ci;tools" TIMEOUT
 add_test(NAME ChecklistXrefContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_checklist_xref.py")
 set_tests_properties(ChecklistXrefContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+add_test(NAME GeneratedHeaderTemplateContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_generated_header_templates.py")
+set_tests_properties(GeneratedHeaderTemplateContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
 add_test(NAME InlineTextureQualification COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_inline_texture_qualification.py")
 set_tests_properties(InlineTextureQualification PROPERTIES LABELS "tools" TIMEOUT 30)
@@ -2912,6 +3012,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME InstalledSdkConsumer COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --consume)
     set_tests_properties(InstalledSdkConsumer PROPERTIES TIMEOUT 30)
+    add_test(NAME InstalledSdkRuntimePackage COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --prepare-runtime)
+    set_tests_properties(InstalledSdkRuntimePackage PROPERTIES TIMEOUT 30 FIXTURES_SETUP SdkRuntimePackage)
+    add_test(NAME InstalledSdkRuntime COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --hosts --prepared)
+    set_tests_properties(InstalledSdkRuntime PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED SdkRuntimePackage)
+    add_library(installed_sdk_hosts_compile OBJECT EXCLUDE_FROM_ALL
+        sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp)
+    target_link_libraries(installed_sdk_hosts_compile PRIVATE
+        Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands)
+    luminumbra_configure_first_party_target(installed_sdk_hosts_compile)
 endif()
 add_test(NAME DiagnosticCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_diagnostic_capture.py")
@@ -3071,6 +3182,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     worldgen_layer_snapshot_test
     asset_processor_round_trip_test
     morph_asset_test
+    client_body_kit_test
     game_assets_test
     common_tests
     creature_continuation_test
@@ -3839,6 +3951,9 @@ set_tests_properties(RegionalAdmissionReportContract PROPERTIES LABELS "simulati
 add_test(NAME FieldPageEvidenceContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_field_page_evidence.py")
 set_tests_properties(FieldPageEvidenceContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME RegionPanelEvidenceContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_region_panel_evidence.py")
+set_tests_properties(RegionPanelEvidenceContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
 add_test(NAME ActiveRegionScaleReportContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_active_region_scale.py")
 set_tests_properties(ActiveRegionScaleReportContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
@@ -4417,6 +4532,9 @@ set_tests_properties(ShaderCacheIdentityEvidence PROPERTIES LABELS "perf;tools" 
 add_test(NAME TimelapseVerdictCaptureIdentity
     COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_timelapse_verdict.py)
 set_tests_properties(TimelapseVerdictCaptureIdentity PROPERTIES LABELS "visual;critique" TIMEOUT 30)
+add_test(NAME SkyAndPondCritique
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_visual_critique_sky_water.py)
+set_tests_properties(SkyAndPondCritique PROPERTIES LABELS "visual;critique" TIMEOUT 30)
 
 # Capture diagnostics need both image packages in the same interpreter.
 set(_vl_python "")
@@ -4682,6 +4800,8 @@ add_test(NAME LiteralArraySizeFixtures COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_literal_arrays.py)
 add_test(NAME ShaderCompilePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_compile_shaders.py)
+add_test(NAME ShaderLayoutsPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_shader_layouts.py)
 add_test(NAME GladReproducibleContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_glad_reproducible.py)
 set_tests_properties(GladReproducibleContract PROPERTIES TIMEOUT 30)
@@ -4719,6 +4839,9 @@ set_tests_properties(PythonFloorContract PROPERTIES TIMEOUT 120)
 add_test(NAME StaticPreviewRuntimeClosureContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/static_preview/test_runtime_closure.py)
 set_tests_properties(StaticPreviewRuntimeClosureContract PROPERTIES TIMEOUT 30)
+add_test(NAME StaticPreviewShaderInstallClosure COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/static_preview/test_shader_install_closure.py)
+set_tests_properties(StaticPreviewShaderInstallClosure PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
 add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
 set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
@@ -4748,6 +4871,11 @@ set_tests_properties(CcacheReportContract PROPERTIES TIMEOUT 60)
 add_test(NAME RangeForTemporaryContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_range_for_temporaries.py)
 set_tests_properties(RangeForTemporaryContract PROPERTIES TIMEOUT 60)
+# MSVC rejects json == std::string_view with error C2666, and GCC/Clang accept it, so the
+# Linux build cannot catch it; this scan can.
+add_test(NAME JsonStringViewCompareContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_json_string_view_compare.py)
+set_tests_properties(JsonStringViewCompareContract PROPERTIES TIMEOUT 120)
 add_test(NAME RelativeIncludeContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_relative_includes.py)
 set_tests_properties(RelativeIncludeContract PROPERTIES TIMEOUT 30)
@@ -4807,7 +4935,7 @@ if(LUMINUMBRA_SHADER_SCENES)
         LUMINUMBRA_SHADER_SCENE_INPUT_HASH="${_shader_scene_hash}"
         LUMINUMBRA_SHADER_SCENE_CAMERA_HASH="${_shader_scene_camera_hash}")
     target_include_directories(shader_scene_render_test PRIVATE ../src)
-    target_link_libraries(shader_scene_render_test PRIVATE gtest_main glfw glad glm::glm)
+    target_link_libraries(shader_scene_render_test PRIVATE gtest_main glfw glad glm::glm nlohmann_json::nlohmann_json)
     if(WIN32)
         target_link_libraries(shader_scene_render_test PRIVATE opengl32)
     elseif(APPLE)
@@ -4827,13 +4955,15 @@ add_test(NAME ShaderScenesPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_shader_scenes.py")
 add_test(NAME TemporalAssemblyPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_assembly.py")
+add_test(NAME ShaderBallBandCheckPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/shaderball/test_band_check.py")
+add_test(NAME KitFinishPresetsPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_kit_finish_presets.py")
 
 # Ordinary test lanes need no downloaded game art. Generate valid synthetic
 # meshes/materials and their manifest solely for the isolated runner roots.
-add_test(NAME RenderBenchmarkAssets COMMAND "${Python3_EXECUTABLE}"
-    ${CMAKE_SOURCE_DIR}/tools/perf/synthetic_render_content.py
-    --root ${CMAKE_BINARY_DIR}/test-artifacts/render-synthetic-content)
-set_tests_properties(RenderBenchmarkAssets PROPERTIES FIXTURES_SETUP render_benchmark_assets TIMEOUT 30)
+set(_render_asset_suffix "")
+set(_render_runner_priority)
 # A fresh client entry runs the shared boot water settle (#1210), about 170 s
 # under ASan. Scale only the sanitizer build; other builds keep 180 s and 600 s.
 set(_render_runner_asan_args)
@@ -4841,6 +4971,11 @@ set(_render_runner_ctest_timeout 600)
 if(LUMINUMBRA_ENABLE_ASAN)
     set(_render_runner_asan_args --process-timeout 540)
     set(_render_runner_ctest_timeout 1200)
+    # One shared setup would join all the runners into a single shard. Rotate
+    # through three independent fixtures, each with its own writable root.
+    set(_render_asset_suffixes "" "-2" "-3")
+    # Start the serial GL work while the second CTest slot still has other work.
+    set(_render_runner_priority COST 1)
 endif()
 foreach(case IN ITEMS
     "RenderTraversalIntegrated;test_traversal_twice"
@@ -4863,15 +4998,27 @@ foreach(case IN ITEMS
     "RenderTraversalEmbeddedPresetRefusal;test_embedded_preset_refusal")
     list(GET case 0 test_name)
     list(GET case 1 test_method)
+    if(LUMINUMBRA_ENABLE_ASAN)
+        list(POP_FRONT _render_asset_suffixes _render_asset_suffix)
+        list(APPEND _render_asset_suffixes "${_render_asset_suffix}")
+    endif()
+    set(_render_assets "${CMAKE_BINARY_DIR}/test-artifacts/render-synthetic-content${_render_asset_suffix}")
+    set(_render_fixture "render_benchmark_assets${_render_asset_suffix}")
+    if(NOT TEST RenderBenchmarkAssets${_render_asset_suffix})
+        add_test(NAME RenderBenchmarkAssets${_render_asset_suffix} COMMAND "${Python3_EXECUTABLE}"
+            ${CMAKE_SOURCE_DIR}/tools/perf/synthetic_render_content.py --root "${_render_assets}")
+        set_tests_properties(RenderBenchmarkAssets${_render_asset_suffix} PROPERTIES
+            FIXTURES_SETUP ${_render_fixture} TIMEOUT 30 ${_render_runner_priority})
+    endif()
     add_test(NAME ${test_name} COMMAND "${Python3_EXECUTABLE}"
         ${CMAKE_SOURCE_DIR}/tools/perf/test_render_runner.py
         --client $<TARGET_FILE:luminumbra_client_app>
         --source ${CMAKE_SOURCE_DIR}
-        --assets ${CMAKE_BINARY_DIR}/test-artifacts/render-synthetic-content
+        --assets "${_render_assets}"
         --artifacts ${CMAKE_BINARY_DIR}/test-artifacts/render-runner
         ${_render_runner_asan_args}
         RenderRunnerTests.${test_method})
     set_tests_properties(${test_name} PROPERTIES TIMEOUT ${_render_runner_ctest_timeout}
-        FIXTURES_REQUIRED render_benchmark_assets
+        FIXTURES_REQUIRED ${_render_fixture} ${_render_runner_priority}
         RESOURCE_LOCK luminumbra_gl_context)
 endforeach()

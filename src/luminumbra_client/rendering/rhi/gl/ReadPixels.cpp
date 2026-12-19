@@ -1,48 +1,41 @@
 #include "../ReadPixels.h"
+#include "ReadPixels.h"
 #include "Resources.h"
 
-#include <glad/glad.h>
+#include <algorithm>
 #include <limits>
 
 namespace Luminumbra::Rendering::Rhi {
-namespace {
-class ScopedPack {
-public:
-    ScopedPack(GLuint framebuffer, GLenum buffer) {
-        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
-        // Read selection belongs to the source FBO, not to the binding point.
-        glGetIntegerv(GL_READ_BUFFER, &selector_);
-        glReadBuffer(buffer);
-        glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_);
-        glGetIntegerv(GL_PACK_ALIGNMENT, &alignment_);
-        glGetIntegerv(GL_PACK_ROW_LENGTH, &length_);
-        glGetIntegerv(GL_PACK_SKIP_ROWS, &rows_);
-        glGetIntegerv(GL_PACK_SKIP_PIXELS, &pixels_);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-        glPixelStorei(GL_PACK_SKIP_ROWS, 0);
-        glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+Gl::ScopedPack::ScopedPack(GLint row_length) {
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        glGetIntegerv(names[i], &values_[i]);
+        GLint value = names[i] == GL_PACK_ALIGNMENT ? 1 : 0;
+        if (names[i] == GL_PACK_ROW_LENGTH)
+            value = row_length;
+        glPixelStorei(names[i], value);
     }
-    ScopedPack(const ScopedPack&) = delete;
-    ScopedPack& operator=(const ScopedPack&) = delete;
-    ~ScopedPack() {
-        glPixelStorei(GL_PACK_ALIGNMENT, alignment_);
-        glPixelStorei(GL_PACK_ROW_LENGTH, length_);
-        glPixelStorei(GL_PACK_SKIP_ROWS, rows_);
-        glPixelStorei(GL_PACK_SKIP_PIXELS, pixels_);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(pack_));
-        glReadBuffer(static_cast<GLenum>(selector_));
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_));
-    }
+}
 
-private:
-    GLint previous_ = 0, selector_ = 0, pack_ = 0;
-    GLint alignment_ = 0, length_ = 0, rows_ = 0, pixels_ = 0;
-};
+Gl::ScopedPack::~ScopedPack() {
+    for (std::size_t i = 0; i < names.size(); ++i)
+        glPixelStorei(names[i], values_[i]);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(pack_));
+}
 
-} // namespace
+Gl::ScopedReadBuffer::ScopedReadBuffer(GLuint framebuffer, GLenum buffer) {
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+    // Read selection belongs to the source FBO, not to the binding point.
+    glGetIntegerv(GL_READ_BUFFER, &selector_);
+    glReadBuffer(buffer);
+}
+
+Gl::ScopedReadBuffer::~ScopedReadBuffer() {
+    glReadBuffer(static_cast<GLenum>(selector_));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_));
+}
 
 bool Gl::color_attachment(u32 fbo, u32 index, Extent& extent, u32& texture) {
     const GLenum point = GL_COLOR_ATTACHMENT0 + index;
@@ -84,20 +77,95 @@ bool Gl::color_attachment(u32 fbo, u32 index, Extent& extent, u32& texture) {
     extent = {static_cast<u32>(width), static_cast<u32>(height)};
     return true;
 }
+
+namespace {
+struct Transfer {
+    GLenum format, type;
+    u32 bytes;
+};
+
+Transfer transfer(PixelFormat format) {
+    switch (format) {
+        case PixelFormat::RGB8:
+            return {GL_RGB, GL_UNSIGNED_BYTE, 3};
+        case PixelFormat::RGBA8:
+            return {GL_RGBA, GL_UNSIGNED_BYTE, 4};
+        case PixelFormat::R32F:
+            return {GL_RED, GL_FLOAT, 4};
+        case PixelFormat::RGB32F:
+            return {GL_RGB, GL_FLOAT, 12};
+        case PixelFormat::RGBA32F:
+            return {GL_RGBA, GL_FLOAT, 16};
+        case PixelFormat::Depth32F:
+            return {GL_DEPTH_COMPONENT, GL_FLOAT, 4};
+        case PixelFormat::RGBA32UI:
+            return {GL_RGBA_INTEGER, GL_UNSIGNED_INT, 16};
+    }
+    return {};
+}
+
+bool texture_extent(const TextureSlice& slice, GLuint image, PixelFormat format, Extent& extent) {
+    if (!image || !glIsTexture(image) || !glGetTextureSubImage)
+        return false;
+    GLint target = 0;
+    glGetTextureParameteriv(image, GL_TEXTURE_TARGET, &target);
+    if (target != GL_TEXTURE_2D && target != GL_TEXTURE_2D_ARRAY && target != GL_TEXTURE_3D)
+        return false;
+    const auto dimension = target == GL_TEXTURE_3D         ? ViewDimension::Volume3D
+                           : target == GL_TEXTURE_2D_ARRAY ? ViewDimension::Array2D
+                                                           : ViewDimension::Image2D;
+    if (Gl::Resources::sampled_name(slice.resources, slice.texture, dimension) != image)
+        return false;
+    GLint limit = 0;
+    glGetIntegerv(target == GL_TEXTURE_3D ? GL_MAX_3D_TEXTURE_SIZE : GL_MAX_TEXTURE_SIZE, &limit);
+    if (limit <= 0 || slice.mip >= 31 || (static_cast<u32>(limit) >> slice.mip) == 0)
+        return false;
+    const auto property = [&](GLenum key) {
+        GLint value = 0;
+        glGetTextureLevelParameteriv(image, static_cast<GLint>(slice.mip), key, &value);
+        return value;
+    };
+    const auto w = property(GL_TEXTURE_WIDTH), h = property(GL_TEXTURE_HEIGHT);
+    const auto layers = property(GL_TEXTURE_DEPTH);
+    if (w <= 0 || h <= 0 || layers <= 0 || slice.layer >= static_cast<u32>(layers))
+        return false;
+    const bool depth = property(GL_TEXTURE_DEPTH_SIZE) > 0;
+    const auto red = property(GL_TEXTURE_RED_TYPE);
+    if (depth != (format == PixelFormat::Depth32F) || red == GL_INT ||
+        (red == GL_UNSIGNED_INT) != (format == PixelFormat::RGBA32UI) || (!depth && red == GL_NONE))
+        return false;
+    extent = {static_cast<u32>(w), static_cast<u32>(h)};
+    return true;
+}
+} // namespace
+
 bool read_pixels(PixelSource source,
                  PixelRegion region,
                  PixelFormat format,
-                 std::span<unsigned char> destination) {
+                 std::span<std::byte> destination) {
     const auto [w, h] = region.extent;
-    const auto channels = format == PixelFormat::RGBA8 ? 4u : 3u;
-    if ((format != PixelFormat::RGBA8 && format != PixelFormat::RGB8) || !w || !h ||
-        destination.size() / channels / w < h)
+    const auto layout = transfer(format);
+    const auto stride = region.row_length ? region.row_length : w;
+    constexpr auto maximum = static_cast<u32>(std::numeric_limits<GLsizei>::max());
+    // The final row needs no trailing padding. Divide before multiplying to
+    // reject overflowing extents even on a 32-bit host.
+    if (!layout.bytes || !w || !h || stride < w || stride > maximum)
         return false;
-
-    GLuint framebuffer = 0;
+    const auto capacity = std::min<std::size_t>(maximum, destination.size()) / layout.bytes;
+    if (capacity < w || (capacity - w) / stride < h - 1u)
+        return false;
+    const auto size = ((h - 1u) * stride + w) * layout.bytes;
+    GLuint framebuffer = 0, image = 0;
     GLenum buffer = GL_BACK;
     Extent extent{};
-    if (const auto* window = std::get_if<WindowBackBuffer>(&source)) {
+    const auto* slice = std::get_if<TextureSlice>(&source);
+    if (slice) {
+        image = Gl::Resources::name(slice->resources, slice->texture);
+        if (!texture_extent(*slice, image, format, extent))
+            return false;
+    } else if (format == PixelFormat::Depth32F || format == PixelFormat::RGBA32UI) {
+        return false;
+    } else if (const auto* window = std::get_if<WindowBackBuffer>(&source)) {
         extent = window->extent;
     } else {
         const auto& attachment = std::get<ColorAttachment>(source);
@@ -111,19 +179,34 @@ bool read_pixels(PixelSource source,
         if (!Gl::color_attachment(framebuffer, attachment.index, extent, texture))
             return false;
     }
-    constexpr auto maximum = static_cast<u32>(std::numeric_limits<GLsizei>::max());
     if (extent.width > maximum || extent.height > maximum || w > extent.width ||
         h > extent.height || region.x > extent.width - w || region.y > extent.height - h)
         return false;
 
-    const ScopedPack pack(framebuffer, buffer);
-    glReadPixels(static_cast<GLint>(region.x),
-                 static_cast<GLint>(region.y),
-                 static_cast<GLsizei>(w),
-                 static_cast<GLsizei>(h),
-                 format == PixelFormat::RGBA8 ? GL_RGBA : GL_RGB,
-                 GL_UNSIGNED_BYTE,
-                 destination.data());
+    const Gl::ScopedPack pack(static_cast<GLint>(region.row_length));
+    if (slice) {
+        glGetTextureSubImage(image,
+                             static_cast<GLint>(slice->mip),
+                             static_cast<GLint>(region.x),
+                             static_cast<GLint>(region.y),
+                             static_cast<GLint>(slice->layer),
+                             static_cast<GLsizei>(w),
+                             static_cast<GLsizei>(h),
+                             1,
+                             layout.format,
+                             layout.type,
+                             static_cast<GLsizei>(size),
+                             destination.data());
+    } else {
+        const Gl::ScopedReadBuffer read(framebuffer, buffer);
+        glReadPixels(static_cast<GLint>(region.x),
+                     static_cast<GLint>(region.y),
+                     static_cast<GLsizei>(w),
+                     static_cast<GLsizei>(h),
+                     layout.format,
+                     layout.type,
+                     destination.data());
+    }
     return glGetError() == GL_NO_ERROR;
 }
 } // namespace Luminumbra::Rendering::Rhi

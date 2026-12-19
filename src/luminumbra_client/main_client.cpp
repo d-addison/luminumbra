@@ -29,9 +29,11 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/GraphicsStartup.h"
 #include "app/HangWatchdog.h"
 #include "app/InputCallbacks.h"
+#include "app/KitBrowserPanel.h"
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
 #include "app/QualificationBake.h"
+#include "app/RegionPanel.h"
 #include "app/RegisterDeveloperWidgets.h"
 #include "app/RenderBenchmarkReport.h"
 #include "app/RenderConfiguration.h"
@@ -50,6 +52,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "core/CaptureSizePolicy.h"
 #include "core/Debug.h"
 #include "core/EngineVersion.h"
+#include "core/FoliageDirectory.h"
 #include "core/FrameLimiter.h"
 #include "core/GameState.h"
 #include "core/GlRendererInfo.h"
@@ -106,6 +109,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/simulation/RegionObservation.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h" // Aether-field sampling.
 #include "luminumbra_common/systems/CreatureProcgen.h" // genome -> body-proportion build (procedural silhouette)
 #include "luminumbra_common/systems/FarmingSystem.h" //  MakePlantFromSpecies + SpeciesRegistry
@@ -189,6 +193,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include <stop_token>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -641,33 +646,14 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 }
             }
 
-            //  the procedural-plant render bridge for the
-            // hero/grow demo paths. Legacy cleared the scatter list before
-            // its loop; the loop no longer populates it (only the hero
-            // blocks below do), so the clear moved here unchanged in effect.
-            const bool procgenPlants = true;
+            g_procgen.sunDir = pend.sun_toward;
             g_procgen.plants.clear();
-            // Growth showcase: a cluster of bigger HERO plants right in front of
-            // the fixed grow-mode camera, so the foreground is dominated by plants
-            // visibly growing (the scattered grove alone reads as distant
-            // background).
-            if ((g_app.capture.timelapse_grow || g_app.capture.timelapse_season) && procgenPlants) {
-                const glm::vec3 heroOffsets[] = {{-5.0f, 0.0f, 9.0f},
-                                                 {0.0f, 0.0f, 12.0f},
-                                                 {5.0f, 0.0f, 8.0f},
-                                                 {-2.5f, 0.0f, 6.0f},
-                                                 {2.5f, 0.0f, 6.5f}};
-                auto hgen = luminumbra::core::DeterministicRng::seeded(
-                    luminumbra::foliage::kPlantSeedOffset, 7777u, 1u);
-                for (const glm::vec3& off : heroOffsets) {
-                    const float hx = anchor.x + off.x, hz = anchor.z + off.z;
-                    ProcgenPlantInstance inst;
-                    inst.worldPos = glm::vec3(hx, terr(hx, hz), hz);
-                    inst.rot =
-                        glm::angleAxis(hgen.next_unit() * 6.2831853f, glm::vec3(0.0f, 1.0f, 0.0f));
-                    inst.effScale = 2.4f + hgen.next_unit() * 1.0f; // big hero trees
-                    inst.genome = luminumbra::foliage::RandomGenome(hgen);
-                    g_procgen.plants.push_back(inst);
+            if (g_app.capture.timelapse_grow || g_app.capture.timelapse_season) {
+                for (auto hero : ShowcasePlants(g_procgen.sunDir)) {
+                    hero.worldPos.x += anchor.x;
+                    hero.worldPos.z += anchor.z;
+                    hero.worldPos.y = terr(hero.worldPos.x, hero.worldPos.z);
+                    g_procgen.plants.push_back(hero);
                 }
             }
             //  SIM plant seeding for the REAL-growth showcase. Spawn a
@@ -679,8 +665,9 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
             if (g_app.capture.timelapse_simgrow) {
                 luminumbra::foliage::SpeciesRegistry species;
                 std::vector<std::string> sperr;
-                species.LoadFromDirectory(root_dir / "data/common/foliage/species", sperr);
-                const char* picks[] = {"wheat", "oak", "wheat", "oak", "wheat"};
+                species.LoadFromDirectory(FoliageDirectory(root_dir) / "species", sperr);
+                // Alternate the first annual and perennial in stable filename order.
+                const auto& templates = species.all();
                 const glm::vec3 simOffsets[] = {{-5.0f, 0.0f, 9.0f},
                                                 {0.0f, 0.0f, 12.0f},
                                                 {5.0f, 0.0f, 8.0f},
@@ -690,8 +677,11 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     luminumbra::foliage::kPlantSeedOffset, 4242u, 7u);
                 int seeded = 0;
                 for (std::size_t i = 0; i < 5; ++i) {
-                    const auto* tmpl = species.Find(picks[i]);
-                    if (!tmpl)
+                    const auto tmpl =
+                        std::find_if(templates.begin(), templates.end(), [i](const auto& item) {
+                            return item.perennial == (i % 2 != 0);
+                        });
+                    if (tmpl == templates.end())
                         continue;
                     const float hx = anchor.x + simOffsets[i].x, hz = anchor.z + simOffsets[i].z;
                     luminumbra::foliage::MakePlantFromSpecies(
@@ -700,26 +690,17 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 }
                 LUMINUMBRA_CORE_INFO(" : seeded {} SIM plants (real growth tick)", seeded);
             }
-            // Plant unification: build the DECORATION scatter cache first
-            // (BakeProcgenPlants
-            // -> g_procgen.treeVerts), then composite the SIM-tier PlantTag plants
-            // on top via RebakeAllPlants (one pass, both tiers).
-            // Player-planted/promoted plants ADD to the forest rather than
-            // replacing it. OFF/empty -> pass disabled. Growth + promotion re-bakes
-            // happen per-frame in the loop (sig-gated, so cheap). Phototropism uses
-            // the scene's REAL sun, captured at dispatch time (the same value the
-            // tree palette was built with).
-            g_procgen.sunDir = pend.sun_toward;
+            // World entry clears the render state. Resolve frame zero here, before the
+            // first bake, using the same schedule as subsequent captures.
+            g_procgen.set_capture_frame(g_app.capture.timelapse_grow,
+                                        g_app.capture.timelapse_season,
+                                        g_app.capture.timelapse_captured,
+                                        g_app.capture.timelapse_frames);
             if (auto* pp = renderPipeline.plant_procgen()) {
-                if (procgenPlants) {
-                    BakeProcgenPlants(g_procgen, pp,
-                                      g_procgen.stageF); // build + cache the scatter
-                    LUMINUMBRA_CORE_INFO(": {} procedural scatter plants (stage {:.1f})",
-                                         g_procgen.plants.size(),
-                                         g_procgen.stageF);
-                } else {
-                    pp->set_enabled(false);
-                }
+                BakeProcgenPlants(g_procgen);
+                LUMINUMBRA_CORE_INFO(": {} procedural scatter plants (stage {:.1f})",
+                                     g_procgen.plants.size(),
+                                     g_procgen.stageF);
                 const std::size_t simPlants =
                     RebakeAllPlants(g_procgen, pp, reg, g_procgen.sunDir, g_procgen.season);
                 if (simPlants > 0)
@@ -863,6 +844,64 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
     }
 }
 
+// Frame scans and timelapse masks read the same settled G-buffer. Bound the
+// transfer in bytes, including floating-point channels, before allocating.
+template<typename T>
+static bool
+ReadCaptureTexture(GLuint texture, int width, int height, GLenum format, std::vector<T>& pixels) {
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, unsigned char>);
+    constexpr GLenum type = std::is_same_v<T, float> ? GL_FLOAT : GL_UNSIGNED_BYTE;
+    const auto channels = format == GL_RGBA ? 4u : 3u;
+    std::size_t bytes = 0;
+    if (!texture ||
+        !Luminumbra::Rendering::CapturePixelBytes(width, height, channels * sizeof(T), bytes))
+        return false;
+    pixels.resize(bytes / sizeof(T));
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glGetTextureSubImage(texture,
+                         0,
+                         0,
+                         0,
+                         0,
+                         width,
+                         height,
+                         1,
+                         format,
+                         type,
+                         static_cast<GLsizei>(bytes),
+                         pixels.data());
+    return glGetError() == GL_NO_ERROR;
+}
+
+// Save just the two plant showcase endpoints. The normal attachment's alpha
+// byte is the material ID. Match the PPM's top-down display coordinates even
+// when the internal render scale differs, without filtering categorical IDs.
+static bool WritePlantMaterials(const std::filesystem::path& path,
+                                const Luminumbra::Rendering::RenderPipeline& pipeline,
+                                int width,
+                                int height) {
+    const auto texture = pipeline.gbuffer().normal_texture;
+    const int w = static_cast<int>(pipeline.internal_width());
+    const int h = static_cast<int>(pipeline.internal_height());
+    std::vector<unsigned char> rgba;
+    if (!ReadCaptureTexture(texture, w, h, GL_RGBA, rgba))
+        return false;
+
+    std::ofstream file(path, std::ios::binary);
+    file << "P5\n" << width << ' ' << height << "\n255\n";
+    std::vector<unsigned char> row(static_cast<std::size_t>(width));
+    const auto sample = [](int pixel, int source, int display) {
+        return static_cast<std::size_t>((2LL * pixel + 1) * source / (2LL * display));
+    };
+    for (int y = height - 1; y >= 0; --y) {
+        const auto offset = sample(y, h, height) * static_cast<std::size_t>(w);
+        for (int x = 0; x < width; ++x)
+            row[static_cast<std::size_t>(x)] = rgba[4 * (offset + sample(x, w, width)) + 3];
+        file.write(reinterpret_cast<const char*>(row.data()), width);
+    }
+    return Luminumbra::Rendering::CloseCaptureFile(file);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                   GLFWwindow* window,
@@ -932,6 +971,16 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                         if (glGetError() != GL_NO_ERROR ||
                             !WritePixelBufferPpm(g_app.capture.timelapse_dir / nm, vw, vh, px))
                             return false;
+                        const auto& capture = g_app.capture;
+                        if ((capture.timelapse_season || capture.timelapse_grow) &&
+                            (capture.timelapse_captured == 0 ||
+                             capture.timelapse_captured == capture.timelapse_frames - 1)) {
+                            auto mask = capture.timelapse_dir / nm;
+                            mask.replace_extension(capture.timelapse_season ? ".season.pgm"
+                                                                            : ".grow.pgm");
+                            if (!WritePlantMaterials(mask, renderPipeline, vw, vh))
+                                return false;
+                        }
                         if (capture_verdict) {
                             const auto health =
                                 Luminumbra::Rendering::AnalyzeFrameHealth(vw, vh, px);
@@ -1110,20 +1159,12 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                         g_app.capture.timelapse_tod -= 1.0f;
                     renderPipeline.set_time_of_day(g_app.capture.timelapse_tod);
                 }
-                if (g_app.capture.timelapse_season) { // drift summer -> autumn leaf color
-                                                      // across the capture
-                    g_procgen.season =
-                        static_cast<float>(g_app.capture.timelapse_captured) /
-                        static_cast<float>(std::max(1, g_app.capture.timelapse_frames - 1));
-                }
-                if (g_app.capture.timelapse_grow ||
-                    g_app.capture.timelapse_season) { // re-bake on stage/season change
-                    if (g_app.capture.timelapse_grow) {
-                        g_procgen.stageF =
-                            5.0f * static_cast<float>(g_app.capture.timelapse_captured) /
-                            static_cast<float>(std::max(1, g_app.capture.timelapse_frames - 1));
-                    }
-                    BakeProcgenPlants(g_procgen, renderPipeline.plant_procgen(), g_procgen.stageF);
+                if (g_app.capture.timelapse_grow || g_app.capture.timelapse_season) {
+                    g_procgen.set_capture_frame(g_app.capture.timelapse_grow,
+                                                g_app.capture.timelapse_season,
+                                                g_app.capture.timelapse_captured,
+                                                g_app.capture.timelapse_frames);
+                    BakeProcgenPlants(g_procgen);
                 }
                 //  re-bake LIVE sim plants each captured frame so the timelapse
                 // shows their REAL growth (the session tick advanced PlantGrowthSystem since
@@ -1173,7 +1214,7 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
         if (fol_ws != nullptr && g_camera) {
             if (!g_app.foliage.loaded) {
                 const bool grass_enabled = foliage->enabled();
-                foliage->load_scatter_set(root_dir / "data/common/foliage/scatter_set.json",
+                foliage->load_scatter_set(FoliageDirectory(root_dir) / "scatter_set.json",
                                           fol_ws->biomes_enabled() ? &fol_ws->biome_table()
                                                                    : nullptr,
                                           fol_ws->get_seed(),
@@ -1337,7 +1378,6 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                               Luminumbra::Rendering::Camera* g_camera,
                               Luminumbra::Client::IAudioManager* audioManager,
                               Luminumbra::world::GameSession* gameSession,
-                              Luminumbra::Rendering::RenderPipeline& renderPipeline,
                               ProcgenPlantState& g_procgen,
                               const UiInputRouter& inputRouter,
                               double frame_seconds) {
@@ -1352,8 +1392,8 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     if (g_playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
         !g_app.hud.paused && gameSession && g_camera) {
         if (g_app.hud.farmSpecies.NeedsUpdate(frame_seconds)) {
-            const auto species_update = g_app.hud.farmSpecies.Update(
-                frame_seconds, root_dir / "data/common/foliage/species");
+            const auto species_update =
+                g_app.hud.farmSpecies.Update(frame_seconds, FoliageDirectory(root_dir) / "species");
             using SpeciesUpdate = Luminumbra::Client::App::FarmSpeciesCache::UpdateResult;
             if (species_update != SpeciesUpdate::Unchanged) {
                 for (const auto& error : g_app.hud.farmSpecies.diagnostics())
@@ -1362,7 +1402,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                     LUMINUMBRA_CORE_INFO("Farm species: directory load recovered");
             }
         }
-        // V cycles the selected species to plant (data-driven; oak/wheat/...).
+        // V cycles the selected species to plant.
         {
             const bool fv_now = inputRouter.GameplayKeyAllowed(GLFW_KEY_V) &&
                                 glfwGetKey(window, GLFW_KEY_V) == GLFW_PRESS;
@@ -1454,10 +1494,8 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         }
         // A promotion suppressed a scatter instance -> rebuild the scatter cache so
         // the next composite re-bake (RebakeAllPlants) drops the now-promoted dup.
-        if (promoted) {
-            if (auto* fpp = renderPipeline.plant_procgen())
-                BakeProcgenPlants(g_procgen, fpp, g_procgen.stageF);
-        }
+        if (promoted)
+            BakeProcgenPlants(g_procgen);
     }
 
     // ---  : player TERRAFORM verbs (R dig / T fill) ---
@@ -1546,6 +1584,8 @@ int main(int argc, char* argv[]) {
             argc, argv, luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision)) {
         return 0;
     }
+    // Engine previews and scenarios read foliage through the verified game pack.
+    Luminumbra::Client::SetFoliageDirectoryResolver(&Luminumbra::Client::App::FoliageDirectory);
     // After --version (which runs nothing), a --verdict-out run replaces any stale verdict
     // before ANY admission or option check, so every later refusal (scenario, temporal,
     // path, benchmark, camera or capture options) leaves a complete, unmeasured verdict
@@ -1609,8 +1649,7 @@ int main(int argc, char* argv[]) {
     Luminumbra::Client::Debug::DeveloperLogAttachment developerLogAttachment(
         developerConsole.Log());
     UiInputRouter uiInputRouter;
-    // Gamepad seam: GLFW is the baseline backend; it is only polled in the live in-game
-    // branch below, through the same ownership gate as keyboard gameplay input.
+    // UI navigation and gameplay share one device sample and ownership revision.
     Luminumbra::Client::Input::GlfwGamepadBackend gamepadBackend;
     Luminumbra::Client::Input::GamepadInput gamepadInput(gamepadBackend);
     RuntimePathOptions path_options;
@@ -2253,12 +2292,8 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_frames = GetCommandLineIntOption(argc, argv, "--timelapse-frames", 0);
     g_app.capture.timelapse_ticks = GetCommandLineIntOption(argc, argv, "--timelapse-ticks", 60);
     g_app.capture.timelapse_grow = HasCommandLineFlag(argc, argv, "--timelapse-grow");
-    if (g_app.capture.timelapse_grow)
-        g_procgen.stageF = 0.0f; // start as seeds; grow sapling->tree over the capture
     g_app.capture.timelapse_simgrow = HasCommandLineFlag(argc, argv, "--timelapse-simgrow");
     g_app.capture.timelapse_season = HasCommandLineFlag(argc, argv, "--timelapse-season");
-    if (g_app.capture.timelapse_season)
-        g_procgen.season = 0.0f; // start summer-green; drift to autumn over the capture
     g_app.capture.timelapse_creatures = HasCommandLineFlag(argc, argv, "--timelapse-creatures");
     g_app.capture.timelapse_living = HasCommandLineFlag(argc, argv, "--timelapse-living");
     g_app.capture.timelapse_calm = HasCommandLineFlag(argc, argv, "--timelapse-calm");
@@ -2334,6 +2369,13 @@ int main(int argc, char* argv[]) {
                                           : (!scenario_config.artifact_dir.empty()
                                                  ? scenario_config.artifact_dir / "timelapse"
                                                  : std::filesystem::path("timelapse"));
+    }
+    const bool capture_region_panel = HasCommandLineFlag(argc, argv, "--timelapse-region-panel");
+    if (capture_region_panel &&
+        (g_app.capture.timelapse_frames <= 0 || !g_app.overlay.imgui_enabled || capture_verdict ||
+         g_app.capture.scene_active || scenario_config.active())) {
+        return refuse_verdict_run(
+            "Region panel capture requires a standalone timelapse with UI enabled");
     }
     if (capture_verdict && ((g_app.capture.timelapse_frames <= 0 && !g_app.capture.survey_active) ||
                             (g_app.capture.timelapse_frames > 0 && g_app.capture.survey_active))) {
@@ -2437,6 +2479,8 @@ int main(int argc, char* argv[]) {
             glfwSetCursorPosCallback(window, nullptr);
             glfwSetScrollCallback(window, nullptr);
             glfwSetWindowFocusCallback(window, nullptr);
+            glfwSetFramebufferSizeCallback(window, nullptr);
+            glfwSetWindowContentScaleCallback(window, nullptr);
             glfwSetCursorEnterCallback(window, nullptr);
         }
         if (imgui_started) {
@@ -2637,6 +2681,9 @@ int main(int argc, char* argv[]) {
     if (g_app.overlay.imgui_enabled) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        // Keyboard navigation follows the owner. It must not retain ownership by itself.
+        ImGui::GetIO().ConfigNavCaptureKeyboard = false;
         ImGui::GetIO().IniFilename = nullptr; // Layouts persist only through user.developer.
         Luminumbra::Client::Debug::ApplyDeveloperTheme({}, root_path_str);
         Luminumbra::Rendering::Rhi::ImGuiBackend::initialize(window);
@@ -3096,6 +3143,8 @@ int main(int argc, char* argv[]) {
     inputCallbackBindings.playerController = &g_playerController;
     inputCallbackBindings.uiManager = &g_uiManager;
     glfwSetWindowUserPointer(window, &inputCallbackBindings);
+    RefreshInputSettings(window);
+    const auto& inputSettings = uiInputRouter.Contexts().Settings();
     glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
 
     // Apply the requested interactive window mode now that the GL context and
@@ -3240,7 +3289,7 @@ int main(int argc, char* argv[]) {
         scenario_ready = false;
         release_player_controller();
         g_procgen = {};
-        g_procgen.live.load(root_dir / "data/common/foliage/scatter_set.json");
+        g_procgen.live.load(FoliageDirectory(root_dir) / "scatter_set.json");
         g_app.worldDressing = {};
         g_app.foragers = {};
         g_app.weather = {};
@@ -3491,6 +3540,7 @@ int main(int argc, char* argv[]) {
     // GLFW callbacks cannot capture main's locals. These point to the entry
     // owner and last painted button bounds for this window's lifetime.
     static auto* entry_input = &world_entry;
+    static const auto* entry_router = &uiInputRouter;
     static ImVec4 entry_cancel_bounds{};
     static bool entry_cancel_visible = false;
     static double entry_cursor_x = 0.0;
@@ -3846,10 +3896,12 @@ int main(int argc, char* argv[]) {
             g_systemConfig.user().reduced_motion = value;
         };
         sb.GetTextScale = [&] {
-            return g_systemConfig.user().text_scale;
+            return inputSettings.text_scale;
         };
         sb.SetTextScale = [&](float value) {
             g_systemConfig.user().text_scale = value;
+            RefreshInputSettings(window);
+            g_systemConfig.user().text_scale = inputSettings.text_scale;
         };
         sb.GetContrast = [&] {
             return g_systemConfig.user().high_contrast;
@@ -3906,26 +3958,20 @@ int main(int argc, char* argv[]) {
                 g_camera->Zoom = v;
         };
         sb.GetMouseSensitivity = [&] {
-            return g_systemConfig.user().mouse_sensitivity;
+            return inputSettings.sensitivity;
         };
         sb.SetMouseSensitivity = [&](float v) {
             g_systemConfig.user().mouse_sensitivity = v;
-            if (g_camera)
-                g_camera->MouseSensitivity = v;
+            RefreshInputSettings(window);
+            g_systemConfig.user().mouse_sensitivity = inputSettings.sensitivity;
         };
         sb.GetUiScale = [&] {
-            return g_systemConfig.user().ui_scale;
+            return inputSettings.ui_scale;
         };
         sb.SetUiScale = [&](float v) {
-            // Clamp to the supported HUD-scale band and apply LIVE via the RmlUi context's
-            // density-independent-pixel ratio (scales all px-based HUD/UI uniformly).
-            if (v < 0.5f)
-                v = 0.5f;
-            else if (v > 2.5f)
-                v = 2.5f;
             g_systemConfig.user().ui_scale = v;
-            if (g_uiManager && g_uiManager->GetContext())
-                g_uiManager->GetContext()->SetDensityIndependentPixelRatio(v);
+            RefreshInputSettings(window);
+            g_systemConfig.user().ui_scale = inputSettings.ui_scale;
         };
         sb.GetAudioMaster = [&] {
             return g_systemConfig.user().audio_master;
@@ -3972,17 +4018,7 @@ int main(int argc, char* argv[]) {
             return developerConsole.SavePreferences();
         };
         g_uiManager->SetSettingsBridge(std::move(sb));
-        // Apply the PERSISTED UI/HUD scale to the freshly-created RmlUi context so the HUD
-        // boots at the player's chosen size (e.g. scaled up on a 4K/ultrawide display).
-        if (g_uiManager->GetContext()) {
-            float boot_ui_scale = g_systemConfig.user().ui_scale;
-            if (boot_ui_scale < 0.5f)
-                boot_ui_scale = 0.5f;
-            else if (boot_ui_scale > 2.5f)
-                boot_ui_scale = 2.5f;
-            g_uiManager->GetContext()->SetDensityIndependentPixelRatio(boot_ui_scale);
-        }
-        //  pause-menu actions route here (main_client owns game state + cursor).
+        // Pause document actions and keyboard/controller Back share the same transition.
         g_uiManager->SetPauseActionCallback([&](const std::string& act) {
             if (act == "resume") {
                 SetGamePaused(window, false);
@@ -4116,6 +4152,9 @@ int main(int argc, char* argv[]) {
     };
     AuthoringTools authoring(root_dir, g_systemConfig);
     AuthoringPreview authoringPreview;
+    // Kit parts have no game item join yet, so the browser previews without placement.
+    KitBrowserPanel kitBrowser(root_dir, {});
+    widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
                                            authoring.Models();
                                        }};
@@ -4222,6 +4261,27 @@ int main(int argc, char* argv[]) {
     widgetServices["farm.debug"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
                                         DrawFarmDiagnosticsContents(g_app);
                                     }};
+    std::size_t region_page = 0;
+    const auto draw_region_panel = [&] {
+        const auto& session = *gameSession;
+        if (!session.ActiveRegionsEnabled()) {
+            ImGui::TextDisabled("Active regions disabled");
+            return;
+        }
+        if (const auto& fault = session.GetRegionSchedulerFault(); fault)
+            ImGui::TextWrapped("Scheduler stopped at tick %llu. %s",
+                               static_cast<unsigned long long>(fault->tick),
+                               fault->message.c_str());
+        DrawRegionPanelContents(
+            Luminumbra::simulation::ObserveRegions(session.GetActiveRegionLedger(),
+                                                   session.GetRegionSchedule(),
+                                                   session.GetFieldPages(),
+                                                   region_page),
+            region_page);
+    };
+    widgetServices["world.regions"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
+                                           draw_region_panel();
+                                       }};
     widgetServices["world.creature_labels"] = {
         worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
             DrawCreatureNameplates(g_app, window, g_camera.get(), gameSession.get());
@@ -4327,7 +4387,7 @@ int main(int argc, char* argv[]) {
     InstallInputCallbacks(window);
     glfwSetKeyCallback(
         window, [](GLFWwindow* callback_window, int key, int scancode, int action, int mods) {
-            if (key == GLFW_KEY_ESCAPE)
+            if (key == GLFW_KEY_ESCAPE && entry_router->LegacyScreenFocused())
                 entry_input->cancel_input(action == GLFW_PRESS);
             key_callback(callback_window, key, scancode, action, mods);
         });
@@ -4339,7 +4399,8 @@ int main(int argc, char* argv[]) {
     });
     glfwSetMouseButtonCallback(
         window, [](GLFWwindow* callback_window, int button, int action, int mods) {
-            if (entry_input->active() && entry_cancel_visible && button == GLFW_MOUSE_BUTTON_LEFT) {
+            if (entry_input->active() && entry_cancel_visible && button == GLFW_MOUSE_BUTTON_LEFT &&
+                entry_router->LegacyScreenFocused()) {
                 const bool inside = entry_cursor_x >= entry_cancel_bounds.x &&
                                     entry_cursor_y >= entry_cancel_bounds.y &&
                                     entry_cursor_x < entry_cancel_bounds.z &&
@@ -4691,9 +4752,8 @@ int main(int argc, char* argv[]) {
             entry_presentation_started_at = std::chrono::steady_clock::now();
             g_camera = std::make_unique<Luminumbra::Rendering::Camera>(
                 gameSession->GetMetadata().spawnPoint);
-            g_camera->MouseSensitivity =
-                g_systemConfig.user().mouse_sensitivity; // user.video.mouse_sensitivity
-            g_camera->Zoom = g_systemConfig.user().fov;  // user.video.fov
+            g_camera->MouseSensitivity = inputSettings.sensitivity;
+            g_camera->Zoom = g_systemConfig.user().fov; // user.video.fov
             if (g_app.loading.world_render_data_initialized) {
                 renderPipeline.clear_all_chunk_data();
             }
@@ -5799,11 +5859,21 @@ int main(int argc, char* argv[]) {
 
         audioManager->Update();
 
+        const auto padGate =
+            Luminumbra::Client::Input::MakeGamepadGate(uiInputRouter, g_app.hud.codexOpen);
+        Luminumbra::Client::Input::GamepadFrame gamepadFrame;
+        if (!scenario_config.active()) {
+            gamepadFrame = gamepadInput.Poll(padGate);
+            if (gamepadFrame.dismiss_screen) {
+                CloseCodexScreen(g_app, g_uiManager.get());
+                RefreshInputOwnership(window);
+            } else {
+                DispatchUiNavigation(window, gamepadInput);
+            }
+        }
         if (g_uiManager) {
-            g_uiManager->PollController(uiInputRouter.Owner() == InputOwner::RmlUi &&
-                                        !g_app.hud.codexOpen && g_app.hud.rebindCaptureAction < 0 &&
-                                        !scenario_config.active());
             g_uiManager->Update();
+            RefreshInputOwnership(window);
             if (runtime_state_recorder.audio_controls_changed()) {
                 runtime_state_recorder.capture("audio_controls_observed",
                                                &jobSystem,
@@ -5825,6 +5895,17 @@ int main(int argc, char* argv[]) {
         // simulation starts on the following frame, never with a loading delta.
         GameState currentState = entry_activated_this_frame ? GameState::WORLD_LOADING
                                                             : gameStateManager.GetCurrentState();
+
+        try {
+            kitBrowser.BeginFrame(renderPipeline,
+                                  currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
+                                      developerConsole.Widgets().Visible("assets.kits"),
+                                  currentState == GameState::IN_GAME && g_app.capture.scene_active);
+        } catch (const std::exception& error) {
+            LUMINUMBRA_CORE_ERROR("Kit preview refused: {}", error.what());
+            exit_code = 2;
+            break;
+        }
 
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).
@@ -5956,11 +6037,15 @@ int main(int argc, char* argv[]) {
 
         if (g_app.overlay.imgui_enabled) {
             Luminumbra::Rendering::Rhi::ImGuiBackend::new_frame();
+            auto& flags = ImGui::GetIO().ConfigFlags;
+            if (uiInputRouter.NavigationOwner() == InputOwner::Developer)
+                flags |= ImGuiConfigFlags_NavEnableKeyboard;
+            else
+                flags &= ~ImGuiConfigFlags_NavEnableKeyboard;
             ImGui_ImplGlfw_NewFrame();
             if (frame_presentation.imgui_delta)
                 ImGui::GetIO().DeltaTime = *frame_presentation.imgui_delta;
-            ImGui::GetStyle().FontScaleMain = std::clamp(
-                g_systemConfig.user().ui_scale * g_systemConfig.user().text_scale, 0.75f, 2.5f);
+            ImGui::GetStyle().FontScaleMain = inputSettings.FontScale();
             ImGui::NewFrame();
             RefreshInputOwnership(window);
         }
@@ -6121,21 +6206,20 @@ int main(int argc, char* argv[]) {
                            g_playerController && !benchmark_v4 && advance_frame_simulation) {
                     g_playerController->SetLiveInputGate(
                         [&](int key) { return uiInputRouter.GameplayKeyAllowed(key); });
-                    const auto gamepadFrame =
-                        gamepadInput.Poll(Luminumbra::Client::Input::MakeGamepadGate(
-                            uiInputRouter, g_app.hud.codexOpen));
-                    if (gamepadFrame.dismiss_screen && g_app.hud.codexOpen) {
-                        // The Codex owns input, so gameplay presses are suppressed; the pad
-                        // closes it through the same UI-owner path as the keyboard.
-                        CloseCodexScreen(g_app, g_uiManager.get());
-                        RefreshInputOwnership(window);
-                    }
+                    // A callback or a newly focused widget may have changed
+                    // ownership since the poll. Never apply that stale sample.
+                    if (padGate.revision != uiInputRouter.Revision() ||
+                        !uiInputRouter.GameplayAllowed())
+                        gamepadFrame = {};
                     if (gamepadFrame.connected_event)
                         LUMINUMBRA_CORE_INFO("Gamepad connected ({} backend)",
                                              gamepadInput.BackendName());
                     if (gamepadFrame.disconnected_event)
                         LUMINUMBRA_CORE_INFO("Gamepad disconnected");
+                    const bool wasPhoto = g_playerController->photo_mode_active();
                     g_playerController->ApplyGamepadFrame(gamepadFrame, deltaTime);
+                    if (wasPhoto != g_playerController->photo_mode_active())
+                        RefreshInputOwnership(window);
                     g_playerController->Update(deltaTime); // live input uses current ownership
                 }
                 if (g_app.capture.timelapse_moon && g_camera && gameSession) {
@@ -6156,6 +6240,8 @@ int main(int argc, char* argv[]) {
                     // the herd scattering away from the predator (and the predator weaving
                     // toward the nearest prey) reads as clear motion across the ground, and
                     // nobody runs out of frame as they spread.
+                    const auto plantView =
+                        Luminumbra::TimelapseVista::PlantFraming({sp.x, sp.y, sp.z});
                     const glm::vec3 camPos =
                         g_app.capture.timelapse_vista
                             ? Luminumbra::TimelapseVista::VistaFraming(glm::vec3(sp.x, sp.y, sp.z))
@@ -6174,7 +6260,7 @@ int main(int argc, char* argv[]) {
                         : g_app.capture.timelapse_creatures
                             ? glm::vec3(sp.x, sp.y + 30.0f, sp.z + 30.0f)
                         : showcase
-                            ? glm::vec3(sp.x, sp.y + 4.0f, sp.z + 22.0f)
+                            ? plantView.position
                             : Luminumbra::TimelapseVista::GroveFraming(glm::vec3(sp.x, sp.y, sp.z))
                                   .position;
                     const glm::vec3 target =
@@ -6190,7 +6276,7 @@ int main(int argc, char* argv[]) {
                         : g_app.capture.timelapse_fire      ? glm::vec3(sp.x, sp.y, sp.z)
                         : g_app.capture.timelapse_creatures ? glm::vec3(sp.x, sp.y, sp.z - 8.0f)
                         : showcase
-                            ? glm::vec3(sp.x, sp.y + 3.0f, sp.z + 10.0f)
+                            ? plantView.target
                             : Luminumbra::TimelapseVista::GroveFraming(glm::vec3(sp.x, sp.y, sp.z))
                                   .target;
                     const glm::vec3 d = glm::normalize(target - camPos);
@@ -7174,10 +7260,8 @@ int main(int argc, char* argv[]) {
                             particles->update_ambient_motes(root_dir, g_camera->Position);
                         }
                     }
-                    //  re-bake the LIVE sim plant roster each frame so player-seeded
-                    // (and growing) plants render at their current stage. No-op when there are
-                    // no sim plants (leaves the procgen scatter on the pass untouched); once
-                    // the player farms, their plants take the pass.
+                    // Upload the latest scatter and admitted live plants together.
+                    // Unchanged batches keep their current GPU buffers.
                     {
                         const auto _fb0 =
                             std::chrono::steady_clock::now(); // runtime telemetry: per-frame
@@ -7275,6 +7359,13 @@ int main(int argc, char* argv[]) {
                          .benchmark = !g_app.capture.render_benchmark_path.empty(),
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
+                    try {
+                        kitBrowser.Submit(renderPipeline, *g_camera);
+                    } catch (const std::exception& error) {
+                        LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
+                        exit_code = 2;
+                        break;
+                    }
                     const auto scene_budget_begin = begin_budget_frame();
                     renderPipeline.set_diagnostic_capture_armed(
                         !g_rb_active ||
@@ -7587,45 +7678,25 @@ int main(int argc, char* argv[]) {
                                                         static_cast<std::uint32_t>(vw) &&
                                                     renderPipeline.internal_height() ==
                                                         static_cast<std::uint32_t>(vh)) {
-                                                    pos_rgb16f.resize(static_cast<std::size_t>(vw) *
-                                                                      static_cast<std::size_t>(vh) *
-                                                                      3u);
                                                     glBindTexture(GL_TEXTURE_2D,
                                                                   gb_h.position_texture);
-                                                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                                                    glGetTextureSubImage(
-                                                        gb_h.position_texture,
-                                                        0,
-                                                        0,
-                                                        0,
-                                                        0,
-                                                        vw,
-                                                        vh,
-                                                        1,
-                                                        GL_RGB,
-                                                        GL_FLOAT,
-                                                        static_cast<GLsizei>(pixel_bytes *
-                                                                             sizeof(float)),
-                                                        pos_rgb16f.data());
+                                                    capture_ok =
+                                                        ReadCaptureTexture(gb_h.position_texture,
+                                                                           vw,
+                                                                           vh,
+                                                                           GL_RGB,
+                                                                           pos_rgb16f) &&
+                                                        capture_ok;
                                                     if (gb_h.albedo_texture != 0) {
-                                                        albedo_rgb8.resize(
-                                                            static_cast<std::size_t>(vw) *
-                                                            static_cast<std::size_t>(vh) * 3u);
                                                         glBindTexture(GL_TEXTURE_2D,
                                                                       gb_h.albedo_texture);
-                                                        glGetTextureSubImage(
-                                                            gb_h.albedo_texture,
-                                                            0,
-                                                            0,
-                                                            0,
-                                                            0,
-                                                            vw,
-                                                            vh,
-                                                            1,
-                                                            GL_RGB,
-                                                            GL_UNSIGNED_BYTE,
-                                                            static_cast<GLsizei>(pixel_bytes),
-                                                            albedo_rgb8.data());
+                                                        capture_ok =
+                                                            ReadCaptureTexture(gb_h.albedo_texture,
+                                                                               vw,
+                                                                               vh,
+                                                                               GL_RGB,
+                                                                               albedo_rgb8) &&
+                                                            capture_ok;
                                                     }
                                                     glBindTexture(GL_TEXTURE_2D, 0);
                                                 }
@@ -7736,7 +7807,6 @@ int main(int argc, char* argv[]) {
                                       g_camera.get(),
                                       audioManager.get(),
                                       gameSession.get(),
-                                      renderPipeline,
                                       g_procgen,
                                       uiInputRouter,
                                       observedFrame);
@@ -7849,6 +7919,9 @@ int main(int argc, char* argv[]) {
                             developerConsole.Widgets(), developerFrame, def, contents);
                     };
                     developerConsole.Draw(developerFrame);
+                } else if (capture_region_panel && currentState == GameState::IN_GAME &&
+                           gameSession) {
+                    DrawRegionPanelCapture(draw_region_panel);
                 }
                 RefreshInputOwnership(window);
                 ImGui::Render();
@@ -8911,7 +8984,7 @@ int main(int argc, char* argv[]) {
                          {"ssao_quality", renderPipeline.get_ssao_quality()},
                          {"cloud_quality", renderPipeline.get_cloud_quality()},
                          {"fov", g_camera->Zoom},
-                         {"ui_scale", g_systemConfig.user().ui_scale},
+                         {"ui_scale", inputSettings.ui_scale},
                          {"volumetric_quality", renderPipeline.volumetric_quality()},
                          {"width", renderPipeline.screen_width()},
                          {"height", renderPipeline.screen_height()},

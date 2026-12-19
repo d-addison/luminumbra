@@ -3,6 +3,9 @@ include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
 
 # Create the static library with all its source files at once.
 add_library(luminumbra_common STATIC ${COMMON_SOURCES})
+# Composed hosts use the same implementations that standalone hosts import.
+target_link_libraries(luminumbra_common PRIVATE
+    Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
 
 # config-schema drift gate (compile/CI). SystemConfig.h/.cpp GENERATE the
 # SysKey/SysParam enums + kKeys/kParams registries by expanding the X-macro tables in

@@ -628,6 +628,7 @@ void CheckPoolGrowthFailure(GLenum target, bool storage_failure) {
     ASSERT_NE(resident, ChunkGeometryPool::kInvalid);
     const auto allocation = pool.allocation(resident);
     const auto old_block = pool.blocks().front();
+    const auto retired = Rhi::Gl::Resources::terrain_names(pool, old_block.geometry);
     // Bounded scratch: one block plus 64 vertices forces pool growth.
     const u32 replacement_count = old_block.vertex_capacity + 64;
     std::vector<VoxelVertex> replacement(replacement_count);
@@ -648,15 +649,15 @@ void CheckPoolGrowthFailure(GLenum target, bool storage_failure) {
     EXPECT_TRUE(pool.allocation(resident).live);
     EXPECT_EQ(pool.allocation(resident).vertex_offset, allocation.vertex_offset);
     EXPECT_EQ(pool.allocation(resident).index_count, 3u);
-    EXPECT_EQ(glIsBuffer(old_block.vbo), GL_TRUE);
-    EXPECT_EQ(glIsBuffer(old_block.ebo), GL_TRUE);
-    EXPECT_EQ(glIsVertexArray(old_block.vao), GL_TRUE);
+    EXPECT_EQ(glIsBuffer(retired.vbo), GL_TRUE);
+    EXPECT_EQ(glIsBuffer(retired.ebo), GL_TRUE);
+    EXPECT_EQ(glIsVertexArray(retired.vao), GL_TRUE);
     for (const auto name : failed_buffers)
         EXPECT_EQ(glIsBuffer(name), GL_FALSE);
     EXPECT_EQ(glIsVertexArray(failed_vao), GL_FALSE);
     // Read resident bytes through GL, not just the host-side record.
     std::array<VoxelVertex, 3> received{};
-    glBindBuffer(GL_ARRAY_BUFFER, old_block.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, retired.vbo);
     glGetBufferSubData(GL_ARRAY_BUFFER,
                        static_cast<GLintptr>(allocation.vertex_offset * sizeof(VoxelVertex)),
                        static_cast<GLsizeiptr>(sizeof(received)),
@@ -674,13 +675,13 @@ void CheckPoolGrowthFailure(GLenum target, bool storage_failure) {
     EXPECT_EQ(pool.allocation(reused).block_index, allocation.block_index);
     EXPECT_EQ(pool.allocation(reused).vertex_offset, allocation.vertex_offset);
     EXPECT_EQ(pool.allocation(reused).index_offset, allocation.index_offset);
-    const auto new_vbo = pool.blocks().back().vbo;
+    const auto new_vbo = Rhi::Gl::Resources::terrain_names(pool, pool.blocks().back().geometry).vbo;
     pool.destroy();
     EXPECT_EQ(pool.block_count(), 0u);
     EXPECT_EQ(pool.live_allocation_count(), 0u);
-    EXPECT_EQ(glIsBuffer(old_block.vbo), GL_FALSE);
-    EXPECT_EQ(glIsBuffer(old_block.ebo), GL_FALSE);
-    EXPECT_EQ(glIsVertexArray(old_block.vao), GL_FALSE);
+    EXPECT_EQ(glIsBuffer(retired.vbo), GL_FALSE);
+    EXPECT_EQ(glIsBuffer(retired.ebo), GL_FALSE);
+    EXPECT_EQ(glIsVertexArray(retired.vao), GL_FALSE);
     EXPECT_EQ(glIsBuffer(new_vbo), GL_FALSE);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
@@ -769,7 +770,7 @@ TEST_F(FarWorldWaterGl, DelayedConsumerPreventsOverwriteAndSliceReuseUntilComple
     glGenBuffers(1, &consumed);
     glBindBuffer(GL_COPY_WRITE_BUFFER, consumed);
     glBufferData(GL_COPY_WRITE_BUFFER, sizeof(vertices), nullptr, GL_STREAM_READ);
-    glBindBuffer(GL_COPY_READ_BUFFER, block.vbo);
+    glBindBuffer(GL_COPY_READ_BUFFER, Rhi::Gl::Resources::terrain_names(pool, block.geometry).vbo);
     glCopyBufferSubData(GL_COPY_READ_BUFFER,
                         GL_COPY_WRITE_BUFFER,
                         static_cast<GLintptr>(old.vertex_offset * sizeof(VoxelVertex)),
@@ -783,7 +784,7 @@ TEST_F(FarWorldWaterGl, DelayedConsumerPreventsOverwriteAndSliceReuseUntilComple
     EXPECT_NE(replacement, resident);
     EXPECT_FALSE(pool.allocation(resident).live);
     EXPECT_EQ(pool.retired_count(), 1u);
-    EXPECT_EQ(TerrainCullingTestPeer::ReadPoolVertex(block, old.vertex_offset).position,
+    EXPECT_EQ(TerrainCullingTestPeer::ReadPoolVertex(pool, block, old.vertex_offset).position,
               glm::vec3(1, 2, 3));
     const auto next = pool.allocate(vertices.data(), 3, indices.data(), 3, nullptr);
     ASSERT_NE(next, ChunkGeometryPool::kInvalid);
@@ -877,7 +878,7 @@ TEST_F(FarWorldWaterGl, MissingFenceQuarantinesStorageAndRetirementPollingIsBoun
 // it back before reporting any scripted healthy completion to the allocator.
 class PoolVertexReadback {
 public:
-    PoolVertexReadback(const ChunkGeometryPool::Block& block, u32 offset) {
+    PoolVertexReadback(Rhi::Gl::MeshNames block, u32 offset) {
         glGenBuffers(1, &buffer_);
         glBindBuffer(GL_COPY_WRITE_BUFFER, buffer_);
         glBufferData(GL_COPY_WRITE_BUFFER, sizeof(VoxelVertex) * 3, nullptr, GL_STREAM_READ);
@@ -956,7 +957,9 @@ void CheckHealthyRetirementBehindBlockedFront(bool missing, GLenum status) {
     }
     const auto blocked = pool.allocation(handles.front());
     const auto healthy = pool.allocation(handles.back());
-    PoolVertexReadback consumer(pool.blocks()[healthy.block_index], healthy.vertex_offset);
+    PoolVertexReadback consumer(
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[healthy.block_index].geometry),
+        healthy.vertex_offset);
     pool.mark_submitted(blocked.block_index);
     SelectivePoolCompletion completion(missing, status);
     for (const auto handle : handles)
@@ -977,8 +980,8 @@ void CheckHealthyRetirementBehindBlockedFront(bool missing, GLenum status) {
     EXPECT_NE(replacement, handles.front());
     EXPECT_NE(pool.allocation(replacement).vertex_offset, blocked.vertex_offset);
     EXPECT_NE(pool.allocation(replacement).index_offset, blocked.index_offset);
-    EXPECT_EQ(TerrainCullingTestPeer::ReadPoolVertex(pool.blocks()[blocked.block_index],
-                                                     blocked.vertex_offset)
+    EXPECT_EQ(TerrainCullingTestPeer::ReadPoolVertex(
+                  pool, pool.blocks()[blocked.block_index], blocked.vertex_offset)
                   .position,
               glm::vec3(1, 2, 3));
     const auto polls_before_singleton = completion.polls;
@@ -1022,6 +1025,7 @@ TEST_F(FarWorldWaterGl, FullyReclaimedFragmentedWorldAdmitsLargerMeshInSameBlock
     }
     ASSERT_EQ(pool.block_count(), 1u);
     original = pool.blocks().front();
+    const auto before = Rhi::Gl::Resources::terrain_names(pool, original.geometry);
     EXPECT_EQ(pool.blocks().front().vertex_high_water, original.vertex_capacity);
     EXPECT_EQ(pool.blocks().front().index_high_water, original.index_capacity);
     const auto bytes = pool.storage_bytes();
@@ -1045,9 +1049,12 @@ TEST_F(FarWorldWaterGl, FullyReclaimedFragmentedWorldAdmitsLargerMeshInSameBlock
     EXPECT_EQ(pool.allocation(larger).block_index, 0u);
     EXPECT_EQ(pool.allocation(larger).vertex_offset, 0u);
     EXPECT_EQ(pool.allocation(larger).index_offset, 0u);
-    EXPECT_EQ(pool.blocks().front().vao, original.vao);
-    EXPECT_EQ(pool.blocks().front().vbo, original.vbo);
-    EXPECT_EQ(pool.blocks().front().ebo, original.ebo);
+    EXPECT_EQ(Rhi::Gl::Resources::terrain_names(pool, pool.blocks().front().geometry).vao,
+              before.vao);
+    EXPECT_EQ(Rhi::Gl::Resources::terrain_names(pool, pool.blocks().front().geometry).vbo,
+              before.vbo);
+    EXPECT_EQ(Rhi::Gl::Resources::terrain_names(pool, pool.blocks().front().geometry).ebo,
+              before.ebo);
     pool.destroy();
 }
 
@@ -1107,7 +1114,9 @@ TEST_F(FarWorldWaterGl, PendingWorldSwapRetainsStorageAndBytesUntilCompletion) {
     }
     ASSERT_EQ(pool.block_count(), 1u);
     original = pool.blocks().front();
-    PoolVertexReadback consumer(pool.blocks().front(), 0);
+    const auto before = Rhi::Gl::Resources::terrain_names(pool, original.geometry);
+    PoolVertexReadback consumer(
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks().front().geometry), 0);
     pool.mark_submitted(0);
     DelayedPoolConsumer delayed;
     const auto bytes = pool.storage_bytes();
@@ -1125,11 +1134,13 @@ TEST_F(FarWorldWaterGl, PendingWorldSwapRetainsStorageAndBytesUntilCompletion) {
     EXPECT_NE(pool.allocation(next).block_index, 0u);
     EXPECT_EQ(pool.block_count(), 2u);
     EXPECT_EQ(pool.storage_bytes(), bytes * 2);
-    EXPECT_EQ(pool.blocks().front().vbo, original.vbo);
-    EXPECT_EQ(TerrainCullingTestPeer::ReadPoolVertex(original, 0).position, glm::vec3(1, 2, 3));
-    EXPECT_EQ(glIsBuffer(original.vbo), GL_TRUE);
-    EXPECT_EQ(glIsBuffer(original.ebo), GL_TRUE);
-    EXPECT_EQ(glIsVertexArray(original.vao), GL_TRUE);
+    EXPECT_EQ(Rhi::Gl::Resources::terrain_names(pool, pool.blocks().front().geometry).vbo,
+              before.vbo);
+    EXPECT_EQ(TerrainCullingTestPeer::ReadPoolVertex(pool, original, 0).position,
+              glm::vec3(1, 2, 3));
+    EXPECT_EQ(glIsBuffer(before.vbo), GL_TRUE);
+    EXPECT_EQ(glIsBuffer(before.ebo), GL_TRUE);
+    EXPECT_EQ(glIsVertexArray(before.vao), GL_TRUE);
     EXPECT_EQ(consumer.Read(), glm::vec3(1, 2, 3));
     delayed.result = GL_CONDITION_SATISFIED;
     pool.reclaim();
@@ -1175,7 +1186,8 @@ TEST_F(FarWorldWaterGl, EmptyBlockReplacementPreservesQuarantinedAndLiveBlockInd
     ASSERT_EQ(held.block_index, 0u);
     ASSERT_EQ(empty_index, 1u);
     ASSERT_EQ(stable.block_index, 2u);
-    const auto live_block = pool.blocks()[stable.block_index];
+    const auto live_block =
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[stable.block_index].geometry);
     const auto bytes = pool.storage_bytes();
     pool.mark_submitted(held.block_index);
     DelayedPoolConsumer delayed;
@@ -1185,6 +1197,7 @@ TEST_F(FarWorldWaterGl, EmptyBlockReplacementPreservesQuarantinedAndLiveBlockInd
     EXPECT_EQ(pool.retired_count(), 1u);
     EXPECT_EQ(pool.blocks()[held.block_index].allocation_count, 1u);
     const auto old_block = pool.blocks()[empty_index];
+    const auto retired = Rhi::Gl::Resources::terrain_names(pool, old_block.geometry);
     {
         FailedPoolBlock failure(GL_ELEMENT_ARRAY_BUFFER, false);
         EXPECT_EQ(pool.allocate(vertices.data(), capacity + 64, indices.data(), 3, nullptr),
@@ -1195,10 +1208,10 @@ TEST_F(FarWorldWaterGl, EmptyBlockReplacementPreservesQuarantinedAndLiveBlockInd
     EXPECT_EQ(pool.storage_bytes(),
               bytes - (static_cast<std::size_t>(old_block.vertex_capacity) * sizeof(VoxelVertex) +
                        static_cast<std::size_t>(old_block.index_capacity) * sizeof(u32)));
-    EXPECT_EQ(pool.blocks()[empty_index].vao, 0u);
-    EXPECT_EQ(glIsBuffer(old_block.vbo), GL_FALSE);
-    EXPECT_EQ(glIsBuffer(old_block.ebo), GL_FALSE);
-    EXPECT_EQ(glIsVertexArray(old_block.vao), GL_FALSE);
+    EXPECT_EQ(pool.blocks()[empty_index].geometry, Rhi::GeometryHandle{});
+    EXPECT_EQ(glIsBuffer(retired.vbo), GL_FALSE);
+    EXPECT_EQ(glIsBuffer(retired.ebo), GL_FALSE);
+    EXPECT_EQ(glIsVertexArray(retired.vao), GL_FALSE);
     const auto larger = pool.allocate(vertices.data(), capacity + 64, indices.data(), 3, nullptr);
     ASSERT_NE(larger, ChunkGeometryPool::kInvalid);
     EXPECT_EQ(pool.allocation(larger).block_index, empty_index);
@@ -1212,10 +1225,18 @@ TEST_F(FarWorldWaterGl, EmptyBlockReplacementPreservesQuarantinedAndLiveBlockInd
     EXPECT_EQ(pool.allocation(live).block_index, stable.block_index);
     EXPECT_EQ(pool.allocation(live).vertex_offset, stable.vertex_offset);
     EXPECT_EQ(pool.allocation(live).index_offset, stable.index_offset);
-    EXPECT_EQ(pool.blocks()[stable.block_index].vao, live_block.vao);
-    EXPECT_EQ(pool.blocks()[stable.block_index].vbo, live_block.vbo);
-    EXPECT_EQ(pool.blocks()[stable.block_index].ebo, live_block.ebo);
-    PoolVertexReadback consumer(pool.blocks()[stable.block_index], stable.vertex_offset);
+    EXPECT_EQ(
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[stable.block_index].geometry).vao,
+        live_block.vao);
+    EXPECT_EQ(
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[stable.block_index].geometry).vbo,
+        live_block.vbo);
+    EXPECT_EQ(
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[stable.block_index].geometry).ebo,
+        live_block.ebo);
+    PoolVertexReadback consumer(
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[stable.block_index].geometry),
+        stable.vertex_offset);
     EXPECT_EQ(consumer.Read(), glm::vec3(1, 2, 3));
     pool.destroy();
     EXPECT_EQ(pool.storage_bytes(), 0u);
@@ -1244,7 +1265,8 @@ TEST_F(FarWorldWaterGl, StorageCapIncludesPendingWorldsAndReleasesOnlyCompletedE
     const auto bytes = pool.storage_bytes();
     EXPECT_EQ(bytes, count * block_bytes);
     EXPECT_LE(bytes, ChunkGeometryPool::kMaxStorageBytes);
-    PoolVertexReadback consumer(pool.blocks().front(), 0);
+    PoolVertexReadback consumer(
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks().front().geometry), 0);
     for (u32 index = 0; index < pool.block_count(); ++index)
         pool.mark_submitted(index);
     DelayedPoolConsumer delayed;
@@ -1278,7 +1300,7 @@ TEST_F(FarWorldWaterGl, StorageCapIncludesPendingWorldsAndReleasesOnlyCompletedE
         (replacement_bytes - (ChunkGeometryPool::kMaxStorageBytes - bytes) + block_bytes - 1) /
         block_bytes;
     for (std::size_t index = 1; index < released_blocks; ++index) {
-        EXPECT_EQ(pool.blocks()[index].vao, 0u);
+        EXPECT_EQ(pool.blocks()[index].geometry, Rhi::GeometryHandle{});
         EXPECT_EQ(pool.blocks()[index].allocation_count, 0u);
     }
     EXPECT_EQ(pool.storage_bytes(), bytes - released_blocks * block_bytes + replacement_bytes);
@@ -1377,7 +1399,7 @@ public:
 
 class PoolIndexReadback {
 public:
-    PoolIndexReadback(const ChunkGeometryPool::Block& block, u32 offset) {
+    PoolIndexReadback(Rhi::Gl::MeshNames block, u32 offset) {
         glGenBuffers(1, &buffer_);
         glBindBuffer(GL_COPY_WRITE_BUFFER, buffer_);
         glBufferData(GL_COPY_WRITE_BUFFER, sizeof(u32) * 3, nullptr, GL_STREAM_READ);
@@ -1406,7 +1428,8 @@ private:
 // is test-only and never part of an upload attempt's completion policy.
 std::array<std::uint64_t, 2> PoolDrawableDigest(const ChunkGeometryPool& pool, u32 handle) {
     const auto& alloc = pool.allocation(handle);
-    const auto& block = pool.blocks()[alloc.block_index];
+    const auto block =
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[alloc.block_index].geometry);
     std::array<std::uint64_t, 2> digest{};
     const std::array<GLuint, 2> buffers{block.vbo, block.ebo};
     const std::array<std::size_t, 2> offsets{
@@ -1493,7 +1516,8 @@ TEST_F(FarWorldWaterGl, FullPoolLiveResidentReplacesRepeatedlyAfterFinalConsumer
     ASSERT_NO_FATAL_FAILURE(full.Fill());
     const auto handle = full.resident.pool_handle;
     const auto allocation = full.pool.allocation(handle);
-    const auto block = full.pool.blocks()[allocation.block_index];
+    const auto block = Rhi::Gl::Resources::terrain_names(
+        full.pool, full.pool.blocks()[allocation.block_index].geometry);
     const auto old_digest = PoolDrawableDigest(full.pool, handle);
     PoolVertexReadback first(block, allocation.vertex_offset);
     PoolIndexReadback first_indices(block, allocation.index_offset);
@@ -1606,7 +1630,9 @@ void CheckFullPoolCompletionRefusal(unsigned failure) {
     const auto handle = full.resident.pool_handle;
     const auto alloc = full.pool.allocation(handle);
     const auto digest = PoolDrawableDigest(full.pool, handle);
-    PoolVertexReadback consumed(full.pool.blocks()[alloc.block_index], alloc.vertex_offset);
+    PoolVertexReadback consumed(Rhi::Gl::Resources::terrain_names(
+                                    full.pool, full.pool.blocks()[alloc.block_index].geometry),
+                                alloc.vertex_offset);
     full.pool.mark_submitted(alloc.block_index);
     FinalTerrainConsumer completion;
     completion.missing = failure == 0;
@@ -1668,7 +1694,9 @@ TEST_F(FarWorldWaterGl, FullPoolRetirementAndResidentReuseShareEightPolls) {
     DelayedPoolConsumer completion;
     for (const auto retired : handles)
         full.pool.free(retired);
-    PoolVertexReadback consumed(full.pool.blocks()[old.block_index], old.vertex_offset);
+    PoolVertexReadback consumed(
+        Rhi::Gl::Resources::terrain_names(full.pool, full.pool.blocks()[old.block_index].geometry),
+        old.vertex_offset);
     full.pool.mark_submitted(old.block_index);
     full.vertices[0].position = {4, 5, 6};
     EXPECT_EQ(full.Update(old.vertex_count, old.index_count), ChunkGeometryPool::kInvalid);
@@ -1698,7 +1726,9 @@ TEST_F(FarWorldWaterGl, ReplacementRetirementFailureKeepsBothResidentStoresAndVe
     ASSERT_NE(resident.pool_handle, ChunkGeometryPool::kInvalid);
     const auto old = pool.allocation(resident.pool_handle);
     const auto digest = PoolDrawableDigest(pool, resident.pool_handle);
-    PoolVertexReadback consumed(pool.blocks()[old.block_index], old.vertex_offset);
+    PoolVertexReadback consumed(
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[old.block_index].geometry),
+        old.vertex_offset);
     pool.mark_submitted(old.block_index);
     FinalTerrainConsumer completion;
     vertices[0].position = {4, 5, 6};
@@ -1775,8 +1805,10 @@ TEST_F(FarWorldWaterGl, WithinSlotBlockErrorsNeverFallThroughToResidentReuse) {
     ASSERT_NE(handle, ChunkGeometryPool::kInvalid);
     const auto old = pool.allocation(handle);
     const auto digest = PoolDrawableDigest(pool, handle);
-    PoolVertexReadback consumed(pool.blocks()[old.block_index], old.vertex_offset);
-    PoolIndexReadback consumed_indices(pool.blocks()[old.block_index], old.index_offset);
+    const auto block =
+        Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[old.block_index].geometry);
+    PoolVertexReadback consumed(block, old.vertex_offset);
+    PoolIndexReadback consumed_indices(block, old.index_offset);
     pool.mark_submitted(old.block_index);
     EXPECT_EQ(consumed.Read(), glm::vec3(1, 2, 3));
     EXPECT_EQ(consumed_indices.Read()[0], 0u);
@@ -1932,7 +1964,9 @@ TEST_F(FarWorldWaterGl, RetainedTerrainDrawSuppressesOverlappingFarPixelsDuringD
     ASSERT_NE(far_allocation, nullptr);
     const auto draw = [&](u32 handle) {
         const auto& allocation = pool.allocation(handle);
-        glBindVertexArray(pool.blocks()[allocation.block_index].vao);
+        glBindVertexArray(
+            Rhi::Gl::Resources::terrain_names(pool, pool.blocks()[allocation.block_index].geometry)
+                .vao);
         // Uniform model path: this fixture has no instance-origin buffer.
         glDisableVertexAttribArray(3);
         glDrawElementsBaseVertex(

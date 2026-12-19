@@ -19,6 +19,13 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def fast_compile_job():
+    """Return the fast-compile job of ci.yml, ending at the next job, whichever job follows it."""
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+    job = workflow.split('\n  fast-compile:\n', 1)[1]
+    following = re.search(r'^  [A-Za-z0-9_-]+:$', job, re.MULTILINE)
+    return job[:following.start()] if following else job
+
 def module(name, path):
     spec = importlib.util.spec_from_file_location(name, ROOT / path)
     loaded = importlib.util.module_from_spec(spec)
@@ -92,15 +99,17 @@ class SkyWarmGradeTests(unittest.TestCase):
         sun_dot = (math.sin(elevation) * sun_y + math.cos(elevation)
                    * math.sqrt(1 - sun_y ** 2) * math.cos(azimuth))
         toward = .80 + .20 * min(1, max(-1, sun_dot))
-        low_sun = 1.05 + .40 * (1 - self.smoothstep(.10, .85, sun_y))
+        low_sun = 1 - self.smoothstep(.20, .55, sun_y)
         whole_dome = min(1, max(0, horizon * toward * low_sun))
         # At low sun the weight follows the sun lobe and the horizon band.
-        dusk_lobe = min(1, max(0, sun_dot * 2))
-        dusk_band = 1 - .80 * self.smoothstep(.25, 1, max(math.sin(elevation), 0))
-        dusk_warm = min(.65, max(0, dusk_lobe * dusk_band * 2.0))
+        dusk_lobe = self.smoothstep(-.28, .43, sun_dot)
+        dusk_band = 1 - .80 * self.smoothstep(.65, 1, max(math.sin(elevation), 0))
+        dusk_warm = .65 * dusk_lobe * dusk_band
         low_sun_amount = 1 - self.smoothstep(.10, .45, sun_y)
         warmth = whole_dome + (dusk_warm - whole_dome) * low_sun_amount
         warmth *= self.smoothstep(0, .22, day_factor)
+        halo = self.smoothstep(.70, 1, sun_dot)
+        warmth *= 1 + (.20 * halo - 1) * self.smoothstep(.20, .34, sun_y)
         return tuple(1 + (c - 1) * warmth for c in hue)
 
     def candidate(self, color, tint, day_factor=0, sun_y=1, night_fade=1, use_lut=True):
@@ -147,15 +156,17 @@ class SkyWarmGradeTests(unittest.TestCase):
                 'pow(clamp(aerialHue, vec3(0.0), vec3(1.0)), vec3(1.0, 1.45, 2.6))',
                 '1.0 - 0.55 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0))',
                 '0.80 + 0.20 * clamp(dot(viewDir, u_sunDirection), -1.0, 1.0)',
-                'mix(1.05, 1.45, 1.0 - smoothstep(0.10, 0.85, u_sunCosZenith))',
+                '1.0 - smoothstep(0.20, 0.55, u_sunCosZenith)',
                 'smoothstep(0.0, 0.22, dayFactor)',
-                'float duskLobe = clamp(dot(viewDir, u_sunDirection) * 2.0, 0.0, 1.0);',
-                'float duskBand = 1.0 - 0.80 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));',
-                'float duskWarm = clamp(duskLobe * duskBand * 2.0, 0.0, 0.65);',
+                'float duskLobe = smoothstep(-0.28, 0.43, dot(viewDir, u_sunDirection));',
+                'float duskBand = 1.0 - 0.80 * smoothstep(0.65, 1.0, max(viewDir.y, 0.0));',
+                'float duskWarm = 0.65 * duskLobe * duskBand;',
                 'lowSun * (0.35 + 0.65 * lit) * dayFactor',
                 'float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);',
                 'float aerialWarm = mix(clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, '
                 '0.0, 1.0), duskWarm, lowSunAmount) * aerialNightFade;',
+                'float halo = smoothstep(0.70, 1.0, dot(viewDir, u_sunDirection));',
+                'aerialWarm *= mix(1.0, 0.20 * halo, smoothstep(0.20, 0.34, u_sunCosZenith));',
                 'vec3 tint = mix(vec3(1.0), aerialHue, clamp(aerialWarm, 0.0, 1.0));',
                 'skyColor = clamp(skyColor * (2.51 * skyColor + 0.03) '
                 '/ (skyColor * (2.43 * skyColor + 0.59) + 0.14), 0.0, 1.0);',
@@ -209,6 +220,24 @@ class SkyWarmGradeTests(unittest.TestCase):
                            '4.4e-6', 'vec3(5.802e-6, 13.558e-6, 33.1e-6)',
                            'TW = 256', 'TH = 64', 'SAMPLES = 40'):
             self.assertIn(expression, lut)
+
+    def test_sunset_grade_spreads_hue_change_across_azimuth(self):
+        # At 12 degrees up, cross the boundary on both sides of the sun.
+        # The old double clamp concentrated most of the shift in ten degrees.
+        for sign in (-1, 1):
+            blue = [self.tint(self.transmittance(.203), .203, .85,
+                              math.radians(12), sign * math.radians(angle))[2]
+                    for angle in range(45, 136)]
+            shift = blue[-1] - blue[0]
+            self.assertGreater(shift, .4)
+            self.assertLess(max(abs(a-b) for a, b in zip(blue, blue[5:])), .25 * shift)
+
+    def test_clear_daylight_preserves_scattered_blue(self):
+        for sun_y in (math.sin(math.radians(20)), .365, .75, .86, 1):
+            tint = self.tint(self.transmittance(sun_y), sun_y, 1, math.radians(10), 1.5)
+            red, green, blue = self.grade((.66, .79, .91), tint, day_factor=1, sun_y=sun_y)
+            with self.subTest(sun_y=sun_y):
+                self.assertGreater(blue - max(red, green), .06)
 
     def test_dusk_and_dawn_dome_keeps_gradient_without_clipped_plateau(self):
         # Existing dusk scene sun and dawn gate sun, plus their horizon approach
@@ -329,22 +358,14 @@ class SkyWarmGradeTests(unittest.TestCase):
                     if view_y == 1:
                         self.assertGreaterEqual(toward[2], .8)
 
-        # No new tint at night and exactly the original high-sun weight at noon.
-        for sun_y in (.45, .85, 1):
+        # The warm grade is neutral both at high sun and after twilight.
+        for sun_y in (-.2, .10, .45, .55, .85, 1):
             transmittance = self.transmittance(sun_y)
-            peak = max(transmittance)
-            hue = tuple((c / peak) ** exponent for c, exponent in
-                        zip(transmittance, (1, 1.45, 2.6)))
             for elevation in (0, math.pi / 4, math.pi / 2):
                 for azimuth in (0, math.pi / 2, math.pi):
-                    sun_dot = (math.sin(elevation) * sun_y + math.cos(elevation)
-                               * math.sqrt(1 - sun_y ** 2) * math.cos(azimuth))
-                    weight = min(1, (1 - .55 * self.smoothstep(.25, 1, math.sin(elevation)))
-                                 * (.8 + .2 * sun_dot)
-                                 * (1.05 + .4 * (1 - self.smoothstep(.1, .85, sun_y))))
-                    tint = self.tint(transmittance, sun_y, 1, elevation, azimuth)
-                    for actual, channel in zip(tint, hue):
-                        self.assertAlmostEqual(actual, 1 + (channel - 1) * weight)
+                    if sun_y >= .55:
+                        self.assertEqual(self.tint(transmittance, sun_y, 1, elevation, azimuth),
+                                         (1, 1, 1))
                     self.assertEqual(self.tint(transmittance, sun_y, 0, elevation, azimuth),
                                      (1, 1, 1))
 
@@ -724,16 +745,21 @@ class ShaderScenesTests(unittest.TestCase):
         self.assertIn("{0u, 1u, 2u, 0u, 2u, 3u}", palette)
         draw = compact(body(read(rendering / "passes/GBufferPass.cpp"),
                             "void GBufferPass::geometry_pass_static_meshes("))
-        self.assertIn('const bool isBush = batch.basePath.starts_with("procgen://bush_");', draw)
-        self.assertIn("const bool leafCards = isLeaf || (isBush && !isFarLod);", draw)
-        self.assertIn('glUniform1i(batch_loc[kBatchAlphaTest], leafCards ? 2 : 0);', draw)
-        self.assertIn("two_sided = leafCards;", draw)
-        self.assertIn('glUniform1f(batch_loc[kBatchWindStrength], leafCards ? 0.85f : 0.0f);', draw)
-        self.assertNotIn('isLeaf ? 0.85f', draw)
-        self.assertIn('glUniform1i(batch_loc[kBatchForceFlat], (isBush || (isLeaf && isFarLod)) ? 1 : 0);', draw)
-        # Closed far hulls keep the leaf reflectance; every other draw resets it.
-        self.assertIn('glUniform1i(batch_loc[kBatchLeafSurface], isBush ? 1 : 0);', draw)
-        self.assertIn('glUniform1i(batch_loc[kBatchForceFlat], 0); glUniform1i(batch_loc[kBatchLeafSurface], 0);', draw)
+        self.assertIn('const bool bush = batch.basePath.starts_with("procgen://bush_");', draw)
+        self.assertIn("const bool cards = leaf || (bush && !distant);", draw)
+        self.assertIn("const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);", draw)
+        self.assertIn("const bool two_sided = texture ? texture->doubleSided : cards;", draw)
+        self.assertIn("const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);", draw)
+        self.assertNotIn("leaf ? .85f", draw)
+        self.assertIn(".flat = !texture && (bush || (leaf && distant)),", draw)
+        # Closed far hulls keep the leaf reflectance; textured draws never take it.
+        self.assertIn(".leaf_surface = !texture && bush,", draw)
+        # The adapter writes both policies on every instanced draw, so none can leak.
+        adapter = compact(read(rendering / "rhi/gl/GBufferDraw.cpp"))
+        self.assertIn("glUniform1i(loc.alpha, draw.alpha_test);", adapter)
+        self.assertIn("glUniform1f(loc.wind, draw.wind);", adapter)
+        self.assertIn("glUniform1i(loc.flat, draw.flat);", adapter)
+        self.assertIn("glUniform1i(loc.leaf, draw.leaf_surface);", adapter)
         frag = compact(read(ROOT / "res/shaders/g_buffer.frag"))
         self.assertIn("uniform int u_leafSurface = 0;", frag)
         self.assertIn("if (proceduralLeaf || u_leafSurface == 1) {", frag)
@@ -1375,7 +1401,7 @@ class ShaderScenesTests(unittest.TestCase):
         self.assertLess(block.index('CMAKE_CONFIGURE_DEPENDS'), block.index('string(SHA256 _shader_scene_hash'))
         self.assertIn('"${CMAKE_SOURCE_DIR}/test/rendering/shader_scene_render_test.cpp"', block)
         self.assertIn('LUMINUMBRA_SHADER_SCENE_CAMERA_HASH="${_shader_scene_camera_hash}"', block)
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8').split('  fast-compile:', 1)[1].split('  tidy-shard:', 1)[0]
+        workflow = fast_compile_job()
         demand = "steps.shader-scenes.outputs.needs_shader_scenes == 'true'"
         for step in ('Install fast validation dependencies', 'Restore fast dependency sources',
                      'Populate missing fast dependency sources',
@@ -1394,7 +1420,7 @@ class ShaderScenesTests(unittest.TestCase):
         self.assertIn('add_test(NAME ShaderScenesPython', cmake)
         self.assertIn('add_test(NAME ShaderSceneSoftwareGl', cmake)
         self.assertLess(cmake.index('add_test(NAME ShaderScenesPython'), cmake.index('add_test(NAME RenderBenchmarkAssets'))
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8').split('  fast-compile:', 1)[1].split('  tidy-shard:', 1)[0]
+        workflow = fast_compile_job()
         for step in ('Render and compare software shader scenes', 'Upload software shader scenes'):
             block = workflow.split('- name: ' + step, 1)[1].split('      - name:', 1)[0]
             self.assertIn("steps.shader-scenes.outputs.needs_shader_scenes == 'true'", block)

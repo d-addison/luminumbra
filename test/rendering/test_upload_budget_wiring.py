@@ -79,10 +79,11 @@ class UploadBudgetWiring(unittest.TestCase):
         update = compact(body(source, "void WaterfallPass::update_liveness("))
         for stage in (draw, update):
             self.assertIn("reset_draw_diagnostics();", stage)
-        # Both shipping and diagnostic submissions record one sheet (pool is excluded).
-        self.assertEqual(draw.count("m_sheet_draws[i] = 1;"), 2)
-        self.assertEqual(draw.count("++m_frame_sheet_draws;"), 2)
-        self.assertLess(draw.index("if (live < 0.02f)"), draw.index("m_sheet_draws[i] = 1;"))
+        self.assertLess(draw.index("if (live < 0.02f)"), draw.index("m_visible.push_back({i, uniforms});"))
+        self.assertIn(".sheets = m_visible", draw)
+        self.assertIn(".submitted = m_sheet_draws", draw)
+        self.assertIn("if (Rhi::current_device().graphics().draw_waterfalls(draw)) "
+                      "m_frame_sheet_draws = m_visible.size();", draw)
         header = read(RENDERING / "passes/WaterfallPass.h")
         self.assertIn("return m_sheet_sites;", header)
         self.assertIn("return m_waterfall_pass->waterfall_sites();", self.header)
@@ -119,10 +120,16 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("debug_max_water_depth_mm", target)
 
     def test_waterfall_submission_counters_cover_shipping_and_capture(self):
-        source = read(RENDERING / "passes/WaterfallPass.cpp")
-        draw = compact(body(source, "void WaterfallPass::execute("))
-        self.assertEqual(draw.count("m_sheet_draws[i] = 1;"), 2)
-        self.assertEqual(draw.count("++m_frame_sheet_draws;"), 2)
+        source = read(RENDERING / "rhi/gl/WaterfallDraw.cpp")
+        draw = compact(body(source, "bool Gl::draw_waterfalls("))
+        # One update per live sheet, after either the split capture or the combined draw.
+        self.assertEqual(draw.count("draw.submitted[i] = 1;"), 1)
+        self.assertEqual(draw.count("AttributedGl::Submit("), 2)
+        self.assertIn("const auto submit_arrays = glDrawArrays;", draw)
+        for entry in ("submit_arrays", "glDrawArrays"):
+            self.assertLess(draw.index("AttributedGl::Submit( " + entry + ","),
+                            draw.index("draw.submitted[i] = 1;"))
+        self.assertIn("} draw.submitted[i] = 1; } } glBindVertexArray(0);", draw)
 
     def test_waterfall_crest_foam_uses_defined_smoothstep_edges(self):
         shader = compact(read(ROOT / "res/shaders/waterfall.frag"))
@@ -298,14 +305,16 @@ class UploadBudgetWiring(unittest.TestCase):
         draw = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                             "void WaterfallPass::execute("))
         self.assertIn("const auto uniforms = sheet_uniforms(i);", draw)
-        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", draw)
-        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", draw)
+        adapter = compact(body(read(RENDERING / "rhi/gl/WaterfallDraw.cpp"),
+                               "bool Gl::draw_waterfalls("))
+        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", adapter)
+        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", adapter)
         self.assertLess(draw.index("const float live = uniforms.live_factor;"),
                         draw.index("if (live < 0.02f)"))
         update = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                               "void WaterfallPass::update_liveness("))
         self.assertIn("Rendering::LiveWaterFactorAt(world, m_sheet_sites[i])", update)
-        self.assertLess(draw.index("continue;"), draw.index("glDrawArrays"))
+        self.assertLess(draw.index("continue;"), draw.index("graphics().draw_waterfalls(draw)"))
 
     def test_waterfall_spray_reuses_prepared_site_liveness_before_particle_motion(self):
         source = read(RENDERING / "passes/WaterfallPass.cpp")
@@ -954,6 +963,20 @@ class UploadBudgetWiring(unittest.TestCase):
                         load.index("activate_loaded_world()"))
         self.assertIn("glfwPollEvents()", load)
         self.assertIn("MainLoopHeartbeat().fetch_add", load)
+
+    def test_plant_capture_schedule_reaches_initial_and_subsequent_bakes(self):
+        # CLI initialization alone is lost when finish_world_entry clears the plants.
+        initial = compact(body(self.main, "static void ConsumeWorldDressing("))
+        capture = compact(body(self.main, "static bool CaptureTimelapseFrame("))
+        schedule = ("g_procgen.set_capture_frame(g_app.capture.timelapse_grow, "
+                    "g_app.capture.timelapse_season, g_app.capture.timelapse_captured, "
+                    "g_app.capture.timelapse_frames);")
+        for path in (initial, capture):
+            self.assertEqual(path.count(schedule), 1)
+            self.assertLess(path.index(schedule), path.index("BakeProcgenPlants("))
+        self.assertLess(initial.index("BakeProcgenPlants("), initial.index("RebakeAllPlants("))
+        self.assertLess(capture.index("WritePlantMaterials("), capture.index("++g_app.capture.timelapse_captured"))
+        self.assertLess(capture.index("++g_app.capture.timelapse_captured"), capture.index(schedule))
 
     def test_timelapse_mode_and_final_camera_settle_before_first_capture(self):
         setup = self.main.index("const bool mode_ready =")
@@ -2917,6 +2940,19 @@ class UploadBudgetWiring(unittest.TestCase):
                      "StorageCapIncludesPendingWorldsAndReleasesOnlyCompletedEmptyBlocks"):
             self.assertIn("TEST_F(FarWorldWaterGl, " + name + ")", native)
 
+    def test_mesh_and_pool_publish_only_geometry_generations(self):
+        mesh = body(read(RENDERING / "Mesh.h"), "struct Mesh {")
+        block = body(read(RENDERING / "rhi/TerrainPool.h"), "struct Block {")
+        for owner in (mesh, block):
+            self.assertNotRegex(owner, r"\b(?:vao|vbo|ebo)\b")
+        self.assertIn("GeometryHandle geometry", block)
+        self.assertIn("Rhi::GeometryHandle geometry()", mesh)
+        cache = body(read(RENDERING / "passes/GBufferPass.h"), "struct MeshResidency {")
+        self.assertIn("Rhi::GeometryHandle geometry", cache)
+        submit = body(read(RENDERING / "RenderPipeline.cpp"), "void RenderPipeline::draw_chunks_mdi(")
+        self.assertIn("m_chunk_geometry_pool.allocation_handle(", submit)
+        self.assertNotRegex(submit, r"\.(?:vao|vbo|ebo)\b")
+
     def test_pool_reservations_commit_both_buffers_together(self):
         pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
         reserve = compact(body(pool, "bool TerrainPool::reserve_in_block("))
@@ -3054,10 +3090,17 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(stream.index("output.write("), stream.index("return FlushCaptureStream(output)"))
         scan_source = read(RENDERING / "FrameScan.cpp")
         scan_read = compact(body(scan_source, "FrameScanReport ScanFrame("))
-        self.assertIn("pipeline.internal_width() == static_cast<u32>(framebuffer_width)", scan_read)
-        self.assertIn("pipeline.internal_height() == static_cast<u32>(framebuffer_height)", scan_read)
-        self.assertIn("if (glGetError() != GL_NO_ERROR) return report;", scan_read)
-        self.assertIn("glGetTextureSubImage(", scan_read)
+        self.assertIn("const Rhi::Extent output{static_cast<u32>(framebuffer_width), "
+                      "static_cast<u32>(framebuffer_height)}", scan_read)
+        self.assertIn("normal && pipeline.internal_width() == output.width && "
+                      "pipeline.internal_height() == output.height", scan_read)
+        self.assertIn("const auto normal = gb.images[1];", scan_read)
+        self.assertIn("if (!gb.owner || !Rhi::read_pixels(Rhi::TextureSlice{*gb.owner, normal}, "
+                      "{0, 0, output}, Rhi::PixelFormat::RGBA8, id_rgba)) return report;", scan_read)
+        self.assertIn("Rhi::PixelFormat::RGB8, color)) return report;", scan_read)
+        adapter = body(read(RENDERING / "rhi/gl/ReadPixels.cpp"), "bool read_pixels(")
+        self.assertLess(adapter.index("glGetTextureSubImage("),
+                        adapter.index("return glGetError() == GL_NO_ERROR;"))
         report = compact(body(scan_source, "bool WriteFrameScanReport("))
         self.assertIn("!report.ok || !CapturePixelBytes(", report)
         self.assertIn("report.total_pixels != bytes / 3", report)
@@ -3354,9 +3397,17 @@ class UploadBudgetWiring(unittest.TestCase):
     def test_frame_errors_survive_every_post_render_capture(self):
         render = body(self.pipeline, 'void RenderPipeline::render_frame(')
         self.assertNotIn('glGetError()', render)
+        for file, signature, count in (('FrameScan.cpp', 'FrameScanReport ScanFrame(', 2),
+                                       ('SceneSurvey.cpp', 'bool RunSceneSurvey(', 1)):
+            capture = body(read(RENDERING / file), signature)
+            self.assertNotIn('glGetError()', capture)
+            self.assertEqual(capture.count('!Rhi::read_pixels('), count)
+            self.assertIn('Rhi::WindowBackBuffer{output}', capture)
+        adapter = body(read(RENDERING / 'rhi/gl/ReadPixels.cpp'), 'bool read_pixels(')
+        self.assertEqual(adapter.count('glGetError()'), 1)
+        self.assertLess(adapter.index('glReadPixels('), adapter.index('glGetError()'))
         scopes = [
-            (RENDERING / 'FrameScan.cpp', 'FrameScanReport ScanFrame('),
-            (RENDERING / 'SceneSurvey.cpp', 'bool RunSceneSurvey('),
+            (RENDERING / 'rhi/gl/ReadPixels.cpp', 'bool read_pixels('),
             (RENDERING / 'TerrainCoverageCapture.cpp',
              'bool RenderPipeline::capture_terrain_coverage('),
             (RENDERING / 'static_preview/StaticRenderer.cpp',
@@ -3403,6 +3454,8 @@ class UploadBudgetWiring(unittest.TestCase):
         survey = compact(body(read(RENDERING / "SceneSurvey.cpp"), "bool RunSceneSurvey("))
         self.assertIn('if (!WriteCaptureText(out_dir / "survey.json",', survey)
         self.assertIn("if (!rep.ok) return false;", survey)
+        self.assertIn("!Rhi::read_pixels(Rhi::WindowBackBuffer{output}, {0, 0, output}, "
+                      "Rhi::PixelFormat::RGB8, px) || !WritePixelBufferPpm(", survey)
         self.assertIn('!WritePixelBufferPpm(out_dir / (t.label + ".ppm"), fbw, fbh, px)', survey)
         self.assertIn('!WriteFrameScanReport(rep, out_dir / (t.label + ".json"))) return false;', survey)
         self.assertIn('if (!WriteCaptureText(out_dir / "survey.json", index.dump(2) + "\\n"))', survey)
@@ -3453,7 +3506,8 @@ class UploadBudgetWiring(unittest.TestCase):
         for source in (survey, timelapse, scene, scan):
             self.assertEqual(source.count("WithCaptureManifest("), 1)
             self.assertEqual(source.count("ObserveCaptureManifest("), 1)
-            self.assertLess(source.index("WithCaptureManifest("), source.index("glReadPixels("))
+            readback = "Rhi::read_pixels(" if source is survey else "glReadPixels("
+            self.assertLess(source.index("WithCaptureManifest("), source.index(readback))
         self.assertLess(survey.index("WithCaptureManifest("), survey.index("ScanFrame("))
         self.assertLess(scan.index("WithCaptureManifest("), scan.index("ScanFrame("))
         self.assertNotIn("set_time_of_day(", scan)
@@ -4003,7 +4057,9 @@ class SkyAppearanceWiring(unittest.TestCase):
         self.assertIn("rec.rotation = p.emitter_index == m_ambient_emitter_index ? "
                       "std::numeric_limits<int8_t>::min() : "
                       "static_cast<int8_t>(std::lround(angle_norm * 127.0f));", update)
-        setup = compact(body(particles, "void ParticlePass::init_buffers("))
+        adapter = read(RENDERING / "rhi/gl/ParticleDraw.cpp")
+        self.assertIn("m_buffers.init();", body(particles, "void ParticlePass::init_buffers("))
+        setup = compact(body(adapter, "void ParticleBuffers::init("))
         self.assertIn("kMaxInstances * sizeof(InstanceRecord)", setup)
         self.assertIn("glVertexAttribIFormat(6, 1, GL_BYTE, "
                       "offsetof(InstanceRecord, rotation))", setup)
@@ -4053,18 +4109,21 @@ class SkyAppearanceWiring(unittest.TestCase):
             FragColor = finalColor;
         """), compact(shader))
         particle_pass = read(ROOT / "src/luminumbra_client/rendering/passes/ParticlePass.cpp")
-        blend = compact(body(particle_pass, "void ParticlePass::apply_blend_state()"))
+        adapter = read(RENDERING / "rhi/gl/ParticleDraw.cpp")
+        self.assertIn("Rhi::apply_particle_blend();", body(particle_pass, "void ParticlePass::apply_blend_state()"))
+        self.assertIn("apply_particle_blend();", body(adapter, "bool Gl::draw_particles("))
+        blend = compact(body(adapter, "void apply_particle_blend()"))
         self.assertIn("glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);",
                       blend)
-        self.assertIn('draw_shader->setInt("u_alphaBlendBatch", any_alpha ? 1 : 0);', particle_pass)
-        self.assertEqual(particle_pass.count("glBlendFunc"), 1)
+        self.assertIn('Rhi::set_uniform(program, "u_alphaBlendBatch", any_alpha ? 1 : 0);', particle_pass)
+        self.assertEqual(adapter.count("glBlendFunc"), 1)
         context = body(read(RENDERING / "RenderPipeline.cpp"), "RenderPipeline::make_particle_context(")
         for name in ("shadow_depth_array", "cascade_splits", "light_space_matrices",
                      "gbuffer_inverse_projection", "gbuffer_normal", "gbuffer_albedo"):
             self.assertIn(f"ctx.{name} = m_frame_lighting_ctx.{name};", context)
             self.assertIn(f"ctx.{name}", particle_pass)
         self.assertIn("glBindTextures(1, static_cast<GLsizei>(textures.size()), textures.data());",
-                      particle_pass)
+                      adapter)
         smoke = read(ROOT / "test/rendering/render_smoke_test.cpp")
         native = body(smoke, "TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry)")
         for assertion in ("EXPECT_FLOAT_EQ(alpha(0), 0.0f)",
@@ -4305,17 +4364,26 @@ class NightLightingSourceTests(unittest.TestCase):
 
     def test_twilight_floor_follows_ambient_tints_and_precedes_exposure(self):
         source = read(RENDERING / 'RenderPipeline.cpp')
-        update = body(source, 'void RenderPipeline::update_time_of_day(')
-        floor = ('m_skyAmbientColor = glm::max(m_skyAmbientColor, '
-                 'Rendering::TwilightAmbientFloor(sun_up_factor, nightAmbient));')
-        self.assertIn(floor, compact(update))
-        floor_position = compact(update).index(floor)
-        self.assertLess(compact(update).index('m_skyAmbientColor *= (amb_lum / new_lum);'),
-                        floor_position)
-        self.assertLess(floor_position, compact(update).index('m_scene_exposure ='))
-        # No later tint or assignment may undo the floor before exposure is chosen.
-        suffix = compact(update)[floor_position + len(floor):]
-        self.assertNotIn('m_skyAmbientColor', suffix.split('m_scene_exposure =', 1)[0])
+        update = compact(body(source, 'void RenderPipeline::update_time_of_day('))
+        model = compact(body(read(RENDERING / 'ExposureModel.h'), 'ComputeSkyAmbient('))
+        floor = 'return glm::max(ambient, TwilightAmbientFloor(sunUp, nightAmbient));'
+        self.assertLess(model.index('ambient *= before / after;'), model.index(floor))
+        self.assertTrue(model.endswith(floor))
+        self.assertIn('m_sky_lut.ready() ? std::optional{m_skyScatterAmbient} : std::nullopt', update)
+        self.assertIn('m_skyScatterAmbient = m_sky_lut.sky_ambient();', body(update, 'if (refreshed)'))
+        self.assertEqual(update.count('m_skyAmbientColor'), 1)
+        self.assertLess(update.index('m_skyAmbientColor = ComputeSkyAmbient(skyIrradiance,'),
+                        update.index('m_scene_exposure ='))
+
+    def test_surface_ambient_is_separate_from_the_visible_atmosphere(self):
+        source = read(RENDERING / 'RenderPipeline.cpp')
+        for name in ('lighting', 'foliage', 'froxel', 'particle'):
+            context = compact(body(source, 'RenderContext RenderPipeline::make_' + name + '_context('))
+            expected = ('SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad)'
+                        if name in ('lighting', 'foliage') else 'm_skyAmbientColor')
+            self.assertEqual(context.count('ctx.sky_ambient_color'), 1)
+            self.assertIn('ctx.sky_ambient_color = ' + expected + ';', context)
+        self.assertEqual(source.count('SurfaceSkyAmbient('), 2)
 
     def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
         for filename in ('lighting_pass.frag', 'foliage.frag'):
@@ -4327,7 +4395,7 @@ class NightLightingSourceTests(unittest.TestCase):
         foliage = (ROOT / 'res/shaders/foliage.frag').read_text(encoding='utf-8')
         self.assertIn('float nightExposure = smoothstep(0.0, 0.32, u_sunDirection.y);', foliage)
         self.assertIn('color *= mix(1.0, u_exposure, nightExposure);', foliage)
-        source = (ROOT / 'src/luminumbra_client/rendering/passes/FoliagePass.cpp').read_text(encoding='utf-8')
+        source = read(RENDERING / 'rhi/gl/FoliageDraw.cpp')
         for field, uniform in (('moon_radiance', 'u_moonRadiance'),
                                ('moon_illumination', 'u_moonIllum'), ('exposure', 'u_exposure')):
             self.assertIn(f'.{field} = glGetUniformLocation(program, "{uniform}")', source)

@@ -8,6 +8,7 @@
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/body/RigGeometry.h"
+#include <nlohmann/json.hpp>
 
 #include <gtest/gtest.h>
 
@@ -288,6 +289,11 @@ TEST(BodyRootPathAndLod, ProtectedKitStagesGeneratedBiped) {
     }
     ASSERT_TRUE(kit.companion && kit.mesh);
     EXPECT_EQ(kit.manifestSha256, pin);
+    ASSERT_EQ(kit.rootPaths.size(), 1u);
+    const auto& path = kit.rootPaths.front().path;
+    EXPECT_EQ(path.actionPath, 2u);
+    ASSERT_EQ(path.steps.size(), 2u);
+    EXPECT_EQ(RootPathPoint(path, 2).z, 120);
     ASSERT_EQ(kit.coreClips.size(), 2u);
     EXPECT_TRUE(kit.coreClips.contains("idle"));
     EXPECT_TRUE(kit.coreClips.contains("walk"));
@@ -384,4 +390,38 @@ TEST(BodyRootPathAndLod, ProtectedKitRefusesStaleGenerations) {
     EXPECT_EQ(RefusalOf(manifest, pin).rfind("kit.generation:", 0), 0u);
     std::ofstream(clip, std::ios::binary) << clipBytes;
     EXPECT_EQ(RefusalOf(manifest, pin), "accepted");
+}
+
+TEST(BodyRootPathAndLod, KitPinsRootPathsAndRefusesLegacyManifest) {
+    const TempDir temp;
+    const auto& dir = temp.path();
+    ASSERT_TRUE(ImportCompiledOnly(dir, {"idle"}));
+    const auto manifest = dir / "rig.body_rig.manifest.json";
+    const auto bytes = ReadText(manifest);
+    auto doc = nlohmann::json::parse(bytes);
+    ASSERT_EQ(doc.at("schema"), "luminumbra.body_rig.manifest.v2");
+    ASSERT_EQ(doc.at("version"), 2);
+    const auto path = dir / "rig.root_path_2.json";
+    const auto baked = ReadText(path);
+    const auto& listing = doc.at("root_paths");
+    ASSERT_EQ(listing.size(), 1u);
+    EXPECT_EQ(listing.at(0).at("sha256"), Sha256Hex(baked));
+    const auto pin = Sha256Hex(bytes);
+    EXPECT_EQ(RefusalOf(manifest, pin), "accepted");
+    std::ofstream(path, std::ios::binary) << baked << " ";
+    EXPECT_TRUE(RefusalOf(manifest, pin).starts_with("kit.generation:"));
+    fs::remove(path);
+    EXPECT_TRUE(RefusalOf(manifest, pin).starts_with("kit.generation:"));
+    std::ofstream(path, std::ios::binary) << baked;
+    auto changed = doc;
+    changed["root_paths"][0]["definition"]["knots"][1][3] = 121;
+    std::ofstream(manifest, std::ios::binary) << changed.dump();
+    EXPECT_TRUE(RefusalOf(manifest, Sha256Hex(changed.dump())).starts_with("kit.generation:"));
+    doc.erase("root_paths");
+    std::ofstream(manifest, std::ios::binary) << doc.dump();
+    EXPECT_TRUE(RefusalOf(manifest, Sha256Hex(doc.dump())).starts_with("kit.generation:"));
+    doc["version"] = 1;
+    doc["schema"] = "luminumbra.body_rig.manifest.v1";
+    std::ofstream(manifest, std::ios::binary) << doc.dump();
+    EXPECT_TRUE(RefusalOf(manifest, Sha256Hex(doc.dump())).starts_with("kit.generation:"));
 }

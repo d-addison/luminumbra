@@ -1,5 +1,6 @@
 #include "ModeHelpers.h"
 #include "Modes.h"
+#include "luminumbra_common/systems/WeatherEventSystem.h"
 
 namespace fs = std::filesystem;
 
@@ -18,6 +19,16 @@ int RunServer(const ServerCliOptions& options) {
                          report.simulated_seconds,
                          report.wall_seconds,
                          report.autosave_passes);
+
+    // Report the world event separately from local precipitation. Reading
+    // the settled clock leaves the authoritative event cursor untouched.
+    if (!report.region_fault && runner.Session()->WeatherEventsEnabled()) {
+        const auto weather = runner.Session()->CurrentWeatherEvent();
+        LUMINUMBRA_CORE_INFO("World weather window {}: {} (intensity {:.3f})",
+                             weather.window_index,
+                             luminumbra::sim::WeatherEventName(weather.event),
+                             weather.intensity);
+    }
 
     const Luminumbra::Server::ServerShutdownResult shutdown = runner.Shutdown();
     if (report.region_fault || shutdown.fault_message) {
