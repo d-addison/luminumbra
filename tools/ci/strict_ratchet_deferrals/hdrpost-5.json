@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "09e9625293b6eb63480bf74ccd69154e688cbe27eba1c4bcec7b4b112b68ac27", "reason": "Scene-linear lighting changes the far-world fog and foliage draw headers, which select 134 compiler-unit pairs; the changed sources are covered by the per-file ratchet and clang-tidy jobs."}
