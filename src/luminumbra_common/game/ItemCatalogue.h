@@ -58,7 +58,7 @@ public:
     // directory. Every manifest must match the size and SHA-256 recorded for the kit's
     // `manifest.json` member. Transactional: failure leaves out unchanged.
     static bool
-    LoadLibrary(const std::filesystem::path& library, PinnedKitParts& out, std::string& error);
+    LoadPartsLibrary(const std::filesystem::path& library, PinnedKitParts& out, std::string& error);
     // The manifest pin of a kit key, or null when the kit is not pinned.
     [[nodiscard]] const std::string* Pin(std::string_view key) const;
     [[nodiscard]] bool Contains(std::string_view key, std::string_view part) const;

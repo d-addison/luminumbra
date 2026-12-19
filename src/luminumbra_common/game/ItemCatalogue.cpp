@@ -123,9 +123,9 @@ bool PinnedKitParts::Add(std::string key,
     return true;
 }
 
-bool PinnedKitParts::LoadLibrary(const std::filesystem::path& library,
-                                 PinnedKitParts& out,
-                                 std::string& error) {
+bool PinnedKitParts::LoadPartsLibrary(const std::filesystem::path& library,
+                                      PinnedKitParts& out,
+                                      std::string& error) {
     try {
         const auto pins = detail::ParseUniqueKeys(ReadBounded(library / "pins.json", kMaxBytes));
         if (!pins.is_object())

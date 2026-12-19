@@ -55,7 +55,7 @@ protected:
         }
     }
 
-    bool CreateFile(const fs::path& path) {
+    bool MakeRegularFile(const fs::path& path) {
         touched.push_back(path);
         std::ofstream stream(path);
         stream.close();
@@ -81,12 +81,12 @@ TEST_F(FailureReportTest, MissingOutputDirectoryIsRefused) {
 
 TEST_F(FailureReportTest, RegularFileAsOutputIsRefused) {
     const auto file = root / "file";
-    ASSERT_TRUE(CreateFile(file));
+    ASSERT_TRUE(MakeRegularFile(file));
     EXPECT_FALSE(CanWriteFailureReport(file));
 }
 
 TEST_F(FailureReportTest, ExistingFailureReportIsRefused) {
-    ASSERT_TRUE(CreateFile(output / "failure.json"));
+    ASSERT_TRUE(MakeRegularFile(output / "failure.json"));
     EXPECT_FALSE(CanWriteFailureReport(output));
 }
 

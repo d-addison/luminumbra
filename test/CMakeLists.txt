@@ -3066,6 +3066,11 @@ set_tests_properties(ChecklistXrefContract PROPERTIES LABELS "ci;tools" TIMEOUT 
 add_test(NAME GeneratedHeaderTemplateContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_generated_header_templates.py")
 set_tests_properties(GeneratedHeaderTemplateContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+# Windows A/W macro names (LoadLibrary, CreateFile, ...) as first-party calls
+# link on Linux but rename to LoadLibraryA under <windows.h> on Windows.
+add_test(NAME Win32MacroNamesContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_check_win32_macro_names.py")
+set_tests_properties(Win32MacroNamesContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
 add_test(NAME InlineTextureQualification COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_inline_texture_qualification.py")
 set_tests_properties(InlineTextureQualification PROPERTIES LABELS "tools" TIMEOUT 30)

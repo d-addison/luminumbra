@@ -147,7 +147,7 @@ A game item links to a kit part through `render.model_id` in
 `atlas-fixture-v1:fern`, using the versioned bundle key and the asset kit part
 grammar. Each half is at most 64 bytes. Parsing refuses any other form.
 Game admission (`ItemCatalogue::ValidateGameAdmission`) then resolves the
-reference against `PinnedKitParts::LoadLibrary`, which reads `pins.json` and
+reference against `PinnedKitParts::LoadPartsLibrary`, which reads `pins.json` and
 the reviewed `manifests/<key>.json`. That manifest must match the size and
 SHA-256 recorded for the kit's `manifest.json` member. Admission refuses a
 key without a recorded pin and a part ID that the pinned manifest lacks. It

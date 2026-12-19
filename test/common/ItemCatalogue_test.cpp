@@ -319,7 +319,7 @@ TEST(ItemCatalogueTest, RenderReferenceToAPinnedKitPartIsAdmitted) {
     EXPECT_TRUE(catalogue.FindByModel("salvage-v1:glass_cup").empty());
     // The reviewed engine parts library pins the Atlas fixture by its manifest bytes.
     PinnedKitParts library;
-    ASSERT_TRUE(PinnedKitParts::LoadLibrary(
+    ASSERT_TRUE(PinnedKitParts::LoadPartsLibrary(
         Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT) / "parts-library",
         library,
         error))
@@ -422,7 +422,7 @@ TEST(ItemCatalogueTest, PinnedLibraryRequiresTheReviewedManifestBytes) {
     const auto library = root / "library";
     PinnedKitParts pins;
     std::string error;
-    ASSERT_TRUE(PinnedKitParts::LoadLibrary(library, pins, error)) << error;
+    ASSERT_TRUE(PinnedKitParts::LoadPartsLibrary(library, pins, error)) << error;
     EXPECT_TRUE(pins.Contains("atlas-fixture-v1", "fern"));
     EXPECT_FALSE(pins.Contains("atlas-fixture-v1", "tin_cup"));
     const auto manifest = library / "manifests/atlas-fixture-v1.json";
@@ -435,13 +435,13 @@ TEST(ItemCatalogueTest, PinnedLibraryRequiresTheReviewedManifestBytes) {
     auto altered = bytes;
     altered.replace(altered.find("\"fern\""), 6, "\"ferm\"");
     std::ofstream(manifest, std::ios::binary | std::ios::trunc) << altered;
-    EXPECT_FALSE(PinnedKitParts::LoadLibrary(library, pins, error));
+    EXPECT_FALSE(PinnedKitParts::LoadPartsLibrary(library, pins, error));
     EXPECT_NE(error.find("reviewed manifest does not match its pin: atlas-fixture-v1"),
               std::string::npos)
         << error;
     EXPECT_TRUE(pins.Contains("atlas-fixture-v1", "fern"));
     std::filesystem::remove(manifest);
-    EXPECT_FALSE(PinnedKitParts::LoadLibrary(library, pins, error));
+    EXPECT_FALSE(PinnedKitParts::LoadPartsLibrary(library, pins, error));
     EXPECT_NE(error.find("atlas-fixture-v1.json"), std::string::npos) << error;
     EXPECT_TRUE(pins.Contains("atlas-fixture-v1", "fern"));
 }

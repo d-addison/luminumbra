@@ -204,7 +204,8 @@ Items(const std::vector<std::pair<std::string, std::string>>& rendered) {
 luminumbra::game::PinnedKitParts Pins() {
     luminumbra::game::PinnedKitParts pins;
     std::string error;
-    EXPECT_TRUE(luminumbra::game::PinnedKitParts::LoadLibrary(fixture / "library", pins, error))
+    EXPECT_TRUE(
+        luminumbra::game::PinnedKitParts::LoadPartsLibrary(fixture / "library", pins, error))
         << error;
     return pins;
 }
