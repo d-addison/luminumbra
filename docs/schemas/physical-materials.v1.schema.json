@@ -115,6 +115,7 @@
           "additionalProperties": false,
           "required": ["darkening", "roughness_delta", "drying_rate_per_s"],
           "properties": {
+            "retention": {"$ref": "#/$defs/unit", "default": 0.5},
             "darkening": {"$ref": "#/$defs/unit"},
             "roughness_delta": {"type": "number", "minimum": -1, "maximum": 1},
             "drying_rate_per_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}

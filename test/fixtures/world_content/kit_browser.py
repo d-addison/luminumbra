@@ -46,10 +46,14 @@ def stage(root, processor):
     for name, data in files.items():
         (directory / name).write_bytes(data)
     library = root / "library"
-    library.mkdir(exist_ok=True)
+    (library / "manifests").mkdir(parents=True, exist_ok=True)
     for name, record in (("bundles.json", dict(sha256=archive)), ("pins.json", dict(members=members))):
         reviewed = parse_json((parts.LIBRARY / name).read_bytes())
         (library / name).write_bytes(canonical({parts.FIXTURE: reviewed[parts.FIXTURE], key: record}))
+    # Reviewed manifest bytes let item admission resolve parts without the installed bundles.
+    reviewed = parts.LIBRARY / "manifests" / f"{parts.FIXTURE}.json"
+    (library / "manifests" / reviewed.name).write_bytes(reviewed.read_bytes())
+    (library / "manifests" / f"{key}.json").write_bytes(files["manifest.json"])
     browser.prepare(library, installed, root / "cache", processor)
 
 
