@@ -32,6 +32,16 @@ void Put(Bytes& out, T value) {
         out.push_back(static_cast<std::uint8_t>(bits >> (8 * i)));
 }
 
+// Writes into bytes the caller already sized. GCC 15 for UCRT64 reports a false
+// stringop-overflow when push_back is inlined into a freshly emplaced, empty vector.
+template<typename T>
+std::size_t PutAt(Bytes& out, std::size_t at, T value) {
+    const auto bits = static_cast<std::uint64_t>(value);
+    for (std::size_t i = 0; i < sizeof(T); ++i)
+        out[at + i] = static_cast<std::uint8_t>(bits >> (8 * i));
+    return at + sizeof(T);
+}
+
 void PutKey(Bytes& out, body::BodyKey key) {
     Put(out, key.kind);
     Put(out, key.id);
@@ -318,10 +328,13 @@ body::BodyState Initial(const BodyReplayBoot& boot, const BodySpawn& spawn) {
     auto& slice = state.modules.emplace_back();
     slice.module_id = 1;
     slice.version = 1;
-    Put(slice.bytes, spawn.source);
-    Put(slice.bytes, boot.identity.policy_epoch);
-    Put(slice.bytes, std::uint64_t{1}); // first tick covered by this control grant
-    Put(slice.bytes, std::uint64_t{0});
+    slice.bytes.assign(sizeof(spawn.source) + sizeof(boot.identity.policy_epoch) +
+                           2 * sizeof(std::uint64_t),
+                       std::uint8_t{0});
+    std::size_t at = PutAt(slice.bytes, 0, spawn.source);
+    at = PutAt(slice.bytes, at, boot.identity.policy_epoch);
+    at = PutAt(slice.bytes, at, std::uint64_t{1}); // first tick covered by this control grant
+    PutAt(slice.bytes, at, std::uint64_t{0});
     return state;
 }
 

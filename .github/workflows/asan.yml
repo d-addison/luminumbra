@@ -186,7 +186,10 @@ jobs:
       CC: gcc
       CXX: g++
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 1200M
+      # Hold the restore and a cold ASan build (at least 1.3 GB; see test_cache_retention.py).
+      # At 1200M, devel run 50288743536 ran 701 cleanups per shard with under 20 % hits.
+      # The cleanup step applies the smaller Actions cache budget.
+      CCACHE_MAXSIZE: 3G
       CCACHE_SLOPPINESS: pch_defines,time_macros
     steps:
       - name: Reject draft pull requests
@@ -236,18 +239,32 @@ jobs:
       - name: Reset compiler cache statistics
         if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) }}
         continue-on-error: true
-        run: ccache -z || true
+        run: |
+          ccache -z || true
+          date +%s > "$RUNNER_TEMP/ccache-build-start"
       - name: Build
         id: build
         run: cmake --build --preset debug-asan --parallel 4
       - name: Report compiler cache statistics
         if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) }}
         continue-on-error: true
-        run: ccache -s || true
+        run: |
+          ccache -s || true
+          python3 -I -B tools/ci/ccache_report.py cleanups --label "Linux / GCC ASan shard ${{ matrix.shard }}/3" || true
       - name: Clean compiler cache before saving
         if: ${{ matrix.shard == 1 && always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
-        run: ccache --cleanup || true
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          CCACHE_MAXSIZE: 1500M
+        run: |
+          # A finished build touched every entry it uses, so evict the rest: the saved
+          # cache then holds one full build and the next build has the rest of the cap
+          # for its misses without cleanups.
+          if [ "$BUILD_OUTCOME" = success ] && [ -s "$RUNNER_TEMP/ccache-build-start" ]; then
+            ccache --evict-older-than "$(( $(date +%s) - $(cat "$RUNNER_TEMP/ccache-build-start") + 60 ))s" || true
+          fi
+          ccache --cleanup || true
       - name: Save compiler cache
         if: ${{ matrix.shard == 1 && always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         # Cache writes are best-effort, including collisions on same-SHA reruns.
