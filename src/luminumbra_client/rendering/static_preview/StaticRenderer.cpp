@@ -2,11 +2,14 @@
 #include "../RenderContext.h"
 #include "../RenderResourceRegistry.h"
 #include "../Shader.h"
+#include "../passes/DebugViewPass.h"
 #include "../passes/LightingPass.h"
 #include "../passes/PassGlHelpers.h"
 #include "../passes/StaticDrawPass.h"
 #include "../rhi/ReadPixels.h"
+#include "../rhi/gl/Resources.h"
 #include <glad/glad.h>
+#include <glm/gtc/type_ptr.hpp>
 #include <luminumbra/rendering/StaticRenderer.h>
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -221,7 +224,8 @@ std::string StaticRenderer::ModulePath() {
 }
 StaticFrame StaticRenderer::Render(const RenderView& view,
                                    const std::shared_ptr<const StaticDrawSnapshot>& scene,
-                                   const StaticRenderOptions& options) {
+                                   const StaticRenderOptions& options,
+                                   StaticInspection* inspection) {
     auto& impl = *m_impl;
     if (std::this_thread::get_id() != impl.owner)
         throw std::runtime_error("Static renderer must be used on its owning thread");
@@ -279,7 +283,30 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
         context.moon_light_dir = glm::normalize(vector(rig.moon_direction));
         context.moon_direction = context.moon_light_dir;
     }
-    impl.lighting->execute(context);
+    if (inspection) {
+        context.sun.direction = glm::normalize(glm::make_vec3(inspection->light_direction.data()));
+        context.sun.color = glm::make_vec3(inspection->light_color.data());
+        context.sky_ambient_color = glm::make_vec3(inspection->sky_ambient.data());
+        auto& controls = DebugViewPass::controls();
+        struct Restore {
+            DebugViewPass::Controls saved;
+            ~Restore() {
+                DebugViewPass::controls() = std::move(saved);
+            }
+        } restore{std::move(controls)};
+        controls = {};
+        controls.enabled = true;
+        controls.view = DebugViewPass::Specular;
+        impl.lighting->execute(context);
+        if (!controls.contribution_texture || controls.contribution_view != controls.view)
+            throw std::runtime_error("Missing specular contribution");
+        auto& specular = inspection->specular_rgba;
+        specular.resize(static_cast<size_t>(impl.width) * impl.height * 4);
+        if (!Rhi::Gl::read_texture_rgba32f(controls.contribution_texture, specular))
+            throw std::runtime_error("Specular contribution readback failed");
+    } else {
+        impl.lighting->execute(context);
+    }
     StaticFrame frame;
     frame.sequence = impl.sequence + 1;
     frame.scene_revision = scene->revision;
@@ -293,7 +320,34 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     glBindFramebuffer(GL_READ_FRAMEBUFFER, impl.lighting->lighting_fbo().fbo_id);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glReadPixels(0, 0, gl_width, gl_height, GL_RGBA, GL_UNSIGNED_BYTE, frame.rgba8.data());
+    if (inspection) {
+        // The lighting attachment is floating point. Conversion to RGBA8 alone
+        // could silently turn NaN into a valid-looking channel.
+        std::vector<float> color(pixels * 4);
+        if (!Rhi::Gl::read_attachment(impl.lighting->lighting_fbo().fbo_id,
+                                      0,
+                                      impl.width,
+                                      impl.height,
+                                      Rhi::Gl::AttachmentFormat::RGBA32F,
+                                      color.data(),
+                                      color.size() * sizeof(float)))
+            throw std::runtime_error("Lighting float readback failed");
+        for (const auto* channels : {&color, &inspection->specular_rgba})
+            if (!std::ranges::all_of(*channels, [](float v) { return std::isfinite(v); }))
+                throw std::runtime_error("non-finite lighting pixel");
+    }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, impl.gbuffer.fbo_id);
+    if (inspection) {
+        inspection->albedo_roughness.resize(pixels * 4);
+        if (!Rhi::Gl::read_attachment(impl.gbuffer.fbo_id,
+                                      2,
+                                      impl.width,
+                                      impl.height,
+                                      Rhi::Gl::AttachmentFormat::RGBA8,
+                                      inspection->albedo_roughness.data(),
+                                      inspection->albedo_roughness.size()))
+            throw std::runtime_error("Albedo/roughness readback failed");
+    }
     glReadPixels(0, 0, gl_width, gl_height, GL_DEPTH_COMPONENT, GL_FLOAT, frame.depth32f.data());
     if (glGetError() != GL_NO_ERROR)
         throw std::runtime_error("Static frame readback failed");
@@ -325,5 +379,10 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
 StaticFrame StaticRenderer::Render(const RenderView& view,
                                    const std::shared_ptr<const StaticDrawSnapshot>& scene) {
     return Render(view, scene, StaticRenderOptions{});
+}
+StaticFrame StaticRenderer::Render(const RenderView& view,
+                                   const std::shared_ptr<const StaticDrawSnapshot>& scene,
+                                   StaticInspection* inspection) {
+    return Render(view, scene, StaticRenderOptions{}, inspection);
 }
 } // namespace Luminumbra::Rendering
