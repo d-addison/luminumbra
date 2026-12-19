@@ -1493,6 +1493,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_particle_pass->init_shader('),
         ('rendering/passes/GroundDecalPass.cpp', 'GroundDecalPass::init_shader'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_ground_decal_pass->init_shader('),
+        ('rendering/passes/DecalBoxPass.cpp', 'DecalBoxPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_decal_box_pass->init_shader('),
         ('rendering/passes/GodRaysPass.cpp', 'GodRaysPass::init_shader'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_god_rays_pass->init_shader('),
         ('rendering/passes/AerialPass.cpp', 'AerialPass::init_shader'):

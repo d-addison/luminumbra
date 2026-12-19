@@ -635,6 +635,9 @@ The following integration limits still apply.
   exactly once at draw submission. The prefab route already does this.
 - Morph targets are compiled by `asset_processor` into `.lmorph` and evaluated on
   the CPU, but no kit part is wired to that path yet.
+- Deferred decals and prop stamps (maker marks, glyphs, cracks, repairs, scorch,
+  splatter) have a renderer pass and a placement contract, described in
+  [deferred decals](@ref decals). Nothing feeds live part state to that pass yet.
 
 ## Shared material library v1 {#prop-kit-matlib}
 

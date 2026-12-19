@@ -1345,6 +1345,19 @@ else()
     target_link_libraries(reversed_z_depth_test PRIVATE OpenGL::GL)
 endif()
 
+# Box decals against a synthetic G-buffer on a hidden GL 4.5 target: receiver mask, angle fade,
+# normal reorientation, roughness delta, byte-identity without decals and the per-frame cap.
+add_executable(decal_box_gl_test rendering/decal_box_gl_test.cpp)
+target_compile_definitions(decal_box_gl_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(decal_box_gl_test PRIVATE gtest_main luminumbra_client)
+if(WIN32)
+    target_link_libraries(decal_box_gl_test PRIVATE opengl32)
+elseif(APPLE)
+    target_link_libraries(decal_box_gl_test PRIVATE ${OPENGL_LIBRARIES})
+else()
+    target_link_libraries(decal_box_gl_test PRIVATE OpenGL::GL)
+endif()
+
 # the pilot-pass seam contract — DebugView + GroundDecal
 # execute(RenderContext&) active paths against a real hidden GL context (both are
 # default-OFF, so a headless flip is vacuous — this is the non-vacuous proof).
@@ -3330,6 +3343,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     pass_context_test
     canopy_render_test
     reversed_z_depth_test
+    decal_box_gl_test
     shader_reflection_test
     rhi_backend_test
     waterfall_visual_test
@@ -3399,6 +3413,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
     pass_context_test
     canopy_render_test
     reversed_z_depth_test
+    decal_box_gl_test
     shader_reflection_test
     waterfall_visual_test
     particle_determinism_test

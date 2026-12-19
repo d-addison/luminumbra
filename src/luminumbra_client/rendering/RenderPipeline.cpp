@@ -44,6 +44,7 @@
 #include "luminumbra_common/world/NearTerrainMeshSnapshot.h"
 #include "passes/AerialPass.h"
 #include "passes/DebugViewPass.h" // render-only G-buffer debug visualizer (default-OFF)
+#include "passes/DecalBoxPass.h"  // instanced oriented-box deferred decals (default-OFF)
 #include "passes/FoliagePass.h"
 #include "passes/FroxelPass.h"
 #include "passes/GBufferPass.h"
@@ -238,6 +239,7 @@ RenderPipeline::RenderPipeline()
     , m_foliage_pass(std::make_unique<FoliagePass>())
     , m_plant_procgen_pass(std::make_unique<PlantProcgenPass>())
     , m_ground_decal_pass(std::make_unique<GroundDecalPass>())
+    , m_decal_box_pass(std::make_unique<DecalBoxPass>())
     , m_debug_view_pass(std::make_unique<DebugViewPass>())
     , m_post_pass(std::make_unique<PostPass>())
     , m_aerial_pass(std::make_unique<AerialPass>())
@@ -341,6 +343,17 @@ void RenderPipeline::UpdateScentDecals(const ScentFieldRenderMirror& mirror) {
         m_ground_decal_pass->update_scent(mirror);
 }
 
+// Box decals: render-only, derived from retained part state each frame (docs/decals.md).
+void RenderPipeline::SetDecalInstances(std::vector<DecalWorldInstance> instances) {
+    if (m_decal_box_pass)
+        m_decal_box_pass->set_instances(std::move(instances));
+}
+
+void RenderPipeline::SetDecalQuality(Materials::DecalQuality quality) {
+    if (m_decal_box_pass)
+        m_decal_box_pass->set_quality(quality);
+}
+
 // Render-only debug-view override (0 = off). Never feeds world_hash.
 void RenderPipeline::set_debug_view(int mode) {
     if (m_debug_view_pass)
@@ -438,7 +451,21 @@ bool RenderPipeline::startup(u32 screen_width,
         m_foliage_pass->use_rendered_ground();
         m_plant_procgen_pass->init_buffers(); //  dedicated procgen plant VAO/VBO/EBO
         m_ground_decal_pass->init_buffers();  // decal VAO + lazy scent texture
-        m_debug_view_pass->init_buffers();    // render-only debug-view VAO (default-OFF)
+        m_decal_box_pass->init_buffers();     // box-decal VAO, instance UBO, atlas
+        if (!m_decal_manifest) {
+            // Optional data: a missing or invalid manifest leaves the pass inactive, which
+            // issues no GL call (the scene stays byte-identical).
+            try {
+                m_decal_manifest =
+                    std::make_unique<Materials::DecalManifest>(Materials::DecalManifest::LoadFile(
+                        (m_root_path / "data/common/decal_stamps.json").string()));
+            } catch (const std::invalid_argument&) {
+                m_decal_manifest.reset();
+            }
+        }
+        if (m_decal_manifest)
+            m_decal_box_pass->configure(*m_decal_manifest);
+        m_debug_view_pass->init_buffers(); // render-only debug-view VAO (default-OFF)
         load_material_texture_lut();
         load_surface_profiles();
         init_terrain_textures();
@@ -3085,7 +3112,8 @@ void RenderPipeline::render_frame(entt::registry& registry,
         diagnostic_frame && scope && !deferred_only_capture) {
         if ((m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
              m_plant_procgen_pass->index_count() > 0) ||
-            (m_ground_decal_pass && m_ground_decal_pass->active())) {
+            (m_ground_decal_pass && m_ground_decal_pass->active()) ||
+            (m_decal_box_pass && m_decal_box_pass->active())) {
             scope->unsupported("later_deferred_contributors");
         }
         // Forward contributors are not represented by the deferred surface plane.
@@ -3966,6 +3994,13 @@ void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
             GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
         glDrawBuffers(4, gd_restore);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    // Box decals: albedo + reoriented normal + roughness delta (docs/decals.md, {#decals}).
+    // active() is false for an empty set or quality Off, so such scenes issue no GL call here.
+    if (m_decal_box_pass && m_decal_box_pass->active()) {
+        PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer_pass->gbuffer().fbo_id);
+        m_decal_box_pass->execute(
+            make_ground_decal_context(camera), m_gbuffer_pass->gbuffer(), camera.GetViewMatrix());
     }
 }
 
@@ -4973,6 +5008,7 @@ void RenderPipeline::init_shaders() {
     m_foliage_pass->init_compute(m_root_path); //  #4: GPU grass scatter (graceful CPU fallback)
     m_plant_procgen_pass->init_shader(m_root_path); //  procedural plant G-buffer shader
     m_ground_decal_pass->init_shader(m_root_path);  // pheromone decal shader
+    m_decal_box_pass->init_shader(m_root_path);     // box decal shader
     m_debug_view_pass->init_shader(m_root_path);    // render-only G-buffer debug shader
     m_shadow_pass->init_shader(m_root_path);
     m_ssao_pass->init_shaders(m_root_path);
@@ -5372,6 +5408,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     if (m_ground_decal_pass) {
         m_ground_decal_pass->destroy_buffers();
     } //
+    if (m_decal_box_pass) {
+        m_decal_box_pass->destroy_buffers();
+    }
     if (m_debug_view_pass) {
         m_debug_view_pass->destroy_buffers();
     } // render-only debug view
@@ -5432,6 +5471,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     if (m_ground_decal_pass) {
         m_ground_decal_pass->reset_shader();
     } //
+    if (m_decal_box_pass) {
+        m_decal_box_pass->reset_shader();
+    }
     if (m_debug_view_pass) {
         m_debug_view_pass->reset_shader();
     } // render-only debug view
