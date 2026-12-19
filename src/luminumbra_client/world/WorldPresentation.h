@@ -26,6 +26,12 @@ constexpr bool InitialWaterPrepared(bool prepared, std::size_t deferred_uploads)
     return prepared && deferred_uploads == 0;
 }
 
+// Regional boot has already settled the column owners. Seeding each render
+// layer would publish competing water grids when capture synchronizes them.
+constexpr bool InitializeTimelapseWater(bool networked, bool active_regions) {
+    return !networked && !active_regions;
+}
+
 struct WorldPresentationReadiness {
     bool terrain = false;
     bool horizon = false;

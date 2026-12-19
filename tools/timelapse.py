@@ -387,7 +387,16 @@ def capture_midnight_showcase(root, client):
                    "--auto-enter-world", "--world-preset", "default", "--save-root", str(root / (name + "-saves")),
                    "--timelapse-frames", "1", "--timelapse-tod", "0.5", "--timelapse-daystep", "0.01",
                    "--timelapse-weather", "clear", "--timelapse-dir", str(frames), *flags]
-        subprocess.run(command, env=dict(os.environ, LUMIN_MOON="1"), check=True)
+        # Keep the whole client log, including refusals that precede a later
+        # successful transition. Slow-frame diagnostics prefix both keys.
+        with (root / f"{name}.log").open("w+", encoding="utf-8", errors="replace") as log:
+            subprocess.run(command, env=dict(os.environ, LUMIN_MOON="1"), check=True,
+                           stdout=log, stderr=subprocess.STDOUT)
+            log.seek(0)
+            for line in log:
+                if (re.search(r"\b(?:far_)?requested=ladder\b", line) and
+                        re.search(r"\b(?:far_)?effective=legacy\b", line)):
+                    raise ValueError(f"{name} far world fell back to legacy in {log.name}: {line.strip()}")
         report = critique.analyze_frames(critique.load_pairs(frames))
         (root / (name + ".json")).write_text(json.dumps(report, indent=2, allow_nan=False) + "\n",
                                              encoding="utf-8")
