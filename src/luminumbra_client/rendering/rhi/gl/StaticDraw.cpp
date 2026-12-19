@@ -193,7 +193,8 @@ struct Residency {
     Residency& operator=(const Residency&) = delete;
 };
 struct MeshObject : Residency {
-    GLuint vao = 0, vbo = 0, ebo = 0;
+    GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0;
+    bool has_wear = false;
     GLsizei count = 0;
     std::shared_ptr<const StaticMesh> source;
     ~MeshObject() {
@@ -203,6 +204,8 @@ struct MeshObject : Residency {
             glDeleteBuffers(1, &vbo);
         if (ebo)
             glDeleteBuffers(1, &ebo);
+        if (wear_vbo)
+            glDeleteBuffers(1, &wear_vbo);
     }
 };
 struct TextureObject : Residency {
@@ -232,6 +235,8 @@ void validate_mesh(const StaticMesh& mesh) {
     Require(!mesh.vertices.empty() && mesh.vertices.size() <= 4000000 && !mesh.indices.empty() &&
                 mesh.indices.size() <= 12000000 && mesh.indices.size() % 3 == 0,
             "Unsupported static mesh extent");
+    Require(mesh.wear.empty() || mesh.wear.size() == mesh.vertices.size(),
+            "Static wear channel must match the vertex count");
     for (const auto& v : mesh.vertices) {
         for (const auto x : v.position)
             Value(x);
@@ -338,6 +343,19 @@ void upload_mesh(MeshObject& result) {
                               sizeof(StaticVertex),
                               reinterpret_cast<void*>(offset));
     }
+    if (!mesh->wear.empty()) {
+        Require(mesh->wear.size() == mesh->vertices.size(), "Static wear channel size mismatch");
+        glGenBuffers(1, &result.wear_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, result.wear_vbo);
+        Gl::label_gl_object(GL_BUFFER, result.wear_vbo, "static_draw_pass.result.wear_vbo");
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(mesh->wear.size() * 4),
+                     mesh->wear.data(),
+                     GL_STATIC_DRAW);
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
+        result.has_wear = true;
+    }
     Require(glGetError() == GL_NO_ERROR, "Static mesh GPU allocation/upload failed");
 }
 
@@ -397,6 +415,34 @@ void submit(const StaticBatch& batch, const StaticDraw& draw, const Prepared& pr
     set_uniform(program, "u_mask", material.alpha_mode == StaticAlphaMode::Mask ? 1 : 0);
     set_uniform(program, "u_doubleSided", material.double_sided ? 1 : 0);
     set_uniform(program, "u_hasNormal", material.textures[2].texture ? 1 : 0);
+    // Wear runs only for baked meshes with an enabled material; otherwise the
+    // shader returns before touching any value.
+    const auto& wear = material.wear;
+    set_uniform(program, "u_wearActive", prepared.mesh->has_wear && wear.enabled ? 1 : 0);
+    if (prepared.mesh->has_wear && wear.enabled) {
+        set_uniform(program,
+                    "u_wearEdge",
+                    glm::vec4(Value(wear.edge_gain),
+                              Value(wear.edge_threshold),
+                              Value(wear.grime_gain),
+                              Value(wear.grime_threshold)));
+        set_uniform(program,
+                    "u_wearLayer",
+                    glm::vec4(Value(wear.layer_contrast),
+                              Value(wear.layer_height_influence),
+                              Value(wear.cavity_ao),
+                              Value(wear.macro_amplitude)));
+        set_uniform(program,
+                    "u_wearSurface",
+                    glm::vec4(Value(wear.macro_scale),
+                              Value(wear.layer_roughness),
+                              Value(wear.layer_metallic),
+                              Value(wear.grime_roughness)));
+        set_uniform(
+            program, "u_wearLayerAlbedo", glm::vec3(glm::make_vec3(wear.layer_albedo.data())));
+        set_uniform(
+            program, "u_wearGrimeColor", glm::vec3(glm::make_vec3(wear.grime_color.data())));
+    }
     for (size_t i = 0; i < material.textures.size(); ++i) {
         const auto& binding = material.textures[i];
         glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
@@ -480,7 +526,7 @@ struct StaticResources::Storage {
             const auto& old = *result.source;
             Require(result.source == mesh ||
                         (old.vertices.size() == mesh->vertices.size() &&
-                         old.indices == mesh->indices &&
+                         old.indices == mesh->indices && old.wear == mesh->wear &&
                          std::memcmp(old.vertices.data(),
                                      mesh->vertices.data(),
                                      old.vertices.size() * sizeof(StaticVertex)) == 0),
