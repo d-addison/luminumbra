@@ -326,7 +326,8 @@ TEST_F(UiFixture, ShellListsCompleteInventoryAndDoesNotPollHiddenAdaptersEveryFr
     ASSERT_NE(shell, nullptr);
     EXPECT_TRUE(shell->Active);
     EXPECT_TRUE(console.HasInteraction());
-    EXPECT_EQ(console.Widgets().List().size(), 22u);
+    // Count from the built-in list: the pure test pins the exact ids; a literal here went stale.
+    EXPECT_EQ(console.Widgets().List().size(), BuiltinDeveloperWidgets().size());
     const auto hiddenQueries = queries["world.generation"];
     const auto unavailableQueries = queries["perf.gpu"];
     context.NextFrame();

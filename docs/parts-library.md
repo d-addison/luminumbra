@@ -54,6 +54,14 @@ up to 64 to the stereo mix. Contacts, footsteps, warnings and events take
 priority, then lower site IDs win ties. Other spatial calls use their handle
 as the ID. A displaced loop can resume when capacity returns.
 
+## Atlas surface and cover fixtures
+
+Each of the nine scatter keys in `data/common/foliage/scatter_set.json`
+has two rooted card shapes. These are hand-authored stand-ins. The kit GLBs
+encode distance levels and do not count as producer variations. The selection
+test checks all 18 shapes without changing key shares or candidate density.
+The full-ring test counts submitted triangles and draws on both paths.
+
 ## Living plant variants
 
 The pinned `atlas-fixture-v1` shares `near.glb` and `far.glb` across scatter
@@ -82,6 +90,21 @@ biomass below 25% selects grazed, 25% to below 75% selects recovering, and
 world entry to compare against the original stage alone. Plants without
 grazing state always use their original stage. The renderer reconstructs
 the band from saved biomass where persistent plant identities are enabled.
+
+## Game item render references
+
+A game item links to a kit part through `render.model_id` in
+`data/common/items/items.json`. The ID is `<kit key>:<part id>`, for example
+`atlas-fixture-v1:fern`, using the versioned bundle key and the asset kit part
+grammar. Each half is at most 64 bytes. Parsing refuses any other form.
+Game admission (`ItemCatalogue::ValidateGameAdmission`) then resolves the
+reference against `PinnedKitParts::LoadLibrary`, which reads `pins.json` and
+the reviewed `manifests/<key>.json`. That manifest must match the size and
+SHA-256 recorded for the kit's `manifest.json` member. Admission refuses a
+key without a recorded pin and a part ID that the pinned manifest lacks. It
+needs no installed bundle. Admission without a parts library refuses every
+render reference. The developer [kit browser](@ref developer-kit-browser)
+uses the same join to place a selected prop.
 
 ## Fetch and test
 

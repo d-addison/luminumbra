@@ -820,8 +820,25 @@ void main()
             roughness = 0.0;
             metallic = 0.0;
             ao = 0.0;
-            // Five natural materials; at most three lanes contribute per triangle.
+            // Packed corners can interpolate to five nonzero lanes. Drop the
+            // weakest, preferring the lower registry byte on exact ties.
+            int omitted = -1;
+            // Reserve Stone for the slope overlay on potentially rocky faces.
+            bool rock = u_macroRockOverlay == 1 && geomN.y < 0.89;
+            if (fs_in.DeepslateWeight > 0.0 && (rock || fs_in.GroundWeights.x > 0.0) &&
+                all(greaterThan(fs_in.GroundWeights.yzw, vec3(0.0)))) {
+                omitted = 4;
+                float least = fs_in.DeepslateWeight;
+                for (int i = 3; i >= (rock ? 1 : 0); --i) {
+                    if (fs_in.GroundWeights[i] < least) {
+                        least = fs_in.GroundWeights[i];
+                        omitted = i;
+                    }
+                }
+                coverage -= least;
+            }
             for (int lane = 0; lane < 5; ++lane) {
+                if (lane == omitted) continue;
                 float weight = lane < 4 ? fs_in.GroundWeights[lane] : fs_in.DeepslateWeight;
                 if (weight > 0.0) {
                     vec3 laneN = geomN;

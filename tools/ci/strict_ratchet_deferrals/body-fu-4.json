@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "62d3142e443a49b682cdde09f619e358cab5835546158cc674b892e95d202c60", "reason": "The new client_body_kit_test and shared importer support library change test/CMakeLists.txt, which selects every client unit, so the selection is the full 998-pair tree. The changed sources are covered by the per-file ratchet and clang-tidy jobs."}

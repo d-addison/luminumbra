@@ -1,6 +1,7 @@
 #include "PhysicalMaterial.h"
 
 #include "../authoring/PrefabDigest.h"
+#include "../core/JsonCompare.h"
 #include "../persistence/SavedInputLimits.h"
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 namespace Luminumbra::Materials {
 namespace {
 using Json = nlohmann::json;
+using Luminumbra::Core::JsonEquals;
 
 [[noreturn]] void Refuse(const std::string& path, const std::string& what) {
     throw std::invalid_argument("physical materials: " + path + ": " + what);
@@ -111,9 +113,7 @@ void CheckBands(const Json& bands) {
         const std::string path = "/acoustic_bands/" + std::to_string(i);
         const Json& band = bands[i];
         Object(band, path, {"name", "range_hz", "reference_hz"});
-        Require(band.at("name").is_string() && band.at("name") == kNames[i],
-                path + "/name",
-                "unexpected band");
+        Require(JsonEquals(band.at("name"), kNames[i]), path + "/name", "unexpected band");
         const auto& range = band.at("range_hz");
         Require(range.is_array() && range.size() == 2, path + "/range_hz", "expected [low, high]");
         Require(Count(range[0], path + "/range_hz/0", 0, 24000) == kRange[i][0] &&
@@ -186,7 +186,15 @@ PhysicalMaterial Material(const Json& value, const std::string& path) {
     }
 
     const Json& wet = value.at("wetness");
-    Object(wet, path + "/wetness", {"darkening", "roughness_delta", "drying_rate_per_s"});
+    if (wet.contains("retention")) {
+        Object(wet,
+               path + "/wetness",
+               {"darkening", "roughness_delta", "drying_rate_per_s", "retention"});
+        m.wetness.retention =
+            static_cast<float>(Number(wet.at("retention"), path + "/wetness/retention", 0.0, 1.0));
+    } else {
+        Object(wet, path + "/wetness", {"darkening", "roughness_delta", "drying_rate_per_s"});
+    }
     m.wetness.darkening =
         static_cast<float>(Number(wet.at("darkening"), path + "/wetness/darkening", 0.0, 1.0));
     m.wetness.roughnessDelta = static_cast<float>(
@@ -285,7 +293,7 @@ PhysicalMaterialRegistry PhysicalMaterialRegistry::Parse(std::string_view bytes)
             "break_energy_reference_mass_kg",
             "reference_sources",
             "materials"});
-    Require(document.at("schema").is_string() && document.at("schema") == kPhysicalMaterialsSchema,
+    Require(JsonEquals(document.at("schema"), kPhysicalMaterialsSchema),
             "/schema",
             "unsupported schema");
     Require(document.at("summary").is_string() &&
