@@ -69,6 +69,11 @@ namespace Luminumbra::Systems {
 class SHIELD_WorldSystem;
 struct TerrainGenParams;
 } // namespace Luminumbra::Systems
+namespace Luminumbra::Materials {
+class DecalManifest;
+enum class DecalQuality : std::uint8_t;
+} // namespace Luminumbra::Materials
+
 namespace Luminumbra::Rendering {
 struct Canopy;
 struct CanopySource;
@@ -90,6 +95,8 @@ struct GpuPassTimer;
 class PlantProcgenPass;
 class FarLodSystem;
 class GroundDecalPass;
+class DecalBoxPass;
+struct DecalWorldInstance;
 class DebugViewPass;
 class PostPass;
 class AerialPass;
@@ -1201,6 +1208,12 @@ public:
     // push the one-way scent snapshot for the pheromone ground decal.
     // Defined in the.cpp (GroundDecalPass is forward-declared here). Render-only.
     void UpdateScentDecals(const ScentFieldRenderMirror& mirror);
+    // Render-only instanced box decals (docs/decals.md, {#decals}). The caller derives the
+    // instances from retained part state each frame; nothing here is saved or replicated.
+    // Defined in the .cpp (DecalBoxPass is forward-declared here). An empty list, or a quality of
+    // Off, issues no GL call, so scenes without decals render byte-identically.
+    void SetDecalInstances(std::vector<DecalWorldInstance> instances);
+    void SetDecalQuality(Materials::DecalQuality quality);
     // Render-only G-buffer debug visualizer (DebugViewPass::Mode; 0 = off, normal render).
     // Diagnostic only: never touches sim state or world_hash. Default-OFF.
     void set_debug_view(int mode);
@@ -1748,6 +1761,9 @@ private:
     std::unique_ptr<FoliagePass> m_foliage_pass;            //
     std::unique_ptr<PlantProcgenPass> m_plant_procgen_pass; //  (flag-gated)
     std::unique_ptr<GroundDecalPass> m_ground_decal_pass; //   pheromone trail (enabled by default)
+    std::unique_ptr<DecalBoxPass> m_decal_box_pass;       // instanced box decals (docs/decals.md)
+    std::unique_ptr<Materials::DecalManifest>
+        m_decal_manifest; // pass borrows it; outlives the pass
     std::unique_ptr<DebugViewPass>
         m_debug_view_pass; // render-only G-buffer debug overlay (default-OFF)
     std::unique_ptr<PostPass> m_post_pass;
