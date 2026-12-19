@@ -57,3 +57,50 @@ profile. World shear from a rotated child under a nonuniform parent is supported
 The [headless qualification record](assets/prefab-runtime/20261217/verification.json)
 identifies the installed tools and generated fixtures used to compare the baked
 geometry with runtime bounds, normals, winding and cutout coverage.
+
+## Baked wear channel (LMS3) {#static-mesh-wear}
+
+`asset_processor source.glb output.lmesh --bake-wear` writes an optional LMS3
+mesh. The flag is off by default, so every existing command keeps producing the
+same LMSH bytes. LMS3 is the LMSH layout with the magic `LMS3` and one extra
+block after the indices: four unsigned bytes for each vertex, in vertex order.
+The file size is `28 + 36 * vertices + 4 * indices`. Bytes four onward of an LMS3
+file that was baked from the same input as an LMSH file match that LMSH file.
+`--emit-lods` bakes every LOD separately from its own simplified geometry.
+Readers that only know LMSH refuse LMS3 by its magic, and the prefab manifest
+records the format as `LMS3`, so an old mesh is never reinterpreted.
+
+| Byte | Name | Meaning |
+|------|------|---------|
+| 0 | convex | Strongest convex edge turn at the vertex position. 255 is a right angle or sharper. |
+| 1 | concave | Strongest concave edge turn. Same scale. |
+| 2 | cavity | Ambient openness. 255 is fully open, lower values are enclosed. |
+| 3 | relief | Height against the one ring of neighbours. 128 is flat, higher is a local bump. |
+
+The bake is deterministic. It uses IEEE add, subtract, multiply, divide and square
+root only, a literal table of sixteen ray directions, and sorts with a total order.
+Equal input gives equal bytes, and the result does not depend on vertex order.
+
+1. Vertices at one exact position are welded into a group. Every vertex of a group
+   receives the same four bytes, so hard-edged meshes with split normals have no
+   seams in the wear.
+2. Each edge shared by exactly two triangles gets a turn value
+   `clamp(1 + dot(uA, uB), 0, 1)`, where `uA` and `uB` are the unit vectors
+   from the edge to the far vertex of each triangle, perpendicular to the edge.
+   It is 0 for coplanar faces and 1 at a right angle. The face normal is oriented
+   to agree with the vertex normals, then the edge is convex when the far vertex of
+   the other triangle lies behind that face and concave otherwise. A group keeps the
+   maximum convex and maximum concave turn over its edges. Border and non-manifold
+   edges contribute nothing.
+3. Cavity casts sixteen cosine-distributed rays, at least ten degrees above the
+   tangent plane, around the group's averaged normal. A ray is as long as 0.2 of the
+   bounding box diagonal and starts 0.002 of the diagonal above the surface. The
+   cavity is `255 * (1 - hits / 16)` against a median-split bounding hierarchy.
+4. Relief is the normal component of the vertex minus the mean of its distinct
+   neighbours, divided by the mean edge length, clamped to [-1, 1] and stored around 128.
+
+The bake refuses meshes above 262144 triangles with an import error and leaves any
+previous output in place. Analytic expectations covered by the unit tests: every
+cube corner is convex 255, concave 0 and cavity 255; a floor meeting a wall has
+concave 255 at the crease with a lower cavity than the open floor; a flat grid
+interior has relief 128.
