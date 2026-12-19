@@ -768,7 +768,7 @@ add_executable(kit_browser_test client/kit_browser_test.cpp
 target_include_directories(kit_browser_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(kit_browser_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_BROWSER_FIXTURE="${_browser_fixture}")
-target_link_libraries(kit_browser_test PRIVATE gtest_main luminumbra_client)
+target_link_libraries(kit_browser_test PRIVATE gtest_main luminumbra_client kit_texture)
 add_dependencies(kit_browser_test asset_processor)
 luminumbra_configure_first_party_target(kit_browser_test)
 add_test(NAME KitBrowserFixture COMMAND "${Python3_EXECUTABLE}" -I -B
