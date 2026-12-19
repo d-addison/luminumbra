@@ -44,6 +44,7 @@
 #include "kit/KitFinish.h"
 #include "kit/KitLod.h"
 #include "kit/KitMeshCodec.h"
+#include "kit/KitLibrary.h"
 #include "kit/MorphImport.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
@@ -1781,7 +1782,8 @@ static int g_only_primitive = -1;
 static bool ProcessMesh(const std::string& input_path,
                         const std::string& output_path,
                         bool kit,
-                        Luminumbra::Kit::LodBuild* lods = nullptr) {
+                        Luminumbra::Kit::LodBuild* lods = nullptr,
+                        const Luminumbra::Kit::LibraryOptions& library = {}) {
     cgltf_options options = {};
     cgltf_data* data = nullptr;
     const auto parsed = lods && !lods->source.empty()
@@ -1823,12 +1825,22 @@ static bool ProcessMesh(const std::string& input_path,
         cgltf_free(data);
         return ok;
     }
-    if (kit) {
-        if (!Luminumbra::Kit::ValidateKitMaterials(*data)) {
+    Luminumbra::Kit::LibraryImport bindings;
+    if (!bindings.Validate(*data, kit, library)) {
+        cgltf_free(data);
+        return false;
+    }
+    // Identical geometry can have the same digest across different profiles.
+    // Never leave an earlier library binding alongside a new legacy mesh.
+    if (bindings.references.empty()) {
+        std::error_code error;
+        if (std::filesystem::exists(output_path + ".matlib.json", error) || error) {
             cgltf_free(data);
-            return false;
+            return ImportError("matlib.stale",
+                               "Choose an output without an old library companion.");
         }
-    } else {
+    }
+    if (!kit) {
         for (size_t i = 0; i < data->extensions_required_count; ++i) {
             if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0) {
                 ImportError("extension.unsupported", data->extensions_required[i]);
@@ -1881,6 +1893,11 @@ static bool ProcessMesh(const std::string& input_path,
             const size_t primitiveIndex = primitiveOffsets[meshIndex] + i;
             if (g_only_primitive >= 0 && primitiveIndex != static_cast<size_t>(g_only_primitive))
                 continue;
+            if (!bindings.references.empty()) {
+                const auto& primitive = instance.mesh->primitives[i];
+                bindings.ranges.push_back({cgltf_material_index(data, primitive.material),
+                                           primitive.indices ? primitive.indices->count : 0});
+            }
             if (!AppendStaticPrimitive(instance.mesh->primitives[i],
                                        instance,
                                        primitiveIndex,
@@ -1930,17 +1947,26 @@ static bool ProcessMesh(const std::string& input_path,
                               sizeof(Vertex),
                               remap.data());
 
-    meshopt_optimizeVertexCache(optimized_indices.data(),
-                                optimized_indices.data(),
-                                optimized_indices.size(),
-                                unique_vertex_count);
-    meshopt_optimizeOverdraw(optimized_indices.data(),
-                             optimized_indices.data(),
-                             optimized_indices.size(),
-                             &optimized_vertices[0].pos[0],
-                             unique_vertex_count,
-                             sizeof(Vertex),
-                             1.05f);
+    // Cache and overdraw passes reorder triangles. Never move a triangle
+    // through a library draw boundary. Vertex fetch preserves index order.
+    if (bindings.ranges.size() > 1) {
+        if (g_max_tris && optimized_indices.size() / 3 > g_max_tris) {
+            cgltf_free(data);
+            return ImportError("matlib.lod", "Simplify separate material ranges with --primitive.");
+        }
+    } else {
+        meshopt_optimizeVertexCache(optimized_indices.data(),
+                                    optimized_indices.data(),
+                                    optimized_indices.size(),
+                                    unique_vertex_count);
+        meshopt_optimizeOverdraw(optimized_indices.data(),
+                                 optimized_indices.data(),
+                                 optimized_indices.size(),
+                                 &optimized_vertices[0].pos[0],
+                                 unique_vertex_count,
+                                 sizeof(Vertex),
+                                 1.05f);
+    }
     meshopt_optimizeVertexFetch(optimized_vertices.data(),
                                 optimized_indices.data(),
                                 optimized_indices.size(),
@@ -2049,6 +2075,10 @@ bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
     outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
                   static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
     outFile.close();
+    if (!outFile || !bindings.Write(output_path, library.pin, optimized_indices.size())) {
+        cgltf_free(data);
+        return ImportError("mesh.output", "Failed to write static mesh or material bindings.");
+    }
 
     return static_cast<bool>(outFile);
 }
@@ -2071,6 +2101,7 @@ int main(int argc, char* argv[]) {
                      "<output.lmesh|output.ltex|output.lmorph> "
                      "[target_size] [--preview-png] [--max-tris N]"
                   << std::endl;
+        std::cerr << "  --matlib DIR SHA256 REGISTRY: resolve static kit materials\n";
         std::cerr << "       asset_processor <kit-dir> <output-dir> --kit-manifest <sha256> "
                      "<physical_materials.json>\n";
         std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD3 from LOD0\n";
@@ -2202,6 +2233,7 @@ int main(int argc, char* argv[]) {
     // budgets. The renderer (Luminumbra::Rendering::LodMeshPath / SelectTreeLod)
     // picks these by camera distance; missing variants fall back to LOD0. This is
     // a render-only optimization and does not change the LOD0 output.
+    Luminumbra::Kit::LibraryOptions library;
     bool kit = false;
     bool emit_lods = false;
     for (int a = 3; a < argc; ++a) {
@@ -2220,6 +2252,9 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Error: --primitive needs an integer" << std::endl;
                 return 1;
             }
+        } else if (arg == "--matlib" && a + 3 < argc && library.directory.empty()) {
+            library = {argv[a + 1], argv[a + 2], argv[a + 3]};
+            a += 3;
         } else if (arg == "--kit") {
             kit = true;
         } else if (arg == "--emit-lods") {
@@ -2234,15 +2269,19 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     if (kit && emit_lods) {
-        if (max_tris || !output_path.ends_with(".lmesh")) {
-            std::cerr << "kit.lod: use an unmodified LOD0 and a .lmesh output\n";
+        if (max_tris || !output_path.ends_with(".lmesh") || !library.directory.empty()) {
+            std::cerr << "kit.lod: use an unmodified LOD0, a .lmesh output and no --matlib\n";
             return 1;
         }
         Luminumbra::Kit::LodBuild build;
         return ProcessMesh(argv[1], output_path, true, &build) ? 0 : 1;
     }
     g_max_tris = max_tris;
-    if (!ProcessMesh(argv[1], output_path, kit))
+    if (!library.directory.empty() && !kit) {
+        std::cerr << "Error: --matlib requires --kit" << std::endl;
+        return 1;
+    }
+    if (!ProcessMesh(argv[1], output_path, kit, nullptr, library))
         return 1;
 
     if (emit_lods) {
@@ -2265,7 +2304,7 @@ int main(int argc, char* argv[]) {
             const std::string lod_path = stem + ".lod" + std::to_string(lod) + kExt;
             std::cout << "Emitting LOD" << lod << " (target " << g_max_tris << " tris) -> '"
                       << lod_path << "'" << std::endl;
-            if (!ProcessMesh(argv[1], lod_path, kit))
+            if (!ProcessMesh(argv[1], lod_path, kit, nullptr, library))
                 return 1;
         }
     }

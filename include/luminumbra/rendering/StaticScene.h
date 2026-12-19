@@ -82,6 +82,13 @@ struct StaticFinish {
     double transmission = .35;
     double anisotropy = .65, rotation = 0;
 };
+// Linear RGBA8, three consecutive layers per entry (base, normal, ORM).
+struct StaticTextureArray {
+    std::string identity;
+    std::uint32_t edge = 0, layers = 0;
+    std::vector<std::uint8_t> pixels;
+};
+
 struct StaticMaterial {
     std::string identity;
     std::array<double, 4> base_color{1, 1, 1, 1};
@@ -92,6 +99,9 @@ struct StaticMaterial {
     bool double_sided = false;
     std::array<StaticTextureBinding, 5> textures;
     StaticFinish finish;
+    std::shared_ptr<const StaticTextureArray> library;
+    std::uint32_t first_layer = 0;
+    std::array<float, 2> strip_v{0, 1}; // Offset and scale. Identity means a repeating tile.
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.

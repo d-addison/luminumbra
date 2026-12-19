@@ -59,7 +59,16 @@ target_link_libraries(kit_mesh_codec PRIVATE meshoptimizer nlohmann_json::nlohma
 luminumbra_configure_first_party_target(kit_mesh_codec)
 luminumbra_pin_fp_determinism(kit_mesh_codec)
 
-add_library(kit_finish STATIC kit/KitFinish.cpp)
+add_library(luminumbra_matlib STATIC
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_client/rendering/static_scene/MaterialLibrary.cpp")
+target_include_directories(luminumbra_matlib PRIVATE
+    "${CMAKE_BINARY_DIR}/generated/kit" "${CMAKE_SOURCE_DIR}/include" "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(luminumbra_matlib PRIVATE nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(luminumbra_matlib)
+luminumbra_pin_fp_determinism(luminumbra_matlib)
+
+add_library(kit_finish STATIC kit/KitFinish.cpp kit/KitLibrary.cpp)
+target_include_directories(kit_finish PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
 target_link_libraries(kit_finish PRIVATE kit_mesh_codec)
 target_include_directories(kit_finish PRIVATE "${CMAKE_BINARY_DIR}/generated/kit")
 target_include_directories(kit_finish SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor/cgltf")
@@ -83,6 +92,7 @@ luminumbra_pin_fp_determinism(kit_lod)
 
 add_executable(asset_processor
     asset_processor.cpp
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp"
     morph_asset_processor.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/MorphMesh.cpp"
@@ -101,7 +111,7 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 )
 # Vendor headers are SYSTEM includes: third-party code (stb, meshoptimizer)
 # is not held to the project's -Werror warning policy.
-target_link_libraries(asset_processor PRIVATE kit_lod kit_finish meshoptimizer stb_headers nlohmann_json::nlohmann_json)
+target_link_libraries(asset_processor PRIVATE kit_lod kit_finish luminumbra_matlib meshoptimizer stb_headers nlohmann_json::nlohmann_json)
 
 # CPU-only station discovery uses the common query surface without a server lifecycle.
 add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)

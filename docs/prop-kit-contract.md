@@ -587,3 +587,113 @@ The following integration limits still apply.
   needs the emission route described in the world content layers plan.
 - Morph targets are compiled by `asset_processor` into `.lmorph` and evaluated on
   the CPU, but no kit part is wired to that path yet.
+
+## Shared material library v1 {#prop-kit-matlib}
+
+A release of `luminumbra.matlib.v1` owns the tile bytes for many parts and
+LODs. A part owns its UVs. This follows the [prop surface plan](@ref prop-render)
+and the producer's per-material finish declarations. The static importer
+normally flattens materials, so the compiler preserves indexed draw ranges
+beside the mesh. The renderer can keep their order and change the layer number
+within a single [OpenGL array texture](https://wikis.khronos.org/opengl/Array_Texture).
+This also works on the software renderer without a bindless extension.
+
+### Release and map contract
+
+The closed UTF-8 `matlib.json` (up to 1 MiB, unique keys) follows
+`docs/schemas/matlib.v1.schema.json`. Supply `schema`, `version` (numeric
+major.minor.patch), `edge` (square resolution, power of two 4 through 2048)
+and 1–63 `materials` sorted by unique `id`. Use the kit ID grammar for
+all identifiers. A release has a single edge and at most 16,777,216 texels
+summed over its entries. Split larger catalogues by independently pinned
+release. SHA-256 values are lowercase hex over exact bytes. Review the
+manifest digest separately from the kit and pin the archive and every member
+as described in [library publication](@ref parts-matlib). Issue a fresh
+version for any byte change. Increment patch for corrections, minor for
+additions and major for removed IDs or changed UV or channel semantics.
+Never reassign an ID. The schema tag changes for incompatible formats.
+
+| Entry field | Producer contract |
+| --- | --- |
+| `id`, `family`, `finish_class` | Stable surface ID, grouping ID and enabled [kit class](@ref prop-kit-finish). A family can contain several classes. |
+| `physical_material_id` | Existing opaque [physical registry](@ref prop-kit-physical-materials) ID, also the acoustic link. Use the same ID for the prop material or its named slot. Rendering never changes contact or save state. |
+| `texels_per_m`, `repeat_m` | Positive density and horizontal repeat distance. Their product must match the edge within 1%. A square tile repeats at that distance on both axes. |
+| `maps` | Digests keyed by `base_color`, `normal`, `orm` and optionally `height`. Files are named `<id>.<key>.rgb8` except `<id>.height.r8`. |
+| `strips` (optional) | Makes the entry a trim sheet. Give 1–32 bands in increasing row order, each with a unique `id`, zero-based `first_row` and `rows` of at least two. Partition the entire height without gaps or overlaps. |
+
+Supply tightly packed headerless bytes, top row first, no padding. Base RGB
+is sRGB. Normal is linear tangent-space XYZ encoded as 0–255 for −1 to +1
+with positive Z and +Y green. Linear ORM stores occlusion, perceptual
+roughness and metallic in RGB. Height is linear relative height from 0 to
+255, reserved for later use. No alpha or displacement. These conventions
+follow [glTF PBR](https://www.khronos.org/gltf/pbr). Check finish percentiles
+and per-texel luminance on every tile or individual strip, including areas
+unused by a given mesh. Dielectrics have zero metallic response. The mean
+linear luminance must also lie in the physical row's band. A missing map,
+bad extent, changed byte, unknown physical ID or disabled finish refuses the
+generation before any draw.
+
+### Part references and UVs
+
+Export an opaque static kit GLB with an explicit material on every primitive,
+no baked textures, extensions, factors or emission. Each material carries
+only a name, optional explicit OPAQUE mode and these two extras. Replace the
+example digest with the independently approved manifest SHA-256.
+
+```json
+{
+  "name": "rail",
+  "extras": {
+    "luminumbra_material_class": "matte_dielectric",
+    "luminumbra_matlib": {
+      "id": "wood_raw",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  }
+}
+```
+
+Use one library generation per GLB. Match the class exactly on every LOD.
+Use float `TEXCOORD_0` in repeats, with seams split at hard edges and
+non-degenerate charts. Tile U and V may go outside the unit square. For a
+sheet add `strip` with the band ID inside `luminumbra_matlib`. Repeat U,
+keep local V in [0, 1] and split vertices between bands. V maps to the
+centres of the first and last row of that band. The sampler stays at level
+zero on trims to prevent bleed. Match edge colours and normals in each
+repeating direction. Reject a strip on a tile or an unnamed strip on a
+sheet. Keep skinned, morph, blended and embedded materials in separate GLBs
+under their existing profiles.
+
+### V1 catalogue plan {#prop-kit-matlib-catalogue}
+
+These are production targets for the Blender producer. The engine ships no
+production tiles. Start at 512 texels/m for props and 1024 texels/m for narrow
+trims. Numbers below are target median roughnesses, subject to the enabled
+class and physical band. Hold any class absent from the finish table until
+its lane admits it. Do not approximate gloss with matte.
+
+| Family | Material IDs in target order | Class and roughness | Physical targets |
+| --- | --- | --- | --- |
+| Wood | `wood_raw`, `wood_weathered`, `wood_polished`, `wood_painted` | matte 0.80, matte 0.88, glossy dielectric 0.32, matte 0.70 | `wood_dry` |
+| Stone | `stone_rough`, `stone_dressed`, `stone_polished`, `stone_salt_crusted` | matte 0.85, matte 0.72, glossy dielectric 0.28, matte 0.79 | `stone` |
+| Copper | `copper_polished`, `copper_brushed`, `copper_worn`, `copper_corroded` | polished metal 0.20, brushed metal 0.40, painted worn metal 0.60 and 0.78 | `copper` |
+| Bronze | `bronze_polished`, `bronze_brushed`, `bronze_worn`, `bronze_corroded` | same four metal targets | `alloy` |
+| Iron | `iron_polished`, `iron_brushed`, `iron_worn`, `iron_corroded` | same four metal targets | `steel`, oxide crust `rusted_steel` |
+| Steel | `steel_polished`, `steel_brushed`, `steel_worn`, `steel_corroded` | same four metal targets | `steel`, oxide crust `rusted_steel` |
+| Fibres and hide | `cloth_woven`, `leather_grain`, `rope_twisted`, `thatch_dry` | matte 0.84, 0.70, 0.82, 0.87 | `cloth`, `leather`, `rope`, `thatch` |
+| Fired and built | `ceramic_fired`, `glaze_salvaged`, `plaster_lime` | matte 0.74, glossy dielectric 0.23, matte 0.86 | `fired_clay`, `fired_clay`, `stone` |
+| Organic | `wax_balm`, `bone_dry`, `chitin_shell` | glossy dielectric 0.45, matte 0.72, glossy dielectric 0.45 | `wax`, `bone`, `gourd_shell` |
+| Trims | `wood_trim` with `rail` and `bead`, `copper_trim` with `rim` and `strap` | matte 0.78, painted worn metal 0.60 | `wood_dry`, `copper` |
+
+For soils, match the five textured layers in `data/common/materials.json`
+and the linear bands in `data/common/albedo_calibration_reference.json`.
+Use the edge divided by repeat metres as the density. Keep terrain IDs,
+weights and world generation unchanged.
+
+| Matte ID | Terrain byte / layer | Repeat m | Roughness | Physical target |
+| --- | --- | --- | --- | --- |
+| `soil_stone` | Stone 1 / 0 | 4 | 0.85 | `stone` |
+| `soil_earth` | Soil 2 / 1 | 3 | 0.90 | `soil` |
+| `soil_grass` | Grass 3 / 2 | 3 | 0.80 | `soil` |
+| `soil_sand` | Sand 4 / 3 | 2.5 | 0.75 | `sand`, whose 0.30–0.45 band holds dry sand above the soil limit of 0.25 |
+| `soil_deepslate` | Deepslate 5 / 4 | 4 | 0.95 | `stone` |
