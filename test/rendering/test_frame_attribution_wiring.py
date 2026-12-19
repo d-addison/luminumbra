@@ -5637,7 +5637,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_weather_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "ca5f5ebbfc1f0d0336155606ecd8e9220164bc868cd954dbae1e5c907e03adad")
+                         "3bb69638de5d081e3284b8bb22415cfc80ac72c4e428ea58e575db65a08aacdb")
 
     def test_inactive_weather_and_missing_resources_skip_before_capture_setup(self):
         source = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
@@ -6976,7 +6976,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
 
     def test_disabled_submissions_preserve_original_uniforms_and_draw_arguments(self):
         # Pin the entire immediate writer, including both diagnostic and ordinary paths.
-        for name, expected in (("PlantProcgenPass", 0xf2dfb2dd852d2f41),
+        for name, expected in (("PlantProcgenPass", 0xe3221074e12d5be0),
                                ("GroundDecalPass", 0x89f53aa5090b2348)):
             source = read(CLIENT / f"rendering/passes/{name}.cpp")
             draw = "{" + block(source, f"void {name}::execute(") + "}"

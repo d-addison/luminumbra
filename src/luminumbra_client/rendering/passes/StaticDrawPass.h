@@ -18,9 +18,11 @@ struct StaticDrawStats {
     std::size_t updated_instances = 0;
 };
 
+struct SurfaceWeatherFrame;
 struct StaticCallerState {
     PassDepthState depth{};
     std::uint32_t draw_framebuffer = 0;
+    const SurfaceWeatherFrame* surface_weather = nullptr;
 };
 
 // Production material-aware static geometry stage. Draws into the existing

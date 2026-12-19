@@ -2,6 +2,7 @@
 #include "../DiagnosticDrawTable.h"
 #include "../GBufferTargets.h"
 #include "../Shader.h"
+#include "../SurfaceWeatherFrame.h"
 #include "../rhi/DebugGroups.h"
 #include "../rhi/GraphicsDevice.h"
 #include "../rhi/StaticDraw.h"
@@ -134,7 +135,17 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     }
     auto& shader = *selected_shader;
     std::string mesh_key;
+    const auto* surface = caller ? caller->surface_weather : nullptr;
+    bool first_draw = true;
     const auto write_identity = [&](const StaticDraw& draw) {
+        // The batch binds its program before this per-draw callback.
+        if (first_draw) {
+            UploadSurfaceWeather(shader, surface, "matte_dielectric");
+            first_draw = false;
+        }
+        if (surface)
+            shader.setVec4("u_surfaceResponse",
+                           surface->Profile(draw.material_id, draw.material->metallic > 0.5));
         if (capture) {
             const auto& identity = draw.mesh->identity;
             constexpr std::string_view mesh_prefix = "authored/";

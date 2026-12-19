@@ -615,6 +615,7 @@ TEST(WeatherFrameContract, ComparisonAtmosphereHasExplicitClearAndRainInputs) {
 
 TEST(WeatherFrameContract, FinalScenarioPinsAndConsumersShareTheResolvedFrame) {
     const auto main = ReadShader("src/luminumbra_client/main_client.cpp");
+    ExpectContains(main, "&live_weather->SurfaceState()");
     const auto live = main.find("renderPipeline.set_weather_state(weather_state);");
     const auto pins = main.find("scenario_runner->onPreRenderCapturePins();");
     ASSERT_NE(live, std::string::npos);
@@ -662,6 +663,8 @@ TEST(WeatherFrameContract, FinalScenarioPinsAndConsumersShareTheResolvedFrame) {
     ExpectContains(sky, "setFloat(\"u_stormIntensity\", ResolveWeatherOvercast(weather))");
     ExpectContains(sky, "setFloat(\"u_fogDensity\", weather.fog_density)");
     ExpectContains(context, "ctx.surface_weather = &m_surfaceWeather;");
+    ExpectContains(sky, "if (ctx.surface_weather)");
+    ExpectContains(sky, "setFloat(\"u_wetness\", 0.0f)");
     ExpectContains(sky, "setFloat(\"u_wetness\", weather.wetness)");
 }
 
