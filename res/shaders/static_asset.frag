@@ -1,4 +1,5 @@
 #version 450 core
+#include "static_wear.glsl"
 layout(location = 0) out vec3 gPosition;
 layout(location = 1) out vec4 gNormalMaterial;
 layout(location = 2) out vec4 gAlbedoRoughness;
@@ -63,9 +64,13 @@ void main() {
     if (u_doubleSided != 0 && !gl_FrontFacing) normal = -normal;
     gPosition = viewPosition;
     gNormalMaterial = vec4(octahedral(normalize(u_normalView * normal)) * .5 + .5, 0.0, 0.0);
-    gAlbedoRoughness = vec4(base.rgb, mr.g * u_roughnessFactor);
+    vec3 albedo = base.rgb;
+    float roughness = mr.g * u_roughnessFactor;
+    float metallic = mr.b * u_metallicFactor;
     float ao = mix(1.0, texture(u_occlusion, sampleUv(3)).r, u_occlusionStrength);
-    gMetallicAO = vec2(mr.b * u_metallicFactor, ao);
+    applyStaticWear(worldPosition, albedo, roughness, metallic, ao);
+    gAlbedoRoughness = vec4(albedo, roughness);
+    gMetallicAO = vec2(metallic, ao);
     // The first static profile has no temporal history; its caller refuses TAAU.
     gMotionVector = vec2(0.0);
     gAuthoredSurface = vec4(texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor, 1.0);
