@@ -152,7 +152,7 @@
     "res/shaders/lighting_pass.frag": "32bc588d8cd7cd40cb0e2d818ad600bf54fcdf8cb84f6fe62bfb7b4b2fc4f36b",
     "res/shaders/magical_particles.frag": "512f0b9879ef3ded2d3b082bebfe72571bd190c5264960f5d336f5fa9241f5a0",
     "res/shaders/skybox.frag": "634fa3ab88283e42a8b3ba6ae765d99b2e19c5d1d5cffbc443fded4d653a1dd2",
-    "res/shaders/specular_aa.glsl": "120e73ab78e50edaab38c84becde6e2db1f99afa0e1f47338129d13775192515",
+    "res/shaders/specular_aa.glsl": "e21ad43466aa9a79d5c8a3b0bef994b241a04b054fa45a9f10f0c476530b25c1",
     "res/shaders/ssao.vert": "f5c6db443362910b98714dd5dcfb5bc1c54e4e23e4a87f1cfc043f07ee01777c",
     "res/shaders/static_asset.frag": "4235474e6955efdbe4d97dc878d8fda88a3c9424761f8b6365bf529f87991d03",
     "res/shaders/static_asset.vert": "3c6ca3b3154e0f28bbecd1c5fa2048b09e6623a1a58823b64d6a01e5f78e475d",
