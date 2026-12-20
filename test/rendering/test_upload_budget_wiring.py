@@ -1307,7 +1307,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("for (int mesh_lod = lod - 1; !resolved.first && mesh_lod >= 0; --mesh_lod)", memo)
         self.assertIn("resolve_mesh(fallbackPath, fallbackPath)", memo)
         self.assertIn("LodMeshPath(basePath, mesh_lod)", memo)
-        self.assertIn("if (cp.authoredTree)", memo)
+        self.assertIn("if (cp.authoredTree || lod == 4)", memo)
         self.assertIn("m_resolveMemo", memo)
         for retained in ("cp.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.0f)",
                          "batch.materialId = cp.materialId", "batch.mats.push_back(cp.model)",

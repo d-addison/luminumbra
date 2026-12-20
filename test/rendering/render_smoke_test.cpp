@@ -12731,7 +12731,7 @@ void CheckPassLayoutAdoption(const fs::path& root,
 struct TreeSubmissionCapture {
     struct Counts {
         std::size_t mesh_draws = 0, impostor_draws = 0;
-        GLsizei mesh_indices = 0;
+        GLsizei mesh_indices = 0, mesh_instances = 0;
         PFNGLDRAWELEMENTSINSTANCEDPROC elements = nullptr;
         PFNGLDRAWARRAYSINSTANCEDPROC arrays = nullptr;
     };
@@ -12748,6 +12748,7 @@ struct TreeSubmissionCapture {
         }
         ++state.mesh_draws;
         state.mesh_indices = count;
+        state.mesh_instances = instances;
         state.elements(mode, count, type, indices, instances);
     }
     static void APIENTRY DrawArrays(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
@@ -12764,6 +12765,7 @@ struct TreeSubmissionCapture {
         capture = {.mesh_draws = 0,
                    .impostor_draws = 0,
                    .mesh_indices = 0,
+                   .mesh_instances = 0,
                    .elements = glDrawElementsInstanced,
                    .arrays = glDrawArraysInstanced};
         glad_glDrawElementsInstanced = DrawElements;
@@ -12818,6 +12820,73 @@ private:
     Luminumbra::Rendering::FarWorldTerrainCoverage coverage_;
     Luminumbra::Rendering::FarVolumeDrawRecord record_{};
 };
+
+TEST(RenderSmokeTest, StaticPropsSubmitFarMeshAndFallBackToLod3) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    ReloadShaderSources sources;
+    RenderResourceRegistry resources;
+    GBufferPass pass;
+    pass.init_geometry_shader(SourceRoot());
+    pass.init_instanced_static_mesh(SourceRoot());
+    pass.init_skinned_mesh(SourceRoot());
+    pass.init_gbuffer(resources, 32, 32);
+    struct Cleanup {
+        GBufferPass& pass;
+        RenderResourceRegistry& resources;
+        ~Cleanup() {
+            pass.destroy_instanced_static_mesh();
+            pass.destroy_skinned_mesh();
+            pass.destroy_gbuffer(resources);
+        }
+    } cleanup{pass, resources};
+    Camera camera({0, 0, 0});
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    glm::vec4 planes[6];
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = 32;
+    ctx.screen_height = 32;
+    ctx.isolation = &isolation;
+    ctx.frustum_planes = planes;
+    GBufferPassInput input;
+    input.root_path = sources.directory;
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    input.static_model_tex = [](const std::string&) -> const StaticModelTex* {
+        return nullptr;
+    };
+    entt::registry entities;
+    const std::string base = "panel.lmesh";
+    for (int i = 0; i < 8; ++i) {
+        const auto entity = entities.create();
+        entities.emplace<Luminumbra::Components::TransformComponent>(entity).position =
+            glm::vec3(static_cast<float>(i), 0, -1500);
+        entities.emplace<Luminumbra::Components::StaticMeshComponent>(entity).meshPath = base;
+    }
+    TreeSubmissionCapture submissions;
+    auto& capture = TreeSubmissionCapture::Current();
+    for (int level : {3, 4}) {
+        const int indices = level == 3 ? 12 : 3;
+        auto mesh = MeshLoader::CreateFromArrays(
+            {{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
+             {{1, -1, 0}, {0, 0, 1}, {1, 0}},
+             {{0, 1, 0}, {0, 0, 1}, {.5f, 1}}},
+            std::vector<std::uint32_t>(static_cast<std::size_t>(indices), 0));
+        ASSERT_NE(mesh, nullptr);
+        pass.register_cached_mesh(LodMeshPath(base, level), std::move(mesh));
+        capture.mesh_draws = 0;
+        const auto stats = pass.execute(ctx, entities, input);
+        EXPECT_EQ(stats.invalid_program_refusals, 0u);
+        EXPECT_EQ(capture.mesh_draws, 1u);
+        EXPECT_EQ(capture.mesh_indices, indices);
+        EXPECT_EQ(capture.mesh_instances, 8);
+        EXPECT_EQ(capture.impostor_draws, 0u);
+    }
+}
 
 TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
     using namespace Luminumbra::Rendering;
@@ -17291,7 +17360,7 @@ TEST(RenderSmokeTest, ScenarioBundlesRetainCompletedFrameIdentityAcrossSiblingCa
     registry.emplace<Luminumbra::Components::StaticMeshComponent>(prop).meshPath = mesh_path;
     Camera camera;
     // Settled frames draw only after every requested mesh LOD has resolved.
-    for (int frame = 0; frame < 4 * kTreeLodCount + 1; ++frame) {
+    for (int frame = 0; frame < 4 * kStaticPropLodCount + 1; ++frame) {
         pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
         if (pipeline.render_uploads_settled()) {
             break;
@@ -17470,7 +17539,7 @@ TEST(RenderSmokeTest, PairedReplayRetiresRetainedDiagnosticsAfterPublicationSurv
     registry.emplace<Luminumbra::Components::StaticMeshComponent>(prop).meshPath = mesh_path;
     Camera camera;
     const auto render_completed_frame = [&] {
-        for (int frame = 0; frame < 4 * kTreeLodCount + 1; ++frame) {
+        for (int frame = 0; frame < 4 * kStaticPropLodCount + 1; ++frame) {
             pipeline.render_frame(
                 registry, world, camera, 0.0f, false, UploadPresentation::Settled);
             if (pipeline.render_uploads_settled()) {
@@ -18384,7 +18453,7 @@ TEST(RenderSmokeTest, MeshDrawCacheMissesDoNoFileReadsOrMeshUploads) {
     EXPECT_EQ(calls.uploads, 0u);
     EXPECT_EQ(pass.cached_mesh(temporary.Path().filename().string()), std::nullopt);
     bool prepared = false;
-    for (std::size_t frame = 0; frame < count * (kTreeLodCount + 1) + 1; ++frame) {
+    for (std::size_t frame = 0; frame < count * (kStaticPropLodCount + 1) + 1; ++frame) {
         if (pass.prepare_meshes(entities, input.root_path, UploadPresentation::Settled).pending ==
             0) {
             prepared = true;
@@ -18426,7 +18495,7 @@ TEST(RenderSmokeTest, MeshPreparationBoundsActualGlCallsAndDrainsSettledInventor
     GBufferPass pass;
     MeshAdoptionCalls calls;
     bool settled = false;
-    for (std::size_t frame = 0; frame < count * kTreeLodCount + 1; ++frame) {
+    for (std::size_t frame = 0; frame < count * kStaticPropLodCount + 1; ++frame) {
         calls.buffers = 0;
         calls.uploads = 0;
         calls.bytes = 0;
@@ -18525,16 +18594,16 @@ TEST(RenderSmokeTest, MeshPreparationTracksOnlyChangedEntitiesAndSurvivesJobRefu
     const auto reads = MeshLoader::file_read_count();
     const auto refused = pass.prepare_meshes(entities, root, UploadPresentation::Streaming);
     EXPECT_EQ(refused.inventory_visits, 1u);
-    EXPECT_EQ(refused.pending, static_cast<std::size_t>(kTreeLodCount));
+    EXPECT_EQ(refused.pending, static_cast<std::size_t>(kStaticPropLodCount));
     EXPECT_EQ(refused.work.attempts, 0u);
     EXPECT_EQ(MeshLoader::file_read_count(), reads);
     EXPECT_EQ(pass.prepare_meshes(entities, root, UploadPresentation::Streaming).inventory_visits,
               0u);
     // Explicit settled preparation can finish even with a closed job system.
-    for (int frame = 0; frame < kTreeLodCount + 1; ++frame) {
+    for (int frame = 0; frame < kStaticPropLodCount + 1; ++frame) {
         if (pass.prepare_meshes(entities, root, UploadPresentation::Settled).pending == 0)
             break;
-        ASSERT_LT(frame, kTreeLodCount);
+        ASSERT_LT(frame, kStaticPropLodCount);
     }
     ASSERT_NE(pass.cached_mesh(temporary.Path().filename().string()), std::nullopt);
     ASSERT_TRUE(WritePreparedMesh(root / "replacement.lmesh"));
@@ -18548,7 +18617,7 @@ TEST(RenderSmokeTest, MeshPreparationTracksOnlyChangedEntitiesAndSurvivesJobRefu
         entity, [](auto& component) { component.meshPath = "removed.lmesh"; });
     entities.destroy(entity);
     bool complete = false;
-    for (int frame = 0; frame < kTreeLodCount + 1; ++frame) {
+    for (int frame = 0; frame < kStaticPropLodCount + 1; ++frame) {
         if (pass.prepare_meshes(entities, root, UploadPresentation::Settled).pending == 0) {
             complete = true;
             break;
@@ -18602,7 +18671,7 @@ TEST(RenderSmokeTest, SettledPipelineWaitsForMeshAssetsBeforeDispatch) {
     Camera camera({0, 0, 0});
     bool drawn = false;
     bool deferred = false;
-    for (int frame = 0; frame < 4 * kTreeLodCount + 1; ++frame) {
+    for (int frame = 0; frame < 4 * kStaticPropLodCount + 1; ++frame) {
         pipeline.render_frame(entities, world, camera, 0.0f, false, UploadPresentation::Settled);
         const auto& stats = pipeline.get_last_mesh_upload_stats();
         EXPECT_LE(stats.asset_budget.attempts, GBufferPass::kMeshUploadLimits.count);
