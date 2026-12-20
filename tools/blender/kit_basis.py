@@ -11,6 +11,8 @@ import zlib
 
 from kit_finish import BASIS, DIRECT, embedded, lookup, png, require
 
+EXTENSION = BASIS
+
 
 def decode(data, kind, processor, *, direct=False):
     require(len(data) >= 104 and data[:12] == b"\xabKTX 20\xbb\r\n\x1a\n",

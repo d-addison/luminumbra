@@ -324,7 +324,7 @@ class DetailTests(unittest.TestCase):
             self.check(f"invalid {key} tin_cup")
             del self.part[key]
         self.part.pop("prop")
-        self.part.update(kind="scatter", sound_id="stone")
+        self.part.update(kind="surface", sound_id="stone")
         for tier in ("hero", "default"):
             self.part["detail_tier"] = tier
             self.check("unexpected kit fields")

@@ -458,16 +458,6 @@ View EmbeddedBasis(const cgltf_image* image) {
     return bytes;
 }
 
-bool HasKitTextureCompanions(const std::string& output) {
-    namespace fs = std::filesystem;
-    try {
-        return fs::exists(fs::symlink_status(output + ".textures.json")) ||
-               !ExistingMapSuffixes(output).empty();
-    } catch (const std::exception&) {
-        return true;
-    }
-}
-
 struct Source {
     const cgltf_image* image;
     bool direct = false;
@@ -584,6 +574,16 @@ void ValidateDirectTextures(const cgltf_data& data) {
                   "KTX2: fallback extent mismatch");
             CheckDirectError({pixels.get(), top.rgba8.size()}, top.rgba8, kind);
         }
+    }
+}
+
+bool HasKitTextureCompanions(const std::string& output) {
+    namespace fs = std::filesystem;
+    try {
+        return fs::exists(fs::symlink_status(output + ".textures.json")) ||
+               !ExistingMapSuffixes(output).empty();
+    } catch (const std::exception&) {
+        return true;
     }
 }
 

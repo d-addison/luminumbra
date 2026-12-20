@@ -611,6 +611,7 @@ TEST_F(FarWorldFogGl, MoonlitVegetationAndTerrainRetainDetail) {
     Input(*ground, "u_ssao", GL_R32F, GL_RED, occlusion);
 
     const glm::vec3 weights(.2126f, .7152f, .0722f);
+    DisplayProbe post;
     std::vector<glm::vec4> pixels(count);
     for (const float time : {.28f, .5f}) {
         SCOPED_TRACE(time);
@@ -620,10 +621,11 @@ TEST_F(FarWorldFogGl, MoonlitVegetationAndTerrainRetainDetail) {
         const auto night = NightAmbientColor(1, moon.upFactor);
         ASSERT_EQ(sun.sunIntensity, 0);
         const auto ambient = glm::max(night, TwilightAmbientFloor(sun.upFactor, night));
-        const float exposure = MoonScaledAutoExposure(
+        auto grade = PostPass::cinematic_defaults();
+        grade.exposure = MoonScaledAutoExposure(
             AutoExposureForElevation(sun.upFactor), sun.upFactor, 1, moon.upFactor);
         const auto display = [&](std::size_t i) {
-            return 255.f * glm::vec3(GradedDisplay(pixels[i], exposure));
+            return 255.f * glm::vec3(post.pixel(pixels[i], grade));
         };
 
         blades.use();
@@ -809,9 +811,12 @@ TEST_F(FarWorldFogGl, PostGradesRainAndAdditiveParticlesButLeavesAdjacentSkyAlon
     post->setInt("u_lookLut", 1);
     post->setInt("u_sceneDepth", 2);
     post->setInt("u_skyDomeUngraded", 1);
-    constexpr float exposure = 1.12f;
-    post->setFloat("u_exposure", exposure);
-    CinematicGrade(*post);
+    DisplayProbe probe;
+    auto grade = PostPass::cinematic_defaults();
+    grade.exposure = 1.12f;
+    PostPass::Grade neutral{};
+    neutral.exposure = grade.exposure;
+    DisplayProbe::setGrade(post->Id(), grade);
 
     // The odd extent puts the billboard centre on a texel. Its narrow footprint
     // leaves the next column untouched in both blend modes.
@@ -836,8 +841,8 @@ TEST_F(FarWorldFogGl, PostGradesRainAndAdditiveParticlesButLeavesAdjacentSkyAlon
         glm::vec4 hdr;
         glReadPixels(extent / 2, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, glm::value_ptr(hdr));
         ASSERT_GT(glm::length(glm::vec3(hdr - sky)), .05f);
-        const auto graded = GradedDisplay(hdr, exposure);
-        ASSERT_GT(glm::length(glm::vec3(graded - NeutralDisplay(hdr, exposure))), .02f);
+        const auto graded = probe.pixel(hdr, grade);
+        ASSERT_GT(glm::length(glm::vec3(graded - probe.pixel(hdr, neutral))), .02f);
 
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glBindVertexArray(vao);
@@ -849,7 +854,7 @@ TEST_F(FarWorldFogGl, PostGradesRainAndAdditiveParticlesButLeavesAdjacentSkyAlon
         glm::vec4 adjacent;
         glReadPixels(extent / 2 + 1, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, glm::value_ptr(adjacent));
         Near(covered, glm::vec4(glm::vec3(graded), 1), .002f);
-        Near(adjacent, NeutralDisplay(sky, exposure), .002f);
+        Near(adjacent, probe.pixel(sky, neutral), .002f);
     }
     lighting.destroy_lighting_fbo(registry);
 }

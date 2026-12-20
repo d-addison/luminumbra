@@ -472,13 +472,13 @@ def load_manifest(
     for name in sorted(fracture_files):
         require(name not in lod_files, f"fracture GLB is also a LOD {name}")
     require(len(used) == len(files), "unused GLB")
+    if glbs is not None:
+        check_library_parts(parts, glbs, library, v2)
     try:
         for message in kit_contract.variant_warnings(manifest, strict):
             warnings.warn(message, stacklevel=2)
     except kit_contract.Refusal as error:
         raise KitError(error.where["reason"]) from error
-    if glbs is not None:
-        check_library_parts(parts, glbs, library, v2)
     return {"schema": 2 if v2 else 1, "kit_id": kit_id, "bundle": bundle,
             "glbs": dict(files), "parts": summary_parts, "species_variants": manifest.get("species_variants", {})}
 
