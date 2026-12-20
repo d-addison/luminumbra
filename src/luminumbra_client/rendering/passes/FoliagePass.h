@@ -273,7 +273,8 @@ public:
     bool load_scatter_set(const std::filesystem::path& json_path,
                           const World::BiomeTable* biomes = nullptr,
                           int seed = 0,
-                          std::optional<glm::vec2> spawn = std::nullopt);
+                          std::optional<glm::vec2> spawn = std::nullopt,
+                          const Client::App::WorldContentKit* kit = nullptr);
     std::size_t archetype_count() const {
         return m_cover ? m_cover->cards.size() : 0;
     }

@@ -106,9 +106,40 @@ def inventory(glbs):
         require(isinstance(sha, str) and SHA.fullmatch(sha), "kit.digest")
 
 
+def variant_warnings(doc, strict=False):
+    """Join validated scatter parts to their species within the current bundle."""
+    scatter = {part["id"] for part in doc["parts"] if part["kind"] == "scatter"}
+    groups = doc.get("species_variants", {})
+    require(isinstance(groups, dict), "kit.variants", reason="expected species_variants object")
+    used = set()
+    for anchor, ids in groups.items():
+        require(isinstance(anchor, str) and ID.fullmatch(anchor), "kit.variants",
+                reason="invalid variant anchor")
+        require(isinstance(ids, list) and 3 <= len(ids) <= 5, "kit.variants", part=anchor,
+                reason=f"species {anchor} needs 3 to 5 variants")
+        require(ids[0] == anchor, "kit.variants", part=anchor,
+                reason=f"first variant must be {anchor}")
+        for part in ids:
+            require(isinstance(part, str) and part in scatter, "kit.variants", part=anchor,
+                    reason=f"unresolved scatter variant {part}")
+            require(part not in used, "kit.variants", part=anchor, reason=f"duplicate variant {part}")
+            used.add(part)
+    warnings = []
+    for part in sorted(scatter - used):
+        problem = f"species {part} has one part and needs 3 to 5 variants"
+        require(not strict and doc["schema"] == "luminumbra.asset_kit.v1",
+                "kit.variants", part=part, reason=problem)
+        warnings.append(problem)
+    return warnings
+
+
 def manifest(doc):
-    require(isinstance(doc, dict) and doc.get("schema") == "luminumbra.asset_kit.v1", "kit.schema")
-    fields(doc, "schema kit_id material_version acoustic_version glbs parts", "kit.fields")
+    require(isinstance(doc, dict) and doc.get("schema") in
+            ("luminumbra.asset_kit.v1", "luminumbra.asset_kit.v2"), "kit.schema")
+    keys = "schema kit_id material_version acoustic_version glbs parts"
+    if doc["schema"] == "luminumbra.asset_kit.v2" and "species_variants" in doc:
+        keys += " species_variants"
+    fields(doc, keys, "kit.fields")
     identifier(doc["kit_id"], "kit.id")
     for key in ("material_version", "acoustic_version"):
         require(integer(doc[key], 1, 1), "kit.version")
@@ -139,7 +170,7 @@ def manifest(doc):
 
 
 def biome_join(doc, atlas, mapping, expected):
-    """Optional v1 ordered world projection. Rigs never enter the biome join."""
+    """Optional ordered world projection. Rigs never enter the biome join."""
     fields(mapping, "schema kit_id surface scatter", "biome.fields")
     require(
         mapping["schema"] == "luminumbra.biome_content.v1"
@@ -167,7 +198,11 @@ def biome_join(doc, atlas, mapping, expected):
                 part = mapping[kind][key]
                 require(parts.get(part) == kind, "biome.part")
                 used[kind].add(key)
-                referenced.add(part)
+                if kind == "scatter" and doc["schema"] == "luminumbra.asset_kit.v2":
+                    require(part in doc["species_variants"], "biome.part")
+                    referenced.update(doc["species_variants"][part])
+                else:
+                    referenced.add(part)
         projection.append([index, name, palette, scatter])
     require(referenced == parts.keys() and all(used[k] == mapping[k].keys() for k in used), "biome.unused")
     identity = digest(canonical([atlas["schema"], projection, mapping, doc]))

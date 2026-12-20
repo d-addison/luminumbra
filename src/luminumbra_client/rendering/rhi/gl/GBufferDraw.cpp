@@ -939,7 +939,8 @@ void Rhi::ImpostorImages::retire(RenderResourceRegistry& resources) {
         (void)resources.release(std::exchange(normal, {}));
 }
 
-Rhi::ImpostorImages ImpostorAtlasTextures::adopt(RenderResourceRegistry& resources, u32 side) {
+Rhi::ImpostorImages
+ImpostorAtlasTextures::adopt(RenderResourceRegistry& resources, u32 side, const std::string& part) {
     using Rhi::Gl::Resources;
     Rhi::ImpostorImages images;
     try {
@@ -947,10 +948,11 @@ Rhi::ImpostorImages ImpostorAtlasTextures::adopt(RenderResourceRegistry& resourc
             albedoTex == normalTex || static_cast<u32>(Rhi::atlas_side(albedoTex)) != side ||
             static_cast<u32>(Rhi::atlas_side(normalTex)) != side)
             throw std::invalid_argument("Invalid baked impostor atlas");
-        images.albedo =
-            Resources::adopt_atlas_image(resources, "tree_impostor_albedo", albedoTex, side);
-        images.normal =
-            Resources::adopt_atlas_image(resources, "tree_impostor_normal", normalTex, side);
+        const auto suffix = part.empty() ? std::string{} : "_" + part;
+        images.albedo = Resources::adopt_atlas_image(
+            resources, ("tree_impostor_albedo" + suffix).c_str(), albedoTex, side);
+        images.normal = Resources::adopt_atlas_image(
+            resources, ("tree_impostor_normal" + suffix).c_str(), normalTex, side);
         return images;
     } catch (...) {
         // The second insertion may fail. Release only this attempt's generations.

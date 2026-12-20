@@ -5783,7 +5783,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("int lod = tree_level(cp, dist, impostorsOn);", draw)
         level = compact(block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
                               "int GBufferPass::tree_level("))
-        self.assertIn("return m_canopy->select(distance, prop.maxScale, atlas);", level)
+        self.assertIn("return prop.canopy->select(distance, prop.maxScale, atlas);", level)
         self.assertIn("AuthoredTreeLodConfig(atlas)", level)
         canopy = compact(block(read(CLIENT / "rendering/Canopy.h"), "int select("))
         self.assertIn("return atlas ? level : std::min(level, 2);", canopy)

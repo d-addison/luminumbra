@@ -248,6 +248,12 @@ class PartsLibraryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GLB pin mismatch far.glb"):
             parts.catalog(library)
 
+    def test_strict_admission_flags_legacy_species_before_processing(self):
+        with mock.patch("subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "3 to 5 variants"):
+                parts.admit(self.kit, self.source, "checker", "processor", strict=True)
+            run.assert_not_called()
+
     def test_unsupported_glb_is_refused_before_native_admission(self):
         (self.source / "near.glb").write_bytes(b"broken")
         with mock.patch("subprocess.run") as run:

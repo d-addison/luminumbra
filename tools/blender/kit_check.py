@@ -34,6 +34,7 @@ from kit_contract import (
     manifest,
     parse,
     require,
+    variant_warnings,
 )
 from kit_geometry import preflight, readback, sdk_piece, texture_edge
 import asset_kit
@@ -46,6 +47,7 @@ MANIFESTS = ("asset_kit.v1", "asset_kit.v2", "prop_rig.v1")
 PROFILES = ("auto", *MANIFESTS, "ordinary", "rigid", "skinned", "static_morph")
 CHECKS = (
     "asset_kit.v1.fields_ids_sounds_lods",
+    "asset_kit.v2.vegetation_variants",
     "biome_content.v1.ordered_join",
     "inventory.sha256",
     "parts_set.v1.zip_limits",
@@ -268,7 +270,7 @@ def location(**where):
         ) from None
 
 
-def admit(args, tmp):
+def admit(args, tmp, warnings):
     source = args.input
     if not source.exists() or (args.pins is not None and not args.pins.exists()):
         raise OSError("missing input")
@@ -333,6 +335,8 @@ def admit(args, tmp):
             doc = native_load(args.native, "rig" if rig else "manifest", raw)
         else:
             doc = parsed if rig or v2 else manifest(parsed)
+        if not rig:
+            warnings.extend(variant_warnings(doc, getattr(args, "strict", False)))
         if index:
             require(doc["kit_id"] == index["kit_id"], "set.manifest")
         if v2:
@@ -414,8 +418,11 @@ def run(args):
         "findings": [],
     }
     try:
+        warnings = []
         with tempfile.TemporaryDirectory() as tmp:
-            normalized, hashes = admit(args, Path(tmp))
+            normalized, hashes = admit(args, Path(tmp), warnings)
+        if warnings:
+            report["warnings"] = warnings
         report.update(
             reviewed=args.mode == "release",
             files=hashes,
@@ -442,13 +449,14 @@ def main():
     parser.add_argument("--input", type=Path)
     parser.add_argument("--mode", choices=("candidate", "release"), default="candidate")
     parser.add_argument("--profile", choices=PROFILES, default="auto")
+    parser.add_argument("--strict", action="store_true", help="reject single-part legacy species")
     parser.add_argument("--offline", action="store_true", help="always offline")
     parser.add_argument("--native", type=Path, help="trusted engine member loader for engine admission")
     parser.add_argument(
         "--world",
         nargs=3,
         metavar=("BIOMES", "BINDINGS", "SHA256"),
-        help="check the v1 ordered world projection against an independent pin",
+        help="check the ordered world projection against an independent pin",
     )
     parser.add_argument("--pins", type=Path)
     parser.add_argument("--report", type=Path)

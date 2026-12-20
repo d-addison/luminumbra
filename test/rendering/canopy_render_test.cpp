@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -40,6 +41,7 @@ constexpr int side = 256;
 
 struct Counts {
     std::size_t draws = 0, triangles = 0, parts = 0, quads = 0;
+    std::set<GLint> atlases;
     GLuint64 fragments = 0;
     GLint quad = 0, stream = 0;
 };
@@ -67,6 +69,12 @@ struct Capture {
         ++c.draws;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &c.quad);
         glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &c.stream);
+        GLint unit = 0, image = 0;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &image);
+        glActiveTexture(static_cast<GLenum>(unit));
+        c.atlases.insert(image);
         c.quads += static_cast<std::size_t>(instances);
         c.triangles += static_cast<std::size_t>(n - 2) * static_cast<std::size_t>(instances);
         active->arrays(mode, first, n, instances);
@@ -338,6 +346,39 @@ TEST_F(CanopyRender, NearGrazingLeavesRetainGapsAcrossRows) {
     constexpr double streakLimit = 2.5;
     EXPECT_GT(isotropic, streakLimit);
     EXPECT_LT(production, streakLimit);
+}
+
+TEST_F(CanopyRender, SpeciesVariantsBatchEachMeshChainAndAtlasSeparately) {
+    Stand stand;
+    stand.init();
+    std::vector<std::shared_ptr<const Canopy>> trees{stand.tree};
+    std::vector<Rhi::ImpostorImages> extra;
+    for (const auto* part : {"oak_b", "oak_c"}) {
+        auto tree = std::make_shared<Canopy>(*stand.tree);
+        tree->part = part;
+        auto atlas = BakeCanopyAtlas(*tree, stand.materials);
+        ASSERT_TRUE(atlas.drawable()) << atlas.error;
+        const auto extent = static_cast<unsigned>(atlas.grid * tree->grid.tileResolution);
+        extra.push_back(atlas.adopt(stand.resources, extent, part));
+        trees.push_back(tree);
+    }
+    stand.pass.bind_canopies(trees);
+    stand.input.tree_variant_images = extra;
+    for (int x = -5; x <= 5; ++x)
+        for (int z = -5; z <= 5; ++z)
+            stand.plant({static_cast<float>(x), 0, static_cast<float>(z)});
+    Camera nearCamera({0, 2, 6}, {0, 1, 0}, -90, 0);
+    const auto near = stand.draw(nearCamera);
+    EXPECT_EQ(near.parts, 121u * 3);
+    EXPECT_EQ(near.draws, trees.size() * 3);
+    Camera farCamera({0, 2, 110}, {0, 1, 0}, -90, 0);
+    const auto far = stand.draw(farCamera);
+    EXPECT_EQ(far.quads, 121u);
+    EXPECT_EQ(far.draws, trees.size());
+    EXPECT_EQ(far.atlases.size(), trees.size());
+    EXPECT_FALSE(far.atlases.contains(0));
+    for (auto& images : extra)
+        images.retire(stand.resources);
 }
 
 TEST_F(CanopyRender, OneQuadPerTransformAndCameraHistory) {

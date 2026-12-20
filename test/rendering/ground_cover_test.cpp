@@ -4,6 +4,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "rendering/Camera.h"
+#include "rendering/FoliageGroundWork.h"
 #include "rendering/RenderContext.h"
 #include "rendering/Shader.h"
 
@@ -11,9 +12,11 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -23,6 +26,62 @@ using Record = FoliagePass::InstanceRecord;
 using Column = FoliagePass::ChunkScatter;
 const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
 const auto palette = root / "data/common/foliage/scatter_set.json";
+
+TEST(SpeciesPlacement, FixedSeedsChooseEveryPartUniformlyAndRepeatByteForByte) {
+    using namespace Luminumbra::Rendering;
+    const auto atlas = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(atlas.ok());
+    auto doc = nlohmann::json::parse(std::ifstream(palette));
+    auto& cards = doc["cover"]["profiles"]["fern"]["variants"];
+    const auto prototype = cards.at(0);
+    constexpr std::size_t samples = 60000;
+    // Six percent of the expected count per bin, including the five-way split.
+    constexpr std::size_t tolerancePercent = 6;
+    for (const auto count : {3u, 4u, 5u}) {
+        Luminumbra::Client::App::WorldContentKit kit;
+        auto& ids = kit.speciesVariants["fern"];
+        ids.push_back("fern");
+        while (ids.size() < count)
+            ids.push_back("fern_" + std::to_string(ids.size()));
+        while (cards.size() < count)
+            cards.push_back(prototype);
+        const auto run = [&] {
+            auto cover = GroundCover::Compile(doc, &atlas, 123, std::nullopt, &kit);
+            // Isolate the fern group, keeping the compiled offsets and card weights.
+            CoverRow fixture;
+            for (const auto& row : cover.rows) {
+                for (const auto& key : row.keys) {
+                    if (cover.cards.at(key.first).part == "fern") {
+                        fixture.keys = {key};
+                        fixture.total = key.weight;
+                    }
+                }
+            }
+            if (fixture.keys.empty())
+                throw std::runtime_error("missing fern placement group");
+            cover.rows.back() = fixture;
+            const FoliagePlacement placement(FoliageScatterInput{}, &cover, 1);
+            std::string bytes;
+            std::map<std::string, std::size_t> bins;
+            for (std::uint64_t seed = 0; seed < samples; ++seed) {
+                const auto& part = cover.cards.at(placement.select(seed)).part;
+                EXPECT_EQ(part, kit.scatterPart("fern", seed));
+                ++bins[part];
+                bytes += part;
+                bytes.push_back('\0');
+            }
+            EXPECT_EQ(bins.size(), ids.size());
+            const auto mean = samples / count;
+            for (const auto& id : ids) {
+                EXPECT_GE(bins[id], mean - mean * tolerancePercent / 100);
+                EXPECT_LE(bins[id], mean + mean * tolerancePercent / 100);
+            }
+            return bytes;
+        };
+        const auto first = run();
+        EXPECT_EQ(first, run());
+    }
+}
 
 class GroundCoverTest : public FoliageRebuildTest {
 protected:

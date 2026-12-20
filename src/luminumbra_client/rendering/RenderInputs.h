@@ -21,6 +21,7 @@
 #include <glm/glm.hpp> // glm::mat4 (WaterDrawItem model)
 #include <memory>
 #include <optional>
+#include <span>
 #include <string> // mesh-path lookup key
 #include <vector> // WaterDrawItem list
 
@@ -74,6 +75,8 @@ struct GBufferPassInput {
     //  far-field tree impostors (opt-in; all 0/false when disabled).
     bool tree_impostor_enabled = false;
     Rhi::ImpostorImages tree_impostor_images;
+    // The primary pair above is variant zero. Additional pairs follow manifest order.
+    std::span<const Rhi::ImpostorImages> tree_variant_images{};
     int tree_impostor_grid = 0;
     float tree_impostor_radius = 0.0f;
     glm::vec3 tree_impostor_center{0.0f};

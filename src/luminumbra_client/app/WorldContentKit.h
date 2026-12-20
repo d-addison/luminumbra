@@ -1,5 +1,7 @@
 #pragma once
 
+#include "luminumbra_common/core/DeterministicRng.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -91,6 +93,12 @@ struct KitBundle {
     std::uint32_t count = 1;
 };
 
+// A separate domain keeps visual choice independent of placement and simulation streams.
+inline std::size_t SpeciesVariantIndex(std::uint64_t seed, std::size_t count) {
+    return count > 1 ? luminumbra::core::DeterministicRng::mix(seed ^ 0x56415249414E5401ull) % count
+                     : 0;
+}
+
 struct WorldContentKit {
     static constexpr int materialVersion = 1;
     static constexpr int acousticVersion = 1;
@@ -100,6 +108,10 @@ struct WorldContentKit {
     std::map<std::string, std::string> glbDigests; // GLB key to sha256, for bundle merging.
     std::map<std::string, KitPart> parts;
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
+    std::map<std::string, std::vector<std::string>> speciesVariants;
+    std::vector<std::string> warnings;
+    [[nodiscard]] const std::string& scatterPart(const std::string& anchor,
+                                                 std::uint64_t seed) const;
 };
 
 enum class AcousticClass {
@@ -127,6 +139,7 @@ struct KitLoadOptions {
     // Resolves a physical material ID against the registry. Required when a v2 kit has props;
     // the loader never guesses, so a missing resolver refuses every prop part.
     std::function<bool(std::string_view)> hasPhysicalMaterial;
+    bool strictVariants = false; // Also refuse single-part vegetation in legacy kits.
 };
 
 [[nodiscard]] WorldContentKit LoadWorldContentKit(std::string_view atlas,

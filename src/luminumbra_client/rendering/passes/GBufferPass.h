@@ -184,6 +184,7 @@ public:
     // instanced static-mesh path + tree rendering LOD can draw it -- the vast procedural-tree
     // palette.
     void bind_canopy(std::shared_ptr<const Canopy> tree);
+    void bind_canopies(std::vector<std::shared_ptr<const Canopy>> trees);
     CanopySource canopy_source(const glm::vec3& camera, bool atlas) const;
     void register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh);
     [[nodiscard]] bool has_cached_mesh(const std::string& key) const;
@@ -271,8 +272,12 @@ private:
     std::map<std::string, std::unique_ptr<Mesh>> m_skinnedMeshCache;
     Rhi::InstanceStreams m_instances;
     std::unique_ptr<Shader> m_tree_impostor_shader;
-    std::vector<ImpostorInstance>
-        m_impostorInstances; // reused per frame (keep capacity, no realloc)
+    struct ImpostorBatch {
+        std::vector<ImpostorInstance> instances;
+        StaticPropStreamSelection selection;
+        int material = 0;
+    };
+    std::vector<ImpostorBatch> m_impostorBatches{1};
     Rhi::JointPalette m_palette;
     entt::entity m_bodyOwner = entt::null;
     std::shared_ptr<const BodyViewFrame> m_bodyFrame;
@@ -299,6 +304,9 @@ private:
         std::uint32_t materialId = 0;
         //  impostors: classified ONCE at cache build (not per-frame string search). 1 = this prop
         // is a tree part replaced by the LOD3 impostor; impostorLeaf = the per-tree representative.
+        std::uint32_t materialPathIndex = 0;
+        std::size_t variant = 0;
+        const Canopy* canopy = nullptr; // Owned by m_canopies for the lifetime of the cache.
         bool authoredTree = false;
         bool impostorTree = false;
         bool impostorLeaf = false;
@@ -310,7 +318,8 @@ private:
         mutable std::uint32_t supportGeneration = 0;
         mutable bool supportRemoved = false;
     };
-    std::shared_ptr<const Canopy> m_canopy;
+    std::vector<std::shared_ptr<const Canopy>> m_canopies;
+    std::vector<std::array<std::string, 3>> m_canopyPaths;
     int tree_level(const CachedStaticProp& prop, float distance, bool atlas) const;
     std::vector<CachedStaticProp> m_staticPropCache;
     StaticPropSpatialIndex m_staticPropIndex;
@@ -321,7 +330,6 @@ private:
     std::uint64_t m_staticPropIndexGeneration = 0;
     // Compare bits so a repeated unknown (NaN) atlas bound does not rebuild every frame.
     std::array<std::uint32_t, 4> m_staticPropImpostorBounds{};
-    StaticPropStreamSelection m_impostorSelection;
     // One streamed-chunk lookup per anchor chunk per frame, shared by every prop in
     // it. Chunks without terrain authority resolve to null and skip the SDF read.
     // References are dropped after the prop loop, so no chunk outlives a frame here.

@@ -237,7 +237,7 @@ class OfflineKitParity(unittest.TestCase):
         self.root = self.tmp / "export"
         self.root.mkdir()
 
-    def check(self, rule=None, *, source=None, profile="auto", pins=None, world=None):
+    def check(self, rule=None, *, source=None, profile="auto", pins=None, world=None, strict=False):
         args = argparse.Namespace(
             input=source or self.root,
             profile=profile,
@@ -246,6 +246,7 @@ class OfflineKitParity(unittest.TestCase):
             mode="release" if pins else "candidate",
             capabilities=False,
             world=world,
+            strict=strict,
         )
         status, result = run(args)
         if self.native:
@@ -259,6 +260,19 @@ class OfflineKitParity(unittest.TestCase):
         else:
             self.assertGreater(result["counts"]["glbs"], 0)
         return result
+
+    def test_species_variants(self):
+        doc = atlas(self.root)
+        self.assertTrue(any("fern" in warning for warning in self.check()["warnings"]))
+        self.check("kit.variants", strict=True)
+        doc["schema"] = "luminumbra.asset_kit.v2"
+        fern = next(part for part in doc["parts"] if part["id"] == "fern")
+        for count in (1, 6, 4):
+            names = ["fern"] + [f"fern_{i}" for i in range(1, count)]
+            doc["parts"] = [dict(fern, id=name, sound_id=f"sound_{name}") for name in names]
+            doc["species_variants"] = {"fern": names}
+            write(self.root / "kit.json", doc)
+            self.check(None if count == 4 else "kit.variants")
 
     def test_legacy(self):
         doc = atlas(self.root)

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Luminumbra asset kit (v2)",
-  "description": "Superset of luminumbra.asset_kit.v1: adds the placeable prop kind and an optional bundle record. Version 1 manifests remain valid under asset-kit.v1.schema.json and are unchanged. Cross-field rules (orthonormal frames, simple footprint polygon, centroid inside the footprint hull, non-degenerate hulls, material and GLB resolution, bundle merging) are enforced by the engine loader and tools/assets/asset_kit.py, not by this structural schema.",
+  "description": "Superset of luminumbra.asset_kit.v1: adds species variants, the placeable prop kind and an optional bundle record. Version 1 manifests remain valid under asset-kit.v1.schema.json and are unchanged. Cross-field rules (orthonormal frames, simple footprint polygon, centroid inside the footprint hull, non-degenerate hulls, material and GLB resolution, bundle merging) are enforced by the engine loader and tools/assets/asset_kit.py, not by this structural schema.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -46,6 +46,18 @@
         }
       }
     },
+    "species_variants": {
+      "description": "Each vegetation species is keyed by its first scatter part. Every scatter part belongs to exactly one ordered list in its bundle.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 5,
+        "uniqueItems": true,
+        "items": {"$ref": "#/$defs/id"}
+      }
+    },
     "glbs": {
       "type": "object",
       "minProperties": 1,
@@ -72,6 +84,14 @@
       }
     }
   },
+  "if": {
+    "properties": {
+      "parts": {
+        "contains": {"properties": {"kind": {"const": "scatter"}}}
+      }
+    }
+  },
+  "then": {"required": ["species_variants"]},
   "$defs": {
     "id": {
       "type": "string",

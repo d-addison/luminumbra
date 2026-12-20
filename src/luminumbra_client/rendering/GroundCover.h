@@ -40,6 +40,7 @@ struct CoverKey {
     std::size_t count = 0;
     float weight = 1;
     float variant_weight = 0;
+    bool meshVariants = false;
 };
 struct CoverRow {
     std::vector<CoverKey> keys;
@@ -59,7 +60,8 @@ struct GroundCover {
     static GroundCover Compile(const nlohmann::json& document,
                                const World::BiomeTable* biomes,
                                int seed,
-                               std::optional<glm::vec2> spawn);
+                               std::optional<glm::vec2> spawn,
+                               const Client::App::WorldContentKit* kit = nullptr);
 };
 
 } // namespace Luminumbra::Rendering

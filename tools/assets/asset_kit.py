@@ -7,7 +7,7 @@ here passes the engine loader's manifest checks. Biome binding needs the atlas a
 the engine. Standard library only.
 
 Usage:
-    asset_kit.py MANIFEST.json [--glb-dir DIR] [--materials physical_materials.json]
+    asset_kit.py MANIFEST.json [--strict] [--glb-dir DIR] [--materials physical_materials.json]
     asset_kit.py --merge BUNDLE1.json BUNDLE2.json ... [--materials ...]
 """
 
@@ -19,6 +19,7 @@ import json
 import math
 import re
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,9 @@ if not hasattr(globals().get("__loader__"), "archive"):
     sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / "blender")]
 from kit_contract import detail_budget, valid_deviation
 import physical_materials  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
+import kit_contract  # noqa: E402
 
 SCHEMA_V1 = "luminumbra.asset_kit.v1"
 SCHEMA_V2 = "luminumbra.asset_kit.v2"
@@ -370,6 +374,8 @@ def load_manifest(
     glbs: dict[str, bytes] | None = None,
     materials: set[str] | None = None,
     library=None,
+    *,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Validate a parsed manifest. Returns a summary used by the bundle merge.
 
@@ -378,7 +384,7 @@ def load_manifest(
     """
     v2 = isinstance(manifest, dict) and manifest.get("schema") == SCHEMA_V2
     if v2:
-        fields(manifest, V1_MANIFEST_KEYS, ("bundle",))
+        fields(manifest, V1_MANIFEST_KEYS, ("bundle", "species_variants"))
     else:
         fields(manifest, V1_MANIFEST_KEYS)
     require(v2 or manifest["schema"] == SCHEMA_V1, "unsupported kit schema")
@@ -463,10 +469,15 @@ def load_manifest(
     for name in sorted(fracture_files):
         require(name not in lod_files, f"fracture GLB is also a LOD {name}")
     require(len(used) == len(files), "unused GLB")
+    try:
+        for message in kit_contract.variant_warnings(manifest, strict):
+            warnings.warn(message, stacklevel=2)
+    except kit_contract.Refusal as error:
+        raise KitError(error.where["reason"]) from error
     if glbs is not None:
         check_library_parts(parts, glbs, library, v2)
     return {"schema": 2 if v2 else 1, "kit_id": kit_id, "bundle": bundle,
-            "glbs": dict(files), "parts": summary_parts}
+            "glbs": dict(files), "parts": summary_parts, "species_variants": manifest.get("species_variants", {})}
 
 
 def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -477,7 +488,7 @@ def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     require(len(summaries) == first["bundle"]["count"], "bundle count mismatch")
     indices: set[int] = set()
     merged: dict[str, Any] = {"schema": 2, "kit_id": first["kit_id"], "bundle": {"index": 0, "count": 1},
-                              "glbs": {}, "parts": {}}
+                              "glbs": {}, "parts": {}, "species_variants": {}}
     sounds: set[str] = set()
     for bundle in summaries:
         require(bundle["kit_id"] == first["kit_id"], "bundle kit_id mismatch")
@@ -493,6 +504,7 @@ def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
             if sound:
                 require(sound not in sounds, f"duplicate sound_id {sound}")
                 sounds.add(sound)
+        merged["species_variants"].update(bundle["species_variants"])
     require(indices == set(range(first["bundle"]["count"])), "missing bundle index")
     return merged
 
@@ -521,6 +533,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--glb-dir", type=Path, help="directory holding the kit GLBs, checked against the digests")
     parser.add_argument("--materials", type=Path, help="physical_materials.json; required for prop parts")
     parser.add_argument("--matlib", nargs=2, metavar=("DIR", "SHA256"))
+    parser.add_argument("--strict", action="store_true", help="reject legacy single-part species")
     parser.add_argument("--merge", action="store_true", help="treat the manifests as every bundle of one split kit")
     args = parser.parse_args(argv)
     try:
@@ -535,7 +548,7 @@ def main(argv: list[str] | None = None) -> int:
         for path in args.manifests:
             manifest = read_manifest(path)
             glbs = read_glbs(manifest, args.glb_dir) if args.glb_dir else None
-            summaries.append(load_manifest(manifest, glbs, materials, library))
+            summaries.append(load_manifest(manifest, glbs, materials, library, strict=args.strict))
         if args.merge:
             merge_bundles(summaries)
         elif len(summaries) != 1:

@@ -9,7 +9,12 @@
 #include <string>
 #include <vector>
 
+namespace Luminumbra::Rendering {
+struct MeshPayload;
+}
+
 namespace Luminumbra::Client::App {
+struct WorldContentKit;
 
 enum class BiomassBand : std::uint8_t {
     Grazed,
@@ -44,6 +49,12 @@ struct PlantVisuals {
         float scale = 1;
         std::uint32_t first = 0;
     };
+    // The content owner supplies validated static payloads keyed by source GLB.
+    // Resolve once at bind time so frames only choose an instance and a level.
+    void bind_variants(const WorldContentKit& kit,
+                       const std::map<std::string, Rendering::MeshPayload>& meshes);
+    using Chain = std::vector<Mesh>;
+    std::map<std::uint16_t, std::vector<Chain>> variants;
     std::map<std::uint64_t, LiveMesh> applied;
     std::uint64_t uploadedScatter = 0;
     std::uint64_t nextId = 0;

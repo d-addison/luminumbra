@@ -563,18 +563,49 @@ void CheckDetails(const Json& parts, const WorldContentKit& kit, const KitGlbs& 
     }
 }
 
+void LoadSpecies(WorldContentKit& kit, const Json& manifest, bool strict) {
+    Names used;
+    if (manifest.contains("species_variants")) {
+        const auto& groups = manifest.at("species_variants");
+        Require(groups.is_object(), "expected species_variants object");
+        for (const auto& [anchor, ids] : groups.items()) {
+            Require(Identifier(anchor), "invalid variant anchor");
+            Require(ids.is_array() && ids.size() >= 3 && ids.size() <= 5,
+                    "species " + anchor + " needs 3 to 5 variants");
+            Require(ids.front() == anchor, "first variant must be " + anchor);
+            auto& variants = kit.speciesVariants[anchor];
+            for (const auto& value : ids) {
+                Require(value.is_string(), "invalid variant id");
+                const auto id = value.get<std::string>();
+                const auto part = kit.parts.find(id);
+                Require(part != kit.parts.end() && part->second.kind == "scatter",
+                        "unresolved scatter variant " + id);
+                Require(used.insert(id).second, "duplicate variant " + id);
+                variants.push_back(id);
+            }
+        }
+    }
+    for (const auto& [id, part] : kit.parts) {
+        if (part.kind != "scatter" || used.contains(id))
+            continue;
+        const auto problem = "species " + id + " has one part and needs 3 to 5 variants";
+        Require(!strict, problem);
+        kit.warnings.push_back(problem);
+    }
+}
+
 void LoadParts(WorldContentKit& kit,
                const Json& manifest,
                const KitGlbs* glbs,
                const KitLoadOptions& options) {
-    // Version 1 stays closed.
+    // Version 1 stays closed, including the canonical bytes used for its pin.
     const bool v2 = manifest.is_object() && manifest.contains("schema") &&
                     JsonEquals(manifest.at("schema"), kSchemaV2);
     if (v2)
         FieldsOptional(
             manifest,
             {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"},
-            {"bundle"});
+            {"bundle", "species_variants"});
     else
         Fields(manifest,
                {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"});
@@ -693,6 +724,7 @@ void LoadParts(WorldContentKit& kit,
     Require(usedFiles.size() == files.size(), "unused GLB");
     if (v2 && glbs)
         CheckDetails(parts, kit, *glbs);
+    LoadSpecies(kit, manifest, v2 || options.strictVariants);
 }
 
 Json ResolveBiomes(WorldContentKit& kit, const Json& atlas, const Json& bindings) {
@@ -736,6 +768,11 @@ Json ResolveBiomes(WorldContentKit& kit, const Json& atlas, const Json& bindings
             const auto part = resolve("scatter", key, scatterKeys);
             Require(perBiome.insert(key.get<std::string>()).second,
                     "duplicate scatter " + biome.name);
+            if (kit.schemaVersion == 2) {
+                const auto group = kit.speciesVariants.find(part);
+                Require(group != kit.speciesVariants.end(), "expected species anchor " + part);
+                usedParts.insert(group->second.begin(), group->second.end());
+            }
             biome.scatterParts.push_back(part);
         }
         projection.push_back(Json::array({id, biome.name, palette, scatter}));
@@ -753,6 +790,19 @@ Json ResolveBiomes(WorldContentKit& kit, const Json& atlas, const Json& bindings
     return projection;
 }
 } // namespace
+
+const std::string& WorldContentKit::scatterPart(const std::string& anchor,
+                                                std::uint64_t seed) const {
+    const auto group = speciesVariants.find(anchor);
+    if (group == speciesVariants.end()) {
+        const auto part = parts.find(anchor);
+        Require(schemaVersion == 1 && part != parts.end() && part->second.kind == "scatter",
+                "unknown scatter species " + anchor);
+        return part->first;
+    }
+    const auto& ids = group->second;
+    return ids.at(SpeciesVariantIndex(seed, ids.size()));
+}
 
 WorldContentKit LoadWorldContentKit(std::string_view atlas,
                                     std::string_view bindings,
@@ -829,6 +879,7 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
             const auto [it, inserted] = merged.glbDigests.emplace(name, digest);
             Require(inserted || it->second == digest, "bundle GLB digest conflict " + name);
         }
+        merged.speciesVariants.insert(bundle.speciesVariants.begin(), bundle.speciesVariants.end());
         for (const auto& [id, part] : bundle.parts) {
             Require(merged.parts.emplace(id, part).second, "duplicate part " + id);
             if (!part.soundId.empty())

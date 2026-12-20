@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -337,12 +338,65 @@ class DetailTests(unittest.TestCase):
             ak.load_manifest(self.doc)
 
 
+class SpeciesVariantTests(unittest.TestCase):
+    @staticmethod
+    def kit(count):
+        manifest = ak.read_manifest(ATLAS_KIT)
+        manifest["schema"] = ak.SCHEMA_V2
+        names = ["oak"] + [f"oak_{i}" for i in range(1, count)]
+        manifest["species_variants"] = {"oak": names}
+        manifest["parts"] = [
+            {"id": name, "kind": "scatter", "sound_id": f"sound_{name}",
+             "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]}
+            for name in names
+        ]
+        return manifest
+
+    def test_species_count_and_inclusive_limits(self):
+        for count in (1, 2, 6):
+            with self.subTest(count=count), self.assertRaisesRegex(ak.KitError, "oak.*3 to 5"):
+                ak.load_manifest(self.kit(count))
+        for count in (3, 4, 5):
+            with self.subTest(count=count), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                kit = self.kit(count)
+                self.assertEqual(ak.load_manifest(kit)["species_variants"], kit["species_variants"])
+
+    def test_legacy_warns_until_strict_admission(self):
+        kit = ak.read_manifest(ATLAS_KIT)
+        with self.assertWarnsRegex(UserWarning, "fern.*3 to 5"):
+            self.assertEqual(ak.load_manifest(kit)["schema"], 1)
+        with self.assertRaisesRegex(ak.KitError, "3 to 5"):
+            ak.load_manifest(kit, strict=True)
+        kit["schema"] = ak.SCHEMA_V2
+        with self.assertRaisesRegex(ak.KitError, "3 to 5"):
+            ak.load_manifest(kit)
+
+    def test_unique_scatter_ownership(self):
+        for replacement in ("oak", "missing", "stone", 3):
+            kit = self.kit(4)
+            kit["parts"].append(ak.read_manifest(ATLAS_KIT)["parts"][0])
+            kit["species_variants"]["oak"][1] = replacement
+            with self.subTest(replacement=replacement), self.assertRaises(ak.KitError):
+                ak.load_manifest(kit)
+        kit = self.kit(4)
+        kit["species_variants"]["oak"].pop()
+        with self.assertRaisesRegex(ak.KitError, "oak_3"):
+            ak.load_manifest(kit)
+
+
 class SchemaTests(unittest.TestCase):
     """The structural schema and the validator share one set of limits."""
 
     def setUp(self) -> None:
         self.schema = json.loads((ROOT / "docs/schemas/asset-kit.v2.schema.json").read_text(encoding="utf-8"))
         self.defs = self.schema["$defs"]
+
+    def test_species_arrays_have_unique_bounded_ids(self) -> None:
+        ids = self.schema["properties"]["species_variants"]["additionalProperties"]
+        self.assertEqual((ids["minItems"], ids["maxItems"]), (3, 5))
+        self.assertTrue(ids["uniqueItems"])
+        self.assertEqual(ids["items"], {"$ref": "#/$defs/id"})
 
     def test_prop_fields_match_the_validator(self) -> None:
         prop = self.defs["prop"]
@@ -463,6 +517,12 @@ class CommandLineTests(unittest.TestCase):
     def run_tool(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-B", str(HERE / "asset_kit.py"), *args], check=False,
                               capture_output=True, text=True, encoding="utf-8")
+
+    def test_cli_legacy_warning_and_strict_refusal(self) -> None:
+        for flags, expected in (([], 0), (["--strict"], 1)):
+            result = self.run_tool(str(ATLAS_KIT), *flags)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertIn("3 to 5 variants", result.stderr)
 
     def test_cli_accepts_the_prop_fixture(self) -> None:
         result = self.run_tool(str(PROP_KIT), "--materials", str(ROOT / "data/common/physical_materials.json"))

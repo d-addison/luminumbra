@@ -67,6 +67,9 @@ namespace Luminumbra {
 class Chunk;
 class JobSystem;
 } // namespace Luminumbra
+namespace Luminumbra::Client::App {
+struct WorldContentKit;
+}
 namespace Luminumbra::Systems {
 class SHIELD_WorldSystem;
 struct TerrainGenParams;
@@ -2005,6 +2008,9 @@ public:
     // camera-facing quad per far tree sampling it. Read-only accessors for GBufferPass.
     // Optional authored replacement, supplied by the content owner before startup.
     void set_canopy(Canopy tree);
+    void set_canopy_variants(const Client::App::WorldContentKit& kit,
+                             const std::string& anchor,
+                             std::vector<Canopy> trees);
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
         return m_treeImpostorsEnabled && m_treeImpostorCoverage.usable();
@@ -2024,7 +2030,8 @@ public:
     }
 
 private:
-    std::shared_ptr<const Canopy> m_canopy;
+    std::vector<std::shared_ptr<const Canopy>> m_canopies;
+    std::vector<Rhi::ImpostorImages> m_treeVariantImages;
     bool m_treeImpostorsEnabled = false;
     ImpostorCoverage m_treeImpostorCoverage;
     Rhi::ImpostorImages m_treeImpostorImages;

@@ -40,7 +40,8 @@ body; that persistence belongs to the prop persistence work.
 ## Asset kit v2 and the prop kind {#prop-kit-v2}
 
 `luminumbra.asset_kit.v2` (`docs/schemas/asset-kit.v2.schema.json`) adds the `prop`
-part kind and an optional `bundle {index, count}`. Version 1 is closed-field and
+part kind, [vegetation species](#prop-kit-variety) and an optional
+`bundle {index, count}`. Version 1 is closed-field and
 stays accepted unchanged, so an old engine refuses a v2 manifest cleanly instead of
 misreading it. The ID regex `^[a-z][a-z0-9_]{0,63}$` is unchanged.
 
@@ -832,10 +833,44 @@ role’s indices when present.
 
 ### Variety {#prop-kit-variety}
 
-- Each plant or tree species ships **3 to 5 mesh variants**, each its own
-  part ID. Each variant gets its own impostor by default.
-- Props vary per instance: tint, dirt and edge wear come from the instance
-  seed, deterministically, and never change authority state.
+Each v2 plant or tree species declares **3 to 5 distinct scatter part IDs**
+in the top-level `species_variants` object. A four-part example follows.
+
+```json
+{"species_variants": {"fern": ["fern", "fern_b", "fern_c", "fern_d"]}}
+```
+
+The key is the first part ID. Biome scatter bindings and plant profiles
+reference this key. Each listed ID resolves to a full scatter part with its
+own sound ID and contiguous LOD chain starting at zero. Every scatter part
+belongs to exactly one list in its bundle. The list order is significant.
+Admission checks ownership and references before checking the content pin.
+Prop-only and surface-only manifests need no lists.
+
+The closed v1 format still admits single-part species during producer migration.
+The loader records a warning for each in `WorldContentKit::warnings`. Both
+`tools/assets/asset_kit.py` and the offline checker report these warnings.
+Use `--strict` on either checker or on `parts_library.py admit` to refuse them.
+The C++ equivalent is `KitLoadOptions::strictVariants`. V2 always enforces the limits.
+
+The renderer chooses the zero-based slot with
+`DeterministicRng::mix(seed ^ 0x56415249414E5401) % count`. The choice consumes
+no simulation randomness and adds no entity or save fields. Distance changes
+only the selected part's LOD.
+
+- Pass the kit to `FoliagePass::load_scatter_set`. A matching cover profile
+  supplies one card per variant in list order. The placement hash selects a
+  slot uniformly. Species weights and the shared cover rustle stay unchanged.
+  Legacy profiles retain weighted card selection.
+- `PlantVisuals::bind_variants` takes static mesh payloads by GLB path. Live
+  plants use their persistent simulation ID and clamp to the last available LOD.
+- For the authored tree pack, compile one canopy per part with `Canopy::Compile`
+  and supply the group to `RenderPipeline::set_canopy_variants` before startup.
+  Each canopy owns its mesh levels and a separate impostor bake. All three
+  roles use the same site seed, formed from the float bits of world X in the
+  high word and Z in the low word. Terrain height changes preserve the choice.
+- Props vary tint, dirt and edge wear deterministically from the instance seed
+  without changing authority state.
 - Clump-coherent grass and variance or ecotope maps are approved. Their
   rules belong to the world variety work and add no producer rule yet.
 
@@ -869,7 +904,8 @@ The following integration limits still apply.
   emissive RGB and intensity in material-bearing static `LMS4` `.lmesh` files,
   with an optional `GLS1` trailer for refractive glass (`LMS3` remains the
   per-vertex wear bake format).
-- The world content kit loader has no renderer consumer yet; only its tests call it.
+- Vegetation bindings are opt-in until the producer ships variant groups.
+  The existing authored tree pack binds one species at a time.
 - Morph targets are compiled by `asset_processor` into `.lmorph` and evaluated on
   the CPU, but no kit part is wired to that path yet.
 - Deferred decals and prop stamps (maker marks, glyphs, cracks, repairs, scorch,

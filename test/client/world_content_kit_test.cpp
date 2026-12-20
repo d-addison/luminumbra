@@ -189,6 +189,65 @@ TEST_F(PartSoundTest, ResolvesEveryPartAndAllowsSharedEvents) {
     EXPECT_EQ(bindingsByPart.at("stone").event, bindingsByPart.at("deepslate").event);
 }
 
+Json VariantAtlas(std::size_t count) {
+    auto doc = Json::parse(Read(root / "test/fixtures/world_content/atlas_kit.json"));
+    doc["schema"] = "luminumbra.asset_kit.v2";
+    const auto originals = doc.at("parts");
+    for (const auto& part : originals) {
+        if (part.at("kind") != "scatter")
+            continue;
+        const auto anchor = part.at("id").get<std::string>();
+        auto& variants = doc["species_variants"][anchor];
+        variants.push_back(anchor);
+        for (std::size_t i = 1; i < count; ++i) {
+            auto copy = part;
+            const auto id = anchor + "_" + std::to_string(i);
+            copy["id"] = id;
+            copy["sound_id"] = "sound_" + id;
+            variants.push_back(id);
+            doc["parts"].push_back(copy);
+        }
+    }
+    return doc;
+}
+
+TEST_F(WorldContentKitTest, SpeciesVariantsValidateBeforePinAndResolveAllLods) {
+    for (const auto count : {1u, 6u}) {
+        manifest = VariantAtlas(count).dump();
+        Refuses("3 to 5");
+    }
+    auto doc = VariantAtlas(4);
+    doc["parts"].back()["lods"] = Json::array({Json{{"level", 0}, {"glb", "far.glb"}}});
+    const auto text = doc.dump();
+    const auto kit = LoadAssetKit(text, glbs, AssetKitDigest(text));
+    std::set<std::string> used;
+    for (std::uint64_t seed = 0; seed < 1024; ++seed) {
+        const auto& id = kit.scatterPart("tuft", seed);
+        used.insert(id);
+        EXPECT_EQ(kit.parts.at(id).lodGlbs.front(), id == "tuft_3" ? "far.glb" : "near.glb");
+    }
+    EXPECT_EQ(used, (std::set<std::string>{"tuft", "tuft_1", "tuft_2", "tuft_3"}));
+    for (const auto* invalid : {"fern", "tuft", "stone", "missing"}) {
+        doc["species_variants"]["fern"][1] = invalid;
+        manifest = doc.dump();
+        Refuses("variant");
+    }
+    const auto legacy = LoadWorldContentKit(
+        atlas, bindings, Read(root / "test/fixtures/world_content/atlas_kit.json"), glbs, pin);
+    EXPECT_EQ(legacy.scatterPart("fern", 7), "fern");
+    EXPECT_FALSE(legacy.warnings.empty());
+    KitLoadOptions strict;
+    strict.strictVariants = true;
+    EXPECT_THROW(
+        (void)LoadWorldContentKit(atlas,
+                                  bindings,
+                                  Read(root / "test/fixtures/world_content/atlas_kit.json"),
+                                  glbs,
+                                  pin,
+                                  strict),
+        std::invalid_argument);
+}
+
 TEST_F(WorldContentKitTest, ResolvesShippingAtlas) {
     const auto kit = Load();
     const auto rows = Json::parse(atlas).at("biomes");
@@ -829,8 +888,7 @@ TEST_F(SplitKitTest, RefusesIncompleteOrConflictingBundles) {
 }
 
 TEST_F(SplitKitTest, BiomeBindingRefusesAnUnmergedBundle) {
-    auto document = Json::parse(Read(root / "test/fixtures/world_content/atlas_kit.json"));
-    document["schema"] = "luminumbra.asset_kit.v2";
+    auto document = VariantAtlas(3);
     document["bundle"] = Json{{"index", 0}, {"count", 2}};
     const auto text = document.dump();
     const auto atlas = Read(root / "data/common/atlas_biomes.json");
@@ -851,8 +909,7 @@ TEST_F(SplitKitTest, BiomeBindingRefusesAnUnmergedBundle) {
 TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
     // Same atlas kit as version 2 plus the prop part. Resolution runs before the pin check, so
     // reaching the digest mismatch proves every join passed without an "unused kit part".
-    auto document = Json::parse(Read(root / "test/fixtures/world_content/atlas_kit.json"));
-    document["schema"] = "luminumbra.asset_kit.v2";
+    auto document = VariantAtlas(3);
     const auto prop = Json::parse(manifest).at("parts").at(0);
     document.at("glbs")["readback.glb"] = Json::parse(manifest).at("glbs").at("readback.glb");
     document.at("parts").push_back(prop);
@@ -873,7 +930,7 @@ TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
         digest = std::string(message.substr(message.rfind(' ') + 1));
     }
     const auto kit = LoadWorldContentKit(atlas, bindings, text, files, digest, options);
-    EXPECT_EQ(kit.parts.size(), 15u);
+    EXPECT_EQ(kit.parts.size(), 33u);
     EXPECT_EQ(kit.parts.at("tin_cup").kind, "prop");
     EXPECT_EQ(kit.biomes.size(), 9u);
 
@@ -896,6 +953,8 @@ int main(int argc, char** argv) {
         }
         try {
             const auto kit = AdmitSnapshot(argv[2], argv[3]);
+            for (const auto& warning : kit.warnings)
+                std::cerr << "Warning: " << warning << '\n';
             if (argc == 6) {
                 const auto sidecar = Read(argv[4]);
                 if (Luminumbra::Authoring::Detail::Sha256(Bytes(sidecar)) != argv[5])

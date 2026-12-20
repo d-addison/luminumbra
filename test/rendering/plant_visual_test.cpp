@@ -1,5 +1,6 @@
 #include "../support/ActiveRegionAcceptanceWorld.h"
 #include "app/ProcgenPalettes.h"
+#include "app/WorldContentKit.h"
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_common/ai/WildlifeFoliageSystem.h"
 #include "luminumbra_common/components/IrrigationComponents.h"
@@ -9,6 +10,8 @@
 #include "luminumbra_common/persistence/PlantPersistence.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
+#include "luminumbra_common/systems/PlantGrowthSystem.h"
+#include "rendering/Mesh.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -481,6 +485,78 @@ TEST_F(PlantVisualTest, SaturatedBandUpdatesStayWithinCpuBudget) {
 #ifdef NDEBUG
     EXPECT_LE(samples[94], 150.0) << renderer;
 #endif
+}
+
+TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSaveBytes) {
+    using namespace Luminumbra::Client::App;
+    Luminumbra::TestSupport::ActiveRegionAcceptanceWorld world(1);
+    Luminumbra::world::GameSession session;
+    world.Configure(session);
+    world.AdoptAuthority(session);
+    auto& reg = session.GetRegistry();
+    const auto plant = Plant(reg);
+    reg.get<C::TransformComponent>(plant).position = {256, 0, 256};
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+    const auto save = [&] {
+        return E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(reg));
+    };
+    const auto before = session.CaptureAuthorityHashes();
+    ASSERT_TRUE(before.capture);
+    ASSERT_FALSE(before.capture->composite.empty());
+    const auto bytes = save();
+    ASSERT_FALSE(bytes.empty());
+    WorldContentKit kit;
+    std::map<std::string, Luminumbra::Rendering::MeshPayload> meshes;
+    for (const auto* id : {"tuft", "tuft_b", "tuft_c", "tuft_d"}) {
+        kit.speciesVariants["tuft"].push_back(id);
+        const std::string glb = std::string(id) + ".glb";
+        kit.parts[id].lodGlbs.push_back(glb);
+        auto& mesh = meshes[glb];
+        mesh.vertices = {{{0, 0, 0}, {0, 0, 1}, {0, 0}},
+                         {{1, 0, 0}, {0, 0, 1}, {1, 0}},
+                         {{0, static_cast<float>(meshes.size()), 0}, {0, 0, 1}, {0, 1}}};
+        mesh.indices = {0, 1, 2};
+        const auto far = std::string(id) + "_far.glb";
+        kit.parts[id].lodGlbs.push_back(far);
+        auto& coarse = meshes[far];
+        coarse = mesh;
+        coarse.vertices.back().pos.y += 10.f;
+    }
+    const glm::vec3 distantCamera{256, 0, 1200};
+    std::vector<std::uint64_t> signatures;
+    for (const bool variants : {false, true, false}) {
+        state.live.bind_variants(variants ? kit : WorldContentKit{}, meshes);
+        pass.begin_plant_frame();
+        ASSERT_EQ(RebakeAllPlants(state, &pass, reg, state.sunDir, state.season), 1u);
+        signatures.push_back(pass.signature());
+        if (variants) {
+            const auto& id = kit.scatterPart("tuft", F::PlantSimulationId(reg, plant));
+            const auto checkLevel = [&](std::size_t level) {
+                const auto& src = meshes.at(kit.parts.at(id).lodGlbs.at(level));
+                const auto vertices = Vertices();
+                ASSERT_EQ(pass.index_count(), 3u);
+                ASSERT_GE(vertices.size(), 3u);
+                EXPECT_NEAR(vertices.at(2).pos.y - vertices.front().pos.y,
+                            src.vertices.back().pos.y *
+                                glm::length(vertices.at(1).pos - vertices.front().pos),
+                            .001f);
+            };
+            ASSERT_NO_FATAL_FAILURE(checkLevel(0));
+            pass.begin_plant_frame();
+            ASSERT_EQ(
+                RebakeAllPlants(state, &pass, reg, state.sunDir, state.season, &distantCamera), 1u);
+            EXPECT_NE(pass.signature(), signatures.back());
+            ASSERT_NO_FATAL_FAILURE(checkLevel(1));
+        } else {
+            EXPECT_GT(pass.index_count(), 3u);
+        }
+        const auto after = session.CaptureAuthorityHashes();
+        ASSERT_TRUE(after.capture);
+        EXPECT_EQ(after.capture->composite, before.capture->composite);
+        EXPECT_EQ(save(), bytes);
+    }
+    EXPECT_NE(signatures.front(), signatures.at(1));
+    EXPECT_EQ(signatures.front(), signatures.back());
 }
 
 TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {

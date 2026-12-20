@@ -107,9 +107,21 @@ Json LoadManifest(Bytes input) {
         return doc;
     }
     Require(doc.is_object() && doc.contains("schema") &&
-                doc.at("schema") == "luminumbra.asset_kit.v1",
+                (doc.at("schema") == "luminumbra.asset_kit.v1" ||
+                 doc.at("schema") == "luminumbra.asset_kit.v2"),
             "kit.schema");
-    Fields(doc, {"schema", "kit_id", "material_version", "acoustic_version", "parts", "glbs"});
+    // The SDK joins scatter IDs to species and biomes after loading this member.
+    if (doc.at("schema") == "luminumbra.asset_kit.v2" && doc.contains("species_variants"))
+        Fields(doc,
+               {"schema",
+                "kit_id",
+                "material_version",
+                "acoustic_version",
+                "parts",
+                "glbs",
+                "species_variants"});
+    else
+        Fields(doc, {"schema", "kit_id", "material_version", "acoustic_version", "parts", "glbs"});
     Id(doc.at("kit_id"));
     for (const auto* key : {"material_version", "acoustic_version"})
         Require(doc.at(key).is_number_unsigned() && doc.at(key) == 1, "kit.version");
@@ -143,7 +155,7 @@ Json LoadManifest(Bytes input) {
         }
     }
     Require(used.size() == glbs.size(), "kit.unused");
-    // V1 part order is significant to the reviewed biome projection.
+    // Part order is significant to the reviewed biome projection.
     return doc;
 }
 
