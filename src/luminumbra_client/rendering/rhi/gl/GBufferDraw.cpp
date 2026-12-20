@@ -552,10 +552,12 @@ bool active_program(ProgramHandle handle) {
     return name && static_cast<GLuint>(active) == name;
 }
 
-bool valid_instances(const InstanceBatch& batch, Gl::MeshNames mesh) {
-    if (!mesh.vao || !mesh.vbo || !mesh.ebo || batch.matrices.empty() || !batch.indices ||
-        batch.indices > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
-        buffer_size(mesh.ebo) != static_cast<GLint64>(batch.indices) * 4)
+} // namespace
+
+bool Gl::valid_static_mesh(MeshNames mesh, u32 indices) {
+    if (!mesh.vao || !mesh.vbo || !mesh.ebo || !indices ||
+        indices > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
+        buffer_size(mesh.ebo) != static_cast<GLint64>(indices) * 4)
         return false;
     // Only LMSH owns free attribute slots 3..7. Never reconfigure an LMS2 palette.
     GLint elements = 0, stride = 0, source = 0;
@@ -564,6 +566,11 @@ bool valid_instances(const InstanceBatch& batch, Gl::MeshNames mesh) {
     glGetVertexArrayIndexediv(mesh.vao, 0, GL_VERTEX_BINDING_BUFFER, &source);
     return static_cast<GLuint>(elements) == mesh.ebo && stride == sizeof(Vertex) &&
            static_cast<GLuint>(source) == mesh.vbo;
+}
+
+namespace {
+bool valid_instances(const InstanceBatch& batch, Gl::MeshNames mesh) {
+    return !batch.matrices.empty() && Gl::valid_static_mesh(mesh, batch.indices);
 }
 
 template<class T>

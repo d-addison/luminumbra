@@ -13,7 +13,10 @@
 #include "Resources.h"
 #include "core/Log.h"
 
+#include <algorithm>
+#include <cmath>
 #include <glad/glad.h>
+#include <glm/gtc/type_ptr.hpp>
 #include <initializer_list>
 #include <limits>
 #include <optional>
@@ -176,6 +179,68 @@ const auto& pane_locations(GlassPaneBindings& cache, ProgramHandle program) {
     return cache.locations;
 }
 
+bool valid_runtime_glass(const RuntimeGlassBatch& batch) {
+    return !batch.models.empty() && batch.material.valid() &&
+           batch.material.alpha_mode == Authoring::LMeshAlphaMode::Blend &&
+           (batch.optics.transmission == 0 || batch.optics.valid()) &&
+           Gl::valid_static_mesh(Resources::mesh_names(batch.geometry), batch.indices);
+}
+
+void draw_runtime_glass(std::span<const RuntimeGlassBatch> batches, ProgramHandle program) {
+    GLint front = 0, cull = 0;
+    glGetIntegerv(GL_FRONT_FACE, &front);
+    glGetIntegerv(GL_CULL_FACE_MODE, &cull);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    set_uniform(program, "u_mesh", true);
+    set_uniform(program, "u_runtimeMesh", true);
+    for (const auto& batch : batches) {
+        const auto& material = batch.material;
+        const auto& optics = batch.optics;
+        set_uniform(program, "u_baseFactor", glm::make_vec4(material.base_color.data()));
+        set_uniform(program,
+                    "u_emissiveFactor",
+                    glm::make_vec3(material.emissive.data()) * material.emission_intensity);
+        set_uniform(program,
+                    "u_glass",
+                    optics.transmission,
+                    optics.ior,
+                    optics.thickness,
+                    optics.attenuation_distance);
+        set_uniform(program, "u_attenuation", glm::make_vec3(optics.attenuation_color.data()));
+        set_uniform(program, "u_roughnessFactor", optics.roughness);
+        glBindVertexArray(Resources::mesh_names(batch.geometry).vao);
+        for (const auto& model : batch.models) {
+            const glm::mat3 linear(model);
+            const float determinant = glm::determinant(linear);
+            if (!std::isfinite(determinant) || determinant == 0)
+                continue;
+            glFrontFace(determinant < 0 ? GL_CW : GL_CCW);
+            set_uniform(program, "u_model", model);
+            set_uniform(program, "u_normal", glm::transpose(glm::inverse(linear)));
+            if (auto* capture = GBufferDiagnosticCapture::Current()) {
+                const bool missing = batch.mesh_path.empty() && batch.generated_mesh.empty();
+                capture->write_current({.mesh_path = batch.mesh_path,
+                                        .shader_variant = "glass_oit",
+                                        .chunk = {},
+                                        .lod = batch.lod,
+                                        .ownership = DiagnosticOwnership::Live,
+                                        .pass = DiagnosticPass::Forward,
+                                        .provenance = missing ? DiagnosticProvenance::Unsupported
+                                                              : DiagnosticProvenance::Mesh,
+                                        .generated_mesh = batch.generated_mesh});
+            }
+            AttributedGl::Submit(glDrawElements,
+                                 GLenum{GL_TRIANGLES},
+                                 static_cast<GLsizei>(batch.indices),
+                                 GLenum{GL_UNSIGNED_INT},
+                                 nullptr);
+        }
+    }
+    glFrontFace(static_cast<GLenum>(front));
+    glCullFace(static_cast<GLenum>(cull));
+}
+
 } // namespace
 
 GlassInputs glass_inputs(const RenderContext& ctx, RenderResourceRegistry& registry, u32 pane) {
@@ -327,7 +392,9 @@ bool Gl::draw_glass(const GlassAccum& draw) {
                         "u_metallicRoughness",
                         "u_thicknessMap",
                         "u_transmissionMap"}) ||
-        (!draw.meshes && draw.panes.empty()) || (draw.meshes && !valid_static_glass(draw.meshes)) ||
+        (!draw.meshes && draw.panes.empty()) ||
+        (draw.meshes.authored && !valid_static_glass(draw.meshes.authored)) ||
+        !std::ranges::all_of(draw.meshes.runtime, valid_runtime_glass) ||
         (!draw.panes.empty() &&
          (draw.panes.size() > std::numeric_limits<GLsizei>::max() || !pane_vao ||
           !glIsVertexArray(pane_vao) || !valid_stream(pane_vao, 0, 3, 6))) ||
@@ -365,6 +432,7 @@ bool Gl::draw_glass(const GlassAccum& draw) {
     }
     bind_program(program);
     set_uniform(program, "u_mesh", false);
+    set_uniform(program, "u_runtimeMesh", false);
     set_uniform(program, "u_view", draw.view);
     set_uniform(program, "u_projection", draw.projection);
     glActiveTexture(GL_TEXTURE0);
@@ -394,8 +462,10 @@ bool Gl::draw_glass(const GlassAccum& draw) {
         }
         AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLES}, 0, 6);
     }
-    if (draw.meshes)
-        draw_static_glass(draw.meshes, program);
+    if (draw.meshes.authored)
+        draw_static_glass(draw.meshes.authored, program);
+    if (!draw.meshes.runtime.empty())
+        draw_runtime_glass(draw.meshes.runtime, program);
     glBindVertexArray(0);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDisable(GL_BLEND);

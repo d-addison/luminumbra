@@ -4336,9 +4336,9 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     m_glass_oit_pass->set_borrowed_reveal_target(
         reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
-    if (input.meshes && m_glass_oit_pass->accumulated()) {
-        m_last_render_pass_stats.authored_draws += input.meshes.draws;
-        m_last_render_pass_stats.authored_indices_drawn += input.meshes.indices;
+    if (input.meshes.authored && m_glass_oit_pass->accumulated()) {
+        m_last_render_pass_stats.authored_draws += input.meshes.authored.draws;
+        m_last_render_pass_stats.authored_indices_drawn += input.meshes.authored.indices;
     }
 }
 
