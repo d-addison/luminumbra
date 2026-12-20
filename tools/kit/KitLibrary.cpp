@@ -1,5 +1,6 @@
 #include "KitLibrary.h"
 #include "KitFinish.h"
+#include "KitLod.h"
 #include "luminumbra_client/rendering/static_scene/MaterialLibrary.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
 
@@ -105,9 +106,12 @@ bool LibraryImport::Validate(const cgltf_data& data, bool kit, const LibraryOpti
 
 bool LibraryImport::Write(const std::string& mesh,
                           const std::string& pin,
+                          std::span<const LodPrimitive> draws,
                           size_t indexCount) const {
-    if (ranges.empty())
+    if (references.empty())
         return true;
+    if (draws.empty() || draws.size() > 65536)
+        return false;
     std::ifstream input(mesh, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
     if (size <= 0 || size > 256 * 1024 * 1024)
@@ -116,12 +120,18 @@ bool LibraryImport::Write(const std::string& mesh,
     if (!input.seekg(0).read(reinterpret_cast<char*>(bytes.data()), size))
         return false;
     Json bindings = Json::array();
-    for (const auto& range : ranges) {
-        const auto& slot = references.at(range.material);
-        bindings.push_back({{"id", slot.id},
-                            {"strip", slot.strip},
-                            {"count", ranges.size() == 1 ? indexCount : range.count}});
+    size_t start = 0;
+    for (const auto& draw : draws) {
+        if (draw.material < 0 || static_cast<size_t>(draw.material) >= references.size() ||
+            draw.indexEnd <= start || draw.indexEnd > indexCount || draw.indexEnd % 3 != 0)
+            return false;
+        const auto& slot = references[static_cast<size_t>(draw.material)];
+        bindings.push_back(
+            {{"id", slot.id}, {"strip", slot.strip}, {"count", draw.indexEnd - start}});
+        start = draw.indexEnd;
     }
+    if (start != indexCount)
+        return false;
     const Json manifest{{"schema", "luminumbra.matlib.draws.v1"},
                         {"sha256", pin},
                         {"mesh_sha256", Authoring::Detail::Sha256(bytes)},
