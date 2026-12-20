@@ -205,7 +205,7 @@ corresponds to the `particle` timing row.
 | Groups | Main label prefixes |
 | --- | --- |
 | `shadow`, `gbuffer`, `ssao`, `ssao_blur`, `lighting` | `shader.`, `shadow.`, `gbuffer.`, `ssao.`, `lighting.`, `terrain.`, `chunk.`, `static_mesh.`, `skinned_mesh.` |
-| `terrain`, `instanced_static_mesh`, `tree_impostors`, `authored_mesh`, `skinned_mesh` | `terrain.`, `static_mesh.instance_matrices`, `static_mesh.instance_tints`, `tree_impostors.`, `skinned_mesh.joint_palette` |
+| `terrain`, `instanced_static_mesh`, `tree_impostors`, `authored_mesh`, `skinned_mesh` | `terrain.`, `static_mesh.instance_matrices`, `static_mesh.instance_surfaces`, `tree_impostors.`, `skinned_mesh.joint_palette` |
 | `depth_blit_to_lighting`, `opaque_snapshot`, `water`, `skybox`, `particles`, `foliage`, `aerial`, `final_blit` | `shader.`, `water.`, `skybox.`, `particles.`, `foliage.`, `screen_quad.` |
 | `froxel_inject`, `froxel_integrate`, `taau_resolve`, `cloud_dome`, `cloud_composite` | `shader.froxel_`, `froxel.`, `taau.`, `cloud_halfres.` |
 | `foliage_count`, `foliage_prefix`, `foliage_emit`, `foliage_draw` | `shader.grass_scatter`, `shader.grass_prefix`, `grass.`, `foliage_pass.`. Count and indirect draw share `grass.count_and_draw.ssbo` |
@@ -213,6 +213,11 @@ corresponds to the `particle` timing row.
 | `god_rays_opaque_snapshot`, `god_rays`, `weather_opaque_snapshot`, `weather_overlay`, `luminance_meter`, `lightning_overlay`, `debug_view` | `shader.`, `luminance_reduce.`, `lighting.`, `debug_view.`, `debug_view_pass.` |
 | `far_lod`, `far_water`, `far_world` | `farlod.region.`, `far_volume_gl_backend.`, `far_volume.tile.`. The handoff renderer's draws run inside `far_world` and reuse backend tile resources |
 | `UI` (HUD and debug overlay), `rml_ui` (menus and HUD), `world_loading`, `impostor_bake`, `Terrain upload` | `ui.`, `world_loading_visualizer.`, `impostor_bake.`, `mesh.`, `terrain.` |
+
+For instanced static meshes, inspect the 24-byte rows in
+`static_mesh.instance_surfaces`. Attribute 7 holds the RGB tint. Attribute 8
+holds the signed paint shift, dirt and edge wear at byte offset 12. Both advance
+once per instance. Authored draws carry the same three values in `u_propVariation`.
 
 Registry-owned resources retain their explicit descriptor label, or use
 `resource.` plus the registry key. Linked graphics programs receive `shader.` plus

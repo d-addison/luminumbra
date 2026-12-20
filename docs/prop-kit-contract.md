@@ -57,6 +57,8 @@ comes from the material) and is exempt from biome binding. `prop` carries:
 - `mass_g`: integer grams, 1 to 10 000 000.
 - `material_id`, plus optional `material_slots` mapping GLB material names to
   material IDs (1 to 16 slots).
+- Optional `variation` sets [per-instance appearance ranges](@ref prop-kit-variation)
+  for the whole part, across its material slots and LODs.
 - `proxies`: 1 to 8 collision proxies (box, sphere, capsule or convex hull). The cap
   matches the body controller's 8 structural shapes per body; with 16 held-volume
   casts that is at most 128 candidate pairs per held item. A hull has 4 to 32
@@ -1101,15 +1103,50 @@ weights and world generation unchanged.
 | `soil_sand` | Sand 4 / 3 | 2.5 | 0.75 | `sand`, whose 0.30–0.45 band holds dry sand above the soil limit of 0.25 |
 | `soil_deepslate` | Deepslate 5 / 4 | 4 | 0.95 | `stone` |
 
+## Per-instance appearance {#prop-kit-variation}
+
+Set `prop.variation` to an object such as
+`{"tint": 0.08, "dirt": 0.35, "edge_wear": 0.2}`. Each field is an optional
+finite number. Missing fields and an omitted object give zero variation.
+Unknown fields, booleans and values outside these inclusive limits are errors.
+
+| Field | Maximum allowed | Effect |
+| --- | ---: | --- |
+| `tint` | 0.25 | A signed shift `t` multiplies linear RGB by `(1 + t, 1, 1 - t)`. |
+| `dirt` | 1 | Adds up to this much grime gain in crevices. |
+| `edge_wear` | 1 | Adds up to this much edge gain on convex surfaces. |
+
+The minimum for every amplitude is zero. The client takes the first three
+SplitMix64 outputs from the unsigned 64-bit instance seed in table order.
+For each output, its upper 23 bits select a bin with midpoint
+`u = (2 * bin + 1) / 2^24`. Multiply the amplitude by `2u - 1` for tint
+and by `u` for dirt and wear. Disabling a channel leaves the others unchanged.
+The sample stays fixed as the prop moves or changes LOD.
+
+Use `Rendering::PropAppearance{prop.variation, seed}` with `StaticScene::Replace`
+or `StaticInstanceDescription::appearance`. For instanced meshes, add or
+replace that component alongside the client's `StaticMeshComponent`. Browser
+capture accepts an optional unsigned `seed` (default zero). The finish debug
+view suppresses variation. The manifest digest covers the declared amplitudes.
+The seed and sampled values stay out of placement requests, server authority,
+save files and replication.
+
+Opaque and masked draws apply tint before wear. With enabled authored wear,
+the extra gains use the existing masks and layer controls below. Otherwise,
+the shader uses a light, smooth exposed layer and dark, rough dirt. It uses
+baked convexity and cavity masks when present. On unbaked meshes, occlusion
+increases dirt coverage and the difference between the smooth normal and the
+face normal identifies bevels. Flat faces with matching normals get no edge
+highlight. The forward glass pass is unchanged.
+
 ## Edge wear, grime and layering {#prop-kit-wear}
 
 Kit props can draw procedural wear from the baked channel described in
 [Baked wear channel](@ref static-mesh-wear). The compiled static prefab path
 reads LMS3 meshes and applies the shared include `res/shaders/static_wear.glsl`
 once, just before the G-buffer write in `static_asset.frag`. The effect needs both
-a mesh with bake data and a material whose `wear` object is enabled. A mesh without
-bake data, or a material without a `wear` object (or with `"enabled": false`),
-draws exactly as before: the shader leaves the base values untouched.
+a mesh with bake data and a material whose `wear` object is enabled. Without
+both, the base values stay unchanged unless the part opts into variation.
 
 The include does four things to the base albedo, roughness, metallic and occlusion:
 

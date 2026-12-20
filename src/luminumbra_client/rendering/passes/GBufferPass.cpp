@@ -346,7 +346,7 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                                                 .basePath = basePath,
                                                 .materialId = cp.materialId,
                                                 .mats = {},
-                                                .tints = {},
+                                                .surfaces = {},
                                                 .selection = {},
                                                 .active = true});
                 batch = std::prev(m_shadowCasterGroups.end());
@@ -1321,6 +1321,9 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
             .connect<&StaticPropCacheEvents::Changed>();
         registry.on_destroy<Components::StaticMeshComponent>()
             .connect<&StaticPropCacheEvents::Changed>();
+        registry.on_construct<PropAppearance>().connect<&StaticPropCacheEvents::Changed>();
+        registry.on_update<PropAppearance>().connect<&StaticPropCacheEvents::Changed>();
+        registry.on_destroy<PropAppearance>().connect<&StaticPropCacheEvents::Changed>();
         registry.on_construct<Components::TransformComponent>()
             .connect<&StaticPropCacheEvents::TransformChanged>();
         registry.on_update<Components::TransformComponent>()
@@ -1419,7 +1422,9 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
             const float h = hash01(transform.position, 5.1f);
             tint = glm::vec3(0.82f + 0.32f * h, 0.78f + 0.22f * h, 0.72f + 0.20f * h);
         }
-        cp.tint = tint;
+        cp.surface.tint = tint;
+        if (const auto* appearance = registry.try_get<PropAppearance>(entity))
+            cp.surface.variation = appearance->Sample();
         //  impostor classification (once here; the per-frame loop must not string-search the far
         //  field).
         cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");
@@ -1779,7 +1784,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                     auto& impostorInstances = atlas.instances;
                     if (atlas.selection.Select(propIndex)) {
                         impostorInstances.resize(atlas.selection.size() - 1);
-                        impostorInstances.push_back({cp.model, glm::vec4(cp.tint, 1.0f)});
+                        impostorInstances.push_back({cp.model, glm::vec4(cp.surface.tint, 1.0f)});
                     }
                     atlas.material = static_cast<int>(cp.materialId);
                 }
@@ -1821,16 +1826,16 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         batch.active = true;
         if (batch.selection.Select(propIndex)) {
             batch.mats.resize(batch.selection.size() - 1);
-            batch.tints.resize(batch.selection.size() - 1);
+            batch.surfaces.resize(batch.selection.size() - 1);
             batch.mats.push_back(cp.model);
-            batch.tints.push_back(cp.tint);
+            batch.surfaces.push_back(cp.surface);
         }
     }
     release_anchor_chunks();
     for (auto& kv : m_visibleGroups) {
         if (kv.second.selection.Finish()) {
             kv.second.mats.resize(kv.second.selection.size());
-            kv.second.tints.resize(kv.second.selection.size());
+            kv.second.surfaces.resize(kv.second.selection.size());
         }
     }
     for (auto& atlas : m_impostorBatches)
@@ -1933,7 +1938,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             m_instances.handle(), mesh->geometry(), mesh->indexCount, matrices};
         if (!encoder.draw_instances({.pipeline = pipeline,
                                      .batch = instances,
-                                     .tints = batch.tints,
+                                     .surfaces = batch.surfaces,
                                      .material = static_cast<int>(batch.materialId),
                                      .texture = texture,
                                      .wind = wind,

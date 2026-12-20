@@ -5,6 +5,7 @@
 #include "rendering/GroundCover.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <deque>
 #include <filesystem>
@@ -652,6 +653,50 @@ TEST_F(PropKitTest, KeepsDetailMetadataWithTheAuthoredLevels) {
     ASSERT_EQ(held.maxDeviationM.size(), 2u);
     EXPECT_FALSE(held.maxDeviationM[0]);
     EXPECT_EQ(held.maxDeviationM[1], 0.005);
+}
+
+TEST_F(PropKitTest, PropVariationIsBoundedAndRepeatable) {
+    using Words = std::array<std::uint32_t, 3>;
+    const auto defaults = Load().parts.at("tin_cup").prop.value().variation;
+    for (const auto seed : {0u, 3u, 14u})
+        EXPECT_EQ(std::bit_cast<Words>(defaults.Sample(seed)), Words{});
+
+    auto input = Json::parse(manifest);
+    auto& variation = input.at("parts").at(0).at("prop")["variation"];
+    variation = {{"tint", .25}, {"dirt", 1}, {"edge_wear", 1}};
+    manifest = input.dump();
+    const auto ranges = Load().parts.at("tin_cup").prop.value().variation;
+    const auto reloaded = Load().parts.at("tin_cup").prop.value().variation;
+    // Pin the exact three binary32 words, including dependence on the upper seed bits.
+    EXPECT_EQ(std::bit_cast<Words>(ranges.Sample(0)), (Words{0x3e444152, 0x3edcf13e, 0x3cd88ba0}));
+    EXPECT_EQ(std::bit_cast<Words>(ranges.Sample(1ull << 32)),
+              (Words{0x3e0858b6, 0x3e5eb57c, 0x3f2f5797}));
+    for (std::uint64_t seed = 0; seed < 4096; ++seed) {
+        const auto sample = ranges.Sample(seed);
+        EXPECT_LT(std::abs(sample.tint), .25f);
+        EXPECT_GT(sample.dirt, 0.f);
+        EXPECT_LT(sample.dirt, 1.f);
+        EXPECT_GT(sample.edgeWear, 0.f);
+        EXPECT_LT(sample.edgeWear, 1.f);
+        EXPECT_EQ(std::bit_cast<Words>(sample), std::bit_cast<Words>(reloaded.Sample(seed)));
+    }
+    variation = {{"dirt", .125}};
+    manifest = input.dump();
+    const auto small = Load().parts.at("tin_cup").prop.value().variation.Sample(3);
+    EXPECT_EQ(small.tint, 0.f);
+    EXPECT_EQ(small.dirt, ranges.Sample(3).dirt * .125f);
+    EXPECT_EQ(small.edgeWear, 0.f);
+}
+
+TEST_F(PropKitTest, PropVariationRefusesInvalidRanges) {
+    constexpr auto path = "/parts/0/prop/variation";
+    Change(path, Json::array(), "unexpected kit fields");
+    Change(path, Json{{"seed", 1}}, "unexpected kit fields");
+    Change(path, Json{{"tint", .251}}, "tint out of range");
+    Change(path, Json{{"dirt", -.1}}, "dirt out of range");
+    Change(path, Json{{"edge_wear", 1.01}}, "edge_wear out of range");
+    Change(path, Json{{"dirt", true}}, "dirt must be a number");
+    Change(path, Json{{"edge_wear", "1"}}, "edge_wear must be a number");
 }
 
 TEST_F(PropKitTest, DigestPinsTheManifestButIgnoresFormatting) {

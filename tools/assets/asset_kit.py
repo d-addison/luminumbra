@@ -59,7 +59,8 @@ PROP_KEYS = (
     "bench_frame", "item_origin", "footprint", "contact_centroid", "support_normal", "mass_g",
     "material_id", "proxies", "sockets",
 )
-PROP_OPTIONAL = ("material_slots", "fracture", "container", "morph")
+VARIATION_LIMITS = {"tint": 0.25, "dirt": 1, "edge_wear": 1}
+PROP_OPTIONAL = ("material_slots", "fracture", "container", "morph", "variation")
 
 
 class KitError(ValueError):
@@ -255,6 +256,12 @@ def known_material(value: Any, materials: set[str] | None, what: str) -> str:
 def check_prop(value: Any, materials: set[str] | None, files: set[str]) -> str:
     """Validate one prop object; returns its fracture GLB key or an empty string."""
     fields(value, PROP_KEYS, PROP_OPTIONAL)
+    if "variation" in value:
+        ranges = value["variation"]
+        fields(ranges, (), tuple(VARIATION_LIMITS))
+        for key, maximum in VARIATION_LIMITS.items():
+            if key in ranges:
+                number(ranges[key], 0, maximum, key)
     bench = value["bench_frame"]
     fields(bench, ("origin", "axes"))
     frame(bench, "bench_frame")

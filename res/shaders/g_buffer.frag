@@ -1,4 +1,5 @@
 #version 450 core
+#include "prop_variation.glsl"
 #include "specular_aa.glsl"
 #include "surface_weather.glsl"
 
@@ -214,6 +215,7 @@ in VS_OUT {
     flat uint MaterialID;
     vec4 GroundWeights; // interpolated Stone, Soil, Grass, Sand coverage
     float DeepslateWeight;
+    flat vec3 PropVariation;
     vec3 Tint;         // per-instance albedo tint (1,1,1 = no-op)
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway (== WorldPos for static)
     vec3 FarRelativeWorldPos; // ladder-only, unbiased and never view-rotated
@@ -911,6 +913,12 @@ void main()
 
     // Specular AA: widen normal-mapped roughness by the in-pixel normal variance.
     roughness = filteredRoughness(roughness, worldN, normalLength, normalMapped);
+    vec3 variation = fs_in.PropVariation;
+    tintProp(variation, albedo);
+    if (variation.y > 0.0 || variation.z > 0.0) {
+        float bevel = propBevel(worldDx, worldDy, fs_in.WorldNormal);
+        applyPropPatina(variation, bevel, 1.0 - 0.5 * ao, albedo, roughness);
+    }
     gAlbedoRoughness = vec4(albedo * fs_in.Tint, roughness);
     if (fs_in.MaterialID != 200u) {
         vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);

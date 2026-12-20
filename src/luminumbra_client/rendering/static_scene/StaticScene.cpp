@@ -190,10 +190,12 @@ StaticFinish DecodeFinish(const nlohmann::json& value) {
 std::shared_ptr<const StaticDrawSnapshot> PlaceStaticDraws(const StaticDrawSnapshot& source,
                                                            const std::string& instance,
                                                            const StaticMatrix4& placement,
-                                                           std::uint64_t revision) {
+                                                           std::uint64_t revision,
+                                                           PropAppearance appearance) {
     Require(Authoring::Detail::Identifier(instance) && source.draws.size() <= kDrawLimit,
             "Invalid static part instance");
     const auto transform = Matrix(placement);
+    const auto variation = appearance.Sample();
     auto snapshot = std::make_shared<StaticDrawSnapshot>(source);
     snapshot->revision = revision;
     for (auto& draw : snapshot->draws) {
@@ -209,6 +211,7 @@ std::shared_ptr<const StaticDrawSnapshot> PlaceStaticDraws(const StaticDrawSnaps
         draw.world_bounds = Bounds({{box.minimum[0], box.minimum[1], box.minimum[2]},
                                     {box.maximum[0], box.maximum[1], box.maximum[2]}},
                                    model);
+        draw.variation = variation;
     }
     return snapshot;
 }
@@ -356,6 +359,7 @@ struct StaticScene::Impl {
         std::shared_ptr<const StaticPrefab> prefab;
         glm::dmat4 placement{1};
         std::map<std::string, glm::dmat4> local_overrides;
+        PropVariation variation{};
     };
     using Instances = std::map<std::string, Instance>;
     struct State {
@@ -430,7 +434,8 @@ struct StaticScene::Impl {
                                                model,
                                                normal,
                                                component.reverse_front_face,
-                                               bounds});
+                                               bounds,
+                                               instance.variation});
                 }
             }
         }
@@ -447,12 +452,13 @@ std::shared_ptr<const StaticDrawSnapshot> StaticScene::Snapshot() const {
 void StaticScene::Replace(const std::string& instance_id,
                           std::shared_ptr<const StaticPrefab> prefab,
                           const StaticMatrix4& placement,
-                          std::uint64_t expected_revision) {
+                          std::uint64_t expected_revision,
+                          PropAppearance appearance) {
     m_impl->Check(expected_revision);
     Require(Authoring::Detail::Identifier(instance_id) && prefab != nullptr,
             "Invalid static scene instance");
     auto instances = m_impl->state->instances;
-    instances[instance_id] = {std::move(prefab), Matrix(placement), {}};
+    instances[instance_id] = {std::move(prefab), Matrix(placement), {}, appearance.Sample()};
     m_impl->Commit(std::move(instances));
 }
 void StaticScene::UpdateLocalMatrices(std::span<const StaticLocalMatrixUpdate> updates,
@@ -493,7 +499,8 @@ void StaticScene::ReplaceAll(std::span<const StaticInstanceDescription> descript
                 "Invalid complete static instance");
         const auto& nodes = description.prefab->m_impl->asset->nodes();
         Require(description.locals.size() == nodes.size(), "Incomplete static node set");
-        Impl::Instance instance{description.prefab, Matrix(description.placement), {}};
+        Impl::Instance instance{
+            description.prefab, Matrix(description.placement), {}, description.appearance.Sample()};
         for (const auto& local : description.locals)
             Require(instance.local_overrides.emplace(local.node_id, Matrix(local.local)).second,
                     "Duplicate complete static node");

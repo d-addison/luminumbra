@@ -59,7 +59,10 @@ public:
     const auto& Kits() const {
         return kits;
     }
-    void Select(const std::string& key, const std::string& part, std::size_t level = 0);
+    void Select(const std::string& key,
+                const std::string& part,
+                std::size_t level = 0,
+                std::uint64_t seed = 0);
     KitViewControls SelectCapture(std::string_view request);
     void ForceLod(std::size_t level);
     KitPreview Frame(const glm::dmat4& cameraToWorld, double yawDegrees, bool showFinish);
@@ -90,6 +93,7 @@ private:
     std::size_t selectedLevel = 0;
     std::shared_ptr<const Rendering::StaticDrawSnapshot> local;
     std::uint64_t revision = 0;
+    Rendering::PropAppearance appearance{};
     KitPreview current;
     Rendering::StaticMatrix4 lastPlacement{};
     bool lastFinish = false, placeable = false;

@@ -221,7 +221,10 @@ KitBrowser::LoadLibraryPart(const BrowserLod& lod,
     return snapshot;
 }
 
-void KitBrowser::Select(const std::string& key, const std::string& part, std::size_t level) {
+void KitBrowser::Select(const std::string& key,
+                        const std::string& part,
+                        std::size_t level,
+                        std::uint64_t seed) {
     const auto& kit = kits.at(key);
     const auto& entry = kit.manifest.parts.at(part);
     const auto& name = entry.lodGlbs.at(level);
@@ -265,6 +268,9 @@ void KitBrowser::Select(const std::string& key, const std::string& part, std::si
         for (std::size_t i = 0; i < prop.itemOrigin.size(); ++i)
             pivot += prop.itemOrigin[i] * glm::make_vec3(prop.bench.axes[i].data());
     }
+    appearance = {};
+    if (entry.prop)
+        appearance = {entry.prop->variation, seed};
     selectedKit = key;
     selectedPart = part;
     selectedLevel = level;
@@ -280,14 +286,18 @@ KitViewControls KitBrowser::SelectCapture(std::string_view request) {
     KitViewControls controls{args.value("yaw", 0.f), args.value("finish", false)};
     if (!std::isfinite(controls.yaw))
         throw std::invalid_argument("Expected a finite kit rotation");
+    const auto seed = args.value("seed", Json(0u));
+    if (!seed.is_number_unsigned())
+        throw std::invalid_argument("Expected an unsigned kit instance seed");
     Select(args.at("bundle").get<std::string>(),
            args.at("part").get<std::string>(),
-           level.get<std::size_t>());
+           level.get<std::size_t>(),
+           seed.get<std::uint64_t>());
     return controls;
 }
 
 void KitBrowser::ForceLod(std::size_t level) {
-    Select(selectedKit, selectedPart, level);
+    Select(selectedKit, selectedPart, level, appearance.seed);
 }
 
 glm::vec3 KitBrowser::FinishColor(std::string_view finish) {
@@ -320,7 +330,11 @@ KitPreview KitBrowser::Frame(const glm::dmat4& cameraToWorld, double yawDegrees,
     if (current.draws && lastPlacement == placement && lastFinish == showFinish)
         return current;
     current = {};
-    auto draws = Rendering::PlaceStaticDraws(*local, "preview", placement, ++revision);
+    auto draws = Rendering::PlaceStaticDraws(*local,
+                                             "preview",
+                                             placement,
+                                             ++revision,
+                                             showFinish ? Rendering::PropAppearance{} : appearance);
     if (showFinish) {
         const auto& kit = kits.at(selectedKit);
         const auto& name = kit.manifest.parts.at(selectedPart).lodGlbs.at(selectedLevel);
@@ -342,7 +356,7 @@ bool KitBrowser::Place() {
     placement[12] = offset.x;
     placement[13] = offset.y;
     placement[14] = offset.z;
-    auto draws = Rendering::PlaceStaticDraws(*local, "placed", placement, revision);
+    auto draws = Rendering::PlaceStaticDraws(*local, "placed", placement, revision, appearance);
     if (!place({selectedKit,
                 kit.manifest.kitId,
                 selectedPart,
@@ -356,6 +370,7 @@ bool KitBrowser::Place() {
 
 void KitBrowser::Clear() {
     local.reset();
+    appearance = {};
     current = {};
     placeable = false;
     selectedKit.clear();

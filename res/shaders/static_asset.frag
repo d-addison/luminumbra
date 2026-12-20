@@ -1,5 +1,6 @@
 #version 450 core
 #include "gbuffer_finish.glsl"
+#include "prop_variation.glsl"
 #include "specular_aa.glsl"
 #include "static_wear.glsl"
 #include "surface_weather.glsl"
@@ -149,13 +150,21 @@ void main() {
     // Derivatives run before the alpha-mask discard so the quad stays complete.
     float roughness = filteredRoughness(mr.g * u_roughnessFactor, normal, texelLength,
                                         u_hasNormal != 0);
+    vec3 worldDx = dFdx(worldPosition), worldDy = dFdy(worldPosition);
     if (u_mask != 0 && base.a < u_alphaCutoff) discard;
     gPosition = viewPosition;
     gNormalMaterial = vec4(octahedral(normalize(u_normalView * normal)) * .5 + .5, 0.0, 0.0);
     vec3 albedo = base.rgb;
     float metallic = mr.b * u_metallicFactor;
     float ao = mix(1.0, sharedTile ? mr.r : texture(u_occlusion, sampleUv(3)).r, u_occlusionStrength);
-    applyStaticWear(worldPosition, albedo, roughness, metallic, ao);
+    tintProp(u_propVariation, albedo);
+    if (u_wearActive != 0) {
+        applyStaticWear(worldPosition, albedo, roughness, metallic, ao);
+    } else if (u_propVariation.y > 0.0 || u_propVariation.z > 0.0) {
+        float edge = u_hasWearBake ? wearData.x : propBevel(worldDx, worldDy, worldNormal);
+        float dirt = u_hasWearBake ? max(wearData.y, 1.0 - wearData.z) : 1.0 - 0.5 * ao;
+        applyPropPatina(u_propVariation, edge, dirt, albedo, roughness);
+    }
     gAlbedoRoughness = vec4(albedo, roughness);
     gMetallicAO = vec2(metallic, ao);
     applySurfaceWeather(gAlbedoRoughness, worldPosition,
