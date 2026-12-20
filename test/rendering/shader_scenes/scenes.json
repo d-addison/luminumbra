@@ -160,7 +160,7 @@
     "res/shaders/static_asset.vert": "88d32579951c890713c54e13c56aa09d9be0f3964f75bbef9ec01d6052b58ab4",
     "res/shaders/static_wear.glsl": "b326daeee7a9d80402d65aab080c6a94bcdda35be636854355e6c46a43d6df8b",
     "res/shaders/surface_weather.glsl": "f9286ed84efc8c4ee816f0dd117e0b83c1306ab17d886ce2d4d117b2c93bbdbc",
-    "res/shaders/taau_resolve.frag": "c549bb470d85835c64cf1d6f70f1f3c540afe0df6ba2b9701a92e5bf937a92d2",
+    "res/shaders/taau_resolve.frag": "cc0af61563326329a6bec9b4fa2480ec6113c9d575486affe774c6b73126f5f1",
     "res/shaders/tree_impostor.frag": "9f782d832a6860681a034e4f734e6611df1bae5e06cfbcf14f85fecf855d9562",
     "res/shaders/tree_impostor.vert": "3448e60f012fc24a727f40b5dbb7b5dc2c544bf45366db714624a991e50f0591",
     "src/luminumbra_client/rendering/Camera.h": "344243b893587f9dbf5a471d21ddb9c7e8cbf78cd32b633b35dcfca423837403",

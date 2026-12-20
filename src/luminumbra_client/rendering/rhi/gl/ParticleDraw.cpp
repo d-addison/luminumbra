@@ -157,11 +157,12 @@ void ParticleBuffers::init() {
     mappings_ = mappings;
 }
 
-void apply_particle_blend() {
+void apply_particle_blend(bool mark_coverage) {
     // Premultiplied source over the scene scaled by one minus source alpha. The
     // lit target is float, so a negative dust alpha brightens without clamping.
-    // Particles leave the lit target's alpha channel unchanged.
-    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    // Every surviving billboard fragment covers the dome, even when additive
+    // blending needs zero source alpha. External targets retain their own alpha.
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, mark_coverage ? GL_ZERO : GL_ONE);
 }
 
 bool Gl::draw_particles(const ParticleDraw& draw, std::span<const TextureBinding> inputs) {
@@ -191,7 +192,7 @@ bool Gl::draw_particles(const ParticleDraw& draw, std::span<const TextureBinding
     glDepthMask(GL_FALSE);
     glDepthFunc(GL_GEQUAL);
     glEnable(GL_BLEND);
-    apply_particle_blend();
+    apply_particle_blend(draw.target == draw.resources.fbo("lighting_fbo"));
     if (draw.cull_enabled)
         glDisable(GL_CULL_FACE);
 

@@ -1,3 +1,4 @@
+#include "../support/UniqueTempPath.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/TimelapseVista.h"
 #include "luminumbra_client/rendering/Camera.h"
@@ -11,6 +12,7 @@
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
 #include "luminumbra_client/rendering/passes/LightingPass.h"
+#include "luminumbra_client/rendering/passes/ParticlePass.h"
 #include "luminumbra_client/rendering/passes/PlantProcgenPass.h"
 #include "luminumbra_client/rendering/passes/SkyboxPass.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
@@ -27,6 +29,7 @@
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -693,6 +696,79 @@ TEST_F(FarWorldFogGl, PostSkipsTheCinematicGradeOnlyForClearedSkyDepth) {
         Near(sky, ungraded ? tonemapped : graded, .002f);
         Near(ground, graded, .002f);
     }
+}
+
+TEST_F(FarWorldFogGl, PostGradesRainAndAdditiveParticlesButLeavesAdjacentSkyAlone) {
+    RenderResourceRegistry registry;
+    LightingPass lighting;
+    lighting.init_lighting_fbo(registry, extent, extent);
+    const auto& scene = lighting.lighting_fbo();
+    const auto depth = Texture(GL_TEXTURE_2D, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, nullptr);
+    glClearTexImage(depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    constexpr float clearDepth = 0;
+    glClearNamedFramebufferfv(scene.fbo_id, GL_DEPTH, 0, &clearDepth);
+    const std::vector<PointLight> lights;
+    RenderContext ctx;
+    ctx.registry = &registry;
+    ctx.screen_width = ctx.screen_height = extent;
+    ctx.lit_scene = adopt_fbo(scene.fbo_id);
+    ctx.gbuffer_depth = {depth};
+    ctx.point_lights = &lights;
+    ctx.sun.direction = {0, -1, 0};
+    ctx.sun.intensity = 0;
+    ctx.sky_ambient_color = glm::vec3(.3f);
+
+    const auto post = DisplayShader();
+    ASSERT_TRUE(post->IsValid());
+    post->use();
+    post->setInt("u_scene", 0);
+    post->setInt("u_bloom", 0);
+    post->setInt("u_lookLut", 1);
+    post->setInt("u_sceneDepth", 2);
+    post->setInt("u_skyDomeUngraded", 1);
+    constexpr float exposure = 1.12f;
+    post->setFloat("u_exposure", exposure);
+    CinematicGrade(*post);
+
+    // The odd extent puts the billboard centre on a texel. Its narrow footprint
+    // leaves the next column untouched in both blend modes.
+    const glm::vec4 sky(.03f, .035f, .07f, 1);
+    for (bool rain : {true, false}) {
+        SCOPED_TRACE(rain ? "rain" : "additive");
+        glClearTexImage(scene.color_texture, 0, GL_RGBA, GL_FLOAT, glm::value_ptr(sky));
+        Luminumbra::TestSupport::ScopedTempFile emitter("sky-particle-", ".json");
+        std::ofstream(emitter.Path())
+            << R"({"spawn_rate":4,"lifetime":2,"size_curve":[0.35],"color_a_curve":[0.5],)"
+               R"("color_r_curve":[0.35],"color_g_curve":[0.1],"color_b_curve":[0.05],)"
+            << (rain ? R"("atlas_layer":1,"streak_aspect":3,"blend":"alpha"})"
+                     : R"("atlas_layer":0,"blend":"additive"})");
+        ParticlePass particles;
+        particles.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        particles.init_buffers();
+        ASSERT_NE(particles.add_emitter(emitter.Path(), {0, 0, -4}), ParticlePass::kInvalidEmitter);
+        particles.rebuild_emitter_descriptors(1337, 120);
+        particles.update(.25f);
+        ASSERT_EQ(particles.execute(ctx, Camera{}), 1u);
+        particles.destroy_buffers();
+        glm::vec4 hdr;
+        glReadPixels(extent / 2, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, glm::value_ptr(hdr));
+        ASSERT_GT(glm::length(glm::vec3(hdr - sky)), .05f);
+        const auto graded = GradedDisplay(hdr, exposure);
+        ASSERT_GT(glm::length(glm::vec3(graded - NeutralDisplay(hdr, exposure))), .02f);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glBindVertexArray(vao);
+        glDisable(GL_DEPTH_TEST);
+        post->use();
+        glBindTextureUnit(0, scene.color_texture);
+        glBindTextureUnit(2, depth);
+        const auto covered = Draw();
+        glm::vec4 adjacent;
+        glReadPixels(extent / 2 + 1, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, glm::value_ptr(adjacent));
+        Near(covered, glm::vec4(glm::vec3(graded), 1), .002f);
+        Near(adjacent, NeutralDisplay(sky, exposure), .002f);
+    }
+    lighting.destroy_lighting_fbo(registry);
 }
 
 TEST_F(FarWorldFogGl, FullMoonGroveKeepsGroundDimAndFrameReadable) {

@@ -344,10 +344,11 @@ void encode(const Draw& draw, const ResolvedDraw& r, Blend blend) {
     glDisable(GL_DEPTH_TEST);
     const GLboolean enabled = glIsEnabled(GL_BLEND);
     glEnable(GL_BLEND);
+    // Light shafts and aerial haze affect radiance without covering the dome.
     if (blend == Blend::Additive)
-        glBlendFunc(GL_ONE, GL_ONE);
+        glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
     else
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
     submit(draw, r, draw.program);
     if (!enabled)
         glDisable(GL_BLEND);
@@ -481,7 +482,13 @@ void encode(const Draw& draw, const ResolvedDraw& r, Overlay) {
         glDisable(GL_BLEND);
     }
     glDisable(GL_DEPTH_TEST);
+    // Weather and lightning replace RGB across the frame. Preserve the grade
+    // mask without changing writes to the diagnostic attachment.
+    std::array<GLboolean, 4> mask{};
+    glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask.data());
+    glColorMaski(0, mask[0], mask[1], mask[2], GL_FALSE);
     submit(draw, r, draw.program);
+    glColorMaski(0, mask[0], mask[1], mask[2], mask[3]);
     glEnable(GL_DEPTH_TEST);
     if (r.snapshot)
         glBindFramebuffer(GL_FRAMEBUFFER, 0);

@@ -4142,10 +4142,11 @@ class SkyAppearanceWiring(unittest.TestCase):
         particle_pass = read(ROOT / "src/luminumbra_client/rendering/passes/ParticlePass.cpp")
         adapter = read(RENDERING / "rhi/gl/ParticleDraw.cpp")
         self.assertIn("Rhi::apply_particle_blend();", body(particle_pass, "void ParticlePass::apply_blend_state()"))
-        self.assertIn("apply_particle_blend();", body(adapter, "bool Gl::draw_particles("))
-        blend = compact(body(adapter, "void apply_particle_blend()"))
-        self.assertIn("glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);",
-                      blend)
+        self.assertIn('apply_particle_blend(draw.target == draw.resources.fbo("lighting_fbo"));',
+                      body(adapter, "bool Gl::draw_particles("))
+        blend = compact(body(adapter, "void apply_particle_blend(bool mark_coverage)"))
+        self.assertIn("glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, "
+                      "mark_coverage ? GL_ZERO : GL_ONE);", blend)
         self.assertIn('Rhi::set_uniform(program, "u_alphaBlendBatch", any_alpha ? 1 : 0);', particle_pass)
         self.assertEqual(adapter.count("glBlendFunc"), 1)
         context = body(read(RENDERING / "RenderPipeline.cpp"), "RenderPipeline::make_particle_context(")
