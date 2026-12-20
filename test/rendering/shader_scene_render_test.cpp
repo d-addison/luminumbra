@@ -170,15 +170,13 @@ protected:
         return expanded;
     }
     static std::string ExpandIncludes(const std::string& filename, int depth = 0) {
-        const std::string raw = RawSource(filename);
+        const std::string raw = Source(filename);
         const std::string directory =
             std::filesystem::path(filename).parent_path().generic_string();
         return ExpandIncludesText(raw, directory, filename, depth);
     }
-    static std::string Source(const std::string& filename, bool expandIncludes = true) {
-        const bool isShader = filename.starts_with("res/shaders/");
-        const std::string source =
-            (expandIncludes && isShader) ? ExpandIncludes(filename) : RawSource(filename);
+    static std::string Source(const std::string& filename) {
+        const std::string source = RawSource(filename);
         if (source.empty()) {
             return {};
         }
@@ -218,19 +216,9 @@ protected:
         }
         return shader;
     }
-    // Inlines each shared include once; a caller may substitute one first.
+    // Inlines each shared include recursively and snapshots every raw include file.
     static std::string Expand(std::string source) {
-        for (const auto* dependency : {"far_world_position.glsl",
-                                       "config_constants.gen.glsl",
-                                       "specular_aa.glsl",
-                                       "gbuffer_finish.glsl"}) {
-            const std::string directive = std::string("#include \"") + dependency + "\"";
-            const auto pos = source.find(directive);
-            if (pos != std::string::npos)
-                source.replace(
-                    pos, directive.size(), Source(std::string("res/shaders/") + dependency));
-        }
-        return source;
+        return ExpandIncludesText(source, "res/shaders", "shader");
     }
     static GLuint Compile(GLenum stage, const std::string& filename) {
         return CompileSource(stage, Expand(Source("res/shaders/" + filename)), filename);
@@ -566,7 +554,7 @@ void main() {
     void Begin(const char* shader, bool specularAa = true) {
         glDeleteProgram(program);
         const std::string path = std::string("res/shaders/") + shader;
-        auto source = Source(path, false);
+        auto source = Source(path);
         const std::string directive = "#include \"specular_aa.glsl\"";
         if (const auto pos = source.find(directive); !specularAa && pos != std::string::npos)
             source.replace(
@@ -574,7 +562,6 @@ void main() {
                 directive.size(),
                 "float filteredRoughness(float roughness, vec3 n, float length, bool mapped) "
                 "{ return roughness; }");
-        source = ExpandIncludesText(source, "res/shaders", path);
         program = Link(CompileSource(GL_VERTEX_SHADER, vertex, "HDR triangle"),
                        CompileSource(GL_FRAGMENT_SHADER, Expand(source), shader));
         ASSERT_NE(program, 0u);
@@ -1532,8 +1519,8 @@ TEST_F(ShaderScene, NightSkyHorizonAndRadialStars) {
 }
 
 void ShaderScene::NormalDecode() {
-    const auto encoder = Source("res/shaders/g_buffer.frag");
-    const auto decoder = Source("res/shaders/lighting_pass.frag");
+    const auto encoder = Expand(Source("res/shaders/g_buffer.frag"));
+    const auto decoder = Expand(Source("res/shaders/lighting_pass.frag"));
     const std::string vertex = R"GLSL(#version 450 core
 layout(location=0) in vec3 analytic;
 flat out vec3 normal;

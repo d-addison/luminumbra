@@ -190,7 +190,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTI
             ../src/luminumbra_common/authoring/PrefabScene.cpp
             ../src/luminumbra_client/rendering/static_scene/StaticScene.cpp
             ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
-        target_link_libraries(kit_turntable PRIVATE luminumbra_client ${CMAKE_DL_LIBS})
+        target_link_libraries(kit_turntable PRIVATE luminumbra_client kit_texture ${CMAKE_DL_LIBS})
     endif()
     luminumbra_configure_first_party_target(kit_turntable)
     luminumbra_pin_fp_determinism(kit_turntable)

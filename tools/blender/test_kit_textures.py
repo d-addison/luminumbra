@@ -76,7 +76,7 @@ def decode(processor, root, kind, blob, error=None):
     source, output = root / "direct.ktx2", root / "direct.out"
     source.write_bytes(blob)
     result = subprocess.run([processor, "--decode-ktx2", kind, source, output],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, encoding="utf-8")
     if error:
         assert result.returncode == 1 and error in result.stderr, (kind, error, result.stderr)
         return None
@@ -137,7 +137,7 @@ def run_direct(processor, root, original, basis, process):
     for arguments in (["--kit", "--texture-mode", "etc1s"], ["--texture-mode", "bc"],
                       ["--texture-mode", "basis"]):
         result = subprocess.run([processor, root / "png.glb", root / "mode.lmesh", *arguments],
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, encoding="utf-8")
         assert result.returncode == 1 and "--texture-mode" in result.stderr, result.stderr
     # The encode command writes the same bytes as the kit path.
     doc, binary = original
@@ -205,7 +205,7 @@ def run_direct(processor, root, original, basis, process):
     noise = [rgbe(.02 + x * .5, .1 + y * .8, 3 + x * y % 5 * 10) for y in range(8) for x in range(16)]
     (root / "noise.hdr").write_bytes(header + b"".join(noise))
     result = subprocess.run([processor, "--encode-ktx2", "hdr", root / "noise.hdr", root / "noise.ktx2"],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, encoding="utf-8")
     assert result.returncode == 1 and "exceeds HDR round-trip error budget" in result.stderr, result.stderr
     assert set(halves[3::4]) == {1.0}
     decode(processor, root, "color", sky, "does not match map kind")
@@ -218,7 +218,7 @@ def run(processor, root, render, diligent):
         report, status = report_for_path(path, profile="kit", processor=processor)
         output = root / f"{name}.lmesh"
         native = subprocess.run([processor, path, output, "--kit", "--texture-mode", mode],
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, encoding="utf-8")
         assert (status, native.returncode) == ((1, 1) if error else (0, 0)), (report, native.stderr)
         if error:
             assert error in str(report["findings"]) and error in native.stderr, (report, native.stderr)

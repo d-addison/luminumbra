@@ -2123,11 +2123,9 @@ static bool ProcessMesh(const std::string& input_path,
                 return false;
             }
             if (lods) {
-                const auto* material = instance.mesh->primitives[i].material;
-                primitives.push_back(
-                    {master_raw_vertices.size(),
-                     master_indices.size(),
-                     material ? static_cast<int>(material - data->materials) : -1});
+                primitives.push_back({master_raw_vertices.size(),
+                                      master_indices.size(),
+                                      source ? static_cast<int>(source - data->materials) : -1});
             }
         }
     }

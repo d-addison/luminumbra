@@ -12,4 +12,4 @@ struct cgltf_data;
 using MorphMaterialCheck = std::function<bool(const cgltf_data&)>;
 bool process_morph_gltf_checked(const std::string& input_path,
                                 const std::string& output_path,
-                                MorphMaterialCheck check);
+                                const MorphMaterialCheck& check);

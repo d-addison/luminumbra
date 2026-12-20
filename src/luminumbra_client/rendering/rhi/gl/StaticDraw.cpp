@@ -347,10 +347,10 @@ void validate_draw(const StaticDraw& draw) {
                        material.occlusion_strength,
                        material.alpha_cutoff})
         Require(Value(value) >= 0 && value <= 1, "Invalid static material scalar");
-    if (material.glass.has_value()) {
+    if (const auto& glass = material.glass) {
         Require(material.alpha_mode == StaticAlphaMode::Blend && !material.double_sided &&
                     material.metallic == 0 && material.base_color[3] > 0 &&
-                    Authoring::ValidGlassOptics(*material.glass),
+                    Authoring::ValidGlassOptics(*glass),
                 "Invalid static glass optics");
         for (const auto role : {StaticTextureRole::Thickness,
                                 StaticTextureRole::Transmission,

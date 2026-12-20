@@ -14,7 +14,9 @@ tools/release/spdx/spdx-2.3.schema.json -text
 tools/perf/fixtures/*.traversal -text
 # Devel persistence oracle: preserve exact fixture bytes on every platform.
 test/fixtures/active-regions/devel-off/* -text
+test/fixtures/active-regions/devel-off/v2/* -text
 test/fixtures/active-regions/devel-off-plant-edit/* -text
+test/fixtures/active-regions/devel-off-plant-edit/v2/* -text
 
 # Fixed serializer baseline bytes; the test handles native Windows stream newlines.
 test/fixtures/smoke_artifact/devel-*.json -text
