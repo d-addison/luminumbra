@@ -29,6 +29,7 @@ EXPECTED_CASES = frozenset({
         "ThinSheetTransfersDiffuseEnergyToBacklight",
         "PolishedConductorRetainsSharpReflection",
         "BrushedConductorHighlightFollowsUvRotation",
+        "FinishTagsPreserveModerateGlowAcrossTheBloomThreshold",
         "MaskedHdrTileBloomsAcrossTheUnlitEdge",
         "SubsurfaceSphereWrapsTheTerminatorAndTransmitsTintedBacklight",
         "OrthographicSpecularUsesParallelRaysAndPerspectiveRestoresPointEye",
@@ -107,7 +108,7 @@ def main():
     env = dict(os.environ)
     for pin in ('LUMINUMBRA_PREVIEW_EXPECT_NATIVE_VENDOR', 'LUMINUMBRA_PREVIEW_EXPECT_NATIVE_RENDERER'):
         env.pop(pin, None)
-    env.update(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe',
+    env.update(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe', LUMINUMBRA_SHADER_CACHE='0',
                MESA_LOADER_DRIVER_OVERRIDE='swrast', __GLX_VENDOR_LIBRARY_NAME='mesa',
                LP_NUM_THREADS='2', MESA_GLTHREAD='false')
     read_fd, write_fd = os.pipe()
