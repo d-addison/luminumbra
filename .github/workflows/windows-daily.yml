@@ -51,7 +51,6 @@ jobs:
     env:
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 1G
-      CCACHE_DIR: ${{ runner.temp }}\ccache-hosted-msvc
       CMAKE_C_COMPILER_LAUNCHER: ""
       CMAKE_CXX_COMPILER_LAUNCHER: ""
     steps:
@@ -110,7 +109,7 @@ jobs:
         id: compiler-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}\ccache-hosted-msvc
+          path: ${{ runner.temp }}/ccache-hosted-msvc
           key: windows-x64-msvc-ccache-shard-${{ matrix.shard }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-${{ github.sha }}
           restore-keys: |
             windows-x64-msvc-ccache-shard-${{ matrix.shard }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
@@ -125,6 +124,7 @@ jobs:
         shell: pwsh
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+          CCACHE_DIR: ${{ runner.temp }}/ccache-hosted-msvc
           HOSTED_SHARD: ${{ matrix.shard }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -148,30 +148,110 @@ jobs:
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF `
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC configure failed' }
-          $query = ninja -C build/release -t query all
-          if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC target query failed' }
-          $allTargets = New-Object System.Collections.Generic.List[string]
-          $inInputs = $false
-          foreach ($line in $query) {
-            if ($line -match '^\s{2}input:') { $inInputs = $true; continue }
-            if ($inInputs) {
-              if ($line -match '^\s{4}(.+)$') {
-                $target = ($Matches[1] -replace '^\|+\s*', '').Trim()
-                if ($target) { $allTargets.Add($target) }
-              } else {
-                $inInputs = $false
-              }
-            }
-          }
-          $sortedTargets = @($allTargets | Sort-Object -Unique)
-          if ($sortedTargets.Count -lt 2) { throw "Unexpected hosted target count: $($sortedTargets.Count)" }
-          $shardIndex = [int]$env:HOSTED_SHARD - 1
-          $shardTargets = @()
-          for ($i = 0; $i -lt $sortedTargets.Count; $i++) {
-            if (($i % 2) -eq $shardIndex) { $shardTargets += $sortedTargets[$i] }
-          }
+          $partitionScript = @'
+          from collections import defaultdict, deque
+          import os
+          import pathlib
+          import re
+          import subprocess
+
+          shard = int(os.environ["HOSTED_SHARD"])
+          graph = subprocess.check_output(["ninja", "-C", "build/release", "-t", "graph", "all"], text=True)
+          labels = {}
+          deps = defaultdict(set)
+          for line in graph.splitlines():
+              m = re.match(r'^\s*"([^"]+)"\s*\[label="([^"]+)"', line)
+              if m:
+                  labels[m.group(1)] = m.group(2)
+                  continue
+              m = re.match(r'^\s*"([^"]+)"\s*->\s*"([^"]+)"', line)
+              if m:
+                  deps[m.group(2)].add(m.group(1))
+          all_ids = [k for k, v in labels.items() if v == "all"]
+          if len(all_ids) != 1:
+              raise SystemExit(f"Expected 1 'all' node, found {len(all_ids)}")
+          leaves = []
+          q = deque([all_ids[0]])
+          seen = {all_ids[0]}
+          while q:
+              cur = q.popleft()
+              for dep in deps[cur]:
+                  if dep in seen:
+                      continue
+                  seen.add(dep)
+                  lbl = labels.get(dep, "")
+                  norm = lbl.replace("\\", "/")
+                  if lbl == "phony" or norm.endswith("/all"):
+                      q.append(dep)
+                  elif lbl:
+                      leaves.append(dep)
+          if len(leaves) < 2:
+              raise SystemExit(f"Unexpected leaf target count: {len(leaves)}")
+          cache = {}
+          def trans_objs(node):
+              if node in cache:
+                  return cache[node]
+              vis = set()
+              stk = [node]
+              objs = set()
+              has_client = False
+              while stk:
+                  u = stk.pop()
+                  if u in vis:
+                      continue
+                  vis.add(u)
+                  lbl = labels.get(u, "").replace("\\", "/")
+                  if lbl.endswith((".o", ".obj")):
+                      objs.add(u)
+                  if any(tok in lbl for tok in ("libluminumbra_client.", "luminumbra_client.lib", "librmlui.", "rmlui.lib")):
+                      has_client = True
+                  stk.extend(deps[u])
+              cache[node] = (frozenset(objs), has_client)
+              return cache[node]
+          s1, s2 = [], []
+          for leaf in sorted(leaves, key=lambda n: labels[n]):
+              _, is_client = trans_objs(leaf)
+              (s1 if is_client else s2).append(leaf)
+          def union_objs(group):
+              out = set()
+              for n in group:
+                  out |= trans_objs(n)[0]
+              return out
+          u1, u2 = union_objs(s1), union_objs(s2)
+          while True:
+              cur_max = max(len(u1), len(u2))
+              src, dst, u_src, u_dst = (s2, s1, u2, u1) if len(u2) > len(u1) else (s1, s2, u1, u2)
+              rc = defaultdict(int)
+              for x in src:
+                  for o in trans_objs(x)[0]:
+                      rc[o] += 1
+              best = None
+              for n in src:
+                  objs_n = trans_objs(n)[0]
+                  if not objs_n:
+                      continue
+                  unique_to_n = sum(1 for o in objs_n if rc[o] == 1)
+                  if unique_to_n == 0:
+                      continue
+                  cand_max = max(len(u_dst | objs_n), len(u_src) - unique_to_n)
+                  if cand_max < cur_max and (best is None or (cand_max, labels[n]) < (best[0], labels[best[1]])):
+                      best = (cand_max, n)
+              if best is None:
+                  break
+              _, pick = best
+              src.remove(pick)
+              dst.append(pick)
+              u1, u2 = union_objs(s1), union_objs(s2)
+          chosen = sorted(labels[n] for n in (s1 if shard == 1 else s2))
+          chosen_objs = len(u1 if shard == 1 else u2)
+          pathlib.Path("hosted-shard-targets.txt").write_text("\n".join(chosen) + "\n", encoding="utf-8")
+          print(f"Hosted MSVC shard {shard}/2 building {len(chosen)} of {len(leaves)} leaf targets ({chosen_objs} unique compile objects)")
+          '@
+          $summaryLine = $partitionScript | & $env:CI_PYTHON_EXECUTABLE -I -B -
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC target partition failed' }
+          $summaryLine >> $env:GITHUB_STEP_SUMMARY
+          $shardTargets = @(Get-Content -Path hosted-shard-targets.txt | Where-Object { $_.Trim() -ne '' })
           if ($shardTargets.Count -eq 0) { throw 'Empty hosted MSVC shard target set' }
-          "Hosted MSVC shard $env:HOSTED_SHARD/2 building $($shardTargets.Count) of $($sortedTargets.Count) top-level targets" >> $env:GITHUB_STEP_SUMMARY
           cmake --build --preset release --parallel 4 -- @shardTargets
           if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC compile failed' }
           ccache -s
@@ -181,13 +261,15 @@ jobs:
         if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/devel' || github.ref == 'refs/heads/main') && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         shell: pwsh
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache-hosted-msvc
         run: ccache --cleanup
       - name: Save compiler cache
         if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/devel' || github.ref == 'refs/heads/main') && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}\ccache-hosted-msvc
+          path: ${{ runner.temp }}/ccache-hosted-msvc
           key: windows-x64-msvc-ccache-shard-${{ matrix.shard }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-${{ github.sha }}
       - name: Publish hosted shard identity
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1720,6 +1720,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(hosted_shard, "runs-on", 4), "windows-2025")
         self.assertIsNone(value(hosted_shard, "needs", 4))
         self.assertEqual(value(hosted_shard, "name", 4), "Windows / Hosted MSVC compile shard ${{ matrix.shard }}/2")
+        job_header = hosted_shard.split("\n    steps:\n", 1)[0]
+        self.assertNotIn("runner.", job_header)
         self.assertIn("github.event_name == 'schedule' && 'devel'", hosted_shard)
         self.assertIn("github.event.pull_request.head.sha", hosted_shard)
         self.assertIn('cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl', hosted_shard)
