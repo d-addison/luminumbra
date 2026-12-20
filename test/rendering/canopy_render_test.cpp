@@ -1,3 +1,4 @@
+#include "../support/UniqueTempPath.h"
 #include "canopy_fixture.h"
 #include "core/DeterministicMath.h"
 #include "foliage_rebuild_fixture.h"
@@ -10,10 +11,12 @@
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/GBufferPass.h"
-
 #include "rendering/rhi/gl/Resources.h"
 
-#include <chrono>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <fstream>
 #include <iostream>
 
 namespace CanopyTest {
@@ -350,12 +353,9 @@ TEST_F(CanopyRender, AuthoredWindWeightsAndBranchPhase) {
         vertex.norm = {0, 1, 0};
     }
     vertices[5].pos.x = 1;
-    const auto path =
-        fs::temp_directory_path() /
-        ("wind-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
-         ".lmesh");
+    const Luminumbra::TestSupport::ScopedTempFile fixture("wind-", ".lmesh");
     {
-        std::ofstream file(path, std::ios::binary);
+        std::ofstream file(fixture.Path(), std::ios::binary);
         const Luminumbra::Authoring::LMeshHeader header{
             0x35534d4c, weights.size(), 3, {0, 0, 0, 3}};
         const std::array<std::uint32_t, 3> indices{0, 1, 2};
@@ -364,13 +364,17 @@ TEST_F(CanopyRender, AuthoredWindWeightsAndBranchPhase) {
         file.write(reinterpret_cast<const char*>(indices.data()), sizeof(indices));
         file.write(reinterpret_cast<const char*>(weights.data()), sizeof(weights));
     }
-    auto payload = MeshLoader::Read(path.string());
-    fs::remove(path);
+    auto payload = MeshLoader::Read(fixture.Path().string());
     ASSERT_TRUE(payload);
+    ASSERT_EQ(payload->wind.size(), weights.size());
+    EXPECT_TRUE(std::ranges::equal(payload->wind, weights));
     EXPECT_EQ(payload->upload_bytes(), sizeof(vertices) + sizeof(weights) + 12);
     auto mesh = MeshLoader::Adopt(*payload);
     ASSERT_TRUE(mesh);
-    glBindVertexArray(Rhi::Gl::Resources::mesh_names(mesh->geometry()).vao);
+    ASSERT_TRUE(mesh->hasWind);
+    const auto names = Rhi::Gl::Resources::mesh_names(mesh->geometry());
+    ASSERT_NE(names.wind, 0u);
+    glBindVertexArray(names.vao);
     const glm::mat4 identity(1);
     for (int i = 0; i < 4; ++i)
         glVertexAttrib4fv(static_cast<GLuint>(3 + i), &identity[i][0]);
@@ -390,7 +394,7 @@ TEST_F(CanopyRender, AuthoredWindWeightsAndBranchPhase) {
         glUniform1i(glGetUniformLocation(program, "u_hasWind"), 1);
         glUniform1f(glGetUniformLocation(program, "u_windStrength"), 1);
         glUniform1f(glGetUniformLocation(program, "u_time"), 1);
-        glUniform1f(glGetUniformLocation(program, "u_prevTime"), 1);
+        glUniform1f(glGetUniformLocation(program, "u_prevTime"), .5f);
         for (std::size_t i = 0; i < weights.size(); ++i) {
             const auto sample = [&] {
                 glBeginTransformFeedback(GL_POINTS);
@@ -404,8 +408,20 @@ TEST_F(CanopyRender, AuthoredWindWeightsAndBranchPhase) {
             if (shadow) {
                 EXPECT_LT(glm::distance(actual - vertices[i].pos, delta[i]), 1e-6f);
             } else {
-                EXPECT_EQ(actual, glm::vec3(result[4], result[5], result[6]));
                 delta[i] = actual - vertices[i].pos;
+                // A fixed-time reference detects swapped channels and unnormalized uploads.
+                const auto expected = [&](float time) {
+                    const auto& w = weights[i];
+                    const float phase = 6.28318530718f * w[3] / 255.f;
+                    const float x = (.060f * w[0] * std::sin(time * 1.3f) +
+                                     .018f * w[1] * std::sin(time * 2.7f + phase) +
+                                     .007f * w[2] * std::sin(time * 10.1f + phase)) /
+                                    255.f;
+                    return vertices[i].pos + glm::vec3(x, 0, .6f * x);
+                };
+                EXPECT_LT(glm::distance(actual, expected(1)), 1e-6f);
+                const glm::vec3 previous(result[4], result[5], result[6]);
+                EXPECT_LT(glm::distance(previous, expected(.5f)), 1e-6f);
             }
         }
         glUseProgram(0);

@@ -43,6 +43,7 @@ public:
     }
 
     uint32_t indexCount = 0;
+    bool hasWind = false;
     // Non-zero only for skinned (LMS2) meshes: the joint palette uploaded to
     // the skinning SSBO must carry exactly this many mat4s.
     uint32_t jointCount = 0;
@@ -55,6 +56,7 @@ public:
 // Payload storage is bounded by the validated file's exact vertex/index counts.
 struct MeshPayload {
     std::vector<Vertex> vertices;
+    std::vector<Authoring::WindWeights> wind;
     std::vector<SkinnedVertex> skinnedVertices;
     std::vector<uint32_t> indices;
     glm::vec4 boundingSphere{0.0f};

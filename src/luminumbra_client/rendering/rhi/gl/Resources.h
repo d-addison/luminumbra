@@ -46,6 +46,7 @@ bool resolve_glass(const GlassResolve&);
 
 struct MeshNames {
     u32 vao, vbo, ebo;
+    u32 wind = 0;
 };
 
 // Native interop for context construction and remaining direct GL users.

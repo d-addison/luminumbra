@@ -297,8 +297,11 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
     const auto bytes = Read(mesh, 256u << 20, "matlib.mesh");
     constexpr std::size_t header = 28;
     static_assert(sizeof(StaticVertex) == 32);
+    // Static previews draw at rest, but the pinned file may carry the
+    // instanced renderer's wind stream after its indices.
+    const bool wind = Text(bytes).starts_with("LMS5");
     Require(doc.at("mesh_sha256") == Sha256(bytes) && bytes.size() >= header &&
-                Text(bytes).starts_with("LMSH"),
+                (wind || Text(bytes).starts_with("LMSH")),
             "matlib.mesh");
     const auto word = [&](std::size_t offset) {
         std::uint32_t result{};
@@ -308,7 +311,7 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
     const auto vertices = word(4), indices = word(8);
     const auto start = header + sizeof(StaticVertex) * vertices;
     Require(vertices > 0 && vertices <= 4000000 && indices <= 12000000 &&
-                bytes.size() == start + 4ull * indices,
+                bytes.size() == start + 4ull * indices + (wind ? 4ull * vertices : 0),
             "matlib.mesh");
 
     // Compact each draw independently. A vertex shared by two ranges must

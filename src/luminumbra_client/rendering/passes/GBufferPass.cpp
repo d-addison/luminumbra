@@ -199,7 +199,8 @@ GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
     return {.alpha_test = leafCards ? 2 : 0,
             .albedo_layer = -1,
             .two_sided = leafCards,
-            .wind_strength = leafCards ? 0.85f : 0.0f};
+            .wind_strength = batch.mesh && batch.mesh->hasWind ? batch.windStrength
+                                                               : (leafCards ? 0.85f : 0.0f)};
 }
 
 bool GBufferPass::static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp) {
@@ -1748,8 +1749,9 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             continue;
         const glm::vec3 world_sphere_center =
             glm::vec3(cp.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.0f));
-        const float radius = mesh->boundingSphere.w * cp.maxScale +
-                             (authoredTree && m_canopy ? m_canopy->windBound : 0.f);
+        const float radius =
+            mesh->boundingSphere.w * cp.maxScale +
+            (authoredTree && m_canopy ? m_canopy->windBound : (mesh->hasWind ? .1f : 0.f));
         bool culled = false;
         for (int i = 0; i < 6; i++) {
             if (glm::dot(glm::vec4(world_sphere_center, 1.0f), frustum_planes[i]) < -radius) {
@@ -1819,7 +1821,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         const bool distant = batch.drawPath.find(".lod") != std::string::npos;
         const bool cards = leaf || (bush && !distant);
         const bool two_sided = texture ? texture->doubleSided : cards;
-        const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);
+        const float wind = texture || mesh->hasWind ? batch.windStrength : (cards ? .85f : 0.f);
         const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);
 
         if (const auto* frame = ctx.surface_weather) {

@@ -54,7 +54,7 @@ struct Buffer {
 struct Geometry {
     GLuint vao = 0;
     bool borrowed = false;
-    Buffer vertices, indices;
+    Buffer vertices, indices, wind;
     u32 vertex_count = 0, index_count = 0;
     u32 min_index = 0, max_index = 0;
 
@@ -84,7 +84,10 @@ auto& commands() {
 GeometryHandle create_geometry(u32 count,
                                std::span<const std::byte> data,
                                GLsizei stride,
-                               std::span<const u32> indices) {
+                               std::span<const u32> indices,
+                               std::span<const Authoring::WindWeights> wind = {}) {
+    if (!wind.empty() && wind.size() != count)
+        return {};
     if (!count || count > max_count || indices.size() > max_count)
         return {};
     auto record = std::make_unique<Geometry>();
@@ -103,6 +106,8 @@ GeometryHandle create_geometry(u32 count,
         return {};
     Gl::label_gl_object(GL_VERTEX_ARRAY, record->vao, "mesh.vao");
     if (!data.empty()) {
+        if (!wind.empty() && !record->wind.upload(std::as_bytes(wind), "mesh.wind"))
+            return {};
         if (!record->vertices.upload(data, "mesh.vbo") ||
             (!indices.empty() && !record->indices.upload(std::as_bytes(indices), "mesh.ebo")))
             return {};
@@ -122,6 +127,13 @@ GeometryHandle create_geometry(u32 count,
         glEnableVertexAttribArray(2);
         glVertexAttribPointer(
             2, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(Vertex, uv)));
+        if (!wind.empty()) {
+            glBindBuffer(GL_ARRAY_BUFFER, record->wind.name);
+            glEnableVertexAttribArray(8);
+            glVertexAttribPointer(
+                8, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Authoring::WindWeights), nullptr);
+            glBindBuffer(GL_ARRAY_BUFFER, record->vertices.name);
+        }
         if (stride == sizeof(SkinnedVertex)) {
             glEnableVertexAttribArray(3);
             glVertexAttribIPointer(3,
@@ -428,7 +440,7 @@ bool Gl::validate_stage(const SceneDraw& draw) {
 
 Gl::MeshNames Gl::Resources::mesh_names(GeometryHandle handle) {
     const auto* g = geometries().find(handle);
-    return g ? MeshNames{g->vao, g->vertices.name, g->indices.name} : MeshNames{};
+    return g ? MeshNames{g->vao, g->vertices.name, g->indices.name, g->wind.name} : MeshNames{};
 }
 
 SceneGeometry Gl::Resources::borrow_indexed(u32 vao, u32 vertices, u32 indices) {
@@ -455,11 +467,12 @@ SceneGeometry& SceneGeometry::operator=(SceneGeometry&& other) noexcept {
     return *this;
 }
 SceneGeometry SceneGeometry::upload(std::span<const Vertex> vertices,
-                                    std::span<const u32> indices) {
+                                    std::span<const u32> indices,
+                                    std::span<const Authoring::WindWeights> wind) {
     if (vertices.size() > max_count)
         return {};
     return SceneGeometry(create_geometry(
-        static_cast<u32>(vertices.size()), std::as_bytes(vertices), sizeof(Vertex), indices));
+        static_cast<u32>(vertices.size()), std::as_bytes(vertices), sizeof(Vertex), indices, wind));
 }
 SceneGeometry SceneGeometry::upload(std::span<const SkinnedVertex> vertices,
                                     u32 joint_count,
