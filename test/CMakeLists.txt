@@ -815,6 +815,9 @@ if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)
     set(matlib_fixture "${CMAKE_CURRENT_BINARY_DIR}/matlib")
     add_custom_command(OUTPUT "${matlib_fixture}/pin" "${matlib_fixture}/part.lmesh"
                               "${matlib_fixture}/part.lmesh.matlib.json"
+        BYPRODUCTS "${matlib_fixture}/legacy.lmesh" "${matlib_fixture}/legacy.lmesh.matlib.json"
+                   "${matlib_fixture}/missing.lmesh" "${matlib_fixture}/missing.lmesh.matlib.json"
+                   "${matlib_fixture}/linear.lmesh" "${matlib_fixture}/linear.lmesh.matlib.json"
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_matlib.py"
                 --processor "$<TARGET_FILE:asset_processor>" --render-fixture "${matlib_fixture}"
         DEPENDS asset_processor "${CMAKE_SOURCE_DIR}/tools/assets/test_matlib.py"

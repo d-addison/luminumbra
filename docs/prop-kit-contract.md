@@ -814,8 +814,9 @@ A release of `luminumbra.matlib.v1` owns the tile bytes for many parts and
 LODs. A part owns its UVs. This follows the [prop surface plan](@ref prop-render)
 and the producer's per-material finish declarations. The static importer
 normally flattens materials, so the compiler preserves indexed draw ranges
-beside the mesh. The renderer can keep their order and change the layer number
-within a single [OpenGL array texture](https://wikis.khronos.org/opengl/Array_Texture).
+beside the mesh. The renderer keeps their order and uses the material index
+to select layers in two [OpenGL array textures](https://wikis.khronos.org/opengl/Array_Texture),
+one for sRGB base colour and one for linear data.
 This also works on the software renderer without a bindless extension.
 
 ### Release and map contract

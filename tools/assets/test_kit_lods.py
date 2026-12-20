@@ -186,7 +186,8 @@ class KitLods(unittest.TestCase):
             self.assertTrue(all(vertices[i][0] <= 2 for face in faces[:left] for i in face))
             self.assertTrue(all(vertices[i][0] >= 2 for face in faces[left:] for i in face))
             self.assertEqual(json.loads(outputs[0][name + ".matlib.json"]), {
-                "schema": "luminumbra.matlib.draws.v1", "sha256": self.pin,
+                "schema": "luminumbra.matlib.draws.v2", "base_color_space": "srgb",
+                "sha256": self.pin,
                 "mesh_sha256": parts.file_digest(path),
                 "ranges": [{"id": "wood_raw", "strip": "", "count": left * 3},
                            {"id": "wood_trim", "strip": "rail", "count": (len(faces) - left) * 3}]})
