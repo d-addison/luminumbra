@@ -1,4 +1,5 @@
 #include "../fixtures/TerrainFixtureParams.h"
+#include "DisplayProbe.h"
 #include "luminumbra_client/app/RenderBenchmarkReport.h"
 #include "gtest/gtest.h"
 
@@ -93,18 +94,6 @@ TEST(AerialIllumination, MistCannotAddLightAndUnlitCompositeIsNeutral) {
         EXPECT_LE(opacity - previous, .022f);
         previous = opacity;
     }
-    // The measured ground-only ratio is .489. An unlit -5 degree sky must not
-    // collapse that ratio after the +2 degree veil has been composed.
-    const auto composite = [](float ground, float radiance) {
-        const glm::vec3 mapped = glm::pow(glm::vec3(radiance * (2.51f * radiance + .03f) /
-                                                    (radiance * (2.43f * radiance + .59f) + .14f)),
-                                          glm::vec3(1.0f / 2.2f));
-        const auto mist = R::LitValleyMist(mapped, glm::vec3(1));
-        const float veil = glm::dot(glm::mix(mapped, mist, .7f), glm::vec3(.2126f, .7152f, .0722f));
-        const float opacity = .9f * R::AerialLitOpacity(radiance);
-        return ground * (1.0f - opacity) + veil * opacity;
-    };
-    EXPECT_GE(composite(48.9f / 255.0f, .003f) / composite(100.0f / 255.0f, .1f), .40f);
 }
 
 TEST(AerialIllumination, AnalyticGatePrecedesFroxelCompositionAndOuterFade) {
@@ -316,92 +305,6 @@ fs::path SourceRoot() {
 
 fs::path ArtifactRoot() {
     return fs::path(LUMINUMBRA_TEST_ARTIFACT_DIR) / "render_captures";
-}
-
-std::string ReadTextFile(const fs::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return {};
-    }
-    std::stringstream stream;
-    stream << file.rdbuf();
-    return stream.str();
-}
-
-std::string GetShaderInfoLog(GLuint shader) {
-    GLint log_length = 0;
-    glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &log_length);
-    if (log_length <= 1) {
-        return {};
-    }
-    std::string log(static_cast<std::size_t>(log_length), '\0');
-    glGetShaderInfoLog(shader, log_length, nullptr, log.data());
-    return log;
-}
-
-std::string GetProgramInfoLog(GLuint program) {
-    GLint log_length = 0;
-    glGetProgramiv(program, GL_INFO_LOG_LENGTH, &log_length);
-    if (log_length <= 1) {
-        return {};
-    }
-    std::string log(static_cast<std::size_t>(log_length), '\0');
-    glGetProgramInfoLog(program, log_length, nullptr, log.data());
-    return log;
-}
-
-GLuint CompileShader(const fs::path& path, GLenum type) {
-    const std::string source = ReadTextFile(path);
-    if (source.empty()) {
-        ADD_FAILURE() << "Shader source is missing or empty: " << path.string();
-        return 0;
-    }
-
-    const char* source_ptr = source.c_str();
-    GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 1, &source_ptr, nullptr);
-    glCompileShader(shader);
-
-    GLint success = GL_FALSE;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
-    if (success != GL_TRUE) {
-        ADD_FAILURE() << "Shader failed to compile: " << path.string() << "\n"
-                      << GetShaderInfoLog(shader);
-        glDeleteShader(shader);
-        return 0;
-    }
-
-    return shader;
-}
-
-GLuint LinkBasicProgram() {
-    const fs::path shader_root = SourceRoot() / "res/shaders";
-    GLuint vertex = CompileShader(shader_root / "basic.vert", GL_VERTEX_SHADER);
-    GLuint fragment = CompileShader(shader_root / "basic.frag", GL_FRAGMENT_SHADER);
-    if (vertex == 0 || fragment == 0) {
-        if (vertex != 0)
-            glDeleteShader(vertex);
-        if (fragment != 0)
-            glDeleteShader(fragment);
-        return 0;
-    }
-
-    GLuint program = glCreateProgram();
-    glAttachShader(program, vertex);
-    glAttachShader(program, fragment);
-    glLinkProgram(program);
-    glDeleteShader(vertex);
-    glDeleteShader(fragment);
-
-    GLint success = GL_FALSE;
-    glGetProgramiv(program, GL_LINK_STATUS, &success);
-    if (success != GL_TRUE) {
-        ADD_FAILURE() << "basic shader failed to link\n" << GetProgramInfoLog(program);
-        glDeleteProgram(program);
-        return 0;
-    }
-
-    return program;
 }
 
 void SetMat4(GLuint program, const char* name, const glm::mat4& value) {
@@ -691,128 +594,25 @@ std::vector<unsigned char> RenderScene(GLuint program, const CaptureScene& scene
     return pixels;
 }
 
-// ---  rendering: exposure->luminance pixel-pair harness ---
-// A fullscreen-triangle shader that applies the EXACT exposure + ACES filmic + gamma
-// chain lighting_pass.frag uses (res/shaders/lighting_pass.frag:665-696), with the
-// grade controls at identity so ONLY u_exposure varies. This lets the gate prove, on
-// real GPU pixels, that a larger exposure multiplier yields a strictly brighter frame
-// (the shipping lighting_pass.frag itself is goldened by the visual sweeps).
-constexpr const char* kExposureVert = R"GLSL(
-#version 450 core
-out vec2 TexCoords;
-void main() {
-    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-    TexCoords = p;
-    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}
-)GLSL";
-
-constexpr const char* kExposureFrag = R"GLSL(
-#version 450 core
-in vec2 TexCoords;
-out vec4 FragColor;
-uniform vec3 u_inColor;    // linear HDR input (pre-exposure)
-uniform float u_exposure;  // the RenderContext.exposure multiplier under test
-void main() {
-    vec3 color = u_inColor;
-    color *= u_exposure;                                                       // 665
-    color = color * (2.51*color + 0.03) / (color*(2.43*color + 0.59) + 0.14);  // ACES:669
-    color = clamp(color, 0.0, 1.0);                                            // 681
-    color = pow(color, vec3(1.0/2.2));                                         // gamma:684
-    color = max(color, vec3(4.0/255.0));                                       // black floor:694
-    FragColor = vec4(color, 1.0);
-}
-)GLSL";
-
-GLuint CompileShaderSource(const char* source, GLenum type) {
-    GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 1, &source, nullptr);
-    glCompileShader(shader);
-    GLint success = GL_FALSE;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
-    if (success != GL_TRUE) {
-        ADD_FAILURE() << "inline shader failed to compile\n" << GetShaderInfoLog(shader);
-        glDeleteShader(shader);
-        return 0;
-    }
-    return shader;
-}
-
-GLuint LinkInlineProgram(const char* vs_src, const char* fs_src) {
-    GLuint vs = CompileShaderSource(vs_src, GL_VERTEX_SHADER);
-    GLuint fs = CompileShaderSource(fs_src, GL_FRAGMENT_SHADER);
-    if (vs == 0 || fs == 0) {
-        if (vs)
-            glDeleteShader(vs);
-        if (fs)
-            glDeleteShader(fs);
-        return 0;
-    }
-    GLuint program = glCreateProgram();
-    glAttachShader(program, vs);
-    glAttachShader(program, fs);
-    glLinkProgram(program);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-    GLint success = GL_FALSE;
-    glGetProgramiv(program, GL_LINK_STATUS, &success);
-    if (success != GL_TRUE) {
-        ADD_FAILURE() << "inline program failed to link\n" << GetProgramInfoLog(program);
-        glDeleteProgram(program);
-        return 0;
-    }
-    return program;
-}
-
-// Render a full frame of the fixed input color at one exposure and read it back.
-std::vector<unsigned char>
-RenderFullscreenExposure(GLuint program, const glm::vec3& in_color, float exposure) {
-    GLuint color_texture = 0, depth_rb = 0, fbo = 0, vao = 0;
-    glGenTextures(1, &color_texture);
-    glBindTexture(GL_TEXTURE_2D, color_texture);
-    glTexImage2D(GL_TEXTURE_2D,
-                 0,
-                 GL_RGBA8,
-                 kCaptureWidth,
-                 kCaptureHeight,
-                 0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glGenRenderbuffers(1, &depth_rb);
-    glBindRenderbuffer(GL_RENDERBUFFER, depth_rb);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, kCaptureWidth, kCaptureHeight);
-    glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_texture, 0);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_rb);
-    EXPECT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
-
-    glGenVertexArrays(1, &vao); // core profile requires a bound VAO for attribute-less draw
-    glBindVertexArray(vao);
-    glViewport(0, 0, kCaptureWidth, kCaptureHeight);
-    glDisable(GL_DEPTH_TEST);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    glUseProgram(program);
-    glUniform3f(glGetUniformLocation(program, "u_inColor"), in_color.x, in_color.y, in_color.z);
-    glUniform1f(glGetUniformLocation(program, "u_exposure"), exposure);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-
-    std::vector<unsigned char> pixels(static_cast<std::size_t>(kCaptureWidth) *
-                                      static_cast<std::size_t>(kCaptureHeight) * 4u);
-    glReadPixels(0, 0, kCaptureWidth, kCaptureHeight, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-
-    glDeleteVertexArrays(1, &vao);
-    glDeleteFramebuffers(1, &fbo);
-    glDeleteRenderbuffers(1, &depth_rb);
-    glDeleteTextures(1, &color_texture);
-    return pixels;
-}
-
 } // namespace
+
+TEST(AerialIllumination, TwilightVeilPreservesGroundRatio) {
+    namespace R = Luminumbra::Rendering;
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    Luminumbra::Test::DisplayProbe display;
+    // The measured ground-only ratio is .489. An unlit -5 degree sky must not
+    // collapse that ratio after the +2 degree veil has been composed.
+    const auto composite = [&](float ground, float radiance) {
+        const glm::vec3 mapped(display.pixel(glm::vec4(glm::vec3(radiance), 1)));
+        const auto mist = R::LitValleyMist(mapped, glm::vec3(1));
+        const float veil = glm::dot(glm::mix(mapped, mist, .7f), glm::vec3(.2126f, .7152f, .0722f));
+        const float opacity = .9f * R::AerialLitOpacity(radiance);
+        return ground * (1.0f - opacity) + veil * opacity;
+    };
+    EXPECT_GE(composite(48.9f / 255.0f, .003f) / composite(100.0f / 255.0f, .1f), .40f);
+}
 
 TEST(RenderCaptureTest, DeterministicMeshScenesProduceStableImages) {
     HiddenGlContext context;
@@ -821,7 +621,9 @@ TEST(RenderCaptureTest, DeterministicMeshScenesProduceStableImages) {
     }
 
     fs::create_directories(ArtifactRoot());
-    GLuint program = LinkBasicProgram();
+    const auto root = SourceRoot() / "res/shaders";
+    GLuint program =
+        Luminumbra::Test::ProbeShaders::LinkProgram(root / "basic.vert", root / "basic.frag");
     ASSERT_NE(program, 0u);
 
     std::vector<CaptureScene> scenes;
@@ -1138,25 +940,11 @@ glm::vec3 ExposedGreySurface(float elevationDegrees,
     return (sunDiffuse + moonDiffuse + 0.3f * 0.96f * ambient) * exposure;
 }
 
-// lighting_pass.frag's filmic curve, shipped grade and gamma, in display bytes.
-// This is a diffuse-surface calibration, not a prediction of whole-frame luma:
-// sky coverage, materials, specular, occlusion and weather vary in captures.
-float DisplayGreySurfaceLuma(const glm::vec3& exposed) {
-    glm::vec3 color =
-        exposed * (2.51f * exposed + 0.03f) / (exposed * (2.43f * exposed + 0.59f) + 0.14f);
-    const float gradeLuma = SceneLuminance(color);
-    color = glm::mix(glm::vec3(gradeLuma), color, 1.30f);
-    const float y = glm::clamp(gradeLuma, 0.0f, 1.0f);
-    const float toe = glm::min(y, 1.0f - y);
-    const float curvedToe = toe / (1.42f + (1.0f - 1.42f) * 2.0f * toe);
-    const float gradedY = y < 0.5f ? curvedToe : 1.0f - curvedToe;
-    color = glm::clamp(color * (gradedY / glm::max(y, 0.000001f)), 0.0f, 1.0f);
-    const float tone = glm::smoothstep(0.12f, 0.88f, gradeLuma);
-    const glm::vec3 tint =
-        glm::mix(glm::vec3(0.88f, 0.96f, 1.14f), glm::vec3(1.14f, 1.04f, 0.84f), tone);
-    color = glm::mix(color, color * tint, 0.55f) * glm::vec3(1.06f, 1.0f, 0.92f);
-    color = glm::pow(glm::clamp(color, 0.0f, 1.0f), glm::vec3(1.0f / 2.2f));
-    return 255.0f * SceneLuminance(glm::max(color, glm::vec3(3.5f / 255.0f)));
+// The diffuse card already includes the scene exposure. Apply only the shipped grade.
+float PresentedLuma(const Luminumbra::Test::DisplayProbe& display, const glm::vec3& exposed) {
+    auto grade = Luminumbra::Rendering::PostPass::cinematic_defaults();
+    grade.exposure = 1.f;
+    return 255.f * SceneLuminance(glm::vec3(display.pixel(glm::vec4(exposed, 1), grade)));
 }
 
 } // namespace
@@ -1207,18 +995,23 @@ TEST(TwilightScene, RisingFullMoonDoesNotLeaveAnAmbientTrough) {
 }
 
 TEST(TwilightScene, MoonlitSurfaceHasNavigableLumaAndMoonlessFloor) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    Luminumbra::Test::DisplayProbe display;
     // With the complete shipped grade, a cool full-moon 12% diffuse surface
     // must land in [35,60] display bytes. Retain the old moonless calibration.
     const glm::vec3 full = ExposedGreySurface(-30.0f, 1.0f, 1.0f) * 0.4f;
     const glm::vec3 moonless = ExposedGreySurface(-30.0f, 0.0f, 1.0f);
     EXPECT_GE(SceneLuminance(full), 0.03f);
     EXPECT_LE(SceneLuminance(full), 0.06f);
-    EXPECT_GE(DisplayGreySurfaceLuma(full), 35.0f);
-    EXPECT_LE(DisplayGreySurfaceLuma(full), 60.0f);
+    const auto full_luma = PresentedLuma(display, full);
+    EXPECT_GE(full_luma, 35.0f);
+    EXPECT_LE(full_luma, 60.0f);
     const glm::vec3 dayCard = ExposedGreySurface(24.0f, 0.0f, -1.0f) * 0.4f;
-    EXPECT_LE(DisplayGreySurfaceLuma(full), 0.5f * DisplayGreySurfaceLuma(dayCard));
+    EXPECT_LE(full_luma, 0.5f * PresentedLuma(display, dayCard));
     EXPECT_GE(SceneLuminance(moonless), 0.002f);
-    EXPECT_GE(DisplayGreySurfaceLuma(moonless), 6.0f);
+    EXPECT_GE(PresentedLuma(display, moonless), 6.0f);
     EXPECT_LT(SceneLuminance(moonless), SceneLuminance(full));
     EXPECT_EQ(ExposedGreySurface(-30.0f, 1.0f, -1.0f), moonless);
     // The shipped full-moon cast-shadow floor is 0.25. A 12% receiver must
@@ -1227,14 +1020,19 @@ TEST(TwilightScene, MoonlitSurfaceHasNavigableLumaAndMoonlessFloor) {
     // Half the daylight response is 45.6. A shadow floor of 44 on this card
     // would leave less than 4% contrast. Require a 5-15% drop, keep the soil
     // floor and check 44 on a shaded 18% grey card.
-    EXPECT_GE(DisplayGreySurfaceLuma(shaded), 35.0f);
-    EXPECT_GE(DisplayGreySurfaceLuma(shaded), 0.85f * DisplayGreySurfaceLuma(full));
-    EXPECT_LE(DisplayGreySurfaceLuma(shaded), 0.95f * DisplayGreySurfaceLuma(full));
-    EXPECT_GE(DisplayGreySurfaceLuma(shaded * 1.5f), 44.0f);
+    const auto shaded_luma = PresentedLuma(display, shaded);
+    EXPECT_GE(shaded_luma, 35.0f);
+    EXPECT_GE(shaded_luma, 0.85f * full_luma);
+    EXPECT_LE(shaded_luma, 0.95f * full_luma);
+    EXPECT_GE(PresentedLuma(display, shaded * 1.5f), 44.0f);
     EXPECT_LT(SceneLuminance(shaded), SceneLuminance(full));
 }
 
 TEST(TwilightScene, MoonlitDarkSoilStaysReadableThroughAstronomicalTwilight) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    Luminumbra::Test::DisplayProbe display;
     // Native captures contain dark soil and shaded slopes, not the old 30%
     // unoccluded grey calibration. Exercise a 12% diffuse receiver under the
     // shipped cast-shadow floor, including the low moon at night entrance.
@@ -1243,8 +1041,9 @@ TEST(TwilightScene, MoonlitDarkSoilStaysReadableThroughAstronomicalTwilight) {
             for (const float moonUp : {0.32f, 0.35f, 0.85f, 1.0f}) {
                 SCOPED_TRACE(::testing::Message() << sun << ' ' << phase << ' ' << moonUp);
                 const auto soil = ExposedGreySurface(sun, phase, moonUp, 0.25f) * 0.4f;
-                EXPECT_GE(DisplayGreySurfaceLuma(soil), 35.0f);
-                EXPECT_LE(DisplayGreySurfaceLuma(soil), 40.0f);
+                const auto soil_luma = PresentedLuma(display, soil);
+                EXPECT_GE(soil_luma, 35.0f);
+                EXPECT_LE(soil_luma, 40.0f);
             }
         }
     }
@@ -1752,6 +1551,23 @@ TEST(SunLightModel, NoonPinnedLowSunDimsAndReddensHorizonCutoff) {
     EXPECT_NEAR(luma(below), 0.0f, 1e-5f);
 }
 
+TEST(ExposureModel, BlackSurfacesKeepTheDisplayFloorWhileClearedSkyStaysBlack) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    using Luminumbra::Test::DisplayProbe;
+    DisplayProbe display;
+    const glm::vec4 black(0, 0, 0, .5f);
+    const auto ground = display.pixel(black);
+    const auto sky = display.pixel(black, {}, DisplayProbe::Surface::Sky);
+    for (int channel = 0; channel < 3; ++channel) {
+        EXPECT_NEAR(255.f * ground[channel], 4.f, .001f);
+        EXPECT_FLOAT_EQ(sky[channel], 0.f);
+    }
+    EXPECT_FLOAT_EQ(ground.a, black.a);
+    EXPECT_FLOAT_EQ(sky.a, black.a);
+}
+
 TEST(ExposureModel, ExposureScalesLuminanceMonotonicOnGpu) {
     HiddenGlContext context;
     if (!context.ready()) {
@@ -1759,12 +1575,13 @@ TEST(ExposureModel, ExposureScalesLuminanceMonotonicOnGpu) {
     }
     namespace R = Luminumbra::Rendering;
 
-    GLuint program = LinkInlineProgram(kExposureVert, kExposureFrag);
-    ASSERT_NE(program, 0u);
-
-    // A fixed mid-grey linear HDR input; three exposures chosen to stay below ACES
-    // saturation so the tonemapped luminance rises monotonically with exposure.
-    const glm::vec3 in_color{0.18f, 0.18f, 0.18f};
+    Luminumbra::Test::DisplayProbe display(kCaptureWidth, kCaptureHeight);
+    // Fixed mid-grey HDR input. Only exposure changes between full-frame captures.
+    const auto scene = display.solid({.18f, .18f, .18f, 1});
+    const auto capture_luma = [&](float exposure) {
+        const auto pixels = display.bytes(scene, GL_RGBA, {.exposure = exposure});
+        return CalculateImageMetrics(pixels).mean_luminance;
+    };
     const float exposures[3] = {
         R::kManualExposureMin * 3.0f, // ~0.3, a dark exposure
         R::kManualExposureM0,         // 1.12, the noon anchor
@@ -1772,8 +1589,7 @@ TEST(ExposureModel, ExposureScalesLuminanceMonotonicOnGpu) {
     };
     double luma[3];
     for (int i = 0; i < 3; ++i) {
-        luma[i] = CalculateImageMetrics(RenderFullscreenExposure(program, in_color, exposures[i]))
-                      .mean_luminance;
+        luma[i] = capture_luma(exposures[i]);
     }
     // The genuine two(+)-exposure capture pair: a larger exposure -> a strictly brighter
     // frame on real GPU pixels.
@@ -1787,15 +1603,9 @@ TEST(ExposureModel, ExposureScalesLuminanceMonotonicOnGpu) {
     LensSettings stopped{};
     stopped.aperture_f = 8.0f;
     const float stop_mult = R::ManualExposureMultiplier(stopped);
-    const double stop_luma =
-        CalculateImageMetrics(RenderFullscreenExposure(program, in_color, stop_mult))
-            .mean_luminance;
-    const double noon_luma =
-        CalculateImageMetrics(RenderFullscreenExposure(program, in_color, R::kManualExposureM0))
-            .mean_luminance;
+    const double stop_luma = capture_luma(stop_mult);
+    const double noon_luma = capture_luma(R::kManualExposureM0);
     EXPECT_LT(stop_luma, noon_luma) << "stopping down (" << stop_mult << ") should darken vs noon";
-
-    glDeleteProgram(program);
 }
 
 // ===========================================================================

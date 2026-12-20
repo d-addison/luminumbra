@@ -6567,6 +6567,58 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         preview = read(CLIENT / "rendering/static_preview/StaticRenderer.cpp")
         self.assertLess(preview.index("impl.post.execute("), preview.index("glReadPixels("))
 
+    def test_display_probes_run_the_production_post_shader(self):
+        directory = ROOT / "test/rendering"
+        probes = {
+            "FarWorldFogGl_test.cpp": (
+                "ProductionMistUsesSkyLightAndNightExtinctionIsNeutral",
+                "ProductionMoonlitGroundIsDimAndKeepsMaterialChroma",
+                "GrassDoesNotBrightenOrFlashGreenWhenTheSunSets",
+            ),
+            "render_smoke_test.cpp": (
+                "class SkyDomeProbe", "struct ControlledSkyCapture",
+                "EmissiveCalibrationMonotonic", "RoughAmbientReflectionMatchesIntegratedGgx",
+                "ReversedDepthCloudMaskPreservesDistantGeometry",
+            ),
+            "render_capture_test.cpp": (
+                "ExposureScalesLuminanceMonotonicOnGpu", "TwilightVeilPreservesGroundRatio",
+                "BlackSurfacesKeepTheDisplayFloorWhileClearedSkyStaysBlack",
+                "MoonlitSurfaceHasNavigableLumaAndMoonlessFloor",
+                "MoonlitDarkSoilStaysReadableThroughAstronomicalTwilight",
+            ),
+        }
+        # Inspect raw GLSL strings too. Renaming a replica must not evade the guard.
+        replica = (r"\b(?:NeutralDisplay(?:Level)?|GradedDisplay|CinematicGrade|probeDisplay|"
+                   r"kExposureFrag|DisplayGreySurfaceLuma|curvedToe|gradeLuma)\b|"
+                   r"\b2\.(?:51|43)f?\b|\b1(?:\.0?)?f?\s*/\s*2\.2f?\b|3\.5f?\s*/\s*255|"
+                   r"\b1\.30f\s*,\s*1\.42f")
+        for name, sites in probes.items():
+            source = read(directory / name)
+            with self.subTest(file=name):
+                self.assertIsNone(re.search(replica, source))
+                self.assertIn('#include "DisplayProbe.h"', source)
+                self.assertIn("PostPass::cinematic_defaults()", source)
+                for site in sites:
+                    with self.subTest(site=site):
+                        body = mask_cpp(block(source, site))
+                        self.assertIn("DisplayProbe", body)
+                        self.assertRegex(body, r"\.(pixel|present|bytes)\(|PresentedLuma\(display,")
+        capture = read(directory / "render_capture_test.cpp")
+        self.assertIn("display.pixel(", block(capture, "float PresentedLuma("))
+        helper = read(directory / "DisplayProbe.h")
+        self.assertNotRegex(helper, replica)
+        init = block(helper, "explicit DisplayProbe(")
+        self.assertIn("program_ = ProbeShaders::LinkProgram(", init)
+        self.assertIn('"res/shaders/post.frag"', init)
+        draw = block(helper, "void draw(")
+        for token in ("glUseProgram(program_)", "setGrade(program_, grade)",
+                      "glDrawArrays(GL_TRIANGLES, 0, 3)", "glReadPixels("):
+            self.assertIn(token, draw)
+        for uniform in ("u_scene", "u_lookLut", "u_sceneDepth", "u_skyDomeUngraded",
+                        "u_exposure", "u_saturation", "u_contrast", "u_lightWarmth",
+                        "u_shadowTint", "u_highlightTint", "u_splitToneStrength"):
+            self.assertIn(f'"{uniform}"', helper)
+
     def test_gbuffer_finish_codec_preserves_legacy_channels(self):
         static = read(ROOT / "res/shaders/static_asset.frag")
         self.assertIn('#include "gbuffer_finish.glsl"', static)
