@@ -1724,6 +1724,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         kit_texture
         gtest_main
         glfw
+        Diligent-Common
         Diligent-GraphicsEngineOpenGL-static
         Diligent-GraphicsEngineVk-static
     )

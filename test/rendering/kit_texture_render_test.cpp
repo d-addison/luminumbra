@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -74,13 +75,19 @@ constexpr Formats kMask{StaticStorage::Bc7,
                         StaticStorage::Bc5,
                         StaticStorage::Bc4,
                         StaticStorage::Bc7};
+constexpr Formats kHdr{StaticStorage::Bc7,
+                       StaticStorage::Bc7,
+                       StaticStorage::Bc5,
+                       StaticStorage::Bc7,
+                       StaticStorage::Bc6h};
 
 // Without formats the part samples the PNG reference maps.
 StaticFrame Render(StaticRenderer& renderer,
                    const fs::path& root,
                    const std::string& name,
                    const Formats* formats,
-                   bool fallback) {
+                   bool fallback,
+                   bool probeMask = false) {
     const auto mesh = root / (name + ".lmesh");
     auto material = std::make_shared<StaticMaterial>();
     material->identity = mesh.string() + (fallback ? "#fallback" : "");
@@ -90,10 +97,15 @@ StaticFrame Render(StaticRenderer& renderer,
         renderer.LoadKitTextures(*material, mesh.string(), 0, fallback);
         const auto& maps = material->textures;
         Check(formats == &kMask || maps[1].texture == maps[3].texture, "ORM uploaded twice");
-        for (std::size_t i = 0; i < formats->size(); ++i)
-            Check(maps[i].texture &&
-                      maps[i].texture->storage == (fallback ? StaticStorage::Rgba8 : (*formats)[i]),
+        for (std::size_t i = 0; i < formats->size(); ++i) {
+            const auto storage = (*formats)[i];
+            const auto cpu =
+                storage == StaticStorage::Bc6h ? StaticStorage::Rgba16f : StaticStorage::Rgba8;
+            Check(maps[i].texture && maps[i].texture->storage == (fallback ? cpu : storage),
                   "Unexpected transcode format");
+            if (storage == StaticStorage::Bc6h || storage == StaticStorage::Bc4)
+                Check(maps[i].texture->encoding == StaticEncoding::Linear, "Expected linear map");
+        }
         if (!fallback) {
             // BC5's second BC4 block must encode normal Y, never opaque alpha.
             const auto& normal = maps[2].texture->mips.front().rgba8;
@@ -101,6 +113,12 @@ StaticFrame Render(StaticRenderer& renderer,
         }
     } else {
         LoadPng(*material, root);
+    }
+    if (probeMask) {
+        // Sample the resident occlusion map through RGB emission to see all three channels.
+        material->identity += "#mask-rgb";
+        material->textures[4] = material->textures[3];
+        material->emissive = {1, 1, 1};
     }
     auto scene = std::make_shared<StaticDrawSnapshot>();
     auto& draw = scene->draws.emplace_back();
@@ -117,7 +135,34 @@ StaticFrame Render(StaticRenderer& renderer,
     view.revision = 1;
     const auto projection = glm::perspectiveRH_ZO(glm::radians(45.0), 1.0, 100.0, .1);
     std::copy_n(glm::value_ptr(projection), 16, view.projection.begin());
-    return renderer.Render(RenderView::Validate(view), scene);
+    StaticRenderOptions options;
+    options.read_material_planes = probeMask || formats == &kHdr;
+    return renderer.Render(RenderView::Validate(view), scene, options);
+}
+
+void CompareLinear(const StaticFrame& gpu, const StaticFrame& cpu, bool mask) {
+    Check(gpu.coverage8 == cpu.coverage8 &&
+              gpu.material.emissive_rgb.size() == 3 * gpu.coverage8.size() &&
+              cpu.material.emissive_rgb.size() == gpu.material.emissive_rgb.size(),
+          "Missing linear material pixels");
+    std::array<float, 3> peak{};
+    for (std::size_t i = 0; i < gpu.coverage8.size(); ++i) {
+        if (!gpu.coverage8[i])
+            continue;
+        for (std::size_t c = 0; c < 3; ++c) {
+            const float value = gpu.material.emissive_rgb[3 * i + c];
+            // The CPU mask replicates R into RGB. RGTC1 returns (R, 0, 0, 1).
+            const float expected = mask && c != 0 ? 0 : cpu.material.emissive_rgb[3 * i + c];
+            const float tolerance = mask ? .01f : .002f * std::max(1.f, expected);
+            Check(std::isfinite(expected) && std::abs(value - expected) <= tolerance,
+                  mask ? "BC4 channel mismatch" : "BC6H linear emission mismatch");
+            peak[c] = std::max(peak[c], value);
+        }
+    }
+    if (mask)
+        Check(peak[0] > .65f && peak[0] < .9f, "Missing BC4 mask gradient");
+    else
+        Check(peak[0] > 1 && peak[1] > 1 && peak[2] > 20, "Missing linear HDR sky or sun");
 }
 
 void Compare(const StaticFrame& reference, const StaticFrame& actual) {
@@ -165,6 +210,7 @@ int main(int argc, char** argv) {
             }
         }
         const auto reference = Render(renderer, root, "png", nullptr, false);
+        StaticFrame gpuMask, gpuHdr;
         for (const bool fallback : {false, true}) {
             Compare(reference, Render(renderer, root, "basis", &kBasis, fallback));
             Compare(reference, Render(renderer, root, "bc", &kDirect, fallback));
@@ -175,6 +221,20 @@ int main(int argc, char** argv) {
             Check(mask.coverage8 == reference.coverage8 && mask.draw_count == 1 &&
                       mask.uploaded_textures == 1,
                   "Mask part coverage or upload count mismatch");
+            auto probe = Render(renderer, root, "mask", &kMask, fallback, true);
+            Check(probe.coverage8 == reference.coverage8 && probe.uploaded_textures == 0,
+                  "Expected resident mask");
+            auto hdr = Render(renderer, root, "hdr", &kHdr, fallback);
+            Check(hdr.coverage8 == reference.coverage8 && hdr.draw_count == 1 &&
+                      hdr.uploaded_textures == 1,
+                  "HDR part coverage or upload count mismatch");
+            if (fallback) {
+                CompareLinear(gpuMask, probe, true);
+                CompareLinear(gpuHdr, hdr, false);
+            } else {
+                gpuMask = std::move(probe);
+                gpuHdr = std::move(hdr);
+            }
         }
         return 0;
     } catch (const std::exception& error) {

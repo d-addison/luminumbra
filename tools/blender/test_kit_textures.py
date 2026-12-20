@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_part_admission import part, surface, texture, write_glb
 from validate_glb import report_for_path
 
@@ -201,6 +202,17 @@ def run_direct(processor, root, original, basis, process):
     actual = [h for i, h in enumerate(halves) if i % 4 != 3]
     error = sum((a - b)**2 for a, b in zip(actual, expected, strict=True))
     assert error <= .0025 * sum(b * b for b in expected), error
+    # The kit sidecar can bind a linear sky to emission without a glTF HDR extension.
+    shutil.copyfile(root / "bc.lmesh", root / "hdr.lmesh")
+    emission = index["maps"][3]
+    assert emission["kind"] == "emissive"
+    emission.update(kind="hdr", source_bytes=(root / "sky.hdr").stat().st_size,
+                    sha256=hashlib.sha256(sky).hexdigest(), ktx2_bytes=len(sky),
+                    rgba8_bytes=8 * sum(max(1, 16 >> i) * max(1, 8 >> i) for i in range(5)),
+                    desktop_bytes=levels(16, 8, 16), levels=5)
+    for row, blob in zip(index["maps"], [*blobs[:3], sky], strict=True):
+        (root / f"hdr.lmesh{row['suffix']}").write_bytes(blob)
+    (root / "hdr.lmesh.textures.json").write_text(json.dumps(index), encoding="utf-8")
     # Per-texel noise in one channel is beyond BC6H endpoints and is refused.
     noise = [rgbe(.02 + x * .5, .1 + y * .8, 3 + x * y % 5 * 10) for y in range(8) for x in range(16)]
     (root / "noise.hdr").write_bytes(header + b"".join(noise))
@@ -337,8 +349,9 @@ def run(processor, root, render, diligent):
             (root / f"{name}.lmesh.textures.json").write_text(json.dumps(index), encoding="utf-8")
         subprocess.run([render, root], check=True)
     if diligent:
-        for mesh in ("basis.lmesh", "bc.lmesh"):
-            subprocess.run([diligent, "--gtest_filter=RhiDeviceBringupGpu.*DeviceCreatesHeadless"],
+        for mesh in ("basis.lmesh", "bc.lmesh", "mask.lmesh", "hdr.lmesh"):
+            subprocess.run([diligent, "--gtest_filter=RhiDeviceBringupGpu.*DeviceCreatesHeadless",
+                            "--gtest_fail_if_no_test_selected"],
                            env=dict(os.environ, LUMINUMBRA_TEST_KIT_MESH=str(root / mesh)), check=True)
 
 

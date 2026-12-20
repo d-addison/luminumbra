@@ -246,14 +246,14 @@ std::string StaticRenderer::ModulePath() {
 void StaticRenderer::LoadKitTextures(StaticMaterial& material,
                                      const std::string& mesh,
                                      std::size_t material_index,
-                                     bool force_rgba8) {
+                                     bool force_uncompressed) {
     if (std::this_thread::get_id() != m_impl->owner)
         throw std::runtime_error("Static renderer must be used on its owning thread");
     glfwMakeContextCurrent(m_impl->window);
     Kit::LoadTextures(material,
                       Utf8Path(mesh),
                       material_index,
-                      force_rgba8 ? Kit::TextureSupport{} : Rhi::Gl::KitTextureSupport());
+                      force_uncompressed ? Kit::TextureSupport{} : Rhi::Gl::KitTextureSupport());
 }
 
 StaticFrame StaticRenderer::Render(const RenderView& view,
