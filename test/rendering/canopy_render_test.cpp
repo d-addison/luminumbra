@@ -6,11 +6,27 @@
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h"
 #include "rendering/ImpostorBake.h"
+#include "rendering/RenderPipeline.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/GBufferPass.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <iostream>
+#include <memory>
+#include <vector>
+
+namespace Luminumbra::Rendering {
+struct TextureFileTestPeer {
+    static void AllocateTreeArrays(RenderPipeline& pipeline) {
+        pipeline.init_static_model_texture_array();
+    }
+};
+} // namespace Luminumbra::Rendering
 
 namespace CanopyTest {
 namespace {
@@ -220,6 +236,104 @@ TEST_F(CanopyRender, BakeChecksEveryLevelAgainstIndependentViews) {
     const auto bad = BakeCanopyAtlas(damaged, stand.materials);
     EXPECT_FALSE(bad.drawable());
     EXPECT_NE(bad.error.find("silhouette"), std::string::npos) << bad.error;
+}
+
+// A square card pitched almost edge-on. At four metres the centre pixel covers
+// about 3 texels across and 26 along the card. The elliptical cutouts project
+// to roughly round leaves, but an isotropic mip merges each row into a stripe.
+void UploadLeafCutouts(GLuint texture) {
+    constexpr int size = 512;
+    std::vector<std::array<std::uint8_t, 4>> pixels;
+    pixels.reserve(size * size);
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            const float u = (static_cast<float>(x % 16) - 7.5f) / 6.f;
+            const float v = (static_cast<float>(y % 128) - 63.5f) / 56.f;
+            const std::uint8_t alpha = u * u + v * v < 1.f ? 255 : 0;
+            pixels.push_back({64, 255, 32, alpha});
+        }
+    }
+    glTextureSubImage3D(
+        texture, 0, 0, 0, 0, size, size, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glGenerateTextureMipmap(texture);
+}
+
+double CanopyStreakRatio(Stand& stand, Camera& camera) {
+    const auto counts = stand.draw(camera);
+    EXPECT_EQ(counts.parts, 3u);
+    EXPECT_EQ(counts.quads, 0u);
+    // Stay inside the card's left and right edges. Use green albedo so that
+    // lighting, normal maps and temporal history cannot hide the cutout gaps.
+    constexpr int width = 64, height = 28;
+    std::array<std::array<std::uint8_t, 4>, width * height> crop{};
+    glGetTextureSubImage(stand.pass.gbuffer().albedo_texture,
+                         0,
+                         (side - width) / 2,
+                         (side - height) / 2,
+                         0,
+                         width,
+                         height,
+                         1,
+                         GL_RGBA,
+                         GL_UNSIGNED_BYTE,
+                         static_cast<GLsizei>(sizeof(crop)),
+                         crop.data());
+    EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+    double rows = 0, columns = 0;
+    for (std::size_t i = 0; i < crop.size(); ++i) {
+        if (i >= width)
+            rows += std::abs(crop[i][1] - crop[i - width][1]);
+        if (i % width)
+            columns += std::abs(crop[i][1] - crop[i - 1][1]);
+    }
+    EXPECT_GT(rows, 255 * width);
+    return rows / std::max(columns, 1.);
+}
+
+TEST_F(CanopyRender, NearGrazingLeavesRetainGapsAcrossRows) {
+    if (!GLAD_GL_VERSION_4_6 &&
+        glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") != GLFW_TRUE &&
+        glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") != GLFW_TRUE) {
+        GTEST_SKIP() << "Anisotropic filtering unavailable";
+    }
+
+    auto pipeline = std::make_unique<RenderPipeline>();
+    TextureFileTestPeer::AllocateTreeArrays(*pipeline);
+    Stand stand;
+    ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
+    stand.init(false);
+    stand.input.static_model_texture_array = pipeline->static_model_texture_array();
+    stand.input.static_model_normal_array = pipeline->static_model_normal_array();
+    stand.input.static_model_surface_array = pipeline->static_model_surface_array();
+    UploadLeafCutouts(stand.input.static_model_texture_array);
+    const auto footprint = [](GLuint texture) {
+        GLfloat value = 0;
+        glGetTextureParameterfv(texture, GL_TEXTURE_MAX_ANISOTROPY, &value);
+        return value;
+    };
+    const auto albedo = footprint(stand.input.static_model_texture_array);
+    EXPECT_FLOAT_EQ(albedo, footprint(stand.input.static_model_normal_array));
+    EXPECT_FLOAT_EQ(albedo, footprint(stand.input.static_model_surface_array));
+    EXPECT_LE(albedo, 8.f);
+
+    const glm::vec3 normal = glm::normalize(glm::vec3(0, -8, 1));
+    const std::vector<Vertex> card{{{-1, 3.375f, -1}, normal, {0, 0}},
+                                   {{1, 3.375f, -1}, normal, {1, 0}},
+                                   {{1, 3.625f, 1}, normal, {1, 1}},
+                                   {{-1, 3.625f, 1}, normal, {0, 1}}};
+    stand.pass.register_cached_mesh(Canopy::Key(2),
+                                    MeshLoader::CreateFromArrays(card, {0, 1, 2, 0, 2, 3}));
+    stand.plant({});
+    Camera camera({0, 3.5f, 4});
+    const double production = CanopyStreakRatio(stand, camera);
+    // Replay the same mesh, time and mips with the old isotropic footprint.
+    glTextureParameterf(stand.input.static_model_texture_array, GL_TEXTURE_MAX_ANISOTROPY, 1.f);
+    const double isotropic = CanopyStreakRatio(stand, camera);
+    std::cout << "Near canopy row/column gradients " << production << " (isotropic " << isotropic
+              << ")\n";
+    constexpr double streakLimit = 2.5;
+    EXPECT_GT(isotropic, streakLimit);
+    EXPECT_LT(production, streakLimit);
 }
 
 TEST_F(CanopyRender, OneQuadPerTransformAndCameraHistory) {
