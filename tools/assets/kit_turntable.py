@@ -62,11 +62,10 @@ def prepare(doc):
     for i, material in enumerate(materials):
         key = f"material{i}"
         name = material.get("name", key)
-        if material.get("alphaMode") == "BLEND":
-            raise ValueError(f"{name}: glass requires mesh OIT, cannot substitute an opaque draw")
         extras = material.get("extras")
         extras = extras if isinstance(extras, dict) else {}
-        finish = extras.get(kit_finish.CLASS_KEY, kit_finish.TABLE["default"])
+        default = "glass" if material.get("alphaMode") == "BLEND" else kit_finish.TABLE["default"]
+        finish = extras.get(kit_finish.CLASS_KEY, default)
         roughness = material.get("pbrMetallicRoughness", {}).get("roughnessFactor", 1)
         result[key] = {"name": name, "index": i, "finish": finish, "roughness_factor": roughness}
         material["extras"] = {**extras, "luminumbra.material_id": key}
@@ -100,6 +99,17 @@ def compile_prefab(work, processor, doc, binary):
 
 
 def check_response(material):
+    if material["finish"] == "glass":
+        transmission = material.get("glass_transmission_rgb")
+        delta = material.get("glass_rendered_delta")
+        # Allow quantization error when the RGB slopes are recovered from 8-bit captures.
+        if (not isinstance(transmission, list) or len(transmission) != 3
+                or not all(type(v) in (int, float) and math.isfinite(v) and -.05 <= v <= 1.05
+                           for v in transmission)
+                or type(delta) not in (int, float) or not math.isfinite(delta)
+                or not 1 / 255 < delta <= 1):
+            raise ValueError(f"{material['name']}: missing glass response")
+        return
     peak, off = material["specular_peak"], material["specular_off_axis"]
     # Even fully rough GGX retains a broad lobe. Glossy metals concentrate
     # considerably more energy at the mirror angle.
@@ -149,13 +159,13 @@ def capture(path, output, processor, renderer):
             raise ValueError(f"{path.name}: insufficient frame coverage in {rig}")
     responses = result.pop("responses")
     result["materials"] = []
+    if not responses or set(responses) - materials.keys():
+        raise ValueError("missing material binding")
     for key, source in materials.items():
         if key in responses:
-            material = {**source, **responses[key]}
+            material = {**responses[key], **source}
             check_response(material)
             result["materials"].append(material)
-    if not responses or len(result["materials"]) != len(responses):
-        raise ValueError("missing material binding")
     output.mkdir(parents=True, exist_ok=True)
     for index, (frame, (rig, elevation, azimuth)) in enumerate(zip(frames, VIEWS, strict=True)):
         frame["file"] = f"{rig}-{elevation}-{azimuth:03d}.png"

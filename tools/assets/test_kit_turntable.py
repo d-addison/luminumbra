@@ -1,6 +1,7 @@
 """Software GL controls for pinned kit look evidence. Uses no producer files."""
 
 import argparse
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -64,6 +65,36 @@ def hashes(directory):
             for p in directory.rglob("*") if p.is_file()}
 
 
+def glass_fixture(directory, refractive=False, mixed=False):
+    doc, binary = make_document(skinned=False)
+    glass = {"name": "glass_pane", "alphaMode": "BLEND",
+             "pbrMetallicRoughness": {"baseColorFactor": [.5, .8, 1, 1 if refractive else .35],
+                                      "metallicFactor": 0, "roughnessFactor": .25}}
+    if refractive:
+        glass["extensions"] = {
+            "KHR_materials_transmission": {"transmissionFactor": .95},
+            "KHR_materials_volume": {"thicknessFactor": .4, "attenuationColor": [.2, .65, 1],
+                                     "attenuationDistance": 1},
+            "KHR_materials_ior": {"ior": 1.5}}
+        doc["extensionsUsed"] = list(glass["extensions"])
+    doc["materials"] = [glass]
+    doc["meshes"][0]["primitives"][0]["material"] = 0
+    if mixed:
+        glass["extras"] = {"luminumbra_material_class": "glass"}
+        doc["materials"].append({"name": "brass", "pbrMetallicRoughness": {
+            "baseColorFactor": [.6, .4, .2, 1], "metallicFactor": 1, "roughnessFactor": .45},
+            "extras": {"luminumbra_material_class": "painted_worn_metal"}})
+        opaque = copy.deepcopy(doc["meshes"][0])
+        opaque["primitives"][0]["material"] = 1
+        doc["meshes"].append(opaque)
+        # The small opaque backing alone cannot meet the coverage threshold.
+        doc["nodes"].append({"mesh": 1, "translation": [.1, .1, -.05], "scale": [.2, .2, 1]})
+        doc["scenes"][0]["nodes"].append(1)
+    path = directory / "glass.glb"
+    write_glb(path, doc, binary)
+    return path
+
+
 class Turntable(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -86,6 +117,52 @@ class Turntable(unittest.TestCase):
             turntable.check_response({"finish": "matte_dielectric", "name": "chalk",
                                       "roughness_factor": .8,
                                       "specular_peak": .24, "specular_off_axis": .01})
+
+    def test_glass_response(self):
+        material = {"finish": "glass", "name": "glass", "glass_rendered_delta": .1,
+                    "glass_transmission_rgb": [.3, .6, .9]}
+        turntable.check_response(material)
+        for field, values in (("glass_rendered_delta", (0, float("nan"))),
+                              ("glass_transmission_rgb", ([float("nan"), .5, .5],
+                                                          [-.2, .5, .5], [1.2, .5, .5], []))):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, "missing glass response"):
+                        turntable.check_response({**material, field: value})
+
+    def test_prepare_glass(self):
+        for refractive in (False, True):
+            for mixed in (False, True):
+                with self.subTest(refractive=refractive, mixed=mixed):
+                    doc, _ = turntable.read_source(glass_fixture(self.root, refractive, mixed))
+                    self.assertEqual(turntable.prepare(doc)["material0"]["finish"], "glass")
+
+    def test_glass_turntables(self):
+        processor, renderer = self.tools()
+        for refractive in (False, True):
+            for mixed in (False, True):
+                with self.subTest(refractive=refractive, mixed=mixed):
+                    path = glass_fixture(self.root, refractive, mixed)
+                    # Admission and capture must agree for both glass contracts.
+                    doc, _ = turntable.read_source(path)
+                    self.assertEqual(turntable.prepare(doc)["material0"]["finish"], "glass")
+                    result = turntable.capture(path, self.root / "glass-output",
+                                               processor, renderer)
+                    self.assertEqual(len(result["materials"]), 2 if mixed else 1)
+                    glass = next(m for m in result["materials"] if m["finish"] == "glass")
+                    self.assertGreater(glass["glass_rendered_delta"], 1 / 255)
+                    red, green, blue = glass["glass_transmission_rgb"]
+                    self.assertGreater(red, 0)
+                    self.assertLess(red, green)
+                    self.assertLess(green, blue)
+                    for rig in ("studio", "dawn"):
+                        self.assertGreater(max(f["coverage"] for f in result["frames"]
+                                               if f["rig"] == rig), .1)
+                    if mixed:
+                        metal = next(m for m in result["materials"] if m["finish"] != "glass")
+                        self.assertGreater(metal["specular_peak"],
+                                           4 * metal["specular_off_axis"])
+                    self.assertEqual(len(list((self.root / "glass-output").glob("*.png"))), 32)
 
     def test_look_refusals(self):
         for fault, rule in (("inverted", "inverted normals"), ("missing", "missing texture"),

@@ -34,11 +34,16 @@ def decode(data, kind, processor):
 def roles(doc):
     for material in doc.get("materials", []):
         pbr = material.get("pbrMetallicRoughness", {})
+        extensions = material.get("extensions", {})
+        volume = extensions.get("KHR_materials_volume", {})
+        transmission = extensions.get("KHR_materials_transmission", {})
         for obj, slot, kind in ((pbr, "baseColorTexture", "color"),
                                 (pbr, "metallicRoughnessTexture", "orm"),
                                 (material, "occlusionTexture", "orm"),
                                 (material, "normalTexture", "normal"),
-                                (material, "emissiveTexture", "emissive")):
+                                (material, "emissiveTexture", "emissive"),
+                                (volume, "thicknessTexture", "orm"),
+                                (transmission, "transmissionTexture", "orm")):
             if slot in obj:
                 yield obj[slot]["index"], kind
 

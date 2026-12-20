@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
@@ -172,6 +173,63 @@ class GlassTests(unittest.TestCase):
                 material = {**GLASS, "pbrMetallicRoughness": pbr, "extensions": extensions,
                             "extras": {"luminumbra_material_class": data["class"]}}
                 self.assertEqual(rules(*with_material(material, textures=[{}]), "kit"), set())
+
+    def test_missing_glass_uv_has_one_specific_finding(self) -> None:
+        for slot, extension in (("thicknessTexture", "volume"),
+                                ("transmissionTexture", "transmission")):
+            with self.subTest(slot=slot):
+                extensions = {"KHR_materials_transmission": {"transmissionFactor": .95}}
+                extensions.setdefault("KHR_materials_" + extension, {})[slot] = {
+                    "index": 0, "texCoord": 1}
+                document, binary = with_material({
+                    **GLASS, "pbrMetallicRoughness": {"metallicFactor": 0},
+                    "extensions": extensions}, textures=[{}], extensionsUsed=list(extensions))
+                attributes = document["meshes"][0]["primitives"][0]["attributes"]
+                attributes["TEXCOORD_1"] = attributes["TEXCOORD_0"]
+                self.assertEqual(rules(document, binary, "kit"), set())
+                del attributes["TEXCOORD_1"]
+                validator = Validator(Path("glass.glb"), document, binary, "kit")
+                validator.validate()
+                self.assertEqual([f["rule_id"] for f in validator.findings],
+                                 ["material.glass_volume"])
+                self.assertIn("TEXCOORD_1", validator.findings[0]["message"])
+
+        # An opaque base colour still requires its selected UV set.
+        document, binary = with_material({})
+        del document["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"]
+        self.assertEqual(rules(document, binary, "kit"), {"attribute.texcoord"})
+
+    def test_ktx2_glass_maps_are_bound_as_linear_data(self) -> None:
+        # Constructing the kit validator installs its sibling module search path.
+        Validator(Path("glass.glb"), {}, b"", "kit")
+        import kit_basis
+
+        for slot, extension in (("thicknessTexture", "volume"),
+                                ("transmissionTexture", "transmission")):
+            with self.subTest(slot=slot):
+                extensions = {"KHR_materials_transmission": {"transmissionFactor": .95}}
+                extensions.setdefault("KHR_materials_" + extension, {})[slot] = {"index": 0}
+                document, binary = with_material({
+                    **GLASS, "pbrMetallicRoughness": {"metallicFactor": 0},
+                    "extensions": extensions}, extensionsUsed=[*extensions, kit_basis.EXTENSION],
+                    extensionsRequired=[kit_basis.EXTENSION])
+                payload = b"glass-map-payload"
+                document["bufferViews"].append({"buffer": 0, "byteOffset": len(binary),
+                                                "byteLength": len(payload)})
+                document["images"] = [{"mimeType": "image/ktx2",
+                                       "bufferView": len(document["bufferViews"]) - 1}]
+                document["textures"] = [{"extensions": {kit_basis.EXTENSION: {"source": 0}}}]
+                binary += payload
+                document["buffers"][0]["byteLength"] = len(binary)
+                # Isolate binding from the native decoder; codec integration has its own suite.
+                decoded = (1, 1, 4, b"\xff" * 4)
+                with mock.patch.object(kit_basis, "decode", return_value=decoded) as decode:
+                    self.assertEqual(rules(document, binary, "kit"), set())
+                    decode.assert_called_once_with(payload, "orm", None)
+                    decode.reset_mock()
+                    del extensions["KHR_materials_" + extension][slot]
+                    self.assertEqual(rules(document, binary, "kit"), {"material.texture"})
+                    decode.assert_not_called()
 
     def test_transmission_on_opaque_glass_stays_refused(self) -> None:
         document, binary = with_material({
