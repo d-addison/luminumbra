@@ -4,10 +4,12 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "rendering/Camera.h"
+#include "rendering/LandmarkVolumes.h"
 #include "rendering/RenderContext.h"
 #include "rendering/Shader.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -120,6 +122,55 @@ protected:
         return result;
     }
 };
+
+TEST_F(GroundCoverTest, LandmarkEditsRetireCachedSlotsAndRestoreBothBuffers) {
+    ScopedPass cpu, gpu;
+    const auto tile = Tile(1, 1, 2, 0.6f);
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        ASSERT_NO_FATAL_FAILURE(Start(*pass, pass == &gpu.pass()));
+        Flat(*pass, tile);
+        Rebuild(*pass, {tile}, 1);
+    }
+    const auto original = cpu.pass().instances();
+    ASSERT_FALSE(original.empty());
+    ExpectSame(original, GpuRecords());
+
+    auto expected = original;
+    std::erase_if(expected, [](const Record& r) {
+        const float x = r.pos[0] - 24, z = r.pos[2] - 24;
+        return x * x + z * z <= 36 && r.size[1] > 0.55f;
+    });
+    ASSERT_LT(expected.size(), original.size());
+    ASSERT_FALSE(expected.empty());
+    Luminumbra::Rendering::LandmarkVolumes rules;
+    rules.protect_radius({24, 24}, 6, 0.55f);
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        pass->set_landmark_volumes(rules);
+        Rebuild(*pass, {tile}, 2);
+    }
+    ExpectSame(expected, cpu.pass().instances());
+    ExpectSame(expected, GpuRecords());
+    Luminumbra::Rendering::LandmarkVolumes frame;
+    frame.frame({{-1000, 24}, {32, 24}, 0.008f});
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        pass->set_landmark_volumes(frame);
+        Rebuild(*pass, {tile}, 3);
+    }
+    ExpectSame(cpu.pass().instances(), GpuRecords());
+    std::array<unsigned, 4> counts{};
+    for (const auto& record : cpu.pass().instances()) {
+        const auto band = static_cast<unsigned>(std::abs(record.pos[2] - 24) / 2);
+        ++counts[std::min(band, 3u)];
+    }
+    for (std::size_t i = 1; i < counts.size(); ++i)
+        EXPECT_GT(counts[i], counts[i - 1]);
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        pass->set_landmark_volumes({});
+        Rebuild(*pass, {tile}, 4);
+    }
+    ExpectSame(original, cpu.pass().instances());
+    ExpectSame(original, GpuRecords());
+}
 
 TEST_F(GroundCoverTest, OnlyOrderedBiomeKeysReachBothBuffers) {
     ScopedPass cpu, gpu;

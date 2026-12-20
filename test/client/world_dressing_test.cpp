@@ -11,12 +11,15 @@
 
 #include "WorldDressing.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "rendering/LandmarkVolumes.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <type_traits>
 
@@ -342,4 +345,35 @@ TEST(WorldDressing, ScatterStreamSharedAcrossLayers) {
     ASSERT_GT(a.bushes.size(), 0u);
     ASSERT_GT(b.bushes.size(), 0u);
     EXPECT_NE(HashBushes(a), HashBushes(b)); // bushes continue the stream after rocks
+}
+
+TEST(WorldDressing, LandmarkProtectionFiltersFinalScaleWithoutMovingOtherLayers) {
+    auto params = SyntheticParams();
+    params.tree_height_m = 8;
+    params.rock_tops.assign(3, 1);
+    params.bush_tops.assign(5, 1);
+    const auto callbacks = SyntheticCallbacks();
+    const auto original = ComputeWorldDressing(params, callbacks);
+    auto expected = original;
+    const auto inside = [](glm::vec3 p) {
+        return std::hypot(p.x - 100, p.z + 40) <= 600;
+    };
+    std::erase_if(expected.trees,
+                  [&](const auto& t) { return inside(t.position) && 8 * t.eff_scale > 2; });
+    std::erase_if(expected.rocks, [&](const auto& r) {
+        return inside(r.position) && r.scale.y - 0.35f * r.scale.x > 2;
+    });
+    std::erase_if(expected.bushes, [&](const auto& b) {
+        return inside(b.position) && b.scale.y - 0.12f * b.scale.x > 2;
+    });
+    ASSERT_LT(expected.trees.size(), original.trees.size());
+    ASSERT_LT(expected.rocks.size(), original.rocks.size());
+    ASSERT_LT(expected.bushes.size(), original.bushes.size());
+    ASSERT_FALSE(expected.trees.empty());
+    auto rules = std::make_shared<Luminumbra::Rendering::LandmarkVolumes>();
+    rules->protect_radius({100, -40}, 600, 2);
+    params.landmarks = rules;
+    EXPECT_EQ(HashPlacements(ComputeWorldDressing(params, callbacks)), HashPlacements(expected));
+    params.landmarks.reset();
+    EXPECT_EQ(HashPlacements(ComputeWorldDressing(params, callbacks)), HashPlacements(original));
 }
