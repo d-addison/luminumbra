@@ -22,9 +22,14 @@
 #include "luminumbra/core/Types.h"
 #include "systems/PhysicsSystem.h"
 #include "world/Chunk.h"
+#include "world/PlayerAvatar.h"
 
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <glm/glm.hpp>
 
+#include <cmath>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -44,6 +49,19 @@ std::shared_ptr<Chunk> MakeFlatFloorChunk(const IVec3& coords, float floor_y) {
     chunk->heightmap_data.assign(static_cast<std::size_t>(side) * static_cast<std::size_t>(side),
                                  floor_y);
     return chunk;
+}
+
+// The plane passes through (8, 8, 8) and rises along +X.
+std::shared_ptr<Chunk> MakeRamp(float grade) {
+    auto ramp = MakeFlatFloorChunk(IVec3(0), 8.0f);
+    constexpr int side = Luminumbra::CHUNK_SIZE_X + 1;
+    for (int z = 0; z < side; ++z) {
+        for (int x = 0; x < side; ++x) {
+            ramp->heightmap_data[static_cast<std::size_t>(z * side + x)] =
+                8.0f + grade * static_cast<float>(x - 8);
+        }
+    }
+    return ramp;
 }
 
 // Steps the Jolt world a fixed number of 1/60 s sub-frames so the sphere travels its
@@ -184,13 +202,7 @@ TEST(LocalPlayerCollision, LowerSphereSupportsWalkingOnFortyFiveDegreeSlope) {
     PhysicsSystem physics;
     physics.startup();
     ASSERT_TRUE(physics.is_started());
-    auto ramp = MakeFlatFloorChunk(IVec3(0, 0, 0), 0.0f);
-    constexpr int kSide = Luminumbra::CHUNK_SIZE_X + 1;
-    for (int z = 0; z < kSide; ++z) {
-        for (int x = 0; x < kSide; ++x) {
-            ramp->heightmap_data[static_cast<std::size_t>(z * kSide + x)] = static_cast<float>(x);
-        }
-    }
+    auto ramp = MakeRamp(1.0f);
     physics.add_chunk_collision(*ramp);
     physics.create_player_controller({8.0f, 8.24f, 8.0f});
     for (int frame = 0; frame < 60; ++frame) {
@@ -210,3 +222,167 @@ TEST(LocalPlayerCollision, LowerSphereSupportsWalkingOnFortyFiveDegreeSlope) {
     EXPECT_NEAR(after.y - after.x, 0.0f, 0.3f);
     physics.shutdown();
 }
+
+namespace {
+class WalkingCapsule : public testing::TestWithParam<int> {
+protected:
+    void SetUp() override {
+        physics.startup();
+        ASSERT_TRUE(physics.is_started());
+        dt = 1.0f / static_cast<float>(GetParam());
+    }
+
+    void Settle(float grade) {
+        ramp = MakeRamp(grade);
+        ASSERT_TRUE(physics.add_chunk_collision(*ramp));
+        const glm::vec3 start{8.0f, 8.5f, 8.25f};
+        ASSERT_TRUE(physics.create_player_controller(start));
+        avatar = physics.create_avatar_character(start);
+        ASSERT_NE(avatar, PhysicsSystem::kInvalidAvatar);
+        for (int frame = 0; frame < GetParam(); ++frame) {
+            Walk(0.0f);
+        }
+        ASSERT_TRUE(physics.is_player_grounded());
+        ASSERT_TRUE(physics.is_avatar_grounded(avatar));
+        ASSERT_EQ(physics.get_player_position(), physics.get_avatar_position(avatar));
+        const auto feet = physics.get_player_position();
+        ASSERT_NEAR(feet.y, 8.0f + grade * (feet.x - 8.0f), 0.3f);
+    }
+
+    void Walk(float speed) {
+        physics.update_player({speed, 0, 0}, false, 0, dt);
+        physics.set_avatar_wish_velocity(avatar, {speed, 0});
+        physics.update_avatars(dt);
+    }
+
+    PhysicsSystem physics;
+    std::shared_ptr<Chunk> ramp;
+    std::size_t avatar = PhysicsSystem::kInvalidAvatar;
+    float dt = 0;
+};
+
+TEST_P(WalkingCapsule, IdleHoldsUntilSupportIsRemoved) {
+    ASSERT_NO_FATAL_FAILURE(Settle(0.75f));
+    const auto anchor = physics.get_player_position();
+    for (int frame = 0; frame < 4 * GetParam(); ++frame) {
+        Walk(0.0f);
+        ASSERT_TRUE(physics.is_player_grounded()) << frame;
+        ASSERT_TRUE(physics.is_avatar_grounded(avatar)) << frame;
+        const auto feet = physics.get_player_position();
+        ASSERT_LE(glm::distance(feet, anchor), 0.001f) << frame;
+        ASSERT_EQ(physics.get_avatar_position(avatar), feet);
+    }
+    physics.remove_chunk_collision(ramp->get_id());
+    for (int frame = 0; frame < GetParam() / 2; ++frame) {
+        Walk(0.0f);
+    }
+    EXPECT_FALSE(physics.is_player_grounded());
+    EXPECT_FALSE(physics.is_avatar_grounded(avatar));
+    EXPECT_LT(physics.get_player_position().y, anchor.y - 0.5f);
+}
+
+TEST_P(WalkingCapsule, SlowUphillTravelFollowsTheWalkableTangent) {
+    for (const float grade : {0.5f, 0.75f, 1.0f}) {
+        SCOPED_TRACE(grade);
+        ASSERT_NO_FATAL_FAILURE(Settle(grade));
+        const auto start = physics.get_player_position();
+        for (int frame = 0; frame < 2 * GetParam(); ++frame) {
+            Walk(1.0f);
+            ASSERT_TRUE(physics.is_player_grounded()) << frame;
+            ASSERT_TRUE(physics.is_avatar_grounded(avatar)) << frame;
+            ASSERT_EQ(physics.get_avatar_position(avatar), physics.get_player_position());
+        }
+        // Project two metres of horizontal wish onto the plane's (1, grade, 0) tangent.
+        const auto travel = physics.get_player_position() - start;
+        const float run = 2.0f / (1.0f + grade * grade);
+        EXPECT_NEAR(travel.x, run, 0.08f);
+        EXPECT_NEAR(travel.y, run * grade, 0.08f);
+        EXPECT_NEAR(travel.z, 0.0f, 0.01f);
+
+        const auto crest = physics.get_player_position();
+        for (int frame = 0; frame < GetParam(); ++frame) {
+            Walk(-1.0f);
+            ASSERT_TRUE(physics.is_player_grounded()) << frame;
+        }
+        const auto descent = physics.get_player_position() - crest;
+        EXPECT_NEAR(descent.x, -1.0f, 0.05f);
+        EXPECT_NEAR(descent.y, -grade, 0.05f);
+        EXPECT_EQ(physics.get_avatar_position(avatar), physics.get_player_position());
+        physics.remove_avatar_character(avatar);
+        physics.remove_chunk_collision(ramp->get_id());
+    }
+}
+
+TEST_P(WalkingCapsule, JumpLeavesWalkableRampAndLands) {
+    ASSERT_NO_FATAL_FAILURE(Settle(0.75f));
+    const auto launch = physics.get_player_position();
+    physics.update_player({}, true, 5.0f, dt);
+    ASSERT_FALSE(physics.is_player_grounded());
+    EXPECT_NEAR(physics.get_player_position().y - launch.y, 5.0f * dt, 0.001f);
+    for (int frame = 1; frame < GetParam() / 2; ++frame) {
+        physics.update_player({}, false, 0, dt);
+        ASSERT_FALSE(physics.is_player_grounded());
+    }
+    EXPECT_GT(physics.get_player_position().y, launch.y + 1.0f);
+    for (int frame = 0; frame < GetParam(); ++frame) {
+        physics.update_player({}, false, 0, dt);
+    }
+    ASSERT_TRUE(physics.is_player_grounded());
+    const auto landed = physics.get_player_position();
+    EXPECT_NEAR(landed.y - launch.y, 0.75f * (landed.x - launch.x), 0.03f);
+}
+
+TEST_P(WalkingCapsule, SteepTerrainSlidesWithoutPenetrating) {
+    constexpr float grade = 1.5f;
+    ramp = MakeRamp(grade);
+    ASSERT_TRUE(physics.add_chunk_collision(*ramp));
+    ASSERT_TRUE(physics.create_player_controller({8, 8.5f, 8.25f}));
+    for (int frame = 0; frame < GetParam(); ++frame) {
+        physics.update_player({}, false, 0, dt);
+        ASSERT_FALSE(physics.is_player_grounded());
+        const auto feet = physics.get_player_position();
+        // Signed distance from the lower sphere centre to the plane, including padding.
+        const auto gap = feet.y + 0.4f - (8.0f + grade * (feet.x - 8.0f));
+        ASSERT_NEAR(gap / std::sqrt(1.0f + grade * grade), 0.42f, 0.1f);
+    }
+    EXPECT_LT(physics.get_player_position().x, 7.5f);
+    EXPECT_LT(physics.get_player_position().y, 7.75f);
+}
+
+TEST_P(WalkingCapsule, ClimbsVerticalRiser) {
+    ASSERT_NO_FATAL_FAILURE(Settle(0.0f));
+    // A vertical face taller than the lower sphere radius requires the stair sweep.
+    const JPH::RefConst<JPH::Shape> box = new JPH::BoxShape(JPH::Vec3(2, 0.25f, 2));
+    const auto step = JPH::RotatedTranslatedShapeSettings(
+                          JPH::Vec3(11, 8.25f, 8), JPH::Quat::sIdentity(), box.GetPtr())
+                          .Create();
+    ASSERT_FALSE(step.HasError());
+    Chunk platform(IVec3(0, 1, 0));
+    ASSERT_TRUE(physics.publish_chunk_collision(platform, step.Get(), false));
+    for (int frame = 0; frame < GetParam(); ++frame) {
+        Walk(3.0f);
+    }
+    ASSERT_TRUE(physics.is_player_grounded());
+    const auto feet = physics.get_player_position();
+    EXPECT_GT(feet.x, 10.0f);
+    EXPECT_NEAR(feet.y, 8.5f, 0.05f);
+    EXPECT_EQ(physics.get_avatar_position(avatar), feet);
+}
+
+TEST_P(WalkingCapsule, FlatIdleSnapshotHasNoVerticalMotion) {
+    ASSERT_NO_FATAL_FAILURE(Settle(0.0f));
+    Luminumbra::World::PlayerAvatar owner;
+    owner.position = physics.get_avatar_position(avatar);
+    owner.velocity = physics.get_avatar_velocity(avatar);
+    const auto snapshot = Luminumbra::World::BuildAvatarEntitySnapshot({owner});
+    ASSERT_EQ(snapshot.entities.size(), 1u);
+    const auto& components = snapshot.entities.front().components;
+    ASSERT_EQ(components.size(), 1u);
+    const auto& data = components.front().data;
+    EXPECT_EQ(data.at("px_mm"), 8000);
+    EXPECT_EQ(data.at("pz_mm"), 8250);
+    EXPECT_EQ(data.at("vy_mm_s"), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(FrameRates, WalkingCapsule, testing::Values(20, 30, 60, 120, 144));
+} // namespace
