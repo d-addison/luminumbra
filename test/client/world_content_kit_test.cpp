@@ -1,5 +1,8 @@
 #include "luminumbra_client/app/WorldContentKit.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/world/BiomeTable.h"
+#include "rendering/Canopy.h"
+#include "rendering/GroundCover.h"
 
 #include <algorithm>
 #include <cmath>
@@ -129,6 +132,105 @@ protected:
         }
     }
 };
+
+class VariationSetTest : public PartSoundTest {
+protected:
+    std::string document = Read(root / "test/fixtures/world_content/variation_sets.json");
+    Json cases = Json::parse(Read(root / "test/fixtures/world_content/variation_cases.json"));
+};
+
+TEST_F(VariationSetTest, SharesOneOrderedPoolAcrossConsumers) {
+    auto kit = Load();
+    EXPECT_TRUE(kit.variations.sets.empty());
+    kit.loadVariationSets(document);
+    const auto& pools = kit.variations;
+    const auto& pool = pools.vignetteSlots.at("bank_edge");
+    ASSERT_EQ(pool, pools.loot.at("forage"));
+    ASSERT_EQ(pool, pools.soundscape.at("forest"));
+    ASSERT_EQ(pool->pool.size(), 2u);
+    EXPECT_EQ(pool->pool.front().part, "fern");
+    EXPECT_EQ(pool->pool.front().weight, 0.5);
+    EXPECT_EQ(pool->pool.back().part, "moss");
+    EXPECT_EQ(pool->pool.back().weight, 1.5);
+    EXPECT_EQ(pool->tintRamp.back().front(), 0.75);
+    EXPECT_EQ(pool->wearRange.back(), 1);
+    EXPECT_EQ(pool->scaleRange.front(), 0.8);
+    EXPECT_EQ(pool->seasonRamp.back(), 0);
+
+    const auto table = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(table.ok());
+    const auto scatter = Json::parse(Read(root / "data/common/foliage/scatter_set.json"));
+    const auto cover =
+        Luminumbra::Rendering::GroundCover::Compile(scatter, &table, 42, std::nullopt, &kit);
+    const auto byPart = LoadPartSounds(kit, sounds.dump(), bank);
+    const auto tree = Luminumbra::Rendering::Canopy::Compile(
+        Read(root / "test/fixtures/world_content/canopy.json"),
+        "a448afd8f6b196eb9d0c8b3ff7977bd23d60682258774188aab662d791e7e01d",
+        kit,
+        byPart,
+        fs::path(KIT_FIXTURE_DIR) / "canopy");
+    ASSERT_EQ(tree.variation, pool);
+    std::size_t bound = 0;
+    for (const auto& biome : table.biomes()) {
+        for (const auto& key : cover.row(biome.id).keys) {
+            if (cover.cards.at(key.first).part != "fern")
+                continue;
+            ++bound;
+            ASSERT_EQ(key.variation, pool);
+            for (const auto& pick : cases.at("picks")) {
+                const auto seed = pick.at(0).get<std::uint64_t>();
+                const auto part = pick.at(1).get<std::string>();
+                EXPECT_EQ(pool->select(seed).part, part);
+                EXPECT_EQ(pools.loot.at("special")->select(seed).part, "fern");
+                EXPECT_EQ(cover.cards.at(key.variants(seed).first).part, part);
+                const auto nearSource = tree.source(seed, {}, 0, true);
+                EXPECT_EQ(nearSource.sound->soundId, byPart.at(part).soundId);
+                EXPECT_EQ(nearSource.sound, tree.source(seed, {}, 100, true).sound);
+            }
+        }
+    }
+    EXPECT_EQ(bound, 2u);
+}
+
+TEST_F(VariationSetTest, RefusesWrongBiomeWithoutFilteringThePool) {
+    auto kit = Load();
+    auto data = Json::parse(document);
+    data["sets"][0]["pool"][1]["part"] = "cactus";
+    kit.loadVariationSets(data.dump());
+    const auto table = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    const auto scatter = Json::parse(Read(root / "data/common/foliage/scatter_set.json"));
+    EXPECT_THROW(
+        (void)Luminumbra::Rendering::GroundCover::Compile(scatter, &table, 42, std::nullopt, &kit),
+        std::invalid_argument);
+}
+
+TEST_F(VariationSetTest, MatchesOfflineRefusalsAndPreservesPriorBindings) {
+    auto kit = Load();
+    kit.loadVariationSets(document);
+    const auto previous = kit.variations.loot.at("forage");
+    const auto refuse = [&](const std::string& text, const std::string& reason) {
+        try {
+            kit.loadVariationSets(text);
+            FAIL() << "accepted invalid variation set, expected " << reason;
+        } catch (const std::invalid_argument& error) {
+            EXPECT_EQ(reason, error.what());
+        }
+        EXPECT_EQ(kit.variations.loot.at("forage"), previous);
+    };
+    for (const auto& row : cases.at("refusals")) {
+        const auto path = row.at(0).get<std::string>();
+        SCOPED_TRACE(path);
+        auto data = Json::parse(document);
+        data[Json::json_pointer(path)] = row.at(1);
+        refuse(data.dump(), row.at(2).get<std::string>());
+    }
+    for (const auto& raw : cases.at("raw_weights")) {
+        auto text = document;
+        text.replace(text.find("0.5"), 3, raw.get<std::string>());
+        refuse(text, "invalid variation JSON");
+    }
+    refuse(R"({"sets":[],"sets":[]})", "duplicate JSON key sets");
+}
 
 TEST_F(PartSoundTest, RejectsUnsupportedAcousticVersion) {
     sounds["acoustic_version"] = 2;

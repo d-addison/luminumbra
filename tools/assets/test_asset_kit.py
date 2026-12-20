@@ -202,6 +202,46 @@ class ShippedFixtureTests(unittest.TestCase):
         ak.load_manifest(manifest, materials=self.materials)
 
 
+class VariationSetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.kit = ak.load_manifest(json.loads(ATLAS_KIT.read_text(encoding="utf-8")))
+        self.document = (FIXTURES / "variation_sets.json").read_text(encoding="utf-8")
+        self.cases = json.loads((FIXTURES / "variation_cases.json").read_text(encoding="utf-8"))
+
+    def test_shared_pool_and_seed_vectors(self) -> None:
+        variations = ak.load_variation_sets(self.kit, self.document)
+        pool = variations["cover"]["fern"]
+        for group, key in (("canopy", "fixture_oak"), ("vignette_slots", "bank_edge"),
+                           ("loot", "forage"), ("soundscape", "forest")):
+            self.assertIs(variations[group][key], pool)
+        self.assertEqual(pool, json.loads(self.document)["sets"][0])
+        for seed, part in self.cases["picks"]:
+            self.assertEqual(ak.select_variation(pool, seed), part)
+            self.assertEqual(ak.select_variation(variations["loot"]["special"], seed), "fern")
+
+    def test_matches_engine_refusals_exactly(self) -> None:
+        def refuses(text, reason):
+            with self.assertRaises(ak.KitError) as caught:
+                ak.load_variation_sets(self.kit, text)
+            self.assertEqual(str(caught.exception), reason)
+
+        for pointer, value, reason in self.cases["refusals"]:
+            with self.subTest(pointer=pointer, value=value):
+                data = json.loads(self.document)
+                pointer_set(data, pointer, value)
+                refuses(json.dumps(data), reason)
+        for raw in self.cases["raw_weights"]:
+            refuses(self.document.replace("0.5", raw, 1), "invalid variation JSON")
+        refuses('{"sets":[],"sets":[]}', "duplicate JSON key sets")
+
+    def test_cli_checks_the_sidecar_against_the_admitted_kit(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-B", str(HERE / "asset_kit.py"), str(ATLAS_KIT),
+             "--variations", str(FIXTURES / "variation_sets.json")],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class SchemaTests(unittest.TestCase):
     """The structural schema and the validator share one set of limits."""
 
