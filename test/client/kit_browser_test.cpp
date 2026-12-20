@@ -81,6 +81,24 @@ TEST(KitBrowser, RejectsAlteredPinsAndMismatchedGenerations) {
     EXPECT_FALSE(browser.Active());
 }
 
+TEST(KitBrowser, PropVariationFollowsTheSeedAcrossLods) {
+    KitBrowser browser;
+    Load(browser);
+    const Rendering::PropVariationRanges ranges{.125f, .5f, .25f};
+    const auto row = [&](bool debug) {
+        return browser.Frame(glm::dmat4(1), 0, debug).draws->draws.at(0).variation;
+    };
+    browser.SelectCapture(R"({"bundle":"salvage-v1","part":"tin_cup","seed":3})");
+    EXPECT_EQ(row(false), ranges.Sample(3));
+    EXPECT_EQ(row(true), Rendering::PropVariation{});
+    browser.ForceLod(1);
+    EXPECT_EQ(row(false), ranges.Sample(3));
+    browser.Select("salvage-v1", "tin_cup", 0, 14);
+    EXPECT_EQ(row(false), ranges.Sample(14));
+    EXPECT_THROW(browser.SelectCapture(R"({"bundle":"salvage-v1","part":"tin_cup","seed":-1})"),
+                 std::invalid_argument);
+}
+
 TEST(KitBrowser, ForcedLodChangesGeometryWithoutStaleSelection) {
     KitBrowser browser;
     Load(browser);

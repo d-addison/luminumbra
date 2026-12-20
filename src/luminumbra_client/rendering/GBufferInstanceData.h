@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <luminumbra/rendering/PropVariation.h>
 
 namespace Luminumbra::Rendering {
 
@@ -20,6 +21,14 @@ struct ImpostorImages {
 // Dense stands may exceed a single upload. Keep the three streams in
 // lockstep with the allocation and split larger groups without truncation.
 inline constexpr std::size_t kStaticInstanceCapacity = 131072;
+// Divisor-one attributes 7 and 8 share one stream and base-instance offset.
+struct StaticInstanceSurface {
+    glm::vec3 tint{1};
+    PropVariation variation{};
+};
+static_assert(sizeof(StaticInstanceSurface) == 24 &&
+              offsetof(StaticInstanceSurface, variation) == 12);
+
 struct ImpostorInstance {
     glm::mat4 model;
     glm::vec4 tint;

@@ -163,7 +163,7 @@ struct MixedFrame : DeferredScene {
         Rhi::InstanceStreams storage;
         storage.create();
         const std::array transforms{glm::mat4(1)};
-        const std::array tints{glm::vec3(1)};
+        const std::array surfaces{StaticInstanceSurface{}};
         unsigned writes = 0;
         const auto join = [&](Rhi::ProgramHandle) {
             ++writes;
@@ -171,7 +171,7 @@ struct MixedFrame : DeferredScene {
         const auto issue = [&](Rhi::GeometryHandle mesh) {
             return encoder.draw_instances({.pipeline = pipeline_state,
                                            .batch = {storage.handle(), mesh, 3, transforms},
-                                           .tints = tints,
+                                           .surfaces = surfaces,
                                            .material = 23,
                                            .texture = nullptr,
                                            .wind = 0,

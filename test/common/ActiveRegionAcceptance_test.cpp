@@ -3,10 +3,12 @@
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/simulation/RegionObservation.h"
+#include "luminumbra_common/world/PlayerAvatar.h"
 #include <luminumbra/rendering/PropVariation.h>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -286,27 +288,35 @@ TEST(ActiveRegionAcceptance, PropVariationLeavesAuthorityAndSaveBytesUnchanged) 
     using namespace Luminumbra::Rendering;
     ActiveRegionAcceptanceWorld fixture(1);
     GameSession control, varied;
-    for (auto* session : {&control, &varied}) {
-        fixture.Configure(*session, false);
-        ActiveRegionAcceptanceWorld::AdoptAuthority(*session);
-        auto& registry = session->GetRegistry();
+    const auto configure = [&](GameSession& session) {
+        fixture.Configure(session, false);
+        ActiveRegionAcceptanceWorld::AdoptAuthority(session);
+        auto& registry = session.GetRegistry();
         const auto prop = registry.create();
         registry.emplace<TransformComponent>(prop).position = {2, 8, 3};
         registry.emplace<StaticMeshComponent>(prop).meshPath = "tin_cup";
-    }
+        registry.emplace<ReplicatedComponent>(prop).network_id = 17;
+        return prop;
+    };
+    configure(control);
+    const auto prop = configure(varied);
     auto& registry = varied.GetRegistry();
-    const auto prop = registry.view<StaticMeshComponent>().front();
     PropVariation previous{};
     for (const unsigned seed : {3u, 14u}) {
         const PropVariationRanges ranges{.25f, seed == 3 ? 1.f : .5f, .75f};
         const auto row = ranges.Sample(seed);
         ASSERT_NE(row, previous);
         previous = row;
-        registry.emplace_or_replace<PropVariation>(prop, row);
+        registry.emplace_or_replace<PropAppearance>(prop, PropAppearance{ranges, seed});
         for (auto* session : {&control, &varied})
             ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
-        const auto baseline = control.CaptureAuthorityHashes();
-        const auto actual = varied.CaptureAuthorityHashes();
+        const auto states = Luminumbra::World::BuildEntityReplStates(control.GetRegistry());
+        ASSERT_TRUE(
+            std::ranges::any_of(states, [](const auto& state) { return state.entity_id == 17; }));
+        EXPECT_EQ(Luminumbra::World::BuildEntityReplStates(registry), states);
+        const auto baseline =
+            control.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
+        const auto actual = varied.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
         ASSERT_TRUE(baseline.capture);
         ASSERT_TRUE(actual.capture);
         ASSERT_FALSE(baseline.capture->composite.empty());

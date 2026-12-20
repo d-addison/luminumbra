@@ -438,14 +438,14 @@ TEST_P(PassLayoutValidation, RealShaderMatchesRegisteredLayoutNonVacuously) {
     }
     if (GetParam() == "gbuffer_static" || GetParam() == "gbuffer_authored") {
         const bool instanced = GetParam() == "gbuffer_static";
-        const auto target = instanced ? GL_PROGRAM_INPUT : GL_UNIFORM;
+        const GLenum target = instanced ? GL_PROGRAM_INPUT : GL_UNIFORM;
         const char* name = instanced ? "aPropVariation" : "u_propVariation";
         const auto index = glGetProgramResourceIndex(prog, target, name);
         ASSERT_NE(index, GL_INVALID_INDEX);
         constexpr GLenum property = GL_TYPE;
         GLint type = 0;
         glGetProgramResourceiv(prog, target, index, 1, &property, 1, nullptr, &type);
-        EXPECT_EQ(type, GL_FLOAT_VEC3);
+        EXPECT_EQ(type, static_cast<GLint>(GL_FLOAT_VEC3));
         if (instanced)
             EXPECT_EQ(glGetAttribLocation(prog, name), 8);
     }

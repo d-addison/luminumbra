@@ -1,5 +1,7 @@
 #pragma once
 
+#include "PropVariation.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -185,6 +187,7 @@ struct StaticDraw {
     StaticMatrix3 normal{}; // Inverse transpose of model linear part, in world space.
     bool reverse_front_face = false;
     StaticBounds world_bounds;
+    PropVariation variation{};
 };
 struct StaticDrawSnapshot {
     std::uint64_t revision = 0;
@@ -204,6 +207,7 @@ struct StaticInstanceDescription {
     std::shared_ptr<const StaticPrefab> prefab;
     StaticMatrix4 placement = kStaticIdentity;
     std::vector<StaticNodeMatrix> locals; // Every descriptor node exactly once.
+    PropAppearance appearance{};
 };
 
 // Single owning thread. Snapshots/resources are immutable and can outlive the scene.
@@ -219,7 +223,8 @@ public:
     void Replace(const std::string& instance_id,
                  std::shared_ptr<const StaticPrefab> prefab,
                  const StaticMatrix4& placement,
-                 std::uint64_t expected_revision);
+                 std::uint64_t expected_revision,
+                 PropAppearance appearance = {});
     void UpdateLocalMatrices(std::span<const StaticLocalMatrixUpdate> updates,
                              std::uint64_t expected_revision);
     void Remove(const std::string& instance_id, std::uint64_t expected_revision);

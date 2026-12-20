@@ -28,6 +28,7 @@ out VS_OUT {
     flat uint MaterialID;
     vec4 GroundWeights; // interpolated Stone, Soil, Grass, Sand coverage
     float DeepslateWeight;
+    flat vec3 PropVariation;
     vec3 Tint;         // per-instance tint (skinned: white = no-op, matches g_buffer.frag VS_OUT)
     vec3 PrevWorldPos; //  TAAU: camera-reprojected (prev-bone-palette skinning is a implementation note)
     vec3 FarRelativeWorldPos; // interface match; unused outside ladder terrain
@@ -69,6 +70,7 @@ void main()
     vs_out.MaterialID = uint(u_materialId);
     vs_out.GroundWeights = vec4(0.0);
     vs_out.DeepslateWeight = 0.0;
+    vs_out.PropVariation = vec3(0.0);
     vs_out.Tint = vec3(1.0);  // skinned meshes are never per-instance tinted
     vs_out.FarRelativeWorldPos = vec3(0.0);
     vs_out.FarTileLocalPos = vec3(0.0);

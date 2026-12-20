@@ -344,8 +344,20 @@ KitProp LoadProp(const Json& value, const KitLoadOptions& options, const Names& 
                     "material_id",
                     "proxies",
                     "sockets"},
-                   {"material_slots", "fracture", "container", "morph"});
+                   {"material_slots", "fracture", "container", "morph", "variation"});
     KitProp prop;
+    if (value.contains("variation")) {
+        const auto& ranges = value.at("variation");
+        FieldsOptional(ranges, {}, {"tint", "dirt", "edge_wear"});
+        const auto limit = [&](const char* key, double maximum) {
+            return ranges.contains(key)
+                       ? static_cast<float>(Number(ranges.at(key), 0, maximum, key))
+                       : 0.f;
+        };
+        prop.variation = {limit("tint", Rendering::PropVariationRanges::maxTint),
+                          limit("dirt", 1),
+                          limit("edge_wear", 1)};
+    }
     const auto& bench = value.at("bench_frame");
     Fields(bench, {"origin", "axes"});
     prop.bench = Frame(bench, "bench_frame");

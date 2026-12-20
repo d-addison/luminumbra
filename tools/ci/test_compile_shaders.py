@@ -72,7 +72,7 @@ class ShaderInventoryTests(unittest.TestCase):
     def test_repository_inventory_and_every_runtime_permutation(self):
         manifest = shaders.MANIFEST
         sources = shaders.inventory(ROOT / "res/shaders")
-        self.assertEqual(len(sources), 71)
+        self.assertEqual(len(sources), 72)
         units = shaders.compile_units(sources)
         self.assertEqual(len(units), 112)
         self.assertEqual({unit.name for unit in units}, sources.keys() - shaders.INCLUDES - shaders.EXCLUDED)

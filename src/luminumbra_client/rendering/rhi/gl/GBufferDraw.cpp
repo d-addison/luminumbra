@@ -510,19 +510,35 @@ void finish_skinned() {
 }
 
 namespace {
+bool valid_surface_layout(GLuint program) {
+    constexpr std::array names{"aTint", "aPropVariation"};
+    constexpr GLenum properties[]{GL_LOCATION, GL_TYPE, GL_ARRAY_SIZE};
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto index = glGetProgramResourceIndex(program, GL_PROGRAM_INPUT, names[i]);
+        if (index == GL_INVALID_INDEX)
+            return false;
+        GLint values[3]{};
+        glGetProgramResourceiv(program, GL_PROGRAM_INPUT, index, 3, properties, 3, nullptr, values);
+        if (values[0] != 7 + static_cast<GLint>(i) || values[1] != GL_FLOAT_VEC3 || values[2] != 1)
+            return false;
+    }
+    return true;
+}
+
 struct BatchLocations {
     GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind, flat,
         leaf;
+    bool valid_surface;
 };
 
 struct InstanceStorage {
-    GLuint matrices = 0, tints = 0, quads = 0, vao = 0;
+    GLuint matrices = 0, surfaces = 0, quads = 0, vao = 0;
     mutable PassParameterCache<ProgramHandle, BatchLocations> locations;
     mutable ResourceTable caster_images;
     ~InstanceStorage() {
         if (vao)
             glDeleteVertexArrays(1, &vao);
-        const GLuint buffers[]{matrices, tints, quads};
+        const GLuint buffers[]{matrices, surfaces, quads};
         glDeleteBuffers(3, buffers);
     }
 };
@@ -557,7 +573,7 @@ bool valid_instances(const InstanceBatch& batch, Gl::MeshNames mesh) {
         batch.indices > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
         buffer_size(mesh.ebo) != static_cast<GLint64>(batch.indices) * 4)
         return false;
-    // Only LMSH owns free attribute slots 3..7. Never reconfigure an LMS2 palette.
+    // Only LMSH owns free attribute slots 3..8. Never reconfigure an LMS2 palette.
     GLint elements = 0, stride = 0, source = 0;
     glGetVertexArrayiv(mesh.vao, GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
     glGetVertexArrayIndexediv(mesh.vao, 0, GL_VERTEX_BINDING_STRIDE, &stride);
@@ -664,7 +680,8 @@ void InstanceStreams::create() {
         return buffer_size(name) == bytes;
     };
     if (!allocate(storage->matrices, sizeof(Mat4), "static_mesh.instance_matrices") ||
-        !allocate(storage->tints, sizeof(Vec3), "static_mesh.instance_tints") ||
+        !allocate(
+            storage->surfaces, sizeof(StaticInstanceSurface), "static_mesh.instance_surfaces") ||
         !allocate(storage->quads, sizeof(ImpostorInstance), "tree_impostors.instances")) {
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         return;
@@ -695,7 +712,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     const auto* texture = draw.texture;
     if (!storage || pipeline.producer != GBufferProducer::Static || !bound_target(pipeline.stage) ||
         !active_program(pipeline.program) || !valid_layout(pipeline) ||
-        !valid_instances(batch, mesh) || batch.matrices.size() != draw.tints.size() ||
+        !valid_instances(batch, mesh) || batch.matrices.size() != draw.surfaces.size() ||
         (draw.split_ids && !pipeline.diagnostic))
         return false;
     const auto& samples = pipeline.stage.samples;
@@ -730,8 +747,11 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
                               get("u_staticMetallicFactor"),
                               get("u_windStrength"),
                               get("u_forceFlat"),
-                              get("u_leafSurface")};
+                              get("u_leafSurface"),
+                              valid_surface_layout(name)};
     });
+    if (!loc.valid_surface)
+        return false;
     glUniform1i(loc.material, draw.material);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D_ARRAY, albedo);
@@ -754,10 +774,19 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         PreserveReplayObject(ReplayObjectKind::VertexArray, mesh.vao);
         upload(storage->matrices, batch.matrices.subspan(offset, count));
         columns(3, 4, sizeof(Mat4));
-        upload(storage->tints, draw.tints.subspan(offset, count));
+        upload(storage->surfaces, draw.surfaces.subspan(offset, count));
         glEnableVertexAttribArray(7);
-        glVertexAttribPointer(7, 3, GL_FLOAT, GL_FALSE, sizeof(Vec3), nullptr);
+        glVertexAttribPointer(7, 3, GL_FLOAT, GL_FALSE, sizeof(StaticInstanceSurface), nullptr);
         glVertexAttribDivisor(7, 1);
+        glEnableVertexAttribArray(8);
+        glVertexAttribPointer(
+            8,
+            3,
+            GL_FLOAT,
+            GL_FALSE,
+            sizeof(StaticInstanceSurface),
+            reinterpret_cast<const void*>(offsetof(StaticInstanceSurface, variation)));
+        glVertexAttribDivisor(8, 1);
         if (draw.split_ids) {
             for (GLuint instance = 0; instance < count; ++instance) {
                 draw.identity(pipeline.program);

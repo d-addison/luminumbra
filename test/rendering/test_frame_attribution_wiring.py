@@ -619,7 +619,7 @@ class NamedPassWiring(unittest.TestCase):
         self.assertTrue(impostors.strip().startswith('PassGl::ScopedDebugGroup impostor_group("tree_impostors")'))
         adapter = read(CLIENT / 'rendering/rhi/gl/GBufferDraw.cpp')
         self.assertIn('m_instances.create()', block(geometry, 'void GBufferPass::init_instanced_static_mesh('))
-        for label in ('static_mesh.instance_matrices', 'static_mesh.instance_tints',
+        for label in ('static_mesh.instance_matrices', 'static_mesh.instance_surfaces',
                       'tree_impostors.instances', 'tree_impostors.vao'):
             self.assertIn(f'"{label}"', block(adapter, 'void InstanceStreams::create('))
         for call in ("glDrawElementsInstanced", "glDrawElementsInstancedBaseInstance",
@@ -4739,6 +4739,9 @@ class TerrainMaterialWiring(unittest.TestCase):
                 interface = lambda value: compact(re.sub(r"//[^\n]*", "", value))
                 self.assertEqual(interface(block(source, "out VS_OUT")),
                                  interface(block(self.fragment, "in VS_OUT")))
+                self.assertIn("flat vec3 PropVariation;", fragment_interface)
+                variation = "aPropVariation" if name == "instanced_mesh.vert" else "vec3(0.0)"
+                self.assertIn(f"vs_out.PropVariation = {variation};", source)
                 self.assertIn("vec4 GroundWeights;", fragment_interface)
                 self.assertIn("float DeepslateWeight;", fragment_interface)
                 if name != "g_buffer.vert":
@@ -6592,7 +6595,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0x3a7b4fc66cedb1b9)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x63ed5c52112bfb96)
+                         0x1720e483fb807c07)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")

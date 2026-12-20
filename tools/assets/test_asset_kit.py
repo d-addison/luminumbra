@@ -239,6 +239,12 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(prop["footprint"]["maxItems"], ak.MAX_FOOTPRINT_VERTICES)
         self.assertEqual(prop["mass_g"]["maximum"], ak.MAX_MASS_GRAMS)
         self.assertEqual(prop["material_slots"]["maxProperties"], ak.MAX_MATERIAL_SLOTS)
+        variation = prop["variation"]
+        self.assertFalse(variation["additionalProperties"])
+        self.assertEqual(variation["properties"], {
+            key: {"type": "number", "minimum": 0, "maximum": maximum, "default": 0}
+            for key, maximum in ak.VARIATION_LIMITS.items()
+        })
         hull = self.defs["proxy"]["oneOf"][3]["properties"]["points"]
         self.assertEqual(hull["maxItems"], ak.MAX_HULL_POINTS)
         self.assertEqual(self.schema["properties"]["bundle"]["properties"]["count"]["maximum"], ak.MAX_BUNDLES)

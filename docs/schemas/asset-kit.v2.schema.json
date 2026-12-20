@@ -401,6 +401,16 @@
           "$ref": "#/$defs/id",
           "description": "Default physical material, resolved against luminumbra.physical_materials.v1."
         },
+        "variation": {
+          "type": "object",
+          "description": "Per-instance presentation amplitudes. Omitted channels are zero.",
+          "additionalProperties": false,
+          "properties": {
+            "tint": {"type": "number", "minimum": 0, "maximum": 0.25, "default": 0},
+            "dirt": {"type": "number", "minimum": 0, "maximum": 1, "default": 0},
+            "edge_wear": {"type": "number", "minimum": 0, "maximum": 1, "default": 0}
+          }
+        },
         "material_slots": {
           "type": "object",
           "minProperties": 1,

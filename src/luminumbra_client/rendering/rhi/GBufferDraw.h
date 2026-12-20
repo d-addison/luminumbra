@@ -28,7 +28,7 @@ enum class GBufferProducer {
     Static
 };
 
-// One generation owns the paired matrix/tint streams, plus the billboard
+// One generation owns the paired matrix/surface streams, plus the billboard
 // view and its interleaved stream. All instance spans are consumed inline.
 class InstanceStreams {
 public:
@@ -71,7 +71,7 @@ struct InstanceBatch {
 struct InstanceDraw {
     const GBufferProgram& pipeline;
     InstanceBatch batch;
-    std::span<const Vec3> tints;
+    std::span<const StaticInstanceSurface> surfaces;
     int material;
     const StaticModelTex* texture;
     float wind;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <luminumbra/rendering/PropVariation.h>
 #include <map>
 #include <optional>
 #include <span>
@@ -64,7 +65,8 @@ struct KitProp {
     std::vector<KitSocket> sockets;
     std::string fractureGlb;   // Fragment GLB key, empty if absent.
     std::string containerJson; // Reserved free object, canonical dump.
-    bool morph = false;        // GLBs are validated with the morph profile and may carry targets.
+    Rendering::PropVariationRanges variation{};
+    bool morph = false; // GLBs are validated with the morph profile and may carry targets.
 };
 
 struct KitPart {

@@ -40,7 +40,7 @@ ANALYTICAL = {'name': 'shrub-leaf', 'normal': 'shrub-normal',
               'background': [.0625, .125, .1875], 'grass': [.2, .6, .15],
               'leaf': [.10, .24, .045], 'object_normal': [1, 1, 1], 'max_error': .000001}
 INPUTS = {'res/shaders/instanced_mesh.vert', 'res/shaders/static_asset.vert', 'res/shaders/static_asset.frag',
-          'res/shaders/static_wear.glsl',
+          'res/shaders/static_wear.glsl', 'res/shaders/prop_variation.glsl',
           'res/shaders/surface_weather.glsl', 'res/shaders/plant_procgen.vert', 'res/shaders/plant_procgen.frag',
           'res/shaders/tree_impostor.vert', 'res/shaders/tree_impostor.frag',
           'res/shaders/skybox.frag', 'res/shaders/g_buffer.vert', 'res/shaders/g_buffer.frag',

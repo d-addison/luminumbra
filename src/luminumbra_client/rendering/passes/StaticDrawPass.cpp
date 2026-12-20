@@ -75,6 +75,11 @@ struct StaticDrawPass::Impl {
         textures.reserve(snapshot.draws.size() * kStaticTextureCount);
         for (const auto& draw : snapshot.draws) {
             Require(draw.mesh && draw.material, "Missing static mesh/material binding");
+            const auto& row = draw.variation;
+            Require(row.tint >= -PropVariationRanges::maxTint &&
+                        row.tint <= PropVariationRanges::maxTint && row.dirt >= 0 &&
+                        row.dirt <= 1 && row.edgeWear >= 0 && row.edgeWear <= 1,
+                    "Invalid static prop variation");
             keys.push_back(&draw);
             meshes.push_back(draw.mesh.get());
             if (draw.material->library)
@@ -109,7 +114,7 @@ struct StaticDrawPass::Impl {
             const auto found = std::ranges::lower_bound(previous_keys, key(draw), {}, key);
             if (found == previous_keys.end() || key(*found) != key(draw) ||
                 (*found)->model != draw->model || (*found)->material != draw->material ||
-                (*found)->mesh != draw->mesh)
+                (*found)->mesh != draw->mesh || (*found)->variation != draw->variation)
                 ++updated;
         }
         return updated;

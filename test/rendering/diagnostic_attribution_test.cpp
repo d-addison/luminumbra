@@ -38,6 +38,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -355,15 +356,14 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
-    // Re-pinned for the four-contributor cap on packed ground material lanes and the specular AA
-    // roughness widening of mapped normals.
+    // Includes the per-instance variation input and its G-buffer application.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x8c86478f8097bda3ull);
+              0xc3554c65090533e0ull);
     // Re-pinned for the elevation-driven twilight exposure and grass tint, then because
     // foliage now writes scene-linear radiance for the post pass.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x8a191f89471e92f7ull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0x8cd1d0970468eb48ull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");
@@ -2086,6 +2086,8 @@ TEST_F(DiagnosticAttributionGl, PropVariationReachesBakedAndInstancedSurfaces) {
     glCreateTextures(GL_TEXTURE_2D, 1, &lut);
     glTextureStorage2D(lut, 1, GL_RGBA8, 1, 4);
     constexpr std::array<unsigned char, 4> flat{0, 128, 192, 0};
+    glTextureParameteri(lut, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(lut, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glClearTexImage(lut, 0, GL_RGBA, GL_UNSIGNED_BYTE, flat.data());
     ctx_.material_lut = {lut};
 
@@ -2141,7 +2143,6 @@ TEST_F(DiagnosticAttributionGl, PropVariationReachesBakedAndInstancedSurfaces) {
         const auto render = [&](PropVariationRanges ranges, bool diagnostic = false) {
             auto snapshot = std::make_shared<StaticDrawSnapshot>();
             for (std::size_t i = 0; i < seeds.size(); ++i) {
-                const auto row = ranges.Sample(seeds[i]);
                 if (baked) {
                     StaticDraw draw;
                     draw.key = {std::to_string(i), "face", 0};
@@ -2149,10 +2150,11 @@ TEST_F(DiagnosticAttributionGl, PropVariationReachesBakedAndInstancedSurfaces) {
                     draw.material = material;
                     draw.normal = {1, 0, 0, 0, 1, 0, 0, 0, 1};
                     draw.model[12] = offsets[i];
-                    draw.variation = row;
+                    draw.variation = ranges.Sample(seeds[i]);
                     snapshot->draws.push_back(draw);
                 } else {
-                    entities_.emplace_or_replace<PropVariation>(entities[i], row);
+                    entities_.emplace_or_replace<PropAppearance>(entities[i],
+                                                                 PropAppearance{ranges, seeds[i]});
                 }
             }
             if (baked)
@@ -2162,6 +2164,7 @@ TEST_F(DiagnosticAttributionGl, PropVariationReachesBakedAndInstancedSurfaces) {
             if (diagnostic)
                 capture.emplace(targets_, table_);
             const auto stats = pass_.execute(ctx_, entities_, input);
+            EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
             EXPECT_EQ(stats.authored_draws, baked ? 2u : 0u);
             if (capture) {
                 EXPECT_TRUE(capture->complete());
@@ -3196,8 +3199,8 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Before(submit, "batch.write_identity(draw)", "glDrawElements,");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
-    // Re-pinned for the specular AA roughness widening of mapped normals.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x044bf6acd7907c14ull);
+    // Includes the authored variation uniform and baked wear path.
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x5bc79d800307ef21ull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");
