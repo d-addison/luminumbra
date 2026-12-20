@@ -1,16 +1,22 @@
 #include "rendering/rhi/Device.h"
 #include "rendering/kit/KitTexture.h"
 
+#include <cstring>
 #include <map>
-#include <memory>
 #include <stdexcept>
+#include <utility>
 
 // The ONLY place Diligent headers are included on the client side (rhi/ boundary).
 #include "DeviceContext.h"
 #include "EngineFactoryOpenGL.h"
 #include "EngineFactoryVk.h"
+#include "PipelineState.h"
+#include "RefCntAutoPtr.hpp"
 #include "RenderDevice.h"
+#include "Shader.h"
+#include "ShaderResourceBinding.h"
 #include "Texture.h"
+#include "TextureView.h"
 
 namespace Luminumbra::Rendering::Rhi {
 
@@ -38,12 +44,7 @@ Diligent::TEXTURE_FORMAT TextureFormat(const StaticTexture& texture) {
     throw std::invalid_argument("Unknown kit storage");
 }
 
-struct ReleaseTexture {
-    void operator()(Diligent::ITexture* texture) const {
-        texture->Release();
-    }
-};
-using KitResource = std::unique_ptr<Diligent::ITexture, ReleaseTexture>;
+using KitResource = Diligent::RefCntAutoPtr<Diligent::ITexture>;
 
 KitResource UploadKitTexture(Diligent::IRenderDevice& device, const StaticTexture& texture) {
     using namespace Diligent;
@@ -64,15 +65,92 @@ KitResource UploadKitTexture(Diligent::IRenderDevice& device, const StaticTextur
         levels.emplace_back(mip.rgba8.data(), mip.rgba8.size() / rows, mip.rgba8.size());
     }
     const TextureData data(levels.data(), desc.MipLevels);
-    ITexture* created = nullptr;
-    device.CreateTexture(desc, &data, &created);
-    KitResource resource(created);
+    KitResource resource;
+    device.CreateTexture(desc, &data, &resource);
     if (!resource || !resource->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE))
         throw std::runtime_error("KTX2: could not create sampled texture");
     return resource;
 }
 
+// Read the sampled view, since copying BC blocks would miss format and swizzle errors.
+std::array<float, 4> SampleKitTexture(Diligent::IRenderDevice& device,
+                                      Diligent::IDeviceContext& context,
+                                      Diligent::ITexture& texture) {
+    using namespace Diligent;
+    ShaderCreateInfo shader;
+    shader.Desc = {"Kit texture sample", SHADER_TYPE_COMPUTE, true};
+    shader.SourceLanguage = SHADER_SOURCE_LANGUAGE_GLSL;
+    shader.Source = R"(
+        layout(local_size_x = 1) in;
+        uniform sampler2D kitMap;
+        layout(rgba32f) writeonly uniform image2D pixel;
+        void main() {
+            ivec2 xy = textureSize(kitMap, 0) / 2;
+            imageStore(pixel, ivec2(0), texelFetch(kitMap, xy, 0));
+        }
+    )";
+    RefCntAutoPtr<IShader> compute;
+    device.CreateShader(shader, &compute);
+    if (!compute)
+        throw std::runtime_error("Kit sample shader compilation failed");
+    ComputePipelineStateCreateInfo pipeline;
+    pipeline.PSODesc.Name = shader.Desc.Name;
+    pipeline.PSODesc.PipelineType = PIPELINE_TYPE_COMPUTE;
+    const ImmutableSamplerDesc sampler{SHADER_TYPE_COMPUTE, "kitMap", SamplerDesc{}};
+    pipeline.PSODesc.ResourceLayout.ImmutableSamplers = &sampler;
+    pipeline.PSODesc.ResourceLayout.NumImmutableSamplers = 1;
+    pipeline.pCS = compute;
+    RefCntAutoPtr<IPipelineState> state;
+    device.CreateComputePipelineState(pipeline, &state);
+    if (!state)
+        throw std::runtime_error("Kit sample pipeline creation failed");
+
+    TextureDesc desc;
+    desc.Name = "Kit sample";
+    desc.Type = RESOURCE_DIM_TEX_2D;
+    desc.Width = desc.Height = 1;
+    desc.Format = TEX_FORMAT_RGBA32_FLOAT;
+    desc.BindFlags = BIND_UNORDERED_ACCESS;
+    RefCntAutoPtr<ITexture> output, staging;
+    device.CreateTexture(desc, nullptr, &output);
+    desc.Name = "Kit sample readback";
+    desc.Usage = USAGE_STAGING;
+    desc.BindFlags = BIND_NONE;
+    desc.CPUAccessFlags = CPU_ACCESS_READ;
+    device.CreateTexture(desc, nullptr, &staging);
+    auto* source = state->GetStaticVariableByName(SHADER_TYPE_COMPUTE, "kitMap");
+    auto* target = state->GetStaticVariableByName(SHADER_TYPE_COMPUTE, "pixel");
+    if (!source || !target || !output || !staging)
+        throw std::runtime_error("Missing kit sample resources");
+    source->Set(texture.GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE));
+    target->Set(output->GetDefaultView(TEXTURE_VIEW_UNORDERED_ACCESS));
+    RefCntAutoPtr<IShaderResourceBinding> bindings;
+    state->CreateShaderResourceBinding(&bindings, true);
+    if (!bindings)
+        throw std::runtime_error("Missing kit sample bindings");
+    context.SetPipelineState(state);
+    context.CommitShaderResources(bindings, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    context.DispatchCompute(DispatchComputeAttribs{1, 1});
+
+    CopyTextureAttribs copy;
+    copy.pSrcTexture = output;
+    copy.pDstTexture = staging;
+    copy.SrcTextureTransitionMode = copy.DstTextureTransitionMode =
+        RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
+    context.CopyTexture(copy);
+    context.WaitForIdle();
+    MappedTextureSubresource mapped;
+    context.MapTextureSubresource(staging, 0, 0, MAP_READ, MAP_FLAG_DO_NOT_WAIT, nullptr, mapped);
+    if (!mapped.pData)
+        throw std::runtime_error("Kit sample readback failed");
+    std::array<float, 4> rgba{};
+    std::memcpy(rgba.data(), mapped.pData, sizeof(rgba));
+    context.UnmapTextureSubresource(staging, 0, 0);
+    return rgba;
+}
+
 void LoadKitMaterial(Diligent::IRenderDevice& device,
+                     Diligent::IDeviceContext& context,
                      const std::string& mesh,
                      DeviceBringupResult& result) {
     using namespace Diligent;
@@ -93,7 +171,12 @@ void LoadKitMaterial(Diligent::IRenderDevice& device,
     std::map<const StaticTexture*, KitResource> resources;
     for (const auto& slot : material.textures) {
         if (slot.texture && !resources.contains(slot.texture.get())) {
-            resources.emplace(slot.texture.get(), UploadKitTexture(device, *slot.texture));
+            auto resource = UploadKitTexture(device, *slot.texture);
+            if (slot.texture->storage == StaticStorage::Bc4)
+                result.bc4_sample = SampleKitTexture(device, context, *resource);
+            if (slot.texture->storage == StaticStorage::Bc6h)
+                result.bc6h_sample = SampleKitTexture(device, context, *resource);
+            resources.emplace(slot.texture.get(), std::move(resource));
             if (slot.texture->storage != StaticStorage::Rgba8 &&
                 slot.texture->storage != StaticStorage::Rgba16f)
                 ++result.compressed_kit_textures;
@@ -127,7 +210,9 @@ DeviceBringupResult QueryAndRelease(Diligent::IRenderDevice* device,
     result.device_type = static_cast<int>(info.Type);
     if (!kit_mesh.empty()) {
         try {
-            LoadKitMaterial(*device, kit_mesh, result);
+            if (!context)
+                throw std::runtime_error("Missing kit upload context");
+            LoadKitMaterial(*device, *context, kit_mesh, result);
         } catch (const std::exception& error) {
             result.diagnostic = error.what();
         }
@@ -158,6 +243,8 @@ DeviceBringupResult CreateHeadlessDevice(Backend backend, const std::string& kit
         case Backend::Vulkan: {
             IEngineFactoryVk* factory = GetEngineFactoryVk();
             EngineVkCreateInfo create_info;
+            if (!kit_mesh.empty())
+                create_info.Features.TextureCompressionBC = DEVICE_FEATURE_STATE_OPTIONAL;
             IRenderDevice* device = nullptr;
             IDeviceContext* context = nullptr;
             // Creates its own Vulkan instance/device with no swapchain -- the

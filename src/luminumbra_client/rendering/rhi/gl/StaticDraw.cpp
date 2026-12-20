@@ -287,23 +287,26 @@ void validate_mesh(const StaticMesh& mesh) {
 void validate_texture(const StaticTexture& texture) {
     Require(texture.encoding == StaticEncoding::Linear || texture.encoding == StaticEncoding::Srgb,
             "Unsupported static texture encoding");
-    Require(texture.storage == StaticStorage::Rgba8 || texture.storage == StaticStorage::Bc7 ||
-                ((texture.storage == StaticStorage::Bc5 || texture.storage == StaticStorage::Bc4) &&
-                 texture.encoding == StaticEncoding::Linear) ||
-                (texture.storage == StaticStorage::Bc1 && texture.encoding == StaticEncoding::Srgb),
+    const auto storage = texture.storage;
+    const bool linear = texture.encoding == StaticEncoding::Linear;
+    Require(storage == StaticStorage::Rgba8 || storage == StaticStorage::Bc7 ||
+                (linear && (storage == StaticStorage::Bc4 || storage == StaticStorage::Bc5 ||
+                            storage == StaticStorage::Bc6h || storage == StaticStorage::Rgba16f)) ||
+                (storage == StaticStorage::Bc1 && texture.encoding == StaticEncoding::Srgb),
             "Unsupported static texture storage");
     Require(texture.mips.size() <= 15, "Too many static texture mips");
     std::uint32_t width = texture.mips.front().width, height = texture.mips.front().height;
     Require(width > 0 && height > 0 && width <= 16384 && height <= 16384,
             "Unsupported static texture extent");
+    const auto pixelBytes = storage == StaticStorage::Rgba8     ? 4ull
+                            : storage == StaticStorage::Rgba16f ? 8ull
+                                                                : 0ull;
+    const auto blockBytes =
+        storage == StaticStorage::Bc1 || storage == StaticStorage::Bc4 ? 8u : 16u;
     for (size_t i = 0; i < texture.mips.size(); ++i) {
         const auto& mip = texture.mips[i];
-        const auto blockBytes =
-            texture.storage == StaticStorage::Bc1 || texture.storage == StaticStorage::Bc4 ? 8u
-                                                                                           : 16u;
-        const auto size = texture.storage == StaticStorage::Rgba8
-                              ? 4ull * width * height
-                              : ((width + 3) / 4) * ((height + 3) / 4) * blockBytes;
+        const auto size = pixelBytes != 0 ? pixelBytes * width * height
+                                          : ((width + 3) / 4) * ((height + 3) / 4) * blockBytes;
         Require(mip.width == width && mip.height == height && mip.rgba8.size() == size,
                 "Static texture mip extent mismatch");
         if (i + 1 == texture.mips.size())
