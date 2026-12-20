@@ -740,6 +740,7 @@ class Project(unittest.TestCase):
         self.assertEqual((external_outputs / "asset.lmesh").read_bytes(), triangle(65))
         self.assertEqual((service.root / "current.json").read_bytes(), pointer)
         self.assertEqual({path.name: path.read_bytes() for path in generation.iterdir()}, retained)
+        return service
 
     def directory_symlink(self, link, target):
         try:
@@ -823,6 +824,7 @@ class Project(unittest.TestCase):
         target = self.root / "junction-target"
         target.mkdir()
         probe = self.root / "junction-probe"
+        service = None
         if os.name == "nt":
             result = subprocess.run(["cmd", "/c", "mklink", "/J", str(probe), str(target)],
                                     capture_output=True, timeout=HANG_GUARD_SECONDS)
@@ -834,9 +836,10 @@ class Project(unittest.TestCase):
                                             capture_output=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
 
-                self.assert_cleanup_link_refusal("job", junction)
+                service = self.assert_cleanup_link_refusal("job", junction)
 
-        service = self.open()
+        if service is None:
+            service = self.open()
         external = self.root / "reparse-target" / "outputs"
         external.mkdir(parents=True)
         canary = external / "canary"
