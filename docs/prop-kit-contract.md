@@ -44,7 +44,8 @@ part kind and an optional `bundle {index, count}`. Version 1 is closed-field and
 stays accepted unchanged, so an old engine refuses a v2 manifest cleanly instead of
 misreading it. The ID regex `^[a-z][a-z0-9_]{0,63}$` is unchanged.
 
-A prop part has keys `id`, `kind`, `lods` and `prop`. It has no `sound_id` (audio
+A prop part requires `id`, `kind`, `lods` and `prop`. Optional `detail_role` and
+`detail_tier` select its [budgets](@ref prop-kit-detail-budgets). It has no `sound_id` (audio
 comes from the material) and is exempt from biome binding. `prop` carries:
 
 - `bench_frame` and `item_origin`. The frame is an origin plus orthonormal
@@ -78,7 +79,7 @@ loader and its refusal messages; a parity test keeps them aligned.
 ## Static prop LODs {#prop-kit-generated-lods}
 
 A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
-admission. Each prop still resolves to four mesh files. This profile covers
+admission. Each prop resolves to at least four mesh files. This profile covers
 rigid triangle geometry. Keep the existing authored paths for skinned or
 morph pieces, rig sidecars and canopy kits.
 
@@ -94,7 +95,8 @@ only, in order from zero. This example shows the field for a single bake.
 For an authored LOD1 append `{"level": 1, "glb": "parts/cup/lod1.glb"}`.
 Levels must stay contiguous. An entry always wins, including its own UVs,
 materials and atlases. The compiler only fills the remaining suffix, always
-from LOD0. Four entries disable generation. A missing, unpinned or invalid
+from LOD0. Four entries disable generation. A fifth entry may supply a static
+LOD4 of at most 600 triangles. A missing, unpinned or invalid
 authored file fails admission. Never list placeholder files or generated
 rows in the delivery. Remove omitted GLBs from the bundle, `glbs` and member
 pins unless another part uses them. Re-pin the changed manifest and archive.
@@ -107,8 +109,9 @@ pins unless another part uses them. Re-pin the changed manifest and archive.
 | Geometric error and generator version | No generator fields | The engine writes `error_ppm` and `generator_version` |
 
 These measurements in the producer's bake report stay outside the closed
-`luminumbra.asset_kit.v2` input. Its exact LOD row keys remain `level` and
-`glb`. No change to `prop`, sockets, physical material IDs or fracture files.
+`luminumbra.asset_kit.v2` input. Each LOD row requires `level` and `glb` and
+may include [`max_deviation_m`](@ref prop-kit-lod-error). This leaves
+`prop`, sockets, physical material IDs and fracture files unchanged.
 The [finish limits](@ref prop-kit-finish) still apply to the retained bake,
 including the per-image pixel cap. See the [export steps](@ref parts-static-lods).
 
@@ -139,7 +142,7 @@ affected levels as authored GLBs.
 `kit.lods.json` is a derived build artifact, separate from the immutable
 source inventory. Its fields are `schema` (`luminumbra.kit_lods.v1`),
 `kit_id`, `asset_kit_sha256` (the reviewed canonical source digest) and
-`parts`, a map from part ID to four ordered rows. Every row contains
+`parts`, a map from part ID to four or five ordered rows. Every row contains
 `level`, `mesh`, `sha256` of the compiled bytes, `triangles`, `generated`
 (boolean) and `material_glb` (the original GLB key for the level's material
 and atlas). A generated row always references the LOD0 GLB and adds integer
@@ -148,7 +151,7 @@ gives its LOD0 `material` index (−1 for the default) and exclusive cumulative
 `index_end` in the compiled index buffer. No generator fields appear on an
 authored row.
 
-The base file is `<id>.lmesh`. Levels 1 through 3 use `<id>.lodN.lmesh`
+The base file is `<id>.lmesh`. Levels 1 through 4 use `<id>.lodN.lmesh`
 through the existing `LodMeshPath` convention. LOD3 remains geometry for
 the mesh fallback and impostor bake. This adds no runtime generation, extra
 distance band or change to when an impostor replaces a mesh. The rendering
@@ -608,12 +611,11 @@ refuse morph targets.
 
 ## Detail budgets and LOD rules {#prop-kit-detail-budgets}
 
-These are the owner's budgets for every kit mesh and texture set. Today
-only the rig checker (`tools/blender/prop_rig.py`) enforces a triangle cap,
-the placed default chain, for every rigged prop. Admission,
-the generator and the renderer adopt the remaining rows in later slices;
-until then the rows are targets for producers, not admission rules. Count
-compiled indexed triangles over all visible pieces of each legal state,
+Admission checks each v2 prop and rig against the triangle and texture
+limits for its declared role and tier. Static LOD4 is checked when supplied.
+Generation still fills only LOD1 through LOD3. Renderer policies below are
+targets for display and streaming. Count compiled indexed triangles over
+all visible pieces of each legal state,
 including repeated modules. Counts never decide existence, contact or
 inventory.
 
@@ -630,10 +632,12 @@ triangles (see the [far tail](@ref prop-kit-far-tail)).
 | Placed prop | Default | 12,000 / 7,200 / 4,200 / 2,400 | ≤600 | Same as desktop |
 | Placed prop | Hero, opt-in | 24,000 / 14,400 / 8,400 / 4,800 | ≤600 | One LOD coarser at every distance |
 
-A part opts into the hero tier per part. The planned field is `detail_tier`
-(`default` or `hero`). The closed `luminumbra.asset_kit.v2` schema refuses
-it until admission adopts it, so hero parts wait for that slice. Hero is for
-a few flagship items, not a whole kit.
+On a v2 `prop` part, set `detail_role` to `held` or `placed` and `detail_tier`
+to `default` or `hero`. Both keys are optional and default to `placed` and
+`default` respectively. A held flagship item declares
+`"detail_role": "held", "detail_tier": "hero"`. Surface and scatter parts
+refuse both keys. A [rig sidecar](@ref prop-check-rig) describes one part
+and uses the same keys at its root. A shared GLB must fit every use.
 
 All held items in one view share a budget of **150,000 submitted triangles**,
 including every shadow pass. Held items cast shadows from LOD2. A held item
@@ -664,6 +668,9 @@ representation of worn gear still meets the placed caps.
 | Held item, default | Up to 2,048 × 2,048 per map | 2,048 px/m |
 | Held item, hero | Up to 4,096 × 4,096 per map | 2,048 px/m or more |
 | Placed prop | Sized by density | 512 px/m |
+
+Admission measures both axes of every embedded map. A 4k set requires
+the hero tier. Placed props still size their maps by density.
 
 A 4k set costs about 64 MiB of video memory against about 16 MiB at 2k. On the
 6 GB tier the engine streams hero held sets one mip down. Under memory
@@ -697,10 +704,10 @@ including aiming down sights and zoom, so a 2× zoom doubles every switch
 distance. Held items stay at LOD0 while aiming down sights.
 
 A part may declare the deviation for each authored LOD as an optional
-`max_deviation_m` on its LOD row (planned, refused by the closed v2 schema
-until admission adopts it). Values are finite, positive and non-decreasing
-by level. A generated level records its own error, which the engine converts
-to metres. A LOD without a known deviation keeps today's distance selection.
+`max_deviation_m` on its v2 LOD row. Values are finite, positive and
+non-decreasing by level, comparing declared values across omitted ones.
+A generated level records its own error, which the engine converts to metres.
+A LOD without a known deviation keeps today's distance selection.
 
 The generator targets about 1 px of error at each switch distance, with the
 allowed error above as the hard cap. It welds vertices first, simplifies each

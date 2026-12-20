@@ -331,6 +331,18 @@ def admit(kit, directory, checker, processor, library_args=None):
             for part in manifest["parts"]:
                 for lod in part["lods"]:
                     profiles.pop(lod["glb"], None)
+        else:
+            # Mixed and morph-only deliveries bypass the static LOD compiler.
+            from kit_geometry import indexed_triangles, texture_edge
+            measurements = {}
+            for part in manifest["parts"]:
+                for lod in part["lods"]:
+                    name = lod["glb"]
+                    if name not in measurements:
+                        doc, data = parse_glb_bytes((directory / name).read_bytes(), kit=True,
+                                                    processor=processor)
+                        measurements[name] = indexed_triangles(doc), texture_edge(doc, data)
+                    asset_kit.check_detail(part, lod["level"], *measurements[name])
     else:
         if checker is None:
             raise ValueError("Atlas admission requires --checker world_content_kit_test")

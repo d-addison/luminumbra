@@ -2657,6 +2657,7 @@ endif()
 # Headless kit compiler. Keep the producer SDK usable without the native target.
 if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
     add_executable(kit_loader kit/main.cpp kit/KitLoader.cpp kit/Piece.cpp
+        ../src/luminumbra_client/app/WorldContentKit.cpp
         morph_asset_processor.cpp
         ../src/luminumbra_common/animation/MorphMesh.cpp
         ../src/luminumbra_common/core/FilesystemPath.cpp
@@ -2673,6 +2674,8 @@ add_custom_command(OUTPUT "${kit_checker}"
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_check.py"
             --bundle "${kit_checker}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_check.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/asset_kit.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/physical_materials.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_geometry.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/blender/prop_rig.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_contract.py"

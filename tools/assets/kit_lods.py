@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from kit_contract import detail_budget
 from luminumbra_author.contracts import parse_json
 from luminumbra_author.formats import mesh_info
 
@@ -37,7 +38,8 @@ def readback(directory: Path, source: dict, pin: str):
     for part in source["parts"]:
         key, authored = part["id"], part["lods"]
         rows = doc["parts"][key]
-        if not isinstance(rows, list) or len(rows) != 4:
+        caps, _ = detail_budget(part)
+        if not isinstance(rows, list) or len(rows) != max(4, len(authored)) or len(rows) > len(caps):
             raise ValueError(f"{key}: missing LODs")
         for level, row in enumerate(rows):
             generated = level >= len(authored)
@@ -52,6 +54,8 @@ def readback(directory: Path, source: dict, pin: str):
                     or info["triangles"] != row["triangles"]
                     or hashlib.sha256(data).hexdigest() != row["sha256"]):
                 raise ValueError(f"{mesh}: compiled LOD readback mismatch")
+            if row["triangles"] > caps[level]:
+                raise ValueError(f"triangle budget exceeded {key} LOD{level} limit {caps[level]}")
             if generated:
                 limit = max(1, rows[0]["triangles"] * TRIANGLE_PERCENT[level] // 100)
                 if (type(row["generator_version"]) is not int or row["generator_version"] != 1

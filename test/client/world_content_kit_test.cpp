@@ -471,6 +471,28 @@ TEST_F(PropKitTest, LoadsThePropFixtureEndToEnd) {
     EXPECT_EQ(kit.glbDigests.size(), 3u);
 }
 
+TEST_F(PropKitTest, KeepsDetailMetadataWithTheAuthoredLevels) {
+    const auto original = Load();
+    const auto& placed = original.parts.at("tin_cup");
+    EXPECT_FALSE(placed.held);
+    EXPECT_FALSE(placed.hero);
+    EXPECT_EQ(placed.TriangleLimit(0), 12000u);
+    auto doc = Json::parse(manifest);
+    auto& part = doc["parts"][0];
+    part["detail_role"] = "held";
+    part["detail_tier"] = "hero";
+    part["lods"][1]["max_deviation_m"] = 0.005;
+    manifest = doc.dump();
+    const auto kit = Load();
+    const auto& held = kit.parts.at("tin_cup");
+    EXPECT_TRUE(held.held);
+    EXPECT_TRUE(held.hero);
+    EXPECT_EQ(held.TriangleLimit(0), 60000u);
+    ASSERT_EQ(held.maxDeviationM.size(), 2u);
+    EXPECT_FALSE(held.maxDeviationM[0]);
+    EXPECT_EQ(held.maxDeviationM[1], 0.005);
+}
+
 TEST_F(PropKitTest, DigestPinsTheManifestButIgnoresFormatting) {
     const auto digest = AssetKitDigest(manifest);
     EXPECT_EQ(digest.size(), 64u);

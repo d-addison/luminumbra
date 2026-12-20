@@ -72,6 +72,11 @@ struct KitPart {
     std::string soundId;              // Empty for props, whose audio comes from material_id.
     std::vector<std::string> lodGlbs; // Index is the contiguous LOD level.
     std::optional<KitProp> prop;      // Present exactly when kind is "prop".
+    bool held = false;
+    bool hero = false;
+    std::vector<std::optional<double>> maxDeviationM; // Parallel to lodGlbs.
+
+    [[nodiscard]] std::size_t TriangleLimit(std::size_t level) const;
 };
 
 struct BiomeContent {
@@ -139,6 +144,10 @@ struct KitLoadOptions {
                                            const KitGlbs& glbs,
                                            std::string_view expectedSha256,
                                            const KitLoadOptions& options = {});
+
+// Offline member parsing only. The delivery checker resolves the physical material IDs
+// and joins the inventory to decoded members before admitting the kit.
+void ValidateAssetKitManifest(std::string_view manifest);
 
 // Canonical manifest digest used as the pin for LoadAssetKit.
 [[nodiscard]] std::string AssetKitDigest(std::string_view manifest);

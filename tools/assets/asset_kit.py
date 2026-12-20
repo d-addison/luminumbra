@@ -22,7 +22,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+if not hasattr(globals().get("__loader__"), "archive"):
+    sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / "blender")]
+from kit_contract import detail_budget, valid_deviation
 import physical_materials  # noqa: E402
 
 SCHEMA_V1 = "luminumbra.asset_kit.v1"
@@ -296,9 +298,21 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def check_library_parts(parts, glbs, library):
+def check_detail(part, level, triangles, edge):
+    caps, limit = detail_budget(part)
+    where = f"{part['id']} LOD{level}"
+    if part["kind"] == "prop" or level == 4:
+        require(triangles <= caps[level], f"triangle budget exceeded {where} limit {caps[level]}")
+    if limit is not None:
+        require(edge <= limit, f"texture budget exceeded {where} limit {limit}")
+
+
+def check_library_parts(parts, glbs, library, v2):
     """Join each library slot to the owning prop, once per LOD, after inventory checks."""
+    from kit_geometry import indexed_triangles, texture_edge
+
     cache = {}
+    measurements = {}
     for part in parts:
         for lod in part["lods"]:
             name = lod["glb"]
@@ -312,13 +326,19 @@ def check_library_parts(parts, glbs, library):
                 from validate_glb import Validator, parse_glb_bytes
                 doc, binary = parse_glb_bytes(data)
                 rows = doc.get("materials", [])
-                if not matlib.references(rows):
-                    continue
-                validator = Validator(Path(name), doc, binary, "kit", library)
-                validator.validate()
-                if validator.findings:
-                    raise KitError(f"{name}: {validator.findings[0]['rule_id']}")
-                cache[name] = rows
+                if matlib.references(rows):
+                    validator = Validator(Path(name), doc, binary, "kit", library)
+                    validator.validate()
+                    if validator.findings:
+                        raise KitError(f"{name}: {validator.findings[0]['rule_id']}")
+                    cache[name] = rows
+                if v2:
+                    try:
+                        measurements[name] = indexed_triangles(doc), texture_edge(doc, binary)
+                    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
+                        raise KitError(f"invalid detail GLB {name}") from error
+            if name in measurements:
+                check_detail(part, lod["level"], *measurements[name])
             if part["kind"] == "prop":
                 prop = part["prop"]
                 for row in cache[name]:
@@ -383,22 +403,32 @@ def load_manifest(
     for part in parts:
         is_prop = (v2 and isinstance(part, dict) and part.get("kind") == "prop")
         if is_prop:
-            fields(part, ("id", "kind", "lods", "prop"))
+            require("prop" in part, "unexpected kit fields")
+            fields(part, ("id", "kind", "lods", "prop"), ("detail_role", "detail_tier"))
         else:
             fields(part, ("id", "kind", "sound_id", "lods"))
         part_id = ident(part, "id")
         kind = ident(part, "kind")
         sound = "" if is_prop else ident(part, "sound_id")
         require(is_prop or kind in ("surface", "scatter"), f"unknown part kind {part_id}")
-        if not is_prop:
+        if is_prop:
+            require(part.get("detail_role", "placed") in ("placed", "held"), f"invalid detail_role {part_id}")
+            require(part.get("detail_tier", "default") in ("default", "hero"), f"invalid detail_tier {part_id}")
+        else:
             require(sound not in sounds, f"duplicate sound_id {sound}")
             sounds.add(sound)
         lods = part["lods"]
-        require(isinstance(lods, list) and 1 <= len(lods) <= 4, f"invalid LOD count {part_id}")
+        require(isinstance(lods, list) and 1 <= len(lods) <= (5 if v2 else 4), f"invalid LOD count {part_id}")
+        previous = 0
         seen: list[str] = []
         for lod in lods:
-            fields(lod, ("level", "glb"))
+            require(not isinstance(lod, dict) or "sound_id" not in lod, f"per-LOD sound change {part_id}")
+            fields(lod, ("level", "glb"), ("max_deviation_m",) if v2 else ())
             require(is_unsigned(lod["level"]) and lod["level"] == len(seen), f"non-contiguous LOD {part_id}")
+            if "max_deviation_m" in lod:
+                require(valid_deviation(lod["max_deviation_m"], previous),
+                        f"invalid max_deviation_m {part_id} LOD{len(seen)}")
+                previous = lod["max_deviation_m"]
             name = lod["glb"]
             require(isinstance(name, str), "unresolved GLB")
             require(name in file_names, f"unresolved GLB {name}")
@@ -418,7 +448,7 @@ def load_manifest(
         require(name not in lod_files, f"fracture GLB is also a LOD {name}")
     require(len(used) == len(files), "unused GLB")
     if glbs is not None:
-        check_library_parts(parts, glbs, library)
+        check_library_parts(parts, glbs, library, v2)
     return {"schema": 2 if v2 else 1, "kit_id": kit_id, "bundle": bundle,
             "glbs": dict(files), "parts": summary_parts}
 
