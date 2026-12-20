@@ -116,6 +116,23 @@ class LibraryAdmission(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("matlib.stale", result.stderr)
 
+    def test_processor_refuses_stale_textures(self):
+        if PROCESSOR is None:
+            self.skipTest("requires --processor")
+        source = self.root / "part.glb"
+        write_part(source, [self.material])
+        target = self.root / "part.lmesh"
+        target.write_bytes(b"previous mesh")
+        index = self.root / "part.lmesh.textures.json"
+        index.write_bytes(b"previous index")
+        result = subprocess.run([PROCESSOR, source, target, "--kit", "--matlib",
+                                 self.library, self.pin, REGISTRY], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Error [textures.stale]", result.stderr)
+        self.assertEqual(target.read_bytes(), b"previous mesh")
+        self.assertEqual(index.read_bytes(), b"previous index")
+        self.assertFalse((self.root / "part.lmesh.matlib.json").exists())
+
     def test_required_resolution(self):
         self.check("matlib", resolved=False)
         self.check("matlib.id", materials=[surface(self.pin, "unknown")])

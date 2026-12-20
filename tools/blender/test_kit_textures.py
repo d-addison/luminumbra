@@ -113,6 +113,52 @@ def rgbe(red, green, blue):
     return bytes((int(red * scale), int(green * scale), int(blue * scale), exponent + 128))
 
 
+def check_recompilation(processor, root):
+    plain = root / "plain.glb"
+    write_glb(plain, *part(surface()))
+    output = root / "reused.lmesh"
+    index = root / "reused.lmesh.textures.json"
+    orphan = root / "reused.lmesh.12.ktx2"
+    output.write_bytes(b"old mesh")
+    for companion in (index, orphan):
+        companion.write_bytes(b"old companion")
+        result = subprocess.run([processor, plain, output], capture_output=True, text=True)
+        assert result.returncode == 1 and "Error [textures.stale]" in result.stderr, result
+        assert output.read_bytes() == b"old mesh"
+        assert companion.read_bytes() == b"old companion"
+        companion.unlink()
+
+    def compile_kit(source, count):
+        subprocess.run([processor, source, output, "--kit"], check=True)
+        assert output.read_bytes()[:4] in (b"LMSH", b"LMS4")
+        rows = json.loads(index.read_bytes())["maps"]
+        assert [row["suffix"] for row in rows] == [f".{i}.ktx2" for i in range(count)]
+        for row in rows:
+            payload = Path(f"{output}{row['suffix']}").read_bytes()
+            assert hashlib.sha256(payload).hexdigest() == row["sha256"]
+
+    compile_kit(root / "png.glb", 4)
+    single = root / "single.glb"
+    write_glb(single, *texture(part(surface(grey=1)), "baseColorTexture", [(128, 128, 128)] * 16,
+                               width=4))
+    orphan.write_bytes(b"old map")
+    unrelated = [root / "reused.lmesh.extra.ktx2", root / "reused.lmesh.01.ktx2",
+                 root / "other.lmesh.2.ktx2"]
+    for path in unrelated:
+        path.write_bytes(b"keep")
+    compile_kit(single, 1)
+    assert not orphan.exists()
+    assert all(not (root / f"reused.lmesh.{i}.ktx2").exists() for i in range(1, 4))
+    # Texture-less kits still publish an empty index for the parts library.
+    compile_kit(plain, 0)
+    assert not (root / "reused.lmesh.0.ktx2").exists()
+    assert json.loads(index.read_bytes())["bindings"] == []
+    materialless = root / "materialless.glb"
+    write_glb(materialless, *part())
+    compile_kit(materialless, 0)
+    assert all(path.read_bytes() == b"keep" for path in unrelated)
+
+
 def run_direct(processor, root, original, basis, process):
     """Direct BC payloads: the default processor mode, refusals and HDR."""
     shutil.copyfile(root / "png.glb", root / "bc.glb")
@@ -229,6 +275,7 @@ def run(processor, root, render, diligent):
         return [Path(f"{output}{row['suffix']}").read_bytes() for row in index["maps"]]
 
     original = fixture(root)
+    check_recompilation(processor, root)
     blobs = process("png")
     first_index = (root / "png.lmesh.textures.json").read_bytes()
     assert blobs == process("png"), "non-deterministic compressor"
