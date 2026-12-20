@@ -104,7 +104,8 @@ class Validator:
             import kit_finish
             self.finish = kit_finish
         self.processor = None
-        self.basis_images = {}
+        self.ktx_images = {}
+        self.direct_textures = []
         self.source = source
         self.document = document
         self.binary = binary
@@ -284,7 +285,7 @@ class Validator:
         allowed = self.finish.extensions(self.document) if self.finish else set()
         materials = self.document.get("materials", [])
         textures = self.document.get("textures", [])
-        basis = ("KHR_texture_basisu",) if self.finish else ()
+        ktx = {self.finish.BASIS, self.finish.DIRECT} if self.finish else set()
         if (self.profile == "kit" and isinstance(materials, list)
                 and not self.document.get("skins") and not self.document.get("animations")):
             count = len(textures) if isinstance(textures, list) else 0
@@ -308,7 +309,10 @@ class Validator:
         for field in ("extensionsUsed", "extensionsRequired"):
             value = self.document.get(field, [])
             if isinstance(value, list) and all(isinstance(item, str) for item in value):
-                names.update(set(value) - allowed - glass_allowed - set(basis))
+                names.update(set(value) - allowed - glass_allowed - ktx)
+                if self.finish and field == "extensionsRequired" and self.finish.DIRECT in value:
+                    self.add("extension.unsupported", "direct BC forbidden in extensionsRequired",
+                             extension=self.finish.DIRECT)
             else:
                 self.add("extension.unsupported", f"{field} must be an array of extension names")
 
@@ -319,7 +323,7 @@ class Validator:
                     accepted_material = allowed | self._glass_accepted.get(id(value), set())
                     names.update(name for name, payload in extensions.items()
                                  if not ((material and name in accepted_material)
-                                         or (texture and name in basis))
+                                         or (texture and name in ktx))
                                  or not isinstance(payload, dict))
                 elif "extensions" in value:
                     self.add("extension.unsupported", "extensions must be an object")
@@ -332,7 +336,7 @@ class Validator:
         visit(self.document)
         if self.finish and isinstance(textures, list) and any(
                 isinstance(tex, dict) and isinstance(tex.get("extensions"), dict)
-                and "KHR_texture_basisu" in tex["extensions"] for tex in textures):
+                and ktx.intersection(tex["extensions"]) for tex in textures):
             import kit_basis
             kit_basis.prepare(self)
         for name in sorted(names):
@@ -1392,6 +1396,8 @@ def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
     if report["valid"] and any(len(record) > 1 or "layers" in validator.finish.TABLE["classes"][record["class"]]
                                for record in validator.finish_records):
         report["finishes"] = {"schema": "luminumbra.kit_finishes.v1", "materials": validator.finish_records}
+    if report["valid"] and validator.direct_textures:
+        report["direct_textures"] = validator.direct_textures
     return report, 0 if report["valid"] else 1
 
 

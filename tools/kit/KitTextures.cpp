@@ -90,19 +90,26 @@ Bytes Encode(const basisu::image& image, MapKind kind, bool uastc) {
 
 // Mip zero in the original byte domain. Check each channel on its own so
 // constant alpha or unused channels cannot hide damaged normals or roughness.
-bool WithinError(View png, View decoded, MapKind kind, std::size_t channels = 4) {
-    Check(png.size() == decoded.size(), "KTX2 round-trip extent mismatch");
+bool WithinError(View reference, View decoded, MapKind kind, std::size_t channels = 4) {
+    Check(reference.size() == decoded.size(), "KTX2 round-trip extent mismatch");
     for (std::size_t c = 0; c < channels; ++c) {
         std::uint64_t squared = 0;
-        for (auto i = c; i < png.size(); i += 4) {
-            const int delta = png[i] - decoded[i];
+        for (auto i = c; i < reference.size(); i += 4) {
+            const int delta = reference[i] - decoded[i];
             squared += static_cast<unsigned>(delta * delta);
         }
         const auto bound = c == 3 ? 4u : Srgb(kind) ? 10u : 8u;
-        if (squared > png.size() / 4 * bound * bound)
+        if (squared > reference.size() / 4 * bound * bound)
             return false;
     }
     return true;
+}
+
+void CheckDirectError(View reference, View decoded, MapKind kind) {
+    // BC5 keeps normal X and Y and BC4 keeps the mask. Check only those.
+    const std::size_t channels = kind == MapKind::Mask ? 1 : kind == MapKind::Normal ? 2 : 4;
+    Check(WithinError(reference, decoded, kind, channels),
+          "KTX2: exceeds per-channel round-trip error budget");
 }
 
 // Filter domain per map kind: linear light for sRGB colour, unit vectors for
@@ -290,10 +297,7 @@ Bytes CompressDirect(View pixels, std::uint32_t width, std::uint32_t height, Map
         levels.push_back(EncodeBlocks(rgba, level.width, level.height, kind));
     }
     auto encoded = WriteDirect(kind, width, height, levels);
-    // BC5 keeps normal X and Y and BC4 keeps the mask; check only those.
-    const std::size_t channels = kind == MapKind::Mask ? 1 : kind == MapKind::Normal ? 2 : 4;
-    Check(WithinError(pixels, Transcode(encoded, kind).mips.front().rgba8, kind, channels),
-          "KTX2: exceeds per-channel round-trip error budget");
+    CheckDirectError(pixels, Transcode(encoded, kind).mips.front().rgba8, kind);
     return encoded;
 }
 
@@ -347,8 +351,7 @@ Bytes CompressHdr(View file) {
     return encoded;
 }
 
-Bytes Compress(View png, MapKind kind, TextureMode mode) {
-    int width = 0, height = 0;
+auto DecodePng(View png, int& width, int& height) {
     Check(png.size() >= 33 && png.size() <= 512u * 1024 * 1024 &&
               std::memcmp(png.data(), "\x89PNG\r\n\x1a\n", 8) == 0 &&
               stbi_info_from_memory(
@@ -356,11 +359,17 @@ Bytes Compress(View png, MapKind kind, TextureMode mode) {
               width > 0 && height > 0 && width <= 16384 && height <= 16384 &&
               width * height <= 16777216,
           "Expected embedded PNG up to 16M pixels");
-    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgba(
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgba(
         stbi_load_from_memory(
             png.data(), static_cast<int>(png.size()), &width, &height, nullptr, 4),
         stbi_image_free);
     Check(rgba != nullptr, "Cannot decode PNG");
+    return rgba;
+}
+
+Bytes Compress(View png, MapKind kind, TextureMode mode) {
+    int width = 0, height = 0;
+    const auto rgba = DecodePng(png, width, height);
     const View pixels(rgba.get(), static_cast<std::size_t>(width * height) * 4);
     if (mode == TextureMode::Bc)
         return CompressDirect(
@@ -415,90 +424,170 @@ Bytes Load(const char* path) {
     Check(file.good(), "KTX2: input read failed");
     return bytes;
 }
-} // namespace
 
-std::span<const std::uint8_t> EmbeddedBasis(const cgltf_image* image) {
+View EmbeddedBasis(const cgltf_image* image) {
     const auto bytes = Embedded(image, "image/ktx2");
-    // KHR_texture_basisu admits only Basis payloads, never direct BC.
-    Check(bytes.size() >= 16 &&
-              std::all_of(bytes.begin() + 12, bytes.begin() + 16, [](auto b) { return b == 0; }),
+    Check(bytes.size() >= 16 && basisu::read_le_dword(bytes.data() + 12) == 0,
           "KTX2: KHR_texture_basisu requires a Basis payload");
     return bytes;
 }
 
+struct Source {
+    const cgltf_image* image;
+    bool direct = false;
+    bool basis = false;
+
+    Source(const cgltf_data& data, const cgltf_texture& texture)
+        : image(texture.has_basisu ? texture.basisu_image : texture.image)
+        , basis(texture.has_basisu != 0) {
+        for (std::size_t i = 0; i < texture.extensions_count; ++i) {
+            const auto& extension = texture.extensions[i];
+            if (std::string_view(extension.name) != kTextureBc)
+                continue;
+            const auto payload = Json::parse(extension.data);
+            Check(!direct && payload.contains("source") &&
+                      payload.at("source").is_number_unsigned() &&
+                      payload.at("source") < data.images_count,
+                  "KTX2: invalid direct BC source");
+            image = &data.images[payload.at("source").get<std::size_t>()];
+            direct = true;
+            basis = false;
+        }
+    }
+
+    View Ktx() const {
+        if (!direct)
+            return basis ? EmbeddedBasis(image) : View{};
+        const auto bytes = Embedded(image, "image/ktx2");
+        Check(bytes.size() >= 80, "KTX2: truncated direct BC header");
+        Check(basisu::read_le_dword(bytes.data() + 12) != 0, "KTX2: expected a direct BC payload");
+        return bytes;
+    }
+};
+
+struct Binding {
+    std::size_t material;
+    const cgltf_texture_view& slot;
+    const char* role;
+    MapKind kind;
+    Source source;
+};
+
+// Resolve the selected image before identifying shared ORM maps. Two textures
+// can share a direct image but have different fallback images, or vice versa.
+std::vector<Binding> Bindings(const cgltf_data& data, TextureMode mode) {
+    std::vector<Binding> bindings;
+    std::set<const cgltf_image*> multichannel;
+    std::set<const cgltf_texture*> bound;
+    for (std::size_t i = 0; i < data.materials_count; ++i) {
+        const auto& material = data.materials[i];
+        const auto& pbr = material.pbr_metallic_roughness;
+        const auto bind = [&](const cgltf_texture_view& slot, const char* role, MapKind kind) {
+            if (!slot.texture)
+                return;
+            bound.insert(slot.texture);
+            const Source source(data, *slot.texture);
+            Check(source.image != nullptr, "Missing kit texture image");
+            if (kind != MapKind::Mask)
+                multichannel.insert(source.image);
+            bindings.push_back({i, slot, role, kind, source});
+        };
+        bind(pbr.base_color_texture, "baseColorTexture", MapKind::Color);
+        bind(pbr.metallic_roughness_texture, "metallicRoughnessTexture", MapKind::Orm);
+        bind(material.normal_texture, "normalTexture", MapKind::Normal);
+        bind(material.occlusion_texture, "occlusionTexture", MapKind::Mask);
+        bind(material.emissive_texture, "emissiveTexture", MapKind::Emissive);
+    }
+    for (auto& binding : bindings) {
+        const auto& source = binding.source;
+        if (binding.kind == MapKind::Mask && (multichannel.contains(source.image) || source.basis ||
+                                              (!source.direct && mode == TextureMode::Basis)))
+            binding.kind = MapKind::Orm;
+    }
+    for (std::size_t i = 0; i < data.textures_count; ++i) {
+        const auto& texture = data.textures[i];
+        if (!bound.contains(&texture))
+            Check(!texture.has_basisu && !Source(data, texture).direct, "KTX2: unbound texture");
+    }
+    return bindings;
+}
+} // namespace
+
+View EmbeddedKtx(const cgltf_data& data, const cgltf_texture& texture) {
+    return Source(data, texture).Ktx();
+}
+
+void ValidateDirectTextures(const cgltf_data& data) {
+    std::set<std::pair<std::size_t, MapKind>> checked;
+    for (const auto& binding : Bindings(data, TextureMode::Bc)) {
+        const auto& texture = *binding.slot.texture;
+        const auto kind = binding.kind;
+        if (!binding.source.direct ||
+            !checked.emplace(cgltf_texture_index(&data, &texture), kind).second)
+            continue;
+        const auto decoded = Transcode(binding.source.Ktx(), kind);
+        const auto& top = decoded.mips.front();
+        Check(texture.has_basisu || texture.image, "KTX2: direct BC needs a fallback");
+        if (texture.has_basisu) {
+            // A Basis fallback stores a standalone mask in the red channel of ORM.
+            const auto fallback = Transcode(EmbeddedBasis(texture.basisu_image),
+                                            kind == MapKind::Mask ? MapKind::Orm : kind);
+            const auto& reference = fallback.mips.front();
+            Check(reference.width == top.width && reference.height == top.height,
+                  "KTX2: fallback extent mismatch");
+            CheckDirectError(reference.rgba8, top.rgba8, kind);
+        }
+        if (texture.image) {
+            const auto png = Embedded(texture.image, "image/png");
+            Check(png.size() >= 33 && png[24] == 8 && (png[25] == 2 || png[25] == 6) &&
+                      png[28] == 0,
+                  "KTX2: expected non-interlaced 8-bit RGB(A) PNG fallback");
+            int width = 0, height = 0;
+            const auto pixels = DecodePng(png, width, height);
+            Check(width == static_cast<int>(top.width) && height == static_cast<int>(top.height),
+                  "KTX2: fallback extent mismatch");
+            CheckDirectError({pixels.get(), top.rgba8.size()}, top.rgba8, kind);
+        }
+    }
+}
+
 bool WriteKitTextures(const cgltf_data& data, const std::string& output, TextureMode mode) {
     try {
-        // Direct output gives an image used only for occlusion a BC4 mask.
-        const auto occlusionOnly = [&](const cgltf_image* image) {
-            for (std::size_t i = 0; i < data.materials_count; ++i) {
-                const auto& material = data.materials[i];
-                const auto& pbr = material.pbr_metallic_roughness;
-                for (const auto* other : {pbr.base_color_texture.texture,
-                                          pbr.metallic_roughness_texture.texture,
-                                          material.normal_texture.texture,
-                                          material.emissive_texture.texture})
-                    if (other && !other->has_basisu && other->image == image)
-                        return false;
-            }
-            return true;
-        };
         Json maps = Json::array(), bindings = Json::array();
-        std::set<const cgltf_texture*> bound;
         std::map<std::pair<std::size_t, MapKind>, std::size_t> unique;
-        for (std::size_t i = 0; i < data.materials_count; ++i) {
-            const auto& material = data.materials[i];
-            const auto& pbr = material.pbr_metallic_roughness;
-            const auto bind = [&](const cgltf_texture_view& slot, const char* role, MapKind kind) {
-                const auto* texture = slot.texture;
-                if (!texture)
-                    return;
-                bound.insert(texture);
-                const auto* image = texture->has_basisu ? texture->basisu_image : texture->image;
-                Check(image != nullptr, "Missing kit texture image");
-                if (kind == MapKind::Orm && !std::strcmp(role, "occlusionTexture") &&
-                    mode == TextureMode::Bc && !texture->has_basisu && occlusionOnly(image))
-                    kind = MapKind::Mask;
-                const auto index = static_cast<std::size_t>(image - data.images);
-                const auto [entry, inserted] = unique.emplace(std::pair{index, kind}, maps.size());
-                bindings.push_back({{"material", i},
-                                    {"role", role},
-                                    {"map", entry->second},
-                                    {"texCoord", slot.texcoord}});
-                if (const auto* sampler = texture->sampler)
-                    bindings.back()["sampler"] = {
-                        sampler->wrap_s,
-                        sampler->wrap_t,
-                        sampler->min_filter ? static_cast<int>(sampler->min_filter) : 9987,
-                        sampler->mag_filter ? static_cast<int>(sampler->mag_filter) : 9729};
-                if (!inserted)
-                    return;
-                const auto source =
-                    texture->has_basisu ? EmbeddedBasis(image) : Embedded(image, "image/png");
-                const auto encoded = texture->has_basisu ? Bytes(source.begin(), source.end())
-                                                         : Compress(source, kind, mode);
-                const std::string suffix = "." + std::to_string(entry->second) + ".ktx2";
-                const auto desktop = Transcode(encoded, kind, {true, true, true, true, true});
-                maps.push_back({{"image", index},
-                                {"kind", std::string(Name(kind))},
-                                {"suffix", suffix},
-                                {"source_bytes", source.size()},
-                                {"sha256", Authoring::Detail::Sha256(encoded)},
-                                {"ktx2_bytes", encoded.size()},
-                                {"rgba8_bytes", Size(Transcode(encoded, kind))},
-                                {"desktop_bytes", Size(desktop)},
-                                {"levels", desktop.mips.size()}});
-                Save(output + suffix, encoded);
-            };
-            bind(pbr.base_color_texture, "baseColorTexture", MapKind::Color);
-            bind(pbr.metallic_roughness_texture, "metallicRoughnessTexture", MapKind::Orm);
-            bind(material.normal_texture, "normalTexture", MapKind::Normal);
-            bind(material.occlusion_texture, "occlusionTexture", MapKind::Orm);
-            bind(material.emissive_texture, "emissiveTexture", MapKind::Emissive);
-        }
-        for (std::size_t i = 0; i < data.textures_count; ++i) {
-            const auto& texture = data.textures[i];
-            if (texture.has_basisu)
-                Check(bound.contains(&texture), "KTX2: unbound texture");
+        for (const auto& [i, slot, role, kind, selected] : Bindings(data, mode)) {
+            const auto* texture = slot.texture;
+            const auto* image = selected.image;
+            const auto index = static_cast<std::size_t>(image - data.images);
+            const auto [entry, inserted] = unique.emplace(std::pair{index, kind}, maps.size());
+            bindings.push_back({{"material", i},
+                                {"role", role},
+                                {"map", entry->second},
+                                {"texCoord", slot.texcoord}});
+            if (const auto* sampler = texture->sampler)
+                bindings.back()["sampler"] = {
+                    sampler->wrap_s,
+                    sampler->wrap_t,
+                    sampler->min_filter ? static_cast<int>(sampler->min_filter) : 9987,
+                    sampler->mag_filter ? static_cast<int>(sampler->mag_filter) : 9729};
+            const auto ktx = selected.Ktx();
+            const auto source = ktx.empty() ? Embedded(image, "image/png") : ktx;
+            if (!inserted)
+                continue;
+            const auto compressed = ktx.empty() ? Compress(source, kind, mode) : Bytes{};
+            const View encoded = ktx.empty() ? View(compressed) : ktx;
+            const std::string suffix = "." + std::to_string(entry->second) + ".ktx2";
+            const auto desktop = Transcode(encoded, kind, {true, true, true, true, true});
+            maps.push_back({{"image", index},
+                            {"kind", std::string(Name(kind))},
+                            {"suffix", suffix},
+                            {"source_bytes", source.size()},
+                            {"sha256", Authoring::Detail::Sha256(encoded)},
+                            {"ktx2_bytes", encoded.size()},
+                            {"rgba8_bytes", Size(Transcode(encoded, kind))},
+                            {"desktop_bytes", Size(desktop)},
+                            {"levels", desktop.mips.size()}});
+            Save(output + suffix, encoded);
         }
         const Json index{
             {"schema", "luminumbra.kit_textures.v1"}, {"maps", maps}, {"bindings", bindings}};

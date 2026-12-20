@@ -3,16 +3,19 @@
 #include "rendering/kit/KitTexture.h"
 
 struct cgltf_data;
-struct cgltf_image;
+struct cgltf_texture;
 
 namespace Luminumbra::Kit {
 // Direct BC payloads are the first-party default. Basis Universal remains
-// selectable per kit; embedded KHR_texture_basisu images pass through.
+// selectable for PNG inputs. Embedded KTX2 images pass through in either mode.
 enum class TextureMode {
     Bc,
     Basis
 };
-std::span<const std::uint8_t> EmbeddedBasis(const cgltf_image* image);
+inline constexpr char kTextureBc[] = "EXT_luminumbra_texture_bc";
+// The selected KTX2 source for finish sampling, or an empty span for PNG.
+std::span<const std::uint8_t> EmbeddedKtx(const cgltf_data& data, const cgltf_texture& texture);
+void ValidateDirectTextures(const cgltf_data& data);
 bool WriteKitTextures(const cgltf_data& data,
                       const std::string& output,
                       TextureMode mode = TextureMode::Bc);
