@@ -313,6 +313,152 @@ TEST(KitBrowser, RuntimeRootJoinLoadsTheReviewedLibraryAndShippedItems) {
     }
 }
 
+const auto materials = fixture / "materials";
+
+void LoadTrim(KitBrowser& browser, const fs::path& cache) {
+    browser.Load(materials / "library",
+                 materials / "installed",
+                 cache,
+                 fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common");
+}
+
+TEST(KitBrowser, LibraryLodsSharePixelsAndFinishOverlayIsTemporary) {
+    KitBrowser browser;
+    LoadTrim(browser, materials / "cache");
+    browser.Select("trim-kit", "trim");
+    const auto rail = browser.Frame(glm::dmat4(1), 30, false);
+    ASSERT_EQ(rail.draws->draws.size(), 1u);
+    const auto first = rail.draws->draws.front().material;
+    ASSERT_NE(first->library, nullptr);
+    EXPECT_EQ(first->first_layer, 3u);
+    EXPECT_EQ(first->strip_v[0], .0625f);
+    EXPECT_FALSE(browser.Frame(glm::dmat4(1), 30, true).draws->draws.front().material->library);
+    EXPECT_EQ(browser.Frame(glm::dmat4(1), 30, false).draws->draws.front().material, first);
+    browser.ForceLod(1);
+    const auto bead = browser.Frame(glm::dmat4(1), 30, false);
+    ASSERT_EQ(bead.draws->draws.size(), 1u);
+    const auto second = bead.draws->draws.front().material;
+    EXPECT_EQ(first->library, second->library);
+    EXPECT_EQ(second->strip_v[0], .5625f);
+    EXPECT_EQ(rail.draws->draws.front().material, first);
+}
+
+TEST(KitBrowser, BrokenLibraryBindingsNeverReachThePlacementHandler) {
+    using Json = nlohmann::json;
+    const auto pins = Json::parse(std::ifstream(materials / "library/pins.json"));
+    const auto sha =
+        pins.at("trim-kit").at("members").at("rail.glb").at("sha256").get<std::string>();
+    unsigned requests = 0;
+    for (const auto* mutation :
+         {"missing", "malformed", "pin", "mesh", "id", "strip", "receipt", "map"}) {
+        SCOPED_TRACE(mutation);
+        const auto cache = materials / mutation;
+        fs::copy(materials / "cache",
+                 cache,
+                 fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+        auto index = Json::parse(std::ifstream(cache / "index.json"));
+        auto& entry = index.at(sha);
+        const auto path = cache / "parts" / sha / entry.at("bindings").get<std::string>() /
+                          "part.lmesh.matlib.json";
+        auto doc = Json::parse(std::ifstream(path));
+        const std::string_view change(mutation);
+        if (change == "missing")
+            fs::remove(path);
+        else if (change == "malformed")
+            std::ofstream(path) << "{";
+        else if (change == "receipt") {
+            entry.erase("matlib");
+            entry.erase("bindings");
+            std::ofstream(cache / "index.json") << index;
+        } else if (change == "map") {
+            fs::remove(cache / "matlib" / entry.at("matlib").get<std::string>() /
+                       "wood_trim.orm.rgb8");
+        } else {
+            if (change == "pin")
+                doc["sha256"] = std::string(64, '0');
+            if (change == "mesh")
+                doc["mesh_sha256"] = std::string(64, '0');
+            if (change == "id")
+                doc.at("ranges").at(0)["id"] = "missing_wood";
+            if (change == "strip")
+                doc.at("ranges").at(0)["strip"] = "bead";
+            std::ofstream(path) << doc;
+        }
+        KitBrowser browser([&](const auto&) {
+            ++requests;
+            return true;
+        });
+        try {
+            LoadTrim(browser, cache);
+            browser.Select("trim-kit", "trim");
+            browser.Frame(glm::dmat4(1), 0, false);
+            (void)browser.Place();
+            ADD_FAILURE() << "Accepted stale library data";
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string_view(error.what()).find("matlib."), std::string_view::npos)
+                << error.what();
+        }
+        EXPECT_FALSE(browser.Active());
+        EXPECT_EQ(requests, 0u);
+    }
+}
+
+TEST(KitBrowserCapture, PlacedLibraryTrimMatchesOrdinaryTwin) {
+    using namespace Rendering;
+    std::vector<Client::App::KitPlacement> accepted;
+    KitBrowser browser([&](const auto& request) {
+        accepted.push_back(request);
+        return true;
+    });
+    LoadTrim(browser, materials / "cache");
+    StaticRenderer renderer(LUMINUMBRA_SOURCE_ROOT, true);
+    RenderViewDescription camera;
+    camera.width = camera.height = 64;
+    camera.revision = 1;
+    camera.near_plane = .1;
+    camera.far_plane = 100;
+    const auto projection = glm::orthoRH_ZO(-.5, .5, -.5, .5, camera.far_plane, camera.near_plane);
+    std::copy_n(glm::value_ptr(projection), 16, camera.projection.begin());
+    const auto view = RenderView::Validate(camera);
+    StaticRenderOptions options;
+    options.read_material_planes = true;
+    const auto place = [&](const char* part) {
+        browser.Select("trim-kit", part);
+        const auto frame = browser.Frame(glm::dmat4(1), 0, false);
+        EXPECT_TRUE(browser.Place());
+        EXPECT_FALSE(browser.Active());
+        return renderer.Render(view, frame.draws, options);
+    };
+    const auto twin = place("twin");
+    const auto linked = place("trim");
+    ASSERT_EQ(accepted.size(), 2u);
+    EXPECT_EQ(accepted.front().position, accepted.back().position);
+    ASSERT_GT(std::ranges::count(twin.coverage8, 1), 1900);
+    ASSERT_EQ(linked.coverage8, twin.coverage8);
+    EXPECT_EQ(twin.uploaded_textures, 0u);
+    EXPECT_EQ(linked.uploaded_textures, 1u);
+    // Permit one G-buffer quantization step and two display levels for the
+    // encoded flat normal (128,128,255) versus the twin's geometric normal.
+    float materialError = 0;
+    int displayError = 0;
+    for (std::size_t i = 0; i < twin.coverage8.size(); ++i) {
+        if (!twin.coverage8[i])
+            continue;
+        materialError =
+            std::max(materialError,
+                     std::abs(linked.material.roughness.at(i) - twin.material.roughness.at(i)));
+        for (std::size_t c = 0; c < 3; ++c) {
+            materialError = std::max(materialError,
+                                     std::abs(linked.material.albedo_rgb.at(3 * i + c) -
+                                              twin.material.albedo_rgb.at(3 * i + c)));
+            displayError = std::max(
+                displayError, std::abs(linked.rgba8.at(4 * i + c) - twin.rgba8.at(4 * i + c)));
+        }
+    }
+    EXPECT_LE(materialError, 1.01f / 255);
+    EXPECT_LE(displayError, 2);
+}
+
 TEST(KitBrowserCapture, PinnedCardIsVisibleAndCleanupRestoresBackground) {
     using namespace Rendering;
     KitBrowser browser;
