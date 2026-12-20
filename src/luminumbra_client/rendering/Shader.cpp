@@ -37,7 +37,7 @@ bool LoadShaderSourceRecursive(const std::filesystem::path& path,
     while (std::getline(input, line)) {
         const bool has_newline = !input.eof();
         std::string_view directive(line);
-        if (has_newline && directive.ends_with('\r'))
+        while (!directive.empty() && directive.back() == '\r')
             directive.remove_suffix(1);
         constexpr std::string_view prefix = "#include \"";
         const std::size_t begin = directive.find(prefix);

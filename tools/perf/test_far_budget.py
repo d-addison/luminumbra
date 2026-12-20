@@ -652,7 +652,7 @@ class FarBudgetTests(unittest.TestCase):
                     text = data['workload']['script'].replace(
                         'content_identity ' + original, 'content_identity ' + identity)
                     data['workload']['script'] = text
-                    script.write_text(text, encoding='utf-8')
+                    script.write_text(text, encoding='utf-8', newline='\n')
                     self.assertEqual(budget.evaluate(data, matrix, cell, world, script)['state'],
                                      'complete')
 

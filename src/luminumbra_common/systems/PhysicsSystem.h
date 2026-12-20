@@ -107,6 +107,15 @@ public:
                              std::span<const float> restored_heights = {});
     // Prepare replacement geometry before removing an existing legacy collider.
     bool refresh_chunk_collision(Chunk& chunk);
+    // Pure thread-safe helper to build a terrain collider shape from a prepared column.
+    static JPH::ShapeSettings::ShapeResult build_terrain_shape(const body::ViewColumn& column);
+    // Main-thread publication of a prebuilt terrain shape for a legacy chunk collider.
+    bool publish_chunk_collision(Chunk& chunk,
+                                 const JPH::RefConst<JPH::Shape>& shape,
+                                 bool replace_existing);
+    bool has_body_interface() const {
+        return m_body_interface != nullptr;
+    }
     // Const continuation diagnostic. Missing means this chunk has no terrain body.
     std::optional<JPH::BodyID> chunk_collision_body(ChunkID chunk_id) const;
     // Explicit-save capture only; refuses above the 8192-terrain-owner bound

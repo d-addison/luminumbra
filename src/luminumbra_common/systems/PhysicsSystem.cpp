@@ -1216,20 +1216,167 @@ JPH::ShapeSettings::ShapeResult TerrainShape(const body::ViewColumn& column) {
         settings.mBlockSize = 2;
         return settings.Create();
     }
-    JPH::TriangleList triangles;
-    triangles.reserve(column.layers->facets.size() + 2 * CHUNK_SIZE_X * CHUNK_SIZE_Z);
-    const auto vec = [](glm::vec3 p) {
-        return JPH::Vec3(p.x, p.y, p.z);
+    JPH::MeshShapeSettings settings;
+    settings.mBuildQuality = JPH::MeshShapeSettings::EBuildQuality::FavorBuildSpeed;
+    const auto& layers = *column.layers;
+    const std::size_t max_tris = layers.facets.size() + 2u * CHUNK_SIZE_X * CHUNK_SIZE_Z;
+    settings.mIndexedTriangles.reserve(max_tris);
+
+    std::size_t table_size = 256u;
+    const std::size_t target_slots = std::max<std::size_t>(256u, max_tris * 2u);
+    while (table_size < target_slots)
+        table_size <<= 1u;
+    constexpr std::uint32_t kEmpty = std::numeric_limits<std::uint32_t>::max();
+    thread_local std::vector<std::uint32_t> table;
+    table.assign(table_size, kEmpty);
+    settings.mTriangleVertices.reserve(std::min<std::size_t>(max_tris, table_size / 2u));
+
+    const auto hash_bits = [](std::uint32_t bx, std::uint32_t by, std::uint32_t bz) -> std::size_t {
+        std::size_t h = (static_cast<std::size_t>(bx) * 0x9e3779b1u) ^
+                        (static_cast<std::size_t>(by) * 0x85ebca77u) ^
+                        (static_cast<std::size_t>(bz) * 0xc2b2ae3du);
+        h ^= h >> 16u;
+        return h;
     };
-    for (int z = 0; z < CHUNK_SIZE_Z; ++z)
-        for (int x = 0; x < CHUNK_SIZE_X; ++x)
-            body::detail::VisitTerrain(column, x, z, [&](const body::Triangle& triangle) {
-                triangles.emplace_back(vec(triangle.a), vec(triangle.b), vec(triangle.c));
-                return true;
-            });
-    if (triangles.empty())
+    const auto rehash = [&](std::size_t new_size) {
+        std::vector<std::uint32_t> next(new_size, kEmpty);
+        const std::size_t mask = new_size - 1u;
+        for (std::uint32_t idx = 0; idx < settings.mTriangleVertices.size(); ++idx) {
+            const JPH::Float3& existing = settings.mTriangleVertices[idx];
+            std::size_t slot = hash_bits(std::bit_cast<std::uint32_t>(existing.x),
+                                         std::bit_cast<std::uint32_t>(existing.y),
+                                         std::bit_cast<std::uint32_t>(existing.z)) &
+                               mask;
+            while (next[slot] != kEmpty)
+                slot = (slot + 1u) & mask;
+            next[slot] = idx;
+        }
+        table = std::move(next);
+    };
+
+    JPH::AABox bounds;
+    const auto intern = [&](float px, float py, float pz) -> std::uint32_t {
+        if ((settings.mTriangleVertices.size() + 1u) * 2u >= table.size())
+            rehash(table.size() * 2u);
+        const float fx = px + 0.0f;
+        const float fy = py + 0.0f;
+        const float fz = pz + 0.0f;
+        const std::uint32_t bx = std::bit_cast<std::uint32_t>(fx);
+        const std::uint32_t by = std::bit_cast<std::uint32_t>(fy);
+        const std::uint32_t bz = std::bit_cast<std::uint32_t>(fz);
+        const std::size_t mask = table.size() - 1u;
+        std::size_t slot = hash_bits(bx, by, bz) & mask;
+        for (;;) {
+            const std::uint32_t idx = table[slot];
+            if (idx == kEmpty) {
+                const auto new_idx = static_cast<std::uint32_t>(settings.mTriangleVertices.size());
+                settings.mTriangleVertices.emplace_back(fx, fy, fz);
+                bounds.Encapsulate(JPH::Vec3(fx, fy, fz));
+                table[slot] = new_idx;
+                return new_idx;
+            }
+            const JPH::Float3& existing = settings.mTriangleVertices[idx];
+            if (std::bit_cast<std::uint32_t>(existing.x) == bx &&
+                std::bit_cast<std::uint32_t>(existing.y) == by &&
+                std::bit_cast<std::uint32_t>(existing.z) == bz) {
+                return idx;
+            }
+            slot = (slot + 1u) & mask;
+        }
+    };
+
+    const float base_x = static_cast<float>(column.x * CHUNK_SIZE_X);
+    const float base_z = static_cast<float>(column.z * CHUNK_SIZE_Z);
+    std::array<std::uint32_t, body::kColumnSamples> height_indices;
+    height_indices.fill(kEmpty);
+    const auto height_vertex = [&](int cx, int cz) -> std::uint32_t {
+        const auto hidx = static_cast<std::size_t>(cz * static_cast<int>(body::kColumnSide) + cx);
+        std::uint32_t& cached_idx = height_indices[hidx];
+        if (cached_idx == kEmpty) {
+            cached_idx = intern(base_x + static_cast<float>(cx),
+                                column.heights[hidx],
+                                base_z + static_cast<float>(cz));
+        }
+        return cached_idx;
+    };
+
+    for (int z = 0; z < CHUNK_SIZE_Z; ++z) {
+        for (int x = 0; x < CHUNK_SIZE_X; ++x) {
+            const auto cell = static_cast<std::size_t>(z * CHUNK_SIZE_X + x);
+            if (!layers.replaced[cell]) {
+                const std::uint32_t v00 = height_vertex(x, z);
+                const std::uint32_t v01 = height_vertex(x, z + 1);
+                const std::uint32_t v11 = height_vertex(x + 1, z + 1);
+                const std::uint32_t v10 = height_vertex(x + 1, z);
+                if (v00 != v01 && v01 != v11 && v00 != v11)
+                    settings.mIndexedTriangles.emplace_back(v00, v01, v11);
+                if (v00 != v11 && v11 != v10 && v00 != v10)
+                    settings.mIndexedTriangles.emplace_back(v00, v11, v10);
+                continue;
+            }
+            const float cell_x = base_x + static_cast<float>(x);
+            const float cell_z = base_z + static_cast<float>(z);
+            for (std::uint32_t fi = layers.offsets[cell]; fi < layers.offsets[cell + 1]; ++fi) {
+                const auto& f = layers.facets[fi];
+                const float fy = static_cast<float>(f.y);
+                const auto& va = f.vertices[0];
+                const auto& vb = f.vertices[1];
+                const auto& vc = f.vertices[2];
+                const std::uint32_t i0 = intern(cell_x + static_cast<float>(va[0]) / 1000.0f,
+                                                fy + static_cast<float>(va[1]) / 1000.0f,
+                                                cell_z + static_cast<float>(va[2]) / 1000.0f);
+                const std::uint32_t i1 = intern(cell_x + static_cast<float>(vb[0]) / 1000.0f,
+                                                fy + static_cast<float>(vb[1]) / 1000.0f,
+                                                cell_z + static_cast<float>(vb[2]) / 1000.0f);
+                const std::uint32_t i2 = intern(cell_x + static_cast<float>(vc[0]) / 1000.0f,
+                                                fy + static_cast<float>(vc[1]) / 1000.0f,
+                                                cell_z + static_cast<float>(vc[2]) / 1000.0f);
+                if (i0 != i1 && i1 != i2 && i0 != i2)
+                    settings.mIndexedTriangles.emplace_back(i0, i1, i2);
+            }
+        }
+    }
+
+    if (settings.mIndexedTriangles.empty())
         return JPH::EmptyShapeSettings().Create();
-    return JPH::MeshShapeSettings(triangles).Create();
+
+    // Filter float-degenerate and 21-bit quantized-degenerate triangles directly
+    // instead of running MeshShapeSettings::Sanitize()'s full UnorderedSet pass.
+    constexpr std::uint32_t kQuantMask = (1u << 21u) - 1u;
+    const JPH::Vec3 compress_scale =
+        JPH::Vec3::sReplicate(static_cast<float>(kQuantMask)) /
+        JPH::Vec3::sMax(bounds.GetSize(), JPH::Vec3::sReplicate(1.0e-20f));
+    const auto quantize = [&](std::uint32_t idx) {
+        return ((JPH::Vec3(settings.mTriangleVertices[idx]) - bounds.mMin) * compress_scale +
+                JPH::Vec3::sReplicate(0.5f))
+            .ToInt();
+    };
+    bool removed_any = false;
+    for (int t = static_cast<int>(settings.mIndexedTriangles.size()) - 1; t >= 0; --t) {
+        const JPH::IndexedTriangle& tri = settings.mIndexedTriangles[static_cast<std::size_t>(t)];
+        const JPH::UVec4 q0 = quantize(tri.mIdx[0]);
+        const JPH::UVec4 q1 = quantize(tri.mIdx[1]);
+        const JPH::UVec4 q2 = quantize(tri.mIdx[2]);
+        if (tri.IsDegenerate(settings.mTriangleVertices) || q0 == q1 || q1 == q2 || q0 == q2) {
+            settings.mIndexedTriangles[static_cast<std::size_t>(t)] =
+                settings.mIndexedTriangles.back();
+            settings.mIndexedTriangles.pop_back();
+            removed_any = true;
+        }
+    }
+    if (settings.mIndexedTriangles.empty())
+        return JPH::EmptyShapeSettings().Create();
+
+    auto result = settings.Create();
+    if (removed_any && (result.HasError() || !result.Get())) {
+        JPH::MeshShapeSettings fallback(std::move(settings.mTriangleVertices),
+                                        std::move(settings.mIndexedTriangles));
+        fallback.mBuildQuality = JPH::MeshShapeSettings::EBuildQuality::FavorBuildSpeed;
+        if (fallback.mIndexedTriangles.empty())
+            return JPH::EmptyShapeSettings().Create();
+        result = fallback.Create();
+    }
+    return result;
 }
 
 bool SameLayers(const body::TerrainLayerPtr& a, const body::TerrainLayerPtr& b) {
@@ -2245,6 +2392,44 @@ bool PhysicsSystem::add_chunk_collision(Chunk& chunk,
 
 bool PhysicsSystem::refresh_chunk_collision(Chunk& chunk) {
     return add_chunk_collision_impl(chunk, JPH::BodyID(), {}, true);
+}
+
+JPH::ShapeSettings::ShapeResult PhysicsSystem::build_terrain_shape(const body::ViewColumn& column) {
+    return TerrainShape(column);
+}
+
+bool PhysicsSystem::publish_chunk_collision(Chunk& chunk,
+                                            const JPH::RefConst<JPH::Shape>& shape,
+                                            bool replace_existing) {
+    if (simulation_collisions_enabled()) {
+        return true;
+    }
+    if (!m_body_interface)
+        return true;
+    if (!replace_existing && m_chunk_bodies.find(chunk.get_id()) != m_chunk_bodies.end())
+        return true;
+    if (!shape)
+        return false;
+
+    if (replace_existing)
+        remove_chunk_collision(chunk.get_id());
+
+    const glm::ivec3 cc = chunk.get_coords();
+    JPH::BodyCreationSettings body_settings(shape,
+                                            JPH::RVec3::sZero(),
+                                            JPH::Quat::sIdentity(),
+                                            JPH::EMotionType::Static,
+                                            Layers::NON_MOVING);
+    JPH::Body* body = m_body_interface->CreateBody(body_settings);
+    if (body == nullptr) {
+        LUMINUMBRA_CORE_WARN(
+            "Body pool refused chunk collision for chunk ({},{},{})", cc.x, cc.y, cc.z);
+        return false;
+    }
+    record_body_allocation(body->GetID());
+    m_body_interface->AddBody(body->GetID(), JPH::EActivation::DontActivate);
+    m_chunk_bodies[chunk.get_id()] = ChunkCollisionData{body->GetID()};
+    return true;
 }
 
 bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,

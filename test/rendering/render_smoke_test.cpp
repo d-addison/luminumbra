@@ -2060,14 +2060,18 @@ TEST(RenderSmokeTest, ShaderProgramManifestFixturesMatchRuntimeBytes) {
                     continue;
                 }
                 const nlohmann::json& entry = manifest.at("variants").at(variant);
+                const std::string_view ending =
+                    source.find("\r\n") != std::string::npos ? "\r\n" : "\n";
                 std::string expected;
                 for (const nlohmann::json& define : entry.at("defines")) {
-                    expected += "#define " + define.get<std::string>() + "\n";
+                    expected += "#define " + define.get<std::string>();
+                    expected += ending;
                 }
                 if (ManifestStage(manifest, file.get<std::string>()) == "frag" &&
                     entry.contains("fragment_defines")) {
                     for (const nlohmann::json& define : entry.at("fragment_defines")) {
-                        expected += "#define " + define.get<std::string>() + "\n";
+                        expected += "#define " + define.get<std::string>();
+                        expected += ending;
                     }
                 }
                 EXPECT_NE(source.find(expected), std::string::npos) << expected;
@@ -3247,6 +3251,8 @@ void CompileCanopyProbeProgram(GLuint& program) {
     ASSERT_TRUE(ReadShaderSource(
         SourceRoot() / "res/shaders/far_world_position.glsl", positions, diagnostic))
         << diagnostic;
+    std::erase(source, '\r');
+    std::erase(positions, '\r');
     const auto begin = source.find("float computeSkyVisibility(");
     ASSERT_NE(begin, std::string::npos);
     const auto close = source.find("\n}\n", begin);
@@ -15167,7 +15173,7 @@ TEST(RenderSmokeTest, FarWorldFailedReloadKeepsBothVariantProgramsAndCachesValid
                 EXPECT_EQ(ReadIntUniform(id, "u_useInstanceOrigin"), 1);
             }
             EXPECT_EQ(glGetError(), GL_NO_ERROR);
-            std::ofstream output(fragment);
+            std::ofstream output(fragment, std::ios::binary);
             output << good_source;
         }
     }

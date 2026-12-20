@@ -1591,7 +1591,21 @@ private:
     bool sample_collision_layers(CollisionSamples& cached,
                                  std::span<const float> heights,
                                  ::luminumbra::body::TerrainLayerPtr& layers,
-                                 std::span<const std::shared_ptr<Chunk>> resolved = {}) const;
+                                 std::span<const std::shared_ptr<Chunk>> resolved = {},
+                                 bool heights_are_generated = false) const;
+    bool build_generated_collision_layers(
+        i32 chunk_x,
+        i32 chunk_z,
+        std::span<const float> heights,
+        bool heights_are_generated,
+        i32 first_y,
+        std::size_t slab_count,
+        std::array<std::shared_ptr<const Chunk>, ::luminumbra::body::TerrainLayers::kSlabBudget>&
+            slabs,
+        ::luminumbra::body::TerrainLayerPtr& layers) const;
+    bool refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
+                                        std::span<Luminumbra::Chunk* const> chunks,
+                                        std::size_t* succeeded_count = nullptr);
     bool m_evictions_suspended = false;
     // Only restoration prepares derived seeds; read-only hash/collision probes do no extra work.
     std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords,
@@ -1804,13 +1818,21 @@ private:
     ShapedHeightSample ComputeShapedHeightSample(float world_x, float world_z) const;
     float ComputeShapedHeight(float world_x, float world_z) const;
     struct SamplingCache;
+    struct ChunkSdfScratch {
+        std::vector<float> cave_noise;
+        std::vector<float> spaghetti_noise;
+        std::vector<float> worley_noise;
+    };
     void populate_chunk_sdf(
         ::Luminumbra::Chunk& chunk,
         std::span<const float> shaped_heights,
         const std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
         bool any_surface_break,
         float max_terrain_h,
-        SamplingCache& cache) const;
+        SamplingCache& cache,
+        ChunkSdfScratch& scratch,
+        bool stamp_structures = true,
+        bool write_heightmap = true) const;
     bool scan_column_surface_breaks(
         i32 base_x,
         i32 base_z,

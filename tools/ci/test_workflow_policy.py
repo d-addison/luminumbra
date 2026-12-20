@@ -1571,7 +1571,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             git("commit", "-q", "-m", "candidate", cwd=origin)
             head = git("rev-parse", "HEAD", cwd=origin)
             work = Path(directory) / "work"
-            git("clone", "-q", "--branch", "main", origin.as_uri(), str(work), cwd=directory)
+            git("clone", "-q", "--branch", "main", str(origin), str(work), cwd=directory)
             temp = Path(directory) / "runner temp"
             temp.mkdir()
             result = run_bash_script(script, env=dict(env, HEAD_SHA=head, RUNNER_TEMP=str(temp),

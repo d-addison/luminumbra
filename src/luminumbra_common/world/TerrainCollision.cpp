@@ -2,6 +2,7 @@
 #include "body/CollisionView.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
 
 namespace Luminumbra::World {
@@ -20,18 +21,19 @@ constexpr std::size_t kSide = CHUNK_SIZE_X + 1;
 static_assert(sizeof(body::TerrainFacet) <= 28);
 static_assert(CHUNK_SIZE_X == 16 && CHUNK_SIZE_Y == 16 && CHUNK_SIZE_Z == 16);
 
-float Density(const Chunk& chunk, int x, int y, int z) {
-    return chunk.sdf_data[static_cast<std::size_t>(x + 17 * (y + 17 * z))];
+inline int RoundHalfAwayNonNeg(double value) {
+    // Bit-identical to std::lround for every non-negative double, without a libm call.
+    const double floored = std::floor(value);
+    return static_cast<int>(floored) + (value - floored >= 0.5 ? 1 : 0);
 }
 
 using Point = std::array<std::uint16_t, 3>;
-Point Crossing(int edge, const float (&values)[8]) {
+inline Point Crossing(int edge, const float (&values)[8]) {
     const auto [a, b] = kEdges[edge];
     const double low = values[a];
     const double high = values[b];
-    const auto offset = std::abs(low - high) < 0.00001
-                            ? 0
-                            : static_cast<int>(std::lround(1000.0 * low / (low - high)));
+    const auto offset =
+        std::abs(low - high) < 0.00001 ? 0 : RoundHalfAwayNonNeg(1000.0 * low / (low - high));
     Point p{};
     for (std::size_t i = 0; i < 3; ++i)
         p[i] = static_cast<std::uint16_t>(kCorners[a][i] == kCorners[b][i] ? kCorners[a][i] * 1000
@@ -40,37 +42,60 @@ Point Crossing(int edge, const float (&values)[8]) {
 }
 
 bool EmitCell(const Chunk& chunk, int x, int z, body::TerrainLayers& layers) {
+    const float* sdf = chunk.sdf_data.data();
+    const int base_y = chunk.get_coords().y * CHUNK_SIZE_Y;
+    const auto cell_id = static_cast<std::uint16_t>(16 * z + x);
+    const std::size_t z0 = static_cast<std::size_t>(z) * 289u + static_cast<std::size_t>(x);
+    const std::size_t z1 = z0 + 289u;
+    float v0 = sdf[z0];
+    float v1 = sdf[z0 + 1u];
+    float v2 = sdf[z1 + 1u];
+    float v3 = sdf[z1];
+    unsigned low_mask =
+        (v0 < 0 ? 1u : 0u) | (v1 < 0 ? 2u : 0u) | (v2 < 0 ? 4u : 0u) | (v3 < 0 ? 8u : 0u);
     for (int y = 0; y < CHUNK_SIZE_Y; ++y) {
-        float values[8]{};
-        unsigned mask = 0;
-        for (int i = 0; i < 8; ++i) {
-            const auto [dx, dy, dz] = kCorners[i];
-            values[i] = Density(chunk, x + dx, y + dy, z + dz);
-            if (values[i] < 0)
-                mask |= 1u << i;
+        const std::size_t y1_off = static_cast<std::size_t>(y + 1) * 17u;
+        const float v4 = sdf[z0 + y1_off];
+        const float v5 = sdf[z0 + y1_off + 1u];
+        const float v6 = sdf[z1 + y1_off + 1u];
+        const float v7 = sdf[z1 + y1_off];
+        const unsigned high_mask =
+            (v4 < 0 ? 1u : 0u) | (v5 < 0 ? 2u : 0u) | (v6 < 0 ? 4u : 0u) | (v7 < 0 ? 8u : 0u);
+        const unsigned mask = low_mask | (high_mask << 4u);
+        const unsigned edge_bits = static_cast<unsigned>(edgeTable[mask]);
+        if (edge_bits) {
+            const float values[8]{v0, v1, v2, v3, v4, v5, v6, v7};
+            Point crossings[12];
+            unsigned bits = edge_bits;
+            while (bits) {
+                const int edge = std::countr_zero(bits);
+                bits &= bits - 1u;
+                crossings[edge] = Crossing(edge, values);
+            }
+            const auto& row = triTable[mask];
+            for (int i = 0; row[i] != -1; i += 3) {
+                const auto& a = crossings[row[i]];
+                const auto& b = crossings[row[i + 1]];
+                const auto& c = crossings[row[i + 2]];
+                if (a == b || b == c || c == a)
+                    continue;
+                if (layers.facets.size() == body::TerrainLayers::kFacetBudget)
+                    return false;
+                // Cap the allocation as well as the count on libraries whose
+                // default vector growth would overshoot the per-column limit.
+                if (layers.facets.size() == layers.facets.capacity())
+                    layers.facets.reserve(
+                        std::min(body::TerrainLayers::kFacetBudget,
+                                 std::max<std::size_t>(1024, layers.facets.size() * 2)));
+                layers.facets.push_back(
+                    {base_y + y, cell_id, static_cast<std::uint8_t>(i / 3), {a, b, c}});
+            }
         }
-        if (!edgeTable[mask])
-            continue;
-        const auto& row = triTable[mask];
-        for (int i = 0; row[i] != -1; i += 3) {
-            const auto a = Crossing(row[i], values);
-            const auto b = Crossing(row[i + 1], values);
-            const auto c = Crossing(row[i + 2], values);
-            if (a == b || b == c || c == a)
-                continue;
-            if (layers.facets.size() == body::TerrainLayers::kFacetBudget)
-                return false;
-            // Cap the allocation as well as the count on libraries whose
-            // default vector growth would overshoot the per-column limit.
-            if (layers.facets.size() == layers.facets.capacity())
-                layers.facets.reserve(
-                    std::min(body::TerrainLayers::kFacetBudget,
-                             std::max<std::size_t>(64, layers.facets.size() * 2)));
-            layers.facets.push_back({chunk.get_coords().y * CHUNK_SIZE_Y + y,
-                                     static_cast<std::uint16_t>(16 * z + x),
-                                     static_cast<std::uint8_t>(i / 3),
-                                     {a, b, c}});
-        }
+        v0 = v4;
+        v1 = v5;
+        v2 = v6;
+        v3 = v7;
+        low_mask = high_mask;
     }
     return true;
 }
@@ -85,20 +110,35 @@ bool BuildTerrainLayers(std::span<const Chunk* const> slabs,
     // incident cells as a whole, so a mouth has no invisible heightfield lid
     // and both the underside and the walls enter the capsule sweep.
     std::array<bool, kSide * kSide> hidden{};
-    for (const auto& chunk : slabs) {
+    std::array<bool, body::TerrainLayers::kSlabBudget> slab_active{};
+    for (std::size_t s = 0; s < slabs.size(); ++s) {
+        const auto* chunk = slabs[s];
         if (!chunk || chunk->sdf_data.size() != kSide * kSide * kSide)
             return false;
         const int base = chunk->get_coords().y * CHUNK_SIZE_Y;
-        for (int z = 0; z <= CHUNK_SIZE_Z; ++z)
-            for (int y = 0; y <= CHUNK_SIZE_Y; ++y)
+        const float* sdf = chunk->sdf_data.data();
+        bool has_neg = false;
+        bool has_pos = false;
+        for (int z = 0; z <= CHUNK_SIZE_Z; ++z) {
+            const std::size_t z_row = static_cast<std::size_t>(17 * z);
+            for (int y = 0; y <= CHUNK_SIZE_Y; ++y) {
+                const float world_y = static_cast<float>(base + y);
                 for (int x = 0; x <= CHUNK_SIZE_X; ++x) {
-                    const float d = Density(*chunk, x, y, z);
+                    const float d = *sdf++;
                     if (!std::isfinite(d))
                         return false;
-                    const auto index = static_cast<std::size_t>(x + 17 * z);
-                    if (d >= 0 && static_cast<float>(base + y) < heights[index])
-                        hidden[index] = true;
+                    if (d < 0.0f) {
+                        has_neg = true;
+                    } else {
+                        has_pos = true;
+                        const auto index = z_row + static_cast<std::size_t>(x);
+                        if (world_y < heights[index])
+                            hidden[index] = true;
+                    }
                 }
+            }
+        }
+        slab_active[s] = has_neg && has_pos;
     }
     result.reset();
     if (std::none_of(hidden.begin(), hidden.end(), [](bool b) { return b; }))
@@ -109,8 +149,8 @@ bool BuildTerrainLayers(std::span<const Chunk* const> slabs,
             const auto k = static_cast<std::size_t>(x + 17 * z);
             if (hidden[k] || hidden[k + 1] || hidden[k + 17] || hidden[k + 18]) {
                 layers->replaced.set(static_cast<std::size_t>(16 * z + x));
-                for (const auto& chunk : slabs)
-                    if (!EmitCell(*chunk, x, z, *layers))
+                for (std::size_t s = 0; s < slabs.size(); ++s)
+                    if (slab_active[s] && !EmitCell(*slabs[s], x, z, *layers))
                         return false;
             }
             layers->offsets[static_cast<std::size_t>(16 * z + x + 1)] =

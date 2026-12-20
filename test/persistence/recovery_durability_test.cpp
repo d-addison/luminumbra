@@ -451,6 +451,11 @@ TreeMap AbortAndRecover(PendingReplacement& save,
 
 TEST(RecoveryDurability, NativeObserverRequiresCompletedBarrier) {
     using namespace Luminumbra::Persistence;
+#if defined(_WIN32)
+    constexpr bool kWindowsRecovery = true;
+#else
+    constexpr bool kWindowsRecovery = false;
+#endif
     // Output bytes: an unarmed run and an observing, disarmed run leave identical trees.
     TreeMap unarmed_tree;
     TreeMap baseline;
@@ -464,7 +469,7 @@ TEST(RecoveryDurability, NativeObserverRequiresCompletedBarrier) {
         PendingReplacement save;
         Observed::RecoveryBarrierProbe probe;
         observing_tree = AbortAndRecover(save, &probe, false, nullptr);
-        EXPECT_TRUE(Observed::CheckRecoveryBarrierTrace(probe.events(), false).empty());
+        EXPECT_TRUE(Observed::CheckRecoveryBarrierTrace(probe.events(), kWindowsRecovery).empty());
         EXPECT_FALSE(probe.events().empty());
         EXPECT_EQ(probe.forced_failures(), 0u);
     }
@@ -488,8 +493,8 @@ TEST(RecoveryDurability, NativeObserverRequiresCompletedBarrier) {
     EXPECT_EQ(recovered, baseline);
     const auto& events = probe.events();
     EXPECT_FALSE(probe.truncated());
-    EXPECT_TRUE(Observed::CheckRecoveryBarrierTrace(events, false).empty())
-        << Observed::CheckRecoveryBarrierTrace(events, false);
+    EXPECT_TRUE(Observed::CheckRecoveryBarrierTrace(events, kWindowsRecovery).empty())
+        << Observed::CheckRecoveryBarrierTrace(events, kWindowsRecovery);
     std::size_t forced_index = events.size();
     std::size_t first_payload = events.size();
     std::size_t index_done = events.size();
