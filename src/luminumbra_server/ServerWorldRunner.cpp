@@ -94,8 +94,8 @@ Vec3 FindWetAnchor(const Systems::SHIELD_WorldSystem& world, const Vec3& spawn) 
     return Vec3(spawn.x, world.GetTerrainHeightAt(spawn.x, spawn.z) + 2.0f, spawn.z);
 }
 
-// gate-populated-world-replay: spawn the deterministic KINEMATIC creature
-// roster into `registry`. This mirrors the gtest ecology_pipeline_test Populate
+// Spawn the deterministic kinematic creature roster in the session registry.
+// This mirrors the gtest ecology_pipeline_test Populate
 // fixture (2 predators + 6 prey, with genomes/alarm/mortal/decay/migratory/
 // territory) component-for-component and value-for-value, with the ONLY
 // difference being positions offset from the spawn anchor's XZ (so they sit in
@@ -103,8 +103,9 @@ Vec3 FindWetAnchor(const Systems::SHIELD_WorldSystem& world, const Vec3& spawn) 
 // -- so the brain integrates X/Z directly (terrain-independent) and the roster is
 // a pure function of (seed, preset) via the anchor. Y is set to the anchor's Y but
 // is sim-irrelevant on the kinematic lane.
-void SpawnEcologyRoster(entt::registry& r, const Vec3& anchor) {
+bool SpawnEcologyRoster(world::GameSession& session, const Vec3& anchor, bool persistent) {
     namespace Comp = ::Luminumbra::Components;
+    auto& r = session.GetRegistry();
     const float ox = anchor.x;
     const float oz = anchor.z;
     const float oy = anchor.y;
@@ -120,6 +121,7 @@ void SpawnEcologyRoster(entt::registry& r, const Vec3& anchor) {
         cr.species_id = Comp::CreatureSpeciesId16("ridgeback_stalker");
         r.emplace<Comp::PackHunterComponent>(e);
         r.emplace<Comp::MortalComponent>(e).lifespan_ticks = 5000u;
+        return !persistent || session.AdmitCreature(e);
     };
     int idx = 0;
     auto prey = [&](float x, float z) {
@@ -149,11 +151,15 @@ void SpawnEcologyRoster(entt::registry& r, const Vec3& anchor) {
         auto& sn = r.emplace<Comp::SensableComponent>(e);
         sn.scent_channel = 0;
         sn.scent_deposit = 0.5f;
+        return !persistent || session.AdmitCreature(e);
     };
-    pred(-6.0f, 9.0f);
-    pred(6.0f, 9.0f);
-    for (int i = 0; i < 6; ++i)
-        prey(-7.0f + static_cast<float>(i) * 2.4f, -2.0f);
+    if (!pred(-6.0f, 9.0f) || !pred(6.0f, 9.0f))
+        return false;
+    for (int i = 0; i < 6; ++i) {
+        if (!prey(-7.0f + static_cast<float>(i) * 2.4f, -2.0f))
+            return false;
+    }
+    return true;
 }
 
 //  spawn a deterministic PLANT roster so the headless smoke exercises the plant
@@ -585,8 +591,15 @@ bool ServerWorldRunner::Boot() {
     // only by the appended `|ecology:` suffix (additivity guard). The roster is
     // spawned AFTER the surface horizon is ready (anchor Y resolved), though the
     // kinematic lane never queries terrain.
-    if (m_config.ecology_roster) {
-        SpawnEcologyRoster(m_session->GetRegistry(), spawn_anchor);
+    // Only region-owned creatures enter the snapshot. Admit them in spawn order before
+    // the first tick and leave the restored roster (including any deaths) authoritative.
+    const bool regional_snapshot = m_config.heavy_snapshot && m_session->ActiveRegionsEnabled();
+    if (m_config.ecology_roster && (!regional_snapshot || m_config.world_id.empty())) {
+        if (!SpawnEcologyRoster(*m_session, spawn_anchor, regional_snapshot)) {
+            m_bootError = "Regional creature roster admission refused";
+            LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
+            return false;
+        }
         LUMINUMBRA_CORE_INFO(
             "ServerWorldRunner: spawned deterministic ecology roster ({} creatures, kinematic).",
             CreatureCount());
@@ -594,7 +607,8 @@ bool ServerWorldRunner::Boot() {
 
     //  opt-in plant roster so the smoke exercises the plant sub-hash + growth +
     // persistence end-to-end (empty otherwise -> plant_hash neutral). Pure fn of (seed, preset).
-    if (m_config.planted_roster) {
+    // LoadWorld already restored the plants and their shared identity allocator.
+    if (m_config.planted_roster && (!m_config.heavy_snapshot || m_config.world_id.empty())) {
         SpawnPlantRoster(*m_session, spawn_anchor);
         LUMINUMBRA_CORE_INFO("ServerWorldRunner: spawned deterministic plant roster (6 plants).");
     }
@@ -623,7 +637,7 @@ bool ServerWorldRunner::Boot() {
     }
 
     // One shared bounded residency/water boot for runner and ordinary clients.
-    // Bounded by the already admitted avatar roster, reused across all boot passes.
+    // Use the admitted avatar roster or the workload's explicit simulation anchors.
     std::vector<Vec3> boot_anchors;
     boot_anchors.reserve(m_avatars.size());
     for (const World::PlayerAvatar& avatar : m_avatars) {
@@ -633,6 +647,11 @@ bool ServerWorldRunner::Boot() {
     if (m_regionalWorkload) {
         const auto anchors = m_regionalWorkload->Anchors();
         boot_anchors.assign(anchors.begin(), anchors.end());
+    }
+    // Heavy needs the same nonempty water footprint on both sides of the snapshot.
+    // An explicitly empty live list would suppress the loaded spawn projection.
+    if (regional_snapshot && boot_anchors.empty()) {
+        boot_anchors.push_back(spawn_anchor);
     }
     bool smoke_anchor_resolved = false;
     if (boot_anchors.empty() && m_session->ActiveRegionsEnabled()) {
@@ -690,8 +709,9 @@ bool ServerWorldRunner::Boot() {
         }
         m_session->SetOwnerContinuationAnchor(m_ownerOrigin, m_ownerAnchor, m_ownerStreamTick);
     }
-    if (m_session->SimulationHostIntegrationEnabled() && m_regionalWorkload) {
-        if (!m_session->SetHostSimulationAnchors(m_regionalWorkload->Anchors())) {
+    if (m_session->SimulationHostIntegrationEnabled() &&
+        (m_regionalWorkload || regional_snapshot)) {
+        if (!m_session->SetHostSimulationAnchors(boot_anchors)) {
             m_bootError = "Regional simulation anchors refused";
             return false;
         }
@@ -1235,8 +1255,8 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
         // A refused preparation consumes no tick, so it records no ServerPhysics
         // sample: completed-tick work traces stay identical across retries.
         const auto physics_start = std::chrono::steady_clock::now();
-        // Every host gathers the same registered controllers and projectiles.
-        // No host-specific spawn/camera anchor can change the horizon or its budget.
+        // Publish the same simulation inputs for collision preparation and the counted tick.
+        const bool use_spawn_anchor = m_config.heavy_snapshot && m_avatars.empty();
         if (m_session->SimulationHostIntegrationEnabled()) {
             // At most the R2 owner budget; fixed storage, retained session capacity.
             std::array<Vec3, Systems::PhysicsSystem::kSimulationOwnerBudget> anchors{};
@@ -1246,6 +1266,9 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
             std::size_t count = 0;
             for (const auto& avatar : m_avatars) {
                 anchors[count++] = avatar.position;
+            }
+            if (use_spawn_anchor) {
+                anchors[count++] = spawn_anchor;
             }
             if (count == 0 && smoke_anchor) {
                 anchors[count++] = *smoke_anchor;
@@ -1311,7 +1334,12 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
                 simulation_anchors.reserve(Systems::PhysicsSystem::kMaxRestoredAvatars);
                 m_session->SetReplicatedSimulationAnchors(std::move(simulation_anchors));
             }
-            m_session->SetOwnerContinuationSimulationAnchors(m_ownerStreamingAnchors);
+            // Preserve the host's spawn input when there are no avatar owners.
+            if (use_spawn_anchor) {
+                m_session->SetOwnerContinuationSimulationAnchors({&spawn_anchor, 1});
+            } else {
+                m_session->SetOwnerContinuationSimulationAnchors(m_ownerStreamingAnchors);
+            }
         } else if (m_session->ActiveRegionsEnabled() &&
                    !m_session->SimulationHostIntegrationEnabled()) {
             std::vector<Vec3> anchors;

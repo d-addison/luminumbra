@@ -142,6 +142,7 @@ int RunHeavy(const ServerCliOptions& options,
     Luminumbra::Server::ServerWorldRunnerConfig cfgOrig = RunnerConfigFrom(options);
     cfgOrig.world_id.clear();
     cfgOrig.world_name = "Heavy Original";
+    cfgOrig.heavy_snapshot = true;
     cfgOrig.autosave_interval_ticks = 0; // explicit save below; no autosave noise
 
     // Both runners and the full snapshot share this fresh world's save directory.
@@ -181,6 +182,7 @@ int RunHeavy(const ServerCliOptions& options,
     Luminumbra::Server::ServerWorldRunnerConfig cfgLoad = RunnerConfigFrom(options);
     cfgLoad.world_id = world_id;
     cfgLoad.world_name = "Heavy Loaded";
+    cfgLoad.heavy_snapshot = true;
     cfgLoad.autosave_interval_ticks = 0;
 
     Luminumbra::Server::ServerWorldRunner loaded(std::move(cfgLoad), profile);
