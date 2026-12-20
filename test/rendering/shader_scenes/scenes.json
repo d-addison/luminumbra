@@ -141,7 +141,7 @@
   "inputs": {
     "res/shaders/config_constants.gen.glsl": "bd1729e6d035c8ca8da9393f6185ebeee357b5536867cb1237adfebbe0e0f896",
     "res/shaders/far_world_position.glsl": "23354aa38ddde84232b8249fc61c40a3783a0b463d58f3b635d5d96ddee13902",
-    "res/shaders/foliage.frag": "95dd5768f829abcff2d7c323a5c55177278737c4db1c7055456fb56df72f324e",
+    "res/shaders/foliage.frag": "ef56b1cd7582cb41b05baefaeefe554d353bf27310444e2f715edb9521693a1b",
     "res/shaders/foliage.vert": "98ad6f80c47a4a6d4e88b6cc3b3155ad46068d8f510a4fed801f0353ee22463e",
     "res/shaders/g_buffer.frag": "3000ed9eaaef58f2cc5575edafe6c56de32bc69cc402d78be5c440477d6838c0",
     "res/shaders/g_buffer.vert": "43b14a9da642b0227de16a34d5776c18f3c6ce786ce8546c1b7ea872caef0555",
@@ -149,7 +149,7 @@
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "57933ce602c8ecf78da93c6f71d3b2021d6b2ac8091aa60f6c052481651066da",
     "res/shaders/instanced_mesh.vert": "a39199c3dd24fbd3d88645da1d0a74abfc368d3974bd231b0f8e730e4da50217",
-    "res/shaders/lighting_pass.frag": "1dcfe48e2fcd9249e3654384ba41d7fd452636575bd6034817bf418c2cd7eb36",
+    "res/shaders/lighting_pass.frag": "488f59e90feef0ba731251c8b5bfa1027a8febc154e652cd15d9e9d71a537c3a",
     "res/shaders/magical_particles.frag": "512f0b9879ef3ded2d3b082bebfe72571bd190c5264960f5d336f5fa9241f5a0",
     "res/shaders/plant_procgen.frag": "211c6f972430d4276696dd666627d5eaca97c42ce75f70a073c347294c0831da",
     "res/shaders/plant_procgen.vert": "72a98c154fa09f4877af475da847bd255dd4ee187a81f14af4573ea21d7dd559",

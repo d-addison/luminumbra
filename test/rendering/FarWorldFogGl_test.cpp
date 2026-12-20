@@ -562,6 +562,123 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
     }
 }
 
+TEST_F(FarWorldFogGl, MoonlitVegetationAndTerrainRetainDetail) {
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders";
+    Shader blades((root / "foliage.vert").string().c_str(),
+                  (root / "foliage.frag").string().c_str());
+    ASSERT_TRUE(blades.IsValid()) << blades.Diagnostic();
+    blades.use();
+    blades.setMat4("u_projection", glm::mat4(1));
+    blades.setMat4("u_view", glm::mat4(1));
+    blades.setVec3("u_cameraPos", 0, 0, 3);
+    blades.setFloat("u_fadeStart", 10);
+    blades.setFloat("u_fadeEnd", 20);
+    // The visual sweep's fair-weather deck still casts cloud shadows.
+    blades.setInt("u_cloudShadowEnabled", 1);
+    blades.setFloat("u_cloudCoverageAmount", .50f);
+    blades.setFloat("u_cloudShadowStrength", .75f);
+    blades.setFloat("u_cloudPlaneHeight", 1100);
+    glVertexAttrib3f(0, 0, -1, 0);
+    glVertexAttrib2f(1, 1, 2);
+    glVertexAttrib4f(2, .19f, .34f, .11f, 1);
+    glVertexAttrib2f(3, 0, 0);
+    glVertexAttrib1f(4, 0);
+    glVertexAttrib1f(5, 0);
+
+    auto ground = Production("lighting_pass.frag");
+    ASSERT_TRUE(ground->IsValid());
+    DiffuseGround(*ground);
+    for (int i = 0; i < 4; ++i) {
+        ground->setMat4("u_lightSpaceMatrices[" + std::to_string(i) + "]", glm::mat4(1));
+    }
+    // Three equal strips of matte soil, grass and the underside of a thin leaf.
+    // The two terrain patches have nearly equal reflectance luminance.
+    constexpr std::size_t count = extent * extent;
+    constexpr std::size_t patch = count / 3;
+    std::vector<glm::vec4> normals(count), albedos(count);
+    std::vector<float> occlusion(count, 1);
+    for (std::size_t i = 0; i < patch; ++i) {
+        normals[i] = {.5f, 1, 0, 2.f / 255};
+        normals[i + patch] = {.5f, 1, 0, 3.f / 255};
+        normals[i + 2 * patch] = {.5f, 0, 0, 201.f / 255};
+        albedos[i] = {.14f, .10f, .06f, 1};
+        albedos[i + patch] = {.08f, .12f, .06f, 1};
+        albedos[i + 2 * patch] = {.11f, .24f, .09f, .85f};
+        occlusion[i + 2 * patch] = .5f;
+    }
+    Input(*ground, "gNormalMaterial", GL_RGBA32F, GL_RGBA, normals);
+    Input(*ground, "gAlbedoRoughness", GL_RGBA32F, GL_RGBA, albedos);
+    Input(*ground, "u_ssao", GL_R32F, GL_RED, occlusion);
+
+    const glm::vec3 weights(.2126f, .7152f, .0722f);
+    std::vector<glm::vec4> pixels(count);
+    for (const float time : {.28f, .5f}) {
+        SCOPED_TRACE(time);
+        const auto sun = ComputeSunGeometry(time, 0);
+        const auto moon = ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+        const auto key = MoonKeyRadiance({.40f, .52f, .92f}, moon.upFactor);
+        const auto night = NightAmbientColor(1, moon.upFactor);
+        ASSERT_EQ(sun.sunIntensity, 0);
+        const auto ambient = glm::max(night, TwilightAmbientFloor(sun.upFactor, night));
+        const float exposure = MoonScaledAutoExposure(
+            AutoExposureForElevation(sun.upFactor), sun.upFactor, 1, moon.upFactor);
+        const auto display = [&](std::size_t i) {
+            return 255.f * glm::vec3(GradedDisplay(pixels[i], exposure));
+        };
+
+        blades.use();
+        blades.setVec3("u_sunDirection", sun.direction);
+        blades.setVec3("u_cloudSunDir", sun.direction);
+        blades.setVec3("u_ambientColor", ambient);
+        blades.setVec3("u_moonDir", moon.lightDir);
+        blades.setVec3("u_moonRadiance", key);
+        blades.setFloat("u_moonIllum", 1);
+        const std::array<float, 4> clear{};
+        glClearBufferfv(GL_COLOR, 0, clear.data());
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 12, 1);
+        glReadPixels(0, 0, extent, extent, GL_RGBA, GL_FLOAT, pixels.data());
+        // Coverage alone defines the mask, so even black blades count.
+        std::size_t covered = 0;
+        float blade_luma = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (pixels[i].a >= .5f) {
+                ++covered;
+                blade_luma += glm::dot(display(i), weights);
+            }
+        }
+        ASSERT_GE(covered, count / 10);
+        ASSERT_LT(covered, count / 2);
+        EXPECT_GE(blade_luma / static_cast<float>(covered), 46);
+
+        ground->use();
+        ground->setVec3("u_sun.direction", sun.direction);
+        ground->setVec3("u_skyAmbientColor", ambient);
+        ground->setVec3("u_moonDir", moon.lightDir);
+        ground->setVec3("u_moonRadiance", key);
+        ground->setFloat("u_moonIllum", 1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(0, 0, extent, extent, GL_RGBA, GL_FLOAT, pixels.data());
+        ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+        float leaf_luma = 0, soil = 0, grass = 0;
+        for (std::size_t i = 0; i < patch; ++i) {
+            leaf_luma += glm::dot(display(i + 2 * patch), weights);
+            const auto earth = display(i);
+            const auto turf = display(i + patch);
+            soil += earth.r - earth.g;
+            grass += turf.r - turf.g;
+        }
+        EXPECT_GE(leaf_luma / patch, 24);
+        if (time == .5f) {
+            // Variance of the two mean red-green opponent signals in display bytes.
+            // Averaging within each material first rejects high-frequency noise.
+            const float difference = (soil - grass) / patch;
+            EXPECT_GT(soil, 0);
+            EXPECT_LT(grass, 0);
+            EXPECT_GE(difference * difference / 4, 110);
+        }
+    }
+}
+
 TEST_F(FarWorldFogGl, GrassDoesNotBrightenOrFlashGreenWhenTheSunSets) {
     // One swaying grass_tuft from scatter_set.json. The centre of the first
     // card faces the camera, the second card is edge-on. No wind or clouds.
