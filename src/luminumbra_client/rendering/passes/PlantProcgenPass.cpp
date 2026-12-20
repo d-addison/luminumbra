@@ -41,7 +41,7 @@ void PlantProcgenPass::init_shader(const std::filesystem::path& root_path) {
                                .buffers = {{0, Rhi::Access::Read, sizeof(Vec3)},
                                            {1, Rhi::Access::Read, sizeof(Rhi::PlantScale)},
                                            {2, Rhi::Access::Write, sizeof(Vertex)}},
-                               .constants = {{"liveBase", Rhi::ValueType::Uint}}})) {
+                               .constants = {{"u_liveBase", Rhi::ValueType::Uint}}})) {
         LUMINUMBRA_CORE_WARN("Plant scale kernel unavailable, using CPU composition: {}",
                              result.log);
         return;

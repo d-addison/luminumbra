@@ -11,14 +11,14 @@ struct PlantScale {
 layout(std430, binding = 0) readonly buffer Offsets { float offsets[]; };
 layout(std430, binding = 1) readonly buffer Changes { PlantScale changes[]; };
 layout(std430, binding = 2) writeonly buffer Vertices { float vertices[]; };
-uniform uint liveBase;
+uniform uint u_liveBase;
 
 void main() {
     PlantScale plant = changes[gl_WorkGroupID.x];
     vec3 root = vec3(plant.x, plant.y, plant.z);
     for (uint i = gl_LocalInvocationID.x; i < plant.count; i += gl_WorkGroupSize.x) {
         uint src = (plant.first + i) * 3u;
-        uint dst = (liveBase + plant.first + i) * 11u;
+        uint dst = (u_liveBase + plant.first + i) * 11u;
         vec3 local = vec3(offsets[src], offsets[src + 1u], offsets[src + 2u]);
         precise vec3 position = local * plant.scale + root;
         vertices[dst] = position.x;

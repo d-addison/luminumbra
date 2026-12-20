@@ -4784,7 +4784,7 @@ private:
     DisplayProbe display{width, 1};
 };
 
-void CompileSkyDomeRenderProbe(std::string probeMain, GLuint& program) {
+void CompileSkyDomeRenderProbe(const std::string& probeMain, GLuint& program) {
     std::string source = ReadTextFile(SourceRoot() / "res/shaders/skybox.frag");
     const auto input = source.find("in vec3 WorldPos;");
     const auto entry = source.find("void main()");

@@ -1558,14 +1558,18 @@ TEST(ExposureModel, BlackSurfacesKeepTheDisplayFloorWhileClearedSkyStaysBlack) {
     using Luminumbra::Test::DisplayProbe;
     DisplayProbe display;
     const glm::vec4 black(0, 0, 0, .5f);
+    const glm::vec4 cleared_sky(0, 0, 0, 1.f);
     const auto ground = display.pixel(black);
-    const auto sky = display.pixel(black, {}, DisplayProbe::Surface::Sky);
+    const auto sky = display.pixel(cleared_sky, {}, DisplayProbe::Surface::Sky);
+    const auto transparent_sky = display.pixel(black, {}, DisplayProbe::Surface::Sky);
     for (int channel = 0; channel < 3; ++channel) {
         EXPECT_NEAR(255.f * ground[channel], 4.f, .001f);
         EXPECT_FLOAT_EQ(sky[channel], 0.f);
+        EXPECT_NEAR(255.f * transparent_sky[channel], 4.f, .001f);
     }
     EXPECT_FLOAT_EQ(ground.a, black.a);
-    EXPECT_FLOAT_EQ(sky.a, black.a);
+    EXPECT_FLOAT_EQ(sky.a, 1.f);
+    EXPECT_FLOAT_EQ(transparent_sky.a, 1.f);
 }
 
 TEST(ExposureModel, ExposureScalesLuminanceMonotonicOnGpu) {

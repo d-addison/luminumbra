@@ -40,15 +40,16 @@ void CheckExtensions(const Json& value,
     if (value.is_object() && value.contains("extensions")) {
         const auto& extensions = value.at("extensions");
         Check(extensions.is_object(), "extension.unsupported");
+        const auto listed = [&doc](const char* field, const std::string& target) {
+            return doc.contains(field) && doc.at(field).is_array() &&
+                   std::find(doc.at(field).begin(), doc.at(field).end(), target) !=
+                       doc.at(field).end();
+        };
         for (const auto& [name, payload] : extensions.items()) {
             if (name == "KHR_texture_basisu" || name == kTextureBc) {
-                const auto listed = [&](const char* field) {
-                    return doc.contains(field) && doc.at(field).is_array() &&
-                           std::find(doc.at(field).begin(), doc.at(field).end(), name) !=
-                               doc.at(field).end();
-                };
                 if (name == kTextureBc) {
-                    Check(listed("extensionsUsed"), "KTX2: missing direct BC in extensionsUsed");
+                    Check(listed("extensionsUsed", name),
+                          "KTX2: missing direct BC in extensionsUsed");
                     Check(value.contains("source") || extensions.contains("KHR_texture_basisu"),
                           "KTX2: direct BC needs a PNG or Basis fallback");
                     if (value.contains("source"))
@@ -56,8 +57,8 @@ void CheckExtensions(const Json& value,
                                   value.at("source") < doc.at("images").size(),
                               "KTX2: invalid PNG fallback source");
                 } else {
-                    Check(listed("extensionsUsed") &&
-                              (value.contains("source") || listed("extensionsRequired")),
+                    Check(listed("extensionsUsed", name) &&
+                              (value.contains("source") || listed("extensionsRequired", name)),
                           "KTX2: missing KHR_texture_basisu declaration");
                 }
                 Check(doc.contains("textures") && parent == &doc.at("textures") &&

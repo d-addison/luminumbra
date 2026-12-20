@@ -501,8 +501,9 @@ TEST(BodySweepCourse, TerrainSlopeCorrectionReplaysUphillAndIdleAcrossFrameRates
         const auto& state = step.published.front().state;
         ASSERT_NE(step.published.front().state_hash, 0u);
         hashes.push_back(HashRegistry(authority));
-        if (tick >= 10)
+        if (tick >= 10) {
             ASSERT_EQ(state.support.kind, SupportKind::Terrain) << tick;
+        }
         if (tick == corrected_tick)
             correction = net::EncodeBodyCorrection(authority, 1, terrain.revision);
         if (tick == 40) {
@@ -528,8 +529,9 @@ TEST(BodySweepCourse, TerrainSlopeCorrectionReplaysUphillAndIdleAcrossFrameRates
             auto due = clock.advance(1.0 / hz);
             for (; due > 0 && next < inputs.size(); --due) {
                 ASSERT_EQ(predicted.RecordInput(inputs[next]), net::PredictionStatus::Predicted);
-                if (corrected)
+                if (corrected) {
                     ASSERT_EQ(HashRegistry(predicted.group()), hashes[next]) << next;
+                }
                 ++next;
             }
             if (!corrected && next >= 45) {
