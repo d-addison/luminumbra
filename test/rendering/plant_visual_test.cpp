@@ -51,11 +51,13 @@ protected:
     void SetUp() override {
         ASSERT_NO_FATAL_FAILURE(FoliageRebuildTest::SetUp());
         ASSERT_TRUE(state.live.load(palette));
+        pass.init_shader(root);
         pass.init_buffers();
         ASSERT_TRUE(pass.has_buffers());
     }
     void TearDown() override {
         pass.destroy_buffers();
+        pass.reset_shader();
         FoliageRebuildTest::TearDown();
     }
 
@@ -282,6 +284,48 @@ TEST_F(PlantVisualTest, GrazedHarvestCueTracksReadiness) {
     }
 }
 
+TEST_F(PlantVisualTest, ScaleOnlyTouchesTheSelectedPlantAroundItsOwnRoot) {
+    using namespace Luminumbra::Client::App;
+    state.plants = {ShowcasePlants(state.sunDir).front()};
+    BakeProcgenPlants(state);
+    ASSERT_FALSE(state.scatter.vertices.empty());
+    Plant(registry);
+    const auto subject = Plant(registry);
+    const glm::vec3 anchor{33, 7, -15};
+    registry.get<C::TransformComponent>(subject).position = anchor;
+    ASSERT_EQ(Bake(), 2u);
+    const auto original = Vertices();
+    const auto first =
+        state.scatter.vertices.size() + state.live.applied.begin()->second.vertices.size();
+    ASSERT_LT(first, original.size());
+
+    auto& mass = registry.get<C::GrazeableComponent>(subject).biomass;
+    for (const float value : {0.0f, 0.5f, 1.0f}) {
+        mass = value;
+        ASSERT_EQ(Bake(), 2u);
+        const auto actual = Vertices();
+        ASSERT_EQ(actual.size(), original.size());
+        const float scale = value == 0 ? 0.4f : value == 0.5f ? 0.7f : 1.0f;
+        for (std::size_t i = 0; i < original.size(); ++i) {
+            ASSERT_EQ(actual[i].color, original[i].color);
+            ASSERT_EQ(actual[i].uv, original[i].uv);
+            ASSERT_EQ(actual[i].normal, original[i].normal);
+            if (i < first || value == 1) {
+                ASSERT_EQ(actual[i].pos, original[i].pos);
+            } else {
+                const auto expected = anchor + (original[i].pos - anchor) * scale;
+                ASSERT_LT(glm::length(actual[i].pos - expected), 1e-5f);
+            }
+        }
+    }
+    // A marker capture also uses this pass. An unchanged plant snapshot
+    // must leave an active marker upload in place.
+    pass.set_plants({original[0], original[1], original[2]}, {0, 1, 2}, 42);
+    ASSERT_EQ(Bake(), 2u);
+    EXPECT_EQ(pass.index_count(), 3u);
+    EXPECT_EQ(pass.signature(), 42u);
+}
+
 TEST_F(PlantVisualTest, FirstFrameAdmitsAtMost256PlantsAcrossRepeatedBakes) {
     Plant(registry);
     ASSERT_EQ(Bake(), 1u);
@@ -380,7 +424,9 @@ struct DispatchTimer {
     using Clock = std::chrono::steady_clock;
     static inline PFNGLDISPATCHCOMPUTEPROC dispatch;
     static inline Clock::duration elapsed;
+    static inline unsigned groups;
     static void APIENTRY Measure(GLuint x, GLuint y, GLuint z) {
+        groups += x * y * z;
         const auto start = Clock::now();
         dispatch(x, y, z);
         elapsed += Clock::now() - start;
@@ -404,7 +450,7 @@ TEST_F(PlantVisualTest, SaturatedBandUpdatesStayWithinCpuBudget) {
     const bool software = renderer.find("llvmpipe") != std::string::npos ||
                           renderer.find("softpipe") != std::string::npos;
     DispatchTimer timer;
-    std::array<double, 100> samples{};
+    std::array<double, 100> samples{}, total{};
     for (int frame = -6; frame < 100; ++frame) {
         const bool depleted = frame % 2 == 0;
         for (const auto e : registry.view<C::GrazeableComponent>())
@@ -413,20 +459,25 @@ TEST_F(PlantVisualTest, SaturatedBandUpdatesStayWithinCpuBudget) {
         pass.begin_plant_frame();
         const auto previous = pass.signature();
         DispatchTimer::elapsed = {};
+        DispatchTimer::groups = 0;
         const auto start = Clock::now();
         const auto count = Bake();
-        auto elapsed = Clock::now() - start;
-        if (software)
-            elapsed -= DispatchTimer::elapsed;
+        const auto elapsed = Clock::now() - start;
         ASSERT_EQ(count, 256u);
         ASSERT_NE(pass.signature(), previous);
-        if (frame >= 0)
-            samples[static_cast<std::size_t>(frame)] =
-                std::chrono::duration<double, std::micro>(elapsed).count();
+        ASSERT_EQ(DispatchTimer::groups, 256u);
+        if (frame >= 0) {
+            const auto i = static_cast<std::size_t>(frame);
+            const auto cpu = software ? elapsed - DispatchTimer::elapsed : elapsed;
+            samples[i] = std::chrono::duration<double, std::micro>(cpu).count();
+            total[i] = std::chrono::duration<double, std::micro>(elapsed).count();
+        }
     }
     EXPECT_FLOAT_EQ(Height(), healthy);
     std::sort(samples.begin(), samples.end());
-    RecordProperty("plant_update_p95_us", std::to_string(samples[94]));
+    std::sort(total.begin(), total.end());
+    RecordProperty("plant_update_total_p95_us", std::to_string(total[94]));
+    RecordProperty("plant_update_cpu_p95_us", std::to_string(samples[94]));
 #ifdef NDEBUG
     EXPECT_LE(samples[94], 150.0) << renderer;
 #endif

@@ -36,7 +36,16 @@ struct PlantVisuals {
         std::vector<Rendering::PlantProcgenPass::Vertex> vertices;
         std::vector<std::uint32_t> indices;
     };
-    std::map<std::uint64_t, Mesh> applied;
+    // Live vertices are root-relative at the current growth stage. Their
+    // original offsets and topology survive changes in standing biomass.
+    struct LiveMesh : Mesh {
+        std::uint64_t shape = 0;
+        glm::vec3 root{};
+        float scale = 1;
+        std::uint32_t first = 0;
+    };
+    std::map<std::uint64_t, LiveMesh> applied;
+    std::uint64_t uploadedScatter = 0;
     std::uint64_t nextId = 0;
 };
 

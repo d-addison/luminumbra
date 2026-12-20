@@ -140,6 +140,20 @@ world entry to compare against the original stage alone. Plants without
 grazing state always use their original stage. The renderer reconstructs
 the band from saved biomass where persistent plant identities are enabled.
 
+The client admits up to 256 live plant changes per frame, including repeated
+captures. Deferred plants use the latest snapshot when their turn comes.
+For a biomass change alone, the client sends the root, scale and vertex range
+to `plant_scale.comp`. It scales the original offsets, preserving harvest
+colours and avoiding drift over repeated grazing cycles. Roster or growth
+stage changes rebuild the batch. CPU composition also handles unavailable
+compute resources. Rustle playback stays with the ground-cover patch.
+
+`PlantVisualTest.SaturatedBandUpdatesStayWithinCpuBudget` measures 100 frames
+of 256 band changes after warmup. The release limit is 0.15 ms at p95 for
+snapshot selection through submission. The test records total time as well
+as CPU time. On llvmpipe and softpipe only, the CPU figure excludes the
+dispatch call that executes the shader in software.
+
 ## Game item render references
 
 A game item links to a kit part through `render.model_id` in
