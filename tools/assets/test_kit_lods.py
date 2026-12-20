@@ -14,6 +14,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parts_library as parts
+import make_matlib_seed
+from test_matlib import surface as library_surface
 from fixtures.make_fixtures import GlbBuilder, write_glb
 from test_part_admission import surface, texture
 
@@ -21,10 +23,11 @@ PROCESSOR = None
 REGISTRY = parts.ROOT / "data/common/physical_materials.json"
 CAPS = (100, 60, 35, 20)
 ERRORS = (0, 5000, 10000, 20000)
+PANEL_MESHES = ("panel.lmesh", "panel.lod1.lmesh", "panel.lod2.lmesh", "panel.lod3.lmesh")
 
 
-def panel(path, n=16):
-    """Three curved patches. Split UVs at x=1 and glass at x=2 (same UV on both sides)."""
+def panel(path, n=16, *, pin=None):
+    """Three curved patches. Split UVs at x=1 and materials at x=2 (same UV on both sides)."""
     builder = GlbBuilder()
     primitives = []
     for patches in ((0, 1), (2,)):
@@ -53,7 +56,13 @@ def panel(path, n=16):
                accessors=builder.accessors, meshes=[{"primitives": primitives}],
                nodes=[{"mesh": 0}], scenes=[{"nodes": [0]}], scene=0,
                materials=[surface("matte_dielectric"), glass])
-    write_glb(path, *texture((doc, bytes(builder.binary)), "baseColorTexture", [(150, 150, 150)]))
+    if pin is not None:
+        # Reverse the material table so primitive order cannot stand in for material indices.
+        doc["materials"] = [library_surface(pin, "wood_trim", strip="rail"), library_surface(pin)]
+        primitives[0]["material"], primitives[1]["material"] = 1, 0
+        write_glb(path, doc, bytes(builder.binary))
+    else:
+        write_glb(path, *texture((doc, bytes(builder.binary)), "baseColorTexture", [(150, 150, 150)]))
 
 
 def mesh(path):
@@ -141,6 +150,115 @@ class KitLods(unittest.TestCase):
         result = self.emit("--max-tris", "100")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("kit.lod", result.stderr)
+
+    def library_panel(self, n=16):
+        library = self.root / "seed"
+        self.pin = make_matlib_seed.generate(library)
+        panel(self.base, n, pin=self.pin)
+        return ["--matlib", library, self.pin, REGISTRY]
+
+    def test_library_draws_per_level(self):
+        options = self.library_panel()
+        reference = self.root / "reference.lmesh"
+        subprocess.run([PROCESSOR, self.base, reference, "--kit", *options], check=True)
+        names = PANEL_MESHES
+        outputs = []
+        # Replay in both a clean directory and over a complete prior generation.
+        for run in ("first", "second", "second"):
+            directory = self.root / run
+            directory.mkdir(exist_ok=True)
+            subprocess.run([PROCESSOR, self.base, directory / names[0], *options,
+                            "--emit-lods", "--kit"], check=True)
+            outputs.append({p.name: p.read_bytes() for p in directory.iterdir()})
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(outputs[0], outputs[2])
+        self.assertEqual(set(outputs[0]), set(names) | {name + ".matlib.json" for name in names})
+        for suffix in ("", ".matlib.json"):
+            self.assertEqual(outputs[0][names[0] + suffix], Path(str(reference) + suffix).read_bytes())
+        for level, name in enumerate(names):
+            path = self.root / "first" / name
+            vertices, faces = mesh(path)
+            self.assertEqual(path.read_bytes()[:4], b"LMSH")
+            self.assertLessEqual(len(faces), 1536 * CAPS[level] // 100)
+            # Derive the expected split from geometry, independently of the companion.
+            left = sum(all(vertices[i][0] <= 2 for i in face) for face in faces)
+            self.assertTrue(0 < left < len(faces))
+            self.assertTrue(all(vertices[i][0] <= 2 for face in faces[:left] for i in face))
+            self.assertTrue(all(vertices[i][0] >= 2 for face in faces[left:] for i in face))
+            self.assertEqual(json.loads(outputs[0][name + ".matlib.json"]), {
+                "schema": "luminumbra.matlib.draws.v1", "sha256": self.pin,
+                "mesh_sha256": parts.file_digest(path),
+                "ranges": [{"id": "wood_raw", "strip": "", "count": left * 3},
+                           {"id": "wood_trim", "strip": "rail", "count": (len(faces) - left) * 3}]})
+
+    def test_library_selected_primitive(self):
+        options = [*self.library_panel(), "--primitive", "1"]
+        result = self.emit(*options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The separate single-draw decimator also needs the final count in its binding.
+        reduced = self.root / "reduced.lmesh"
+        subprocess.run([PROCESSOR, self.base, reduced, "--kit", *options, "--max-tris", "100"],
+                       check=True)
+        self.assertLess(len(mesh(reduced)[1]), 512)
+        for path in [reduced, *(self.root / name for name in PANEL_MESHES)]:
+            vertices, faces = mesh(path)
+            self.assertTrue(faces and all(v[0] >= 2 for v in vertices))
+            table = json.loads(Path(str(path) + ".matlib.json").read_bytes())
+            self.assertEqual(table["mesh_sha256"], parts.file_digest(path))
+            self.assertEqual(table["ranges"], [
+                {"id": "wood_trim", "strip": "rail", "count": 3 * len(faces)}])
+
+    def test_library_option_keeps_unlinked_kit_textures(self):
+        library = self.root / "seed"
+        pin = make_matlib_seed.generate(library)
+        result = self.emit("--matlib", library, pin, REGISTRY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "panel.lmesh.textures.json").is_file())
+        self.assertEqual(len(list(self.root.glob("*.lmesh"))), 4)
+        self.assertFalse(list(self.root.glob("*.matlib.json")))
+
+    def test_library_refusals_leave_no_outputs(self):
+        options = self.library_panel()
+        result = subprocess.run([PROCESSOR, self.base, self.root / "panel.lmesh", "--emit-lods",
+                                 *options], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--matlib requires --kit", result.stderr)
+        for args, rule in (([], "matlib.required"),
+                           (["--matlib", self.root / "seed", "0" * 64, REGISTRY], "matlib.pin"),
+                           ([*options, "--max-tris", "100"], "kit.lod"),
+                           ([*options, "--bake-wear"], "matlib.wear")):
+            with self.subTest(rule=rule):
+                result = self.emit(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(rule, result.stderr)
+                self.assertEqual({p.name for p in self.root.iterdir()}, {"seed", "source"})
+
+    def test_library_locked_budget_leaves_no_outputs(self):
+        result = self.emit(*self.library_panel(n=2))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("kit.lod.budget", result.stderr)
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"seed", "source"})
+
+    def test_library_blocked_companion_preserves_previous_outputs(self):
+        options = self.library_panel()
+        previous = self.root / "panel.lmesh"
+        previous.write_bytes(b"previous")
+        blocked = self.root / "panel.lod3.lmesh.matlib.json"
+        blocked.mkdir()
+        result = self.emit(*options)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mesh.output", result.stderr)
+        self.assertEqual(previous.read_bytes(), b"previous")
+        self.assertEqual(set(self.root.glob("panel*")), {previous, blocked})
+
+    def test_kit_lods_refuse_stale_library_companion(self):
+        stale = self.root / "panel.lod2.lmesh.matlib.json"
+        stale.write_bytes(b"stale")
+        result = self.emit()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("matlib.stale", result.stderr)
+        self.assertEqual(stale.read_bytes(), b"stale")
+        self.assertEqual(list(self.root.glob("panel*")), [stale])
 
     def bundle(self, levels=1):
         doc = json.loads((parts.ROOT / "test/fixtures/world_content/prop_kit.json").read_bytes())

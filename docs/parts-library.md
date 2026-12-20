@@ -458,10 +458,20 @@ world content digest intact. No game library is pinned yet.
 
 ### Runtime and deterministic qualification
 
-Distribute the compiled `.lmesh` and its `.lmesh.matlib.json` together.
-The companion records the library digest, mesh digest and ordered index
-counts with a material and optional strip per range. Use a fresh output
-directory and publish only a successful conversion. Load one
+For a static library part, add `--emit-lods` to the single-file conversion
+to generate LOD1 through LOD3 alongside the unchanged LOD0.
+
+```sh
+asset_processor part.glb build/preview/part.lmesh --kit --emit-lods \
+  --matlib "$lib" "$pin" "$registry"
+```
+
+Distribute each LMSH mesh with its own `.lmesh.matlib.json` companion,
+including pairs such as `part.lod2.lmesh` and `part.lod2.lmesh.matlib.json`.
+All levels share the library digest and ordered material and strip references.
+Each companion records its own mesh digest and index counts after simplification.
+Library LODs require an unmodified reference mesh, so omit `--max-tris` and
+`--bake-wear`. Use a fresh output directory and publish only a successful conversion. Load one
 `Rendering::MaterialLibrary` per pinned generation with `Load(directory,
 manifest_sha256, physical_registry)`. Call `LoadPart(mesh, instance)` to
 obtain identity-placed static draws and retain those draws for reuse.
