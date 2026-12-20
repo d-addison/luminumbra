@@ -67,6 +67,19 @@ has the following consumers. All color data is linear.
 | 6 | Capture only | Diagnostic IDs |
 | Depth | D32F | Reversed Z |
 
+The static draw multiplies the emissive factor by strength, glow intensity and
+pulse. The emission mask scales this RGB value. World geometry writes zero to
+alpha. Ordinary static surfaces add one to the field response, giving an alpha
+tag in [1, 2]. Packed kit finishes replace that tag with a code starting at 256
+and keep the RGB emission.
+
+Bloom uses the peak channel of the lit scene before exposure. With a full mask,
+unit red emission and no other lighting or field gain, intensities of 0.5 and 1
+extract zero. At 1.25, 1.5 and 2 the quadratic knee extracts 0.03125, 0.125 and
+0.5 respectively. With bloom enabled, post adds 0.08 times the filtered result
+before exposure and tone mapping. A small contribution can still fall below
+the display floor.
+
 Reserve a four-bit shading model separate from the physical material ID and
 one 32-bit payload of four normalized bytes in RGBA order. Round to nearest
 on packing. Payload interpretation is exclusive per surface. Zero model with

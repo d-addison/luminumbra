@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -6575,6 +6576,33 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             self.assertIn("filteredRoughness(", source)
         self.assertIn("specularOcclusion(", self.lighting)
         self.assertIn("diagnosticSpecular + ambientSpecular * skyVis", self.lighting)
+
+    def test_authored_glow_bloom_knee_preserves_binary16_steps(self):
+        storage = read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp")
+        self.assertIn("&GBuffer::authored_texture, GL_COLOR_ATTACHMENT5, GL_RGBA16F,",
+                      compact(storage))
+        self.assertIn("gAuthoredSurface = vec4(0.0);", self.fragment)
+        post = read(ROOT / "res/shaders/post.frag")
+        constants = dict(re.findall(r"const float BLOOM_(THRESHOLD|KNEE) = ([0-9.]+);", post))
+        threshold, knee = float(constants["THRESHOLD"]), float(constants["KNEE"])
+
+        def half(value):
+            return struct.unpack("<e", struct.pack("<e", value))[0]
+
+        def extract(peak):
+            over = max(0, half(peak) - threshold)
+            return half(over ** 2 / (4 * knee) if over < 2 * knee else over - knee)
+
+        self.assertEqual([extract(x) for x in (.5, 1, 1.25, 1.5, 2)],
+                         [0, 0, .03125, .125, .5])
+        # Binary16 has ten fraction bits. Check every representable source in
+        # (1, 2] before spatial filtering, gain and display quantization.
+        previous = 0
+        for step in range(1, 1025):
+            peak = 1 + step / 1024
+            kept = extract(peak)
+            self.assertGreater(kept, previous, peak)
+            previous = kept
 
     def test_off_shader_bytes_keep_the_fixed_production_oracles(self):
         def without_guard(source, guard):

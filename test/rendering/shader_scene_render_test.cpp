@@ -741,7 +741,7 @@ TEST_F(HdrScene, IndirectSpecularUsesViewDependentOcclusion) {
 }
 
 TEST_F(HdrScene, EmissionBloomThresholdAndTonemapOnly) {
-    for (const float strength : {8.f, .75f, 1.f}) {
+    for (const float strength : {.5f, .75f, 1.f, 1.25f, 1.5f, 2.f, 8.f}) {
         SCOPED_TRACE(strength);
         std::vector<float> source(PixelCount * 4);
         for (std::size_t y = 60; y < 68; ++y)
@@ -752,7 +752,10 @@ TEST_F(HdrScene, EmissionBloomThresholdAndTonemapOnly) {
         EXPECT_FLOAT_EQ(Red(hdr, Size)[64 * Size + 64], strength);
         Begin("post.frag");
         glUniform1i(Uniform("u_lookLut"), 2);
-        glUniform1f(Uniform("u_exposure"), .75f);
+        // Lift the faintest halo above the display floor. Extraction must still
+        // use scene units, even when exposure takes a dim source above one.
+        const float exposure = strength > 2.f ? .75f : 2.f;
+        glUniform1f(Uniform("u_exposure"), exposure);
         const auto render = [&](int stage, GLuint input, GLuint finer, int size, float gain) {
             Bind("u_scene", 0, input);
             Bind("u_bloom", 1, finer);
@@ -765,25 +768,47 @@ TEST_F(HdrScene, EmissionBloomThresholdAndTonemapOnly) {
         if (HasFailure())
             return;
         const auto off = Red(render(0, hdr, hdr, Size, 0), Size);
-        const float x = strength * .75f;
-        const float mapped = x * (2.51f * x + .03f) / (x * (2.43f * x + .59f) + .14f);
-        const float expected = std::pow(std::min(mapped, 1.f), 1.f / 2.2f);
-        EXPECT_NEAR(off[64 * Size + 64], expected, .001f);
+        const auto display = [exposure](float radiance) {
+            const float x = radiance * exposure;
+            const float mapped = x * (2.51f * x + .03f) / (x * (2.43f * x + .59f) + .14f);
+            return std::max(4.f / 255.f, std::pow(std::min(mapped, 1.f), 1.f / 2.2f));
+        };
+        EXPECT_NEAR(off[64 * Size + 64], display(strength), .001f);
         std::array<GLuint, 5> levels{};
         GLuint current = hdr;
         for (std::size_t i = 0; i < levels.size(); ++i)
             levels[i] = current = render(i ? 2 : 1, current, hdr, Size >> (i + 1), 0);
+        // Every tap at the centre sees the same red value. The half-unit knee
+        // keeps half the squared excess through 2, then joins the linear tail.
+        const float excess = std::max(0.f, strength - 1.f);
+        const float kept = excess <= 1.f ? .5f * excess * excess : excess - .5f;
+        constexpr int half = Size / 2;
+        const auto extracted = Red(levels.front(), half);
+        EXPECT_FLOAT_EQ(extracted[32 * half + 32], kept);
         for (std::size_t i = levels.size() - 1; i > 0; --i)
             current = render(3, current, levels[i - 1], Size >> i, 0);
         const auto on = Red(render(0, hdr, current, Size, .08f), Size);
-        double halo = 0;
-        for (std::size_t i = 0; i < on.size(); ++i)
-            if (source[4 * i] == 0.0f)
-                halo += on[i] - off[i];
         if (strength > 1) {
-            RecordProperty("halo_energy", std::to_string(halo));
-            EXPECT_GT(halo, 1);
+            // The first dark pixel (68,64) samples the half-size blur at
+            // (33.75,31.75) in texel-centre coordinates, with linear filtering.
+            const auto blur = Red(current, half);
+            const auto row = [&](std::size_t y) {
+                return std::lerp(blur[y * half + 33], blur[y * half + 34], .75f);
+            };
+            const float spill = std::lerp(row(31), row(32), .75f);
+            constexpr auto edge = 64 * Size + 68;
+            EXPECT_GT(on[edge], off[edge]);
+            EXPECT_NEAR(on[edge], display(.08f * spill), .0002f);
+            if (strength == 8.f) {
+                double halo = 0;
+                for (std::size_t i = 0; i < on.size(); ++i)
+                    if (source[4 * i] == 0.0f)
+                        halo += on[i] - off[i];
+                RecordProperty("halo_energy", std::to_string(halo));
+                EXPECT_GT(halo, 1);
+            }
         } else {
+            EXPECT_TRUE(std::ranges::all_of(extracted, [](float value) { return value == 0; }));
             EXPECT_EQ(on, off);
         }
     }
