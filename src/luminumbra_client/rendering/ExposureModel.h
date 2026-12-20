@@ -4,7 +4,7 @@
 //
 // This is the shared, header-only seam that turns the photographer's lens
 // (aperture / shutter / ISO -> a photographic Exposure Value) into the RENDER
-// exposure multiplier fed to the lighting pass via RenderContext.exposure, plus
+// exposure multiplier fed to the post pass via RenderContext.exposure, plus
 // the precedence rule that lets that manual override win over the automatic
 // time-of-day exposure curve. BOTH the client push site (main_client.cpp)
 // and the pipeline's RenderContext assembly (RenderPipeline.cpp) call these exact
@@ -12,7 +12,7 @@
 // frame uses -- there is no second copy to drift.
 //
 // DETERMINISM. Render-only. The exposure multiplier feeds u_exposure in the
-// lighting and foliage passes; it NEVER feeds world_hash. Because it is not
+// post pass. It never feeds world_hash. Because it is not
 // hashed it is free to use std::exp2 (libm) -- unlike PhotoCamera.h, which is
 // sim-adjacent and libm-free by contract. ExposureValue itself (from PhotoCamera.h)
 // stays on its in-house libm-free Log2Approx, so the EV the HUD meter shows and the
@@ -201,7 +201,8 @@ inline constexpr float kNightExposureCeilingNewMoon = 0.75f;
 // Automatic exposure ceiling for an elevated full moon, below the 4.0 metering maximum.
 inline constexpr float kNightExposureCeilingFullMoon = 1.40f;
 
-// The sky has its own filmic transfer and does not consume surface exposure.
+// Sky light does not consume surface exposure: the dome and aerial in-scatter
+// divide out the exposure that the shared filmic transfer in post.frag applies.
 // This uniform gain belongs only to twilight. At night it stays at unity so
 // the sky and distant terrain meet at the same dark horizon. The dome adds
 // diffuse moonlight separately above that horizon.

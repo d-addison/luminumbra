@@ -1535,7 +1535,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         source = SOURCE.read_text(encoding="utf-8")
         sample = function(source, "bool SHIELD_WorldSystem::sample_simulation_collision(")
         self.assertLess(sample.index("chunk->has_terrain_authority()"),
-                        sample.index("for (int z = 0;"))
+                        sample.index("ComputeShapedHeightGrid("))
         self.assertIn("if (!cached.complete)", sample)
         self.assertIn("cached.generation != generation", sample)
         self.assertIn("generation == std::numeric_limits<u64>::max()", sample)

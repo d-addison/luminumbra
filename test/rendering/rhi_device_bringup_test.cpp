@@ -7,12 +7,14 @@
 // skips loudly if a headless GL context cannot be created; the parse leg always
 // runs.
 
+#include "luminumbra_common/core/Environment.h"
 #include "rendering/rhi/Device.h"
 #include "rendering/rhi/RhiBackend.h"
 
 #include <GLFW/glfw3.h>
 #include <gtest/gtest.h>
 
+#include <iostream>
 #include <string>
 
 namespace {
@@ -27,6 +29,11 @@ using Luminumbra::Rendering::Rhi::ParseRhiBackend;
 class HiddenGlContext {
 public:
     HiddenGlContext() {
+#if defined(__linux__)
+        // Diligent attaches via GLX. A Wayland EGL context can be current for
+        // GLFW but invisible to glXGetCurrentContext, even under Xvfb.
+        glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
+#endif
         if (!glfwInit()) {
             m_error = "glfwInit failed";
             return;
@@ -78,12 +85,26 @@ protected:
 
 HiddenGlContext* RhiDeviceBringupGpu::s_context = nullptr;
 
+auto BringUp(Backend backend) {
+    const auto mesh = Luminumbra::Core::ReadEnvironment("LUMINUMBRA_TEST_KIT_MESH");
+    auto result = CreateHeadlessDevice(backend, mesh.value_or(""));
+    if (mesh.has_value()) {
+        EXPECT_EQ(result.kit_textures, 4u) << result.backend << " " << result.diagnostic;
+        std::cout << result.backend << " GPU texture uploads=" << result.kit_textures
+                  << " compressed=" << result.compressed_kit_textures << '\n';
+    }
+    return result;
+}
+
 TEST_F(RhiDeviceBringupGpu, GlDeviceCreatesHeadless) {
+    if (Luminumbra::Core::ReadEnvironment("LUMINUMBRA_TEST_KIT_MESH").has_value()) {
+        ASSERT_TRUE(s_context && s_context->ready());
+    }
     if (s_context == nullptr || !s_context->ready()) {
         GTEST_SKIP() << "no headless GL context: "
                      << (s_context ? s_context->error() : "context not constructed");
     }
-    const auto result = CreateHeadlessDevice(Backend::Gl);
+    const auto result = BringUp(Backend::Gl);
     ASSERT_TRUE(result.created) << "GL device not created: " << result.diagnostic;
     EXPECT_EQ(result.backend, "gl");
     EXPECT_FALSE(result.adapter.empty()) << "adapter description empty -> vacuous device";
@@ -91,7 +112,7 @@ TEST_F(RhiDeviceBringupGpu, GlDeviceCreatesHeadless) {
 
 TEST_F(RhiDeviceBringupGpu, VulkanDeviceCreatesHeadless) {
     // Vulkan creates its own instance/device; no GL context needed.
-    const auto result = CreateHeadlessDevice(Backend::Vulkan);
+    const auto result = BringUp(Backend::Vulkan);
     ASSERT_TRUE(result.created) << "Vulkan device not created: " << result.diagnostic;
     EXPECT_EQ(result.backend, "vulkan");
     EXPECT_FALSE(result.adapter.empty()) << "adapter description empty -> vacuous device";

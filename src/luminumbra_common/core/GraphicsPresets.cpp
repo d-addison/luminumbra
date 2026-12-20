@@ -30,6 +30,7 @@ constexpr GraphicsValues kUltraRevision1{
     .shadow_splits_m = {0.1, 15.0, 40.0, 100.0, 250.0},
     .shadow_resolution = 2048,
     .volumetric_quality = 1,
+    .bloom_quality = 0,
     .grass_candidates_per_column = 8192,
     .grass_instance_cap = 262144,
     .shadow_cascades = 4,
@@ -94,6 +95,15 @@ constexpr auto kRevision4 = [] {
     return values;
 }();
 
+// Revision 5 adds HDR bloom. Leave earlier selections at their original zero cost.
+constexpr auto kRevision5 = [] {
+    auto values = kRevision4;
+    values[1].bloom_quality = 1;
+    values[2].bloom_quality = 2;
+    values[3].bloom_quality = 2;
+    return values;
+}();
+
 // Compare every resolved field without serialization or allocation.
 auto GraphicsValueMembers(const GraphicsValues& values) {
     return std::tie(values.render_scale,
@@ -110,6 +120,9 @@ auto GraphicsValueMembers(const GraphicsValues& values) {
                     values.shadow_splits_m,
                     values.shadow_resolution,
                     values.volumetric_quality,
+                    values.bloom_quality,
+                    values.specular_aa_variance,
+                    values.specular_aa_threshold,
                     values.grass_candidates_per_column,
                     values.grass_instance_cap,
                     values.shadow_cascades,
@@ -187,6 +200,18 @@ bool ApplyGraphicsOverrides(const GraphicsOverrides& overrides,
                 values.shadow_resolution = static_cast<int>(*number);
                 continue;
             }
+            if (key == "bloom_quality" && (*number == 0.0 || *number == 1.0 || *number == 2.0)) {
+                values.bloom_quality = static_cast<int>(*number);
+                continue;
+            }
+            if (key == "specular_aa_variance" && *number >= 0.0 && *number <= 1.0) {
+                values.specular_aa_variance = *number;
+                continue;
+            }
+            if (key == "specular_aa_threshold" && *number >= 0.0 && *number <= 1.0) {
+                values.specular_aa_threshold = *number;
+                continue;
+            }
             if (key == "volumetric_quality" && (*number == 0.0 || *number == 1.0)) {
                 values.volumetric_quality = static_cast<int>(*number);
                 continue;
@@ -260,7 +285,8 @@ bool ResolveGraphics(const GraphicsSettings& settings,
                      std::string& error,
                      FramePacing frame_pacing) {
     if ((settings.preset_revision != 1 && settings.preset_revision != 2 &&
-         settings.preset_revision != 3 && settings.preset_revision != kGraphicsPresetRevision) ||
+         settings.preset_revision != 3 && settings.preset_revision != 4 &&
+         settings.preset_revision != kGraphicsPresetRevision) ||
         GraphicsPresetName(settings.base_preset).empty()) {
         error = "unsupported graphics preset or revision";
         return false;
@@ -270,7 +296,8 @@ bool ResolveGraphics(const GraphicsSettings& settings,
         return false;
     }
     const auto index = static_cast<std::size_t>(settings.base_preset);
-    const auto& base = settings.preset_revision == kGraphicsPresetRevision ? kRevision4[index]
+    const auto& base = settings.preset_revision == kGraphicsPresetRevision ? kRevision5[index]
+                       : settings.preset_revision == 4                     ? kRevision4[index]
                        : settings.preset_revision == 2                     ? kRevision2[index]
                                                                            : kRevision1[index];
     ResolvedGraphics resolved{.values = base,
@@ -285,7 +312,7 @@ bool ResolveGraphics(const GraphicsSettings& settings,
     if (!ApplyGraphicsOverrides(session_overrides, resolved.values, error))
         return false;
     resolved.custom = resolved.custom || resolved.values != base;
-    // Validation restricts this copy to the nine supported keys and scalar values.
+    // Validation restricts this copy to the supported keys and scalar values.
     resolved.session_overrides = session_overrides;
     result = std::move(resolved);
     error.clear();

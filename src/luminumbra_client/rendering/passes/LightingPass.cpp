@@ -348,13 +348,6 @@ void LightingPass::execute(const RenderContext& ctx,
                                  ctx.moon_radiance); // rendering : dedicated moon radiance channel
         if (ctx.static_studio) {
             lighting_shader->setFloat("u_moonWrapFloor", 0.25f);
-            lighting_shader->setFloat("u_exposure", ctx.exposure > 0 ? ctx.exposure : 1.0f);
-            lighting_shader->setFloat("u_saturation", 1.0f);
-            lighting_shader->setFloat("u_contrast", 1.0f);
-            lighting_shader->setVec3("u_lightWarmth", glm::vec3(1));
-            lighting_shader->setVec3("u_shadowTint", glm::vec3(1));
-            lighting_shader->setVec3("u_highlightTint", glm::vec3(1));
-            lighting_shader->setFloat("u_splitToneStrength", 0.0f);
         } else {
             // LUMIN_MOON_WRAP_FLOOR is a supported photo-grade override for the moon
             // wrap floor. It is parsed once; 0.25 is the shipped navigable-night default.
@@ -369,39 +362,6 @@ void LightingPass::execute(const RenderContext& ctx,
                 return 0.25f;
             }();
             lighting_shader->setFloat("u_moonWrapFloor", s_moon_wrap_floor);
-
-            //  cinematic grade (-style): BOLD default — lifted exposure, rich
-            // saturation, strong contrast, and a cool-shadow / warm-highlight split-tone
-            // (the key/fill cue). Tunable via LUMIN_GRADE="exposure,saturation,contrast,
-            // warmR,warmG,warmB" (parsed once); the split-tone is fixed cinematic.
-            struct Grade {
-                float exposure, saturation, contrast, wr, wg, wb;
-            };
-            static const Grade s_grade = [] {
-                Grade g{1.12f,
-                        1.30f,
-                        1.42f,
-                        1.06f,
-                        1.0f,
-                        0.92f}; // richer sat + punchier contrast (de-wash
-                                // noon; owner "white filter" pass 2026-07-07)
-                if (const auto env = Core::ReadEnvironment("LUMIN_GRADE")) {
-                    ParseCommaSeparatedPrefix(
-                        *env, g.exposure, g.saturation, g.contrast, g.wr, g.wg, g.wb);
-                }
-                return g;
-            }();
-            //  rendering: the RenderContext exposure seam slot wins when set; the
-            // sentinel 0 falls back to the static LUMIN_GRADE exposure (byte-identical until ).
-            lighting_shader->setFloat("u_exposure",
-                                      ctx.exposure > 0.0f ? ctx.exposure : s_grade.exposure);
-            lighting_shader->setFloat("u_saturation", s_grade.saturation);
-            lighting_shader->setFloat("u_contrast", s_grade.contrast);
-            lighting_shader->setVec3("u_lightWarmth",
-                                     glm::vec3(s_grade.wr, s_grade.wg, s_grade.wb));
-            lighting_shader->setVec3("u_shadowTint", glm::vec3(0.88f, 0.96f, 1.14f));    // cool
-            lighting_shader->setVec3("u_highlightTint", glm::vec3(1.14f, 1.04f, 0.84f)); // warm
-            lighting_shader->setFloat("u_splitToneStrength", 0.55f);
         }
         const size_t point_light_count = ctx.point_lights ? ctx.point_lights->size() : 0;
         if (point_light_count > 32)

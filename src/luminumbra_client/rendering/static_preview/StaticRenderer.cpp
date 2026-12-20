@@ -3,10 +3,13 @@
 #include "../RenderResourceRegistry.h"
 #include "../Shader.h"
 #include "../passes/DebugViewPass.h"
+#include "../passes/GlassOitPass.h"
 #include "../passes/LightingPass.h"
 #include "../passes/PassGlHelpers.h"
+#include "../passes/PostPass.h"
 #include "../passes/StaticDrawPass.h"
 #include "../rhi/ReadPixels.h"
+#include "../rhi/gl/KitTexture.h"
 #include "../rhi/gl/Resources.h"
 #include <glad/glad.h>
 #include <glm/gtc/type_ptr.hpp>
@@ -91,12 +94,17 @@ struct StaticRenderer::Impl {
     RenderResourceRegistry resources;
     GBuffer gbuffer;
     std::unique_ptr<LightingPass> lighting;
+    PostPass post;
+    Rhi::TargetHandle display;
     std::unique_ptr<StaticDrawPass> geometry;
+    GlassOitPass glass;
+    std::filesystem::path resource_root;
     GLuint quad = 0, quad_buffer = 0;
     std::uint32_t width = 0, height = 0;
     std::uint64_t sequence = 0;
     std::string vendor, renderer, version;
-    Impl(const std::string& root, bool software) {
+    Impl(const std::string& root, bool software)
+        : resource_root(Utf8Path(root)) {
         bool expected = false;
         if (!ActiveFlag().compare_exchange_strong(expected, true))
             throw std::runtime_error(
@@ -149,11 +157,12 @@ struct StaticRenderer::Impl {
                                   4 * sizeof(float),
                                   reinterpret_cast<void*>(2 * sizeof(float)));
             lighting = std::make_unique<LightingPass>();
-            lighting->init_shader(Utf8Path(root));
+            lighting->init_shader(resource_root);
             lighting->init_environment_brdf(resources);
+            post.init(resource_root, resources);
             if (!lighting->shader() || !lighting->shader()->IsValid())
                 throw std::runtime_error("Production lighting shader failed to compile/link");
-            geometry = std::make_unique<StaticDrawPass>(Utf8Path(root));
+            geometry = std::make_unique<StaticDrawPass>(resource_root);
             if (glGetError() != GL_NO_ERROR)
                 throw std::runtime_error("Static preview graphics initialization failed");
         } catch (...) {
@@ -164,7 +173,9 @@ struct StaticRenderer::Impl {
     void Cleanup() noexcept {
         if (window) {
             glfwMakeContextCurrent(window);
+            glass.destroy();
             geometry.reset();
+            post.destroy(resources);
             lighting.reset();
             resources.destroy_all_owned();
             if (quad)
@@ -186,11 +197,21 @@ struct StaticRenderer::Impl {
     void Resize(std::uint32_t w, std::uint32_t h) {
         if (w == width && h == height)
             return;
+        glass.destroy_targets();
         DestroyGBufferTargets(gbuffer, resources);
+        resources.destroy_owned("studio.display");
         lighting->destroy_lighting_fbo(resources);
         CreateGBufferTargets(gbuffer, resources, w, h, true);
         lighting->init_lighting_fbo(resources, w, h);
-        if (!gbuffer.fbo_id || !lighting->lighting_fbo().fbo_id)
+        Rhi::create_color(resources,
+                          "studio.display",
+                          {w, h},
+                          Rhi::ColorFormat::RGBA16,
+                          Rhi::Sampling::LinearClamp,
+                          "studio.display");
+        display = Rhi::create_color_target(
+            resources, "studio.display", "studio.display", "studio.display");
+        if (!gbuffer.fbo_id || !lighting->lighting_fbo().fbo_id || !display)
             throw std::runtime_error("Static preview framebuffer allocation failed");
         width = w;
         height = h;
@@ -222,6 +243,19 @@ std::string StaticRenderer::ModulePath() {
     return std::filesystem::canonical(info.dli_fname).string();
 #endif
 }
+void StaticRenderer::LoadKitTextures(StaticMaterial& material,
+                                     const std::string& mesh,
+                                     std::size_t material_index,
+                                     bool force_rgba8) {
+    if (std::this_thread::get_id() != m_impl->owner)
+        throw std::runtime_error("Static renderer must be used on its owning thread");
+    glfwMakeContextCurrent(m_impl->window);
+    Kit::LoadTextures(material,
+                      Utf8Path(mesh),
+                      material_index,
+                      force_rgba8 ? Kit::TextureSupport{} : Rhi::Gl::KitTextureSupport());
+}
+
 StaticFrame StaticRenderer::Render(const RenderView& view,
                                    const std::shared_ptr<const StaticDrawSnapshot>& scene,
                                    const StaticRenderOptions& options,
@@ -307,6 +341,30 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     } else {
         impl.lighting->execute(context);
     }
+    if (stats.glass) {
+        const Rhi::Extent extent{impl.width, impl.height};
+        if (!Rhi::current_device().graphics().copy_depth(
+                {impl.resources,
+                 impl.gbuffer.target,
+                 impl.resources.lit_scene().target,
+                 extent,
+                 extent},
+                impl.lighting->depth_copied_from_gbuffer()))
+            throw std::runtime_error("Static glass depth copy failed");
+        impl.lighting->copy_lighting_color_to_opaque_texture(context);
+        context.view = glm::make_mat4(view.view().data());
+        context.projection = glm::make_mat4(view.projection().data());
+        const GlassOitPassInput input{.root_path = impl.resource_root, .meshes = stats.glass};
+        impl.glass.execute_accum(context, input);
+        if (!impl.glass.accumulated())
+            throw std::runtime_error("Static glass accumulation failed");
+        impl.glass.execute_resolve(context, input);
+    }
+    context.offscreen_active = true;
+    context.offscreen_w = impl.width;
+    context.offscreen_h = impl.height;
+    if (!impl.post.execute(context, impl.display, false, 1))
+        throw std::runtime_error("Static preview presentation failed");
     StaticFrame frame;
     frame.sequence = impl.sequence + 1;
     frame.scene_revision = scene->revision;
@@ -317,7 +375,7 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     frame.rgba8.resize(pixels * 4);
     frame.depth32f.resize(pixels);
     frame.coverage8.resize(pixels);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, impl.lighting->lighting_fbo().fbo_id);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, Rhi::Gl::Resources::name(impl.resources, impl.display));
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glReadPixels(0, 0, gl_width, gl_height, GL_RGBA, GL_UNSIGNED_BYTE, frame.rgba8.data());
     if (inspection) {
@@ -362,8 +420,8 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
         if (frame.rgba8[i * 4 + 3] != (covered ? 255 : 0))
             throw std::runtime_error("Color/depth coverage mismatch in the production capture");
     }
-    frame.draw_count = stats.draws;
-    frame.index_count = stats.indices;
+    frame.draw_count = stats.draws + stats.glass.draws;
+    frame.index_count = stats.indices + stats.glass.indices;
     frame.uploaded_meshes = stats.uploaded_meshes;
     frame.uploaded_textures = stats.uploaded_textures;
     frame.updated_instances = stats.updated_instances;

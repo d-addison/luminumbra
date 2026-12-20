@@ -1,4 +1,6 @@
 #version 450 core
+#include "gbuffer_finish.glsl"
+#include "specular_aa.glsl"
 #include "static_wear.glsl"
 #include "surface_weather.glsl"
 layout(location = 0) out vec3 gPosition;
@@ -110,13 +112,19 @@ void writeFinish(vec3 normal) {
 void main() {
     bool sharedTile = u_matlibFirst != 0;
     vec4 base = (sharedTile ? vec4(libraryMap(0), 1.0) : texture(u_baseColor, sampleUv(0))) * u_baseFactor;
-    if (u_mask != 0 && base.a < u_alphaCutoff) discard;
     vec3 mr = sharedTile ? libraryMap(2) : texture(u_metallicRoughness, sampleUv(1)).rgb;
     vec3 normal = normalize(worldNormal);
     // Derive tangent orientation from the compiler-selected RAW UVs. Texture
     // offset/rotation/scale only controls sampling, never the surface tangent basis.
+    float texelLength = 1.0;
     if (u_hasNormal != 0) {
         vec3 tangentNormal = (sharedTile ? libraryMap(1) : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
+        // BC5 kit normals store XY only, so their rebuilt Z is unit length and
+        // only the screen-space term of specular AA widens them.
+        if (!sharedTile && u_hasNormal == 2)
+            tangentNormal.z = sqrt(max(0.0, 1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
+        // Mip-filtered normals shorten where texels disagree (Toksvig).
+        texelLength = length(tangentNormal);
         tangentNormal.xy *= u_normalScale;
         vec3 dp1 = dFdx(worldPosition), dp2 = dFdy(worldPosition);
         vec2 duv1 = dFdx(rawUv), duv2 = dFdy(rawUv);
@@ -132,10 +140,14 @@ void main() {
         }
     }
     if (u_doubleSided != 0 && !gl_FrontFacing) normal = -normal;
+    // Specular AA: widen roughness by the normal variance inside the pixel.
+    // Derivatives run before the alpha-mask discard so the quad stays complete.
+    float roughness = filteredRoughness(mr.g * u_roughnessFactor, normal, texelLength,
+                                        u_hasNormal != 0);
+    if (u_mask != 0 && base.a < u_alphaCutoff) discard;
     gPosition = viewPosition;
     gNormalMaterial = vec4(octahedral(normalize(u_normalView * normal)) * .5 + .5, 0.0, 0.0);
     vec3 albedo = base.rgb;
-    float roughness = mr.g * u_roughnessFactor;
     float metallic = mr.b * u_metallicFactor;
     float ao = mix(1.0, sharedTile ? mr.r : texture(u_occlusion, sampleUv(3)).r, u_occlusionStrength);
     applyStaticWear(worldPosition, albedo, roughness, metallic, ao);
@@ -147,7 +159,7 @@ void main() {
     // The first static profile has no temporal history; its caller refuses TAAU.
     gMotionVector = vec2(0.0);
     gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor,
-                            1.0 + u_glowResponse);
+                            authoredTag(SurfaceFinish(0u, 0u)) + u_glowResponse);
     // A finish tag replaces the glow response lane; finish materials keep the authored factor.
     if (u_finishKind != 0) writeFinish(normal);
 #ifdef LUMIN_DIAG_IDS

@@ -1114,6 +1114,7 @@ public:
         bool (*prepare)(void*, bool& stream_wait_requested) = nullptr;
         void (*fence)(void*, bool) = nullptr;
         std::function<bool()> benchmark_warmup;
+        bool defer_loading_warmup = false;
     };
     // Installed only for a Ladder request. Binding waits for the saved world's
     // publication boundary, and is renewed after each world swap.
@@ -1776,6 +1777,7 @@ private:
         m_debug_view_pass; // render-only G-buffer debug overlay (default-OFF)
     std::unique_ptr<PostPass> m_post_pass;
     bool m_post_lut_enabled = false;
+    int m_bloom_quality = 0;
     // The aerial/god-rays/TAAU post-passes take a RenderContext& (frame state
     // from ctx; only the pass-owned shaders + TAAU history stay members) so
     // they sit on the same seam as the other pass classes.

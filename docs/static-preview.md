@@ -105,7 +105,11 @@ replace the raw UV basis used for normal mapping. Full affine transforms, shear,
 inverse-transpose normals, mirrored winding and double-sided materials are
 preserved.
 
-OPAQUE and numeric-cutoff MASK materials define coverage. BLEND, unknown material
+OPAQUE and numeric-cutoff MASK materials define depth and coverage. The
+`static-perspective-oit-v2` capture profile composites BLEND meshes with the
+production weighted glass pass after lighting. These meshes can change RGB
+without changing depth, coverage or the captured alpha channel. The validator
+also accepts existing opaque and masked v1 captures. Unknown material
 capabilities, malformed data and unsupported projection profiles are refused.
 The studio grade has a defined clear-depth background, material occlusion and
 true emissive color. Authored materials bypass the world's terrain snow and

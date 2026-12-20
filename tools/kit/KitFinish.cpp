@@ -1,5 +1,7 @@
 #include "KitFinish.h"
+#include "../KitGlassImport.h"
 #include "KitFinishTable.h"
+#include "KitTextures.h"
 
 #include <cgltf.h>
 #include <nlohmann/json.hpp>
@@ -33,21 +35,37 @@ bool Unit(const Json& v) {
 
 void CheckExtensions(const Json& value,
                      const Json& allowed,
-                     const Json& materials,
-                     bool isMaterial = false) {
+                     const Json& doc,
+                     const Json* parent = nullptr) {
     if (value.is_object() && value.contains("extensions")) {
         const auto& extensions = value.at("extensions");
         Check(extensions.is_object(), "extension.unsupported");
         for (const auto& [name, payload] : extensions.items()) {
+            if (name == "KHR_texture_basisu") {
+                const auto listed = [&](const char* field) {
+                    return doc.contains(field) && doc.at(field).is_array() &&
+                           std::find(doc.at(field).begin(),
+                                     doc.at(field).end(),
+                                     "KHR_texture_basisu") != doc.at(field).end();
+                };
+                Check(listed("extensionsUsed") &&
+                          (value.contains("source") || listed("extensionsRequired")),
+                      "KTX2: missing KHR_texture_basisu declaration");
+                Check(doc.contains("textures") && parent == &doc.at("textures") &&
+                          payload.contains("source") && payload.at("source").is_number_unsigned() &&
+                          doc.contains("images") && payload.at("source") < doc.at("images").size(),
+                      "extension.unsupported: KTX2 texture source");
+                continue;
+            }
             Check(payload.is_object() &&
                       std::find(allowed.begin(), allowed.end(), name) != allowed.end() &&
-                      isMaterial,
+                      doc.contains("materials") && parent == &doc.at("materials"),
                   "extension.unsupported: " + name);
         }
     }
     if (value.is_structured())
         for (const auto& child : value)
-            CheckExtensions(child, allowed, materials, &value == &materials);
+            CheckExtensions(child, allowed, doc, &value);
 }
 
 // Resolve the common overlay once, before the class-specific allowlist.
@@ -103,7 +121,9 @@ void CompileEmission(const Json& material,
 }
 
 struct Map {
-    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels{nullptr, stbi_image_free};
+    std::vector<stbi_uc> basis;
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> png{nullptr, stbi_image_free};
+    const stbi_uc* pixels = nullptr;
     int width = 1, height = 1, coord = 0;
     cgltf_wrap_mode s = cgltf_wrap_mode_repeat, t = cgltf_wrap_mode_repeat;
 
@@ -115,12 +135,23 @@ struct Map {
                   (!info.contains("texCoord") ||
                    (info.at("texCoord").is_number_unsigned() &&
                     info.at("texCoord") <= std::numeric_limits<int>::max())) &&
-                  view.texture && view.texture->image,
+                  view.texture && (view.texture->has_basisu || view.texture->image),
               "material.texture");
         coord = view.texcoord;
         if (const auto* sampler = view.texture->sampler) {
             s = sampler->wrap_s;
             t = sampler->wrap_t;
+        }
+        if (view.texture->has_basisu) {
+            const auto kind =
+                std::string_view(slot) == "baseColorTexture" ? MapKind::Color : MapKind::Orm;
+            auto texture = Transcode(EmbeddedBasis(view.texture->basisu_image), kind);
+            auto& first = texture.mips.front();
+            width = static_cast<int>(first.width);
+            height = static_cast<int>(first.height);
+            basis = std::move(first.rgba8);
+            pixels = basis.data();
+            return;
         }
         const auto& image = *view.texture->image;
         const auto* buffer = image.buffer_view;
@@ -134,7 +165,8 @@ struct Map {
                   stbi_info_from_memory(bytes, n, &width, &height, nullptr) &&
                   static_cast<int64_t>(width) * height <= 16777216,
               "material.texture: expected non-interlaced 8-bit RGB(A) PNG up to 16M pixels");
-        pixels.reset(stbi_load_from_memory(bytes, n, &width, &height, nullptr, 3));
+        png.reset(stbi_load_from_memory(bytes, n, &width, &height, nullptr, 4));
+        pixels = png.get();
         Check(pixels != nullptr, "material.texture: cannot decode PNG");
     }
 
@@ -303,7 +335,7 @@ void CheckFinish(const cgltf_data& data,
     const auto sample = [&](const Polygon& triangle) {
         if (packed.pixels) {
             Raster(triangle, 0, packed, budget, [&](size_t i, const Polygon& row, int x) {
-                const auto* pixel = packed.pixels.get() + i * 3;
+                const auto* pixel = packed.pixels + i * 4;
                 if (!seen[i]) {
                     seen[i] = true;
                     ++greens[pixel[1]];
@@ -351,7 +383,7 @@ void CheckFinish(const cgltf_data& data,
         if (!check[i])
             continue;
         const auto component = [&](size_t c) {
-            return weights[c] * (colour.pixels ? Linear(colour.pixels.get()[3 * i + c]) : 1);
+            return weights[c] * (colour.pixels ? Linear(colour.pixels[4 * i + c]) : 1);
         };
         const double luma = component(0) + component(1) + component(2);
         Check(luma + 1e-12 >= low && luma <= high + 1e-12, "material.luminance");
@@ -404,7 +436,11 @@ void CompileLayers(const Json& table, const Json& limits, const Json& extensions
     }
 }
 
-Json CheckMaterial(const cgltf_data& data, size_t index, const Json& material, const Json& table) {
+Json CheckMaterial(const cgltf_data& data,
+                   size_t index,
+                   const Json& material,
+                   const Json& table,
+                   bool static_glass_ok) {
     const auto name = material.value("name", "");
     const bool glass =
         name == "glass" ||
@@ -429,7 +465,26 @@ Json CheckMaterial(const cgltf_data& data, size_t index, const Json& material, c
     Json record = {{"class", kind}};
     CompileEmission(
         material, extras, data.textures_count, table.at("emission"), extensions, record);
-    if (limits.contains("layers")) {
+    const bool refractive = glass && static_glass_ok && mode == "BLEND" &&
+                            extensions.contains(Luminumbra::KitGlassImport::kTransmission);
+    if (refractive) {
+        Luminumbra::KitGlassImport::Material decoded;
+        Check(Luminumbra::KitGlassImport::Decode(material, data.textures_count, decoded, true),
+              "material.glass_volume");
+        if (decoded.uv >= 0) {
+            for (size_t i = 0; i < data.meshes_count; ++i) {
+                const auto& mesh = data.meshes[i];
+                for (size_t j = 0; j < mesh.primitives_count; ++j) {
+                    const auto& primitive = mesh.primitives[j];
+                    if (primitive.material != &data.materials[index])
+                        continue;
+                    Check(cgltf_find_accessor(
+                              &primitive, cgltf_attribute_type_texcoord, decoded.uv) != nullptr,
+                          "material.glass_volume");
+                }
+            }
+        }
+    } else if (limits.contains("layers")) {
         CompileLayers(table, limits, extensions, record);
     } else {
         const auto& legacy = table.at("legacy_extensions");
@@ -454,7 +509,7 @@ Json CheckMaterial(const cgltf_data& data, size_t index, const Json& material, c
         Check(mode == "BLEND", "material.glass_not_blend");
         Check(!material.value("doubleSided", false), "material.glass_double_sided");
         Check(factor.is_array() && factor.size() == 4 && Unit(factor[3]) && factor[3] > 0 &&
-                  (factor[3] < 1 ||
+                  (refractive || factor[3] < 1 ||
                    (pbr.contains("baseColorTexture") && pbr.at("baseColorTexture").is_object())),
               "material.glass_alpha");
     } else {
@@ -475,10 +530,35 @@ bool CompileKitMaterials(const cgltf_data& data, const std::string& output) {
         const Json empty = Json::array();
         const auto& materials = doc.contains("materials") ? doc.at("materials") : empty;
         Check(materials.is_array() && materials.size() == data.materials_count, "material.invalid");
+        bool has_morph = false;
+        for (size_t i = 0; i < data.meshes_count && !has_morph; ++i)
+            for (size_t j = 0; j < data.meshes[i].primitives_count; ++j)
+                if (data.meshes[i].primitives[j].targets_count > 0)
+                    has_morph = true;
+        const bool static_glass_ok =
+            data.skins_count == 0 && data.animations_count == 0 && !has_morph;
         Json allowed = table.at("legacy_extensions");
         allowed.push_back(table.at("emission").at("extension"));
+        const auto add_allowed = [&](const std::string& ext) {
+            if (std::find(allowed.begin(), allowed.end(), ext) == allowed.end())
+                allowed.push_back(ext);
+        };
         const auto& classes = table.at("classes");
         for (const auto& material : materials) {
+            if (static_glass_ok && material.is_object() && material.contains("extensions") &&
+                material.at("extensions").is_object() &&
+                material.at("extensions").contains(Luminumbra::KitGlassImport::kTransmission) &&
+                material.value("alphaMode", "OPAQUE") == "BLEND" && material.contains("name") &&
+                material.at("name").is_string() &&
+                Luminumbra::KitGlassImport::GlassName(
+                    material.at("name").get_ref<const std::string&>())) {
+                for (const char* glass_ext : {Luminumbra::KitGlassImport::kTransmission,
+                                              Luminumbra::KitGlassImport::kIor,
+                                              Luminumbra::KitGlassImport::kVolume}) {
+                    if (material.at("extensions").contains(glass_ext))
+                        add_allowed(glass_ext);
+                }
+            }
             if (!material.contains("extras"))
                 continue;
             const auto& extras = material.at("extras");
@@ -491,22 +571,23 @@ bool CompileKitMaterials(const cgltf_data& data, const std::string& output) {
             if (!limits.contains("layers"))
                 continue;
             for (const auto& name : limits.at("layers")) {
-                const auto& extension =
-                    table.at("layers").at(name.get<std::string>()).at("extension");
-                if (std::find(allowed.begin(), allowed.end(), extension) == allowed.end())
-                    allowed.push_back(extension);
+                add_allowed(table.at("layers")
+                                .at(name.get<std::string>())
+                                .at("extension")
+                                .get<std::string>());
             }
         }
         for (const auto* field : {"extensionsUsed", "extensionsRequired"}) {
             if (doc.contains(field))
                 for (const auto& name : doc.at(field))
-                    Check(std::find(allowed.begin(), allowed.end(), name) != allowed.end(),
+                    Check(name == "KHR_texture_basisu" ||
+                              std::find(allowed.begin(), allowed.end(), name) != allowed.end(),
                           "extension.unsupported");
         }
-        CheckExtensions(doc, allowed, materials);
+        CheckExtensions(doc, allowed, doc);
         Json records = Json::array();
         for (; index < materials.size(); ++index) {
-            auto record = CheckMaterial(data, index, materials[index], table);
+            auto record = CheckMaterial(data, index, materials[index], table, static_glass_ok);
             if (!output.empty())
                 records.push_back(std::move(record));
         }

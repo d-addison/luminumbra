@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../rhi/StaticDraw.h"
 #include "PassDepthState.h"
 
 #include <cstddef>
@@ -16,13 +17,24 @@ struct StaticDrawStats {
     std::size_t draws = 0, indices = 0;
     std::size_t uploaded_meshes = 0, uploaded_textures = 0;
     std::size_t updated_instances = 0;
+    Rhi::StaticGlass glass; // Prepared here, submitted after lighting by GlassOitPass.
 };
 
 struct SurfaceWeatherFrame;
+// Specular antialiasing graphics settings for specular_aa.glsl. The defaults are
+// Filament's and match the shader's own uniform defaults.
+struct SpecularAntialiasing {
+    float variance = 0.15f; // Screen-space variance; the normal kernel weight is twice this.
+    float threshold = 0.2f; // Cap on the added variance, which also bounds glossy widening.
+};
+
 struct StaticCallerState {
     PassDepthState depth{};
     std::uint32_t draw_framebuffer = 0;
     const SurfaceWeatherFrame* surface_weather = nullptr;
+    // Only a caller with resolved graphics settings supplies these; without a
+    // caller the static preview host keeps the defaults.
+    SpecularAntialiasing specular_aa{};
 };
 
 // Production material-aware static geometry stage. Draws into the existing

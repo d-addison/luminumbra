@@ -268,7 +268,8 @@ TEST(DiagnosticContributions, LiveTermsNeverRequestIdentityReplayOrInspectorRead
 
 std::string ReferenceLightingSource() {
     auto source = Source("res/shaders/lighting_pass.frag");
-    for (const std::string name : {"far_world_position.glsl", "config_constants.gen.glsl"}) {
+    for (const std::string name :
+         {"far_world_position.glsl", "config_constants.gen.glsl", "gbuffer_finish.glsl"}) {
         const std::string directive = "#include \"" + name + "\"";
         const auto include = source.find(directive);
         if (include == std::string::npos) {
@@ -971,13 +972,15 @@ TEST_F(DiagnosticContributionsGl, FroxelShadowSkipPreservesBoundedInscatterAcros
 TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte) {
     const auto lighting = Source("res/shaders/lighting_pass.frag");
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
-    // Re-pinned for the authored bloom and the masked authored glow response to the local field.
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0xe16c14d89c3b8296ULL);
+    // Re-pinned for the authored bloom and the masked authored glow response to the local
+    // field, then when the display transform moved to post.frag and indirect specular
+    // gained its own occlusion term.
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x3a7b4fc66cedb1b9ULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
-    // ground material blend cap.
+    // ground material blend cap and the specular AA roughness widening of mapped normals.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0xfa93adfc31c57ab0ULL);
+              0x63ed5c52112bfb96ULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {

@@ -6,8 +6,10 @@
 #include "../../passes/StaticDrawPass.h"
 #include "../Program.h"
 #include "../RasterState.h"
+#include "KitTexture.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
+#include "authoring/GlassOptics.h"
 
 #include <algorithm>
 #include <array>
@@ -83,8 +85,10 @@ bool valid_target(const StaticBatch& batch, bool diagnostic) {
 
 constexpr std::array<const char*, 5> sampler_names{
     "u_baseColor", "u_metallicRoughness", "u_normalMap", "u_occlusion", "u_emissive"};
-constexpr std::array<const char*, 5> uv_names{
-    "u_uv[0]", "u_uv[1]", "u_uv[2]", "u_uv[3]", "u_uv[4]"};
+constexpr std::array<const char*, kStaticTextureCount> uv_names{
+    "u_uv[0]", "u_uv[1]", "u_uv[2]", "u_uv[3]", "u_uv[4]", "u_uv[5]", "u_uv[6]"};
+// Snapshot on unit 0. Normal and occlusion are unused in the forward glass pass.
+constexpr std::array<GLuint, kStaticTextureCount> glass_units{1, 3, 0, 0, 2, 4, 5};
 
 bool valid_program(GLuint program, bool diagnostic) {
     constexpr std::array<const char*, 6> outputs{"gPosition",
@@ -125,8 +129,8 @@ struct GlState {
                                                                 GL_UNPACK_SWAP_BYTES,
                                                                 GL_UNPACK_LSB_FIRST});
     std::array<GLint, 8> unpack_values{};
-    std::array<GLint, 5> textures{}, samplers{};
-    GLint library{}, library_sampler{};
+    std::array<GLint, 6> textures{}, samplers{};
+    GLint library{};
     explicit GlState(const StaticCallerState* known_caller) {
         if (known_caller) {
             raster = RasterState::QueryWithKnownDepth(known_caller->depth);
@@ -156,7 +160,6 @@ struct GlState {
         framebuffer_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
         glActiveTexture(GL_TEXTURE5);
         glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &library);
-        glGetIntegeri_v(GL_SAMPLER_BINDING, 5, &library_sampler);
         for (GLuint i = 0; i < textures.size(); ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &textures[i]);
@@ -166,7 +169,6 @@ struct GlState {
     ~GlState() {
         glActiveTexture(GL_TEXTURE5);
         glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(library));
-        glBindSampler(5, static_cast<GLuint>(library_sampler));
         for (GLuint i = 0; i < textures.size(); ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(textures[i]));
@@ -285,14 +287,24 @@ void validate_mesh(const StaticMesh& mesh) {
 void validate_texture(const StaticTexture& texture) {
     Require(texture.encoding == StaticEncoding::Linear || texture.encoding == StaticEncoding::Srgb,
             "Unsupported static texture encoding");
+    Require(texture.storage == StaticStorage::Rgba8 || texture.storage == StaticStorage::Bc7 ||
+                ((texture.storage == StaticStorage::Bc5 || texture.storage == StaticStorage::Bc4) &&
+                 texture.encoding == StaticEncoding::Linear) ||
+                (texture.storage == StaticStorage::Bc1 && texture.encoding == StaticEncoding::Srgb),
+            "Unsupported static texture storage");
     Require(texture.mips.size() <= 15, "Too many static texture mips");
     std::uint32_t width = texture.mips.front().width, height = texture.mips.front().height;
     Require(width > 0 && height > 0 && width <= 16384 && height <= 16384,
             "Unsupported static texture extent");
     for (size_t i = 0; i < texture.mips.size(); ++i) {
         const auto& mip = texture.mips[i];
-        Require(mip.width == width && mip.height == height &&
-                    mip.rgba8.size() == 4ull * width * height,
+        const auto blockBytes =
+            texture.storage == StaticStorage::Bc1 || texture.storage == StaticStorage::Bc4 ? 8u
+                                                                                           : 16u;
+        const auto size = texture.storage == StaticStorage::Rgba8
+                              ? 4ull * width * height
+                              : ((width + 3) / 4) * ((height + 3) / 4) * blockBytes;
+        Require(mip.width == width && mip.height == height && mip.rgba8.size() == size,
                 "Static texture mip extent mismatch");
         if (i + 1 == texture.mips.size())
             Require(width == 1 && height == 1, "Incomplete static texture mip chain");
@@ -310,8 +322,12 @@ void validate_draw(const StaticDraw& draw) {
         Value(value);
     const auto& material = *draw.material;
     Require(material.alpha_mode == StaticAlphaMode::Opaque ||
-                material.alpha_mode == StaticAlphaMode::Mask,
+                material.alpha_mode == StaticAlphaMode::Mask ||
+                material.alpha_mode == StaticAlphaMode::Blend,
             "Unsupported static alpha mode");
+    Require(!material.library ||
+                (material.alpha_mode != StaticAlphaMode::Blend && !material.glass.has_value()),
+            "Material library arrays do not support blended glass");
     for (auto value : material.base_color)
         Require(Value(value) >= 0 && value <= 1, "Invalid base color factor");
     Require(material.emissive_strength >= 0 && material.emissive_strength <= 8,
@@ -331,6 +347,19 @@ void validate_draw(const StaticDraw& draw) {
                        material.occlusion_strength,
                        material.alpha_cutoff})
         Require(Value(value) >= 0 && value <= 1, "Invalid static material scalar");
+    if (const auto& glass = material.glass) {
+        Require(material.alpha_mode == StaticAlphaMode::Blend && !material.double_sided &&
+                    material.metallic == 0 && material.base_color[3] > 0 &&
+                    Authoring::ValidGlassOptics(*glass),
+                "Invalid static glass optics");
+        for (const auto role : {StaticTextureRole::Thickness,
+                                StaticTextureRole::Transmission,
+                                StaticTextureRole::MetallicRoughness}) {
+            const auto& texture = material.textures[static_cast<size_t>(role)].texture;
+            Require(!texture || texture->encoding == StaticEncoding::Linear,
+                    "Glass data maps require linear samples");
+        }
+    }
     Require(Value(material.normal_scale) >= 0, "Invalid normal scale");
     const glm::dmat4 world = glm::make_mat4(draw.model.data());
     const double determinant = glm::determinant(glm::dmat3(world));
@@ -405,20 +434,7 @@ void upload_texture(TextureObject& result) {
     glGenTextures(1, &result.name);
     glBindTexture(GL_TEXTURE_2D, result.name);
     Gl::label_gl_object(GL_TEXTURE, result.name, "static_draw_pass.texture");
-    for (size_t i = 0; i < texture->mips.size(); ++i) {
-        const auto& mip = texture->mips[i];
-        glTexImage2D(GL_TEXTURE_2D,
-                     static_cast<GLint>(i),
-                     texture->encoding == StaticEncoding::Srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8,
-                     static_cast<GLsizei>(mip.width),
-                     static_cast<GLsizei>(mip.height),
-                     0,
-                     GL_RGBA,
-                     GL_UNSIGNED_BYTE,
-                     mip.rgba8.data());
-    }
-    glTexParameteri(
-        GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(texture->mips.size() - 1));
+    Gl::UploadStaticTexture(*texture);
     Require(glGetError() == GL_NO_ERROR, "Static texture GPU allocation/upload failed");
 }
 
@@ -484,71 +500,104 @@ glm::vec4 finish_layer(const StaticFinish& f) {
 struct Prepared {
     glm::vec4 finish{};
     MeshObject* mesh;
-    std::array<Binding, 5> bindings{};
+    std::array<Binding, kStaticTextureCount> bindings{};
     LibraryObject* library = nullptr;
 };
 
-void submit(const StaticBatch& batch, const StaticDraw& draw, const Prepared& prepared) {
+void glass_parameters(ProgramHandle program, const StaticMaterial& material) {
+    if (!material.glass.has_value()) {
+        set_uniform(program, "u_glass", glm::vec4(0));
+        return;
+    }
+    const auto& volume = *material.glass;
+    set_uniform(program,
+                "u_glass",
+                Value(volume.transmission),
+                Value(volume.ior),
+                Value(volume.thickness),
+                Value(volume.attenuation_distance));
+    set_uniform(
+        program, "u_attenuation", glm::vec3(glm::make_vec3(volume.attenuation_color.data())));
+    set_uniform(program, "u_roughnessFactor", Value(material.roughness));
+}
+
+void submit(const auto& batch, const StaticDraw& draw, const Prepared& prepared) {
     const auto program = batch.program;
     const auto& material = *draw.material;
     set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
     set_uniform(program, "u_normal", glm::mat3(glm::make_mat3(draw.normal.data())));
     set_uniform(program, "u_baseFactor", glm::vec4(glm::make_vec4(material.base_color.data())));
+    const bool glass = material.alpha_mode == StaticAlphaMode::Blend;
     set_uniform(
         program,
         "u_emissiveFactor",
         glm::vec3(glm::make_vec3(material.emissive.data())) *
             Value(material.emissive_strength * material.glow_intensity * material.glow_pulse));
-    set_uniform(program, "u_glowResponse", Value(material.glow_response));
-    set_uniform(program, "u_metallicFactor", Value(material.metallic));
-    set_uniform(program, "u_roughnessFactor", Value(material.roughness));
-    set_uniform(program, "u_finishKind", static_cast<int>(material.finish.kind));
-    set_uniform(program, "u_finishF0", Value(material.finish.dielectric_f0));
-    set_uniform(program, "u_finishLayer", prepared.finish);
-    set_uniform(program, "u_normalScale", Value(material.normal_scale));
-    set_uniform(program, "u_occlusionStrength", Value(material.occlusion_strength));
-    set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
-    set_uniform(program, "u_mask", material.alpha_mode == StaticAlphaMode::Mask ? 1 : 0);
-    set_uniform(program, "u_doubleSided", material.double_sided ? 1 : 0);
-    set_uniform(program, "u_hasNormal", prepared.library || material.textures[2].texture ? 1 : 0);
-    set_uniform(program,
-                "u_matlibFirst",
-                prepared.library ? static_cast<int>(material.first_layer) + 1 : 0);
-    if (prepared.library)
-        set_uniform(program, "u_matlibStrip", material.strip_v[0], material.strip_v[1]);
-    // Wear runs only for baked meshes with an enabled material; otherwise the
-    // shader returns before touching any value.
-    const auto& wear = material.wear;
-    set_uniform(program, "u_wearActive", prepared.mesh->has_wear && wear.enabled ? 1 : 0);
-    if (prepared.mesh->has_wear && wear.enabled) {
+    if (glass) {
+        glass_parameters(program, material);
+    } else {
+        set_uniform(program, "u_glowResponse", Value(material.glow_response));
+        set_uniform(program, "u_metallicFactor", Value(material.metallic));
+        set_uniform(program, "u_roughnessFactor", Value(material.roughness));
+        set_uniform(program, "u_finishKind", static_cast<int>(material.finish.kind));
+        set_uniform(program, "u_finishF0", Value(material.finish.dielectric_f0));
+        set_uniform(program, "u_finishLayer", prepared.finish);
+        set_uniform(program, "u_normalScale", Value(material.normal_scale));
+        set_uniform(program, "u_occlusionStrength", Value(material.occlusion_strength));
+        set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
+        set_uniform(program, "u_mask", material.alpha_mode == StaticAlphaMode::Mask ? 1 : 0);
+        set_uniform(program, "u_doubleSided", material.double_sided ? 1 : 0);
+        // Library tiles carry RGB normals; kit BC5 normals store only XY.
+        const auto& normal = material.textures[2].texture;
         set_uniform(program,
-                    "u_wearEdge",
-                    glm::vec4(Value(wear.edge_gain),
-                              Value(wear.edge_threshold),
-                              Value(wear.grime_gain),
-                              Value(wear.grime_threshold)));
+                    "u_hasNormal",
+                    prepared.library                        ? 1
+                    : !normal                               ? 0
+                    : normal->storage == StaticStorage::Bc5 ? 2
+                                                            : 1);
         set_uniform(program,
-                    "u_wearLayer",
-                    glm::vec4(Value(wear.layer_contrast),
-                              Value(wear.layer_height_influence),
-                              Value(wear.cavity_ao),
-                              Value(wear.macro_amplitude)));
-        set_uniform(program,
-                    "u_wearSurface",
-                    glm::vec4(Value(wear.macro_scale),
-                              Value(wear.layer_roughness),
-                              Value(wear.layer_metallic),
-                              Value(wear.grime_roughness)));
-        set_uniform(
-            program, "u_wearLayerAlbedo", glm::vec3(glm::make_vec3(wear.layer_albedo.data())));
-        set_uniform(
-            program, "u_wearGrimeColor", glm::vec3(glm::make_vec3(wear.grime_color.data())));
+                    "u_matlibFirst",
+                    prepared.library ? static_cast<int>(material.first_layer) + 1 : 0);
+        if (prepared.library)
+            set_uniform(program, "u_matlibStrip", material.strip_v[0], material.strip_v[1]);
+        // Wear runs only for baked meshes with an enabled material; otherwise the
+        // shader returns before touching any value.
+        const auto& wear = material.wear;
+        set_uniform(program, "u_wearActive", prepared.mesh->has_wear && wear.enabled ? 1 : 0);
+        if (prepared.mesh->has_wear && wear.enabled) {
+            set_uniform(program,
+                        "u_wearEdge",
+                        glm::vec4(Value(wear.edge_gain),
+                                  Value(wear.edge_threshold),
+                                  Value(wear.grime_gain),
+                                  Value(wear.grime_threshold)));
+            set_uniform(program,
+                        "u_wearLayer",
+                        glm::vec4(Value(wear.layer_contrast),
+                                  Value(wear.layer_height_influence),
+                                  Value(wear.cavity_ao),
+                                  Value(wear.macro_amplitude)));
+            set_uniform(program,
+                        "u_wearSurface",
+                        glm::vec4(Value(wear.macro_scale),
+                                  Value(wear.layer_roughness),
+                                  Value(wear.layer_metallic),
+                                  Value(wear.grime_roughness)));
+            set_uniform(
+                program, "u_wearLayerAlbedo", glm::vec3(glm::make_vec3(wear.layer_albedo.data())));
+            set_uniform(
+                program, "u_wearGrimeColor", glm::vec3(glm::make_vec3(wear.grime_color.data())));
+        }
     }
-    for (size_t i = 0; !prepared.library && i < material.textures.size(); ++i) {
+    const auto count = glass ? glass_units.size() : sampler_names.size();
+    for (size_t i = 0; !prepared.library && i < count; ++i) {
+        const auto unit = glass ? glass_units[i] : static_cast<GLuint>(i);
+        if (glass && (!unit || (unit > 2 && !material.glass.has_value())))
+            continue;
         const auto& binding = material.textures[i];
-        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
+        glActiveTexture(GL_TEXTURE0 + unit);
         glBindTexture(GL_TEXTURE_2D, prepared.bindings[i].texture->name);
-        glBindSampler(static_cast<GLuint>(i), prepared.bindings[i].sampler->name);
+        glBindSampler(unit, prepared.bindings[i].sampler->name);
         const float cosine = std::cos(Value(binding.rotation)),
                     sine = std::sin(Value(binding.rotation));
         const float x = Value(binding.scale[0]), y = Value(binding.scale[1]);
@@ -589,6 +638,8 @@ struct StaticResources::Storage {
     // Compare snapshot ownership, since revisions can repeat across scenes.
     std::weak_ptr<const StaticDrawSnapshot> generation;
     std::vector<Prepared> prepared;
+    std::vector<std::size_t> blended;
+    std::size_t blended_indices = 0;
     PassParameterCache<ProgramHandle, bool> base_layout, diagnostic_layout;
 
     struct UploadTransaction {
@@ -650,7 +701,8 @@ struct StaticResources::Storage {
             result.source = texture;
         } else {
             const auto& old = *result.source;
-            Require(old.encoding == texture->encoding && old.mips.size() == texture->mips.size(),
+            Require(old.encoding == texture->encoding && old.storage == texture->storage &&
+                        old.mips.size() == texture->mips.size(),
                     "Static texture identity reused with a different format");
             if (result.source != texture)
                 for (size_t i = 0; i < old.mips.size(); ++i)
@@ -703,10 +755,16 @@ struct StaticResources::Storage {
     void prepare(std::span<const StaticDraw> draws) {
         generation.reset();
         prepared.clear();
+        blended.clear();
+        blended_indices = 0;
         prepared.reserve(draws.size());
         for (const auto& draw : draws) {
             Require(draw.mesh && draw.material, "Missing static mesh/material binding");
             validate_draw(draw);
+            if (draw.material->alpha_mode == StaticAlphaMode::Blend) {
+                blended.push_back(prepared.size());
+                blended_indices += draw.mesh->indices.size();
+            }
             auto& item = prepared.emplace_back();
             item.finish = finish_layer(draw.material->finish);
             item.mesh = mesh_for(draw.mesh);
@@ -723,7 +781,7 @@ struct StaticResources::Storage {
 };
 
 StaticResources::StaticResources(ProgramHandle program)
-    : storage_(std::make_unique<Storage>()) {
+    : storage_(std::make_shared<Storage>()) {
     const auto name = Gl::program_name(program);
     if (!name)
         throw std::runtime_error("Static material shader failed to compile/link");
@@ -797,6 +855,9 @@ bool Gl::draw_static(const StaticBatch& batch) {
     set_uniform(program, "u_view", glm::make_mat4(view.view().data()));
     set_uniform(program, "u_projection", glm::make_mat4(view.projection().data()));
     set_uniform(program, "u_normalView", glm::mat3(glm::make_mat4(view.view().data())));
+    const auto specular_aa = batch.caller ? batch.caller->specular_aa : SpecularAntialiasing{};
+    set_uniform(program, "u_specularAaVariance", specular_aa.variance);
+    set_uniform(program, "u_specularAaThreshold", specular_aa.threshold);
     for (size_t i = 0; i < sampler_names.size(); ++i)
         set_uniform(program, sampler_names[i], static_cast<int>(i));
 
@@ -804,6 +865,8 @@ bool Gl::draw_static(const StaticBatch& batch) {
     // and keep it live across ordinary draws and changes of material index.
     const LibraryObject* bound = nullptr;
     for (size_t i = 0; i < draws.size(); ++i) {
+        if (draws[i].material->alpha_mode == StaticAlphaMode::Blend)
+            continue;
         const auto* library = storage.prepared[i].library;
         if (library && library != bound) {
             glActiveTexture(GL_TEXTURE5);
@@ -818,6 +881,40 @@ bool Gl::draw_static(const StaticBatch& batch) {
     Require(glGetError() == GL_NO_ERROR, "Static production draw failed");
     storage.generation = batch.snapshot;
     uploads.committed = true;
+    if (!storage.blended.empty())
+        batch.stats.glass = {batch.resources.storage_,
+                             batch.snapshot,
+                             storage.blended.size(),
+                             storage.blended_indices};
     return true;
+}
+
+bool Gl::valid_static_glass(const StaticGlass& batch) {
+    const auto storage = batch.resources.lock();
+    const auto snapshot = batch.snapshot.lock();
+    return storage && snapshot && batch.write_identity && storage->generation.lock() == snapshot &&
+           storage->blended.size() == batch.draws && storage->blended_indices == batch.indices;
+}
+
+void Gl::draw_static_glass(const StaticGlass& glass, ProgramHandle program) {
+    const auto storage = glass.resources.lock();
+    const auto snapshot = glass.snapshot.lock();
+    if (!storage || !snapshot)
+        return;
+    GlState state(nullptr);
+    glCullFace(GL_BACK);
+    set_uniform(program, "u_mesh", true);
+    set_uniform(program, "u_baseColor", 1);
+    set_uniform(program, "u_emissive", 2);
+    set_uniform(program, "u_metallicRoughness", 3);
+    set_uniform(program, "u_thicknessMap", 4);
+    set_uniform(program, "u_transmissionMap", 5);
+    struct GlassSubmission {
+        ProgramHandle program;
+        StaticIdentity write_identity;
+    };
+    const GlassSubmission batch{program, StaticIdentity(glass.write_identity)};
+    for (const auto index : storage->blended)
+        submit(batch, snapshot->draws[index], storage->prepared[index]);
 }
 } // namespace Luminumbra::Rendering::Rhi

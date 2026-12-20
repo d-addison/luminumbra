@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
 import re
+import runpy
 import struct
 import subprocess
 import sys
@@ -52,6 +54,14 @@ TYPE_WIDTHS = {
 }
 
 
+@functools.cache
+def glass_finish() -> dict[str, Any]:
+    # Only the static kit profile needs this module. The standalone v1 SDK
+    # bundles the ordinary validator in a zipapp without the authoring service.
+    path = Path(__file__).resolve().parent / "authoring/service/luminumbra_author/kit_finish_glass.py"
+    return runpy.run_path(str(path))
+
+
 class GlbError(ValueError):
     """Raised when a file cannot be decoded as a GLB."""
 
@@ -79,6 +89,8 @@ class Validator:
     ):
         if profile not in PROFILES:
             raise ValueError(f"unknown validation profile {profile!r}")
+        self._glass_uv: dict[int, int] = {}
+        self._glass_accepted: dict[int, set[str]] = {}
         self.matlib = matlib
         self.profile = profile
         self.finish = None
@@ -91,6 +103,8 @@ class Validator:
                     sys.path.insert(0, here)
             import kit_finish
             self.finish = kit_finish
+        self.processor = None
+        self.basis_images = {}
         self.source = source
         self.document = document
         self.binary = binary
@@ -267,28 +281,60 @@ class Validator:
 
     def _validate_extensions(self) -> None:
         names: set[str] = set()
-        allowed = self.finish.extensions(self.document) if self.finish else ()
+        allowed = self.finish.extensions(self.document) if self.finish else set()
         materials = self.document.get("materials", [])
+        textures = self.document.get("textures", [])
+        basis = ("KHR_texture_basisu",) if self.finish else ()
+        if (self.profile == "kit" and isinstance(materials, list)
+                and not self.document.get("skins") and not self.document.get("animations")):
+            count = len(textures) if isinstance(textures, list) else 0
+            for index, material in enumerate(materials):
+                if not isinstance(material, dict) or not glass_finish()["candidate"](material):
+                    continue
+                self._glass_accepted[id(material)] = (
+                    material["extensions"].keys() & glass_finish()["FIELDS"].keys()
+                )
+                try:
+                    _, maps = glass_finish()["decode"](
+                        material, count, allow_emissive_strength=True
+                    )
+                    sets = {info.get("texCoord", 0) for info in maps.values()}
+                    if len(sets) > 1:
+                        raise ValueError("glass maps must share one UV set")
+                    self._glass_uv[index] = next(iter(sets), 0)
+                except ValueError as error:
+                    self.add("material.glass_volume", f"material {index}: {error}")
+        glass_allowed = set().union(*self._glass_accepted.values())
         for field in ("extensionsUsed", "extensionsRequired"):
             value = self.document.get(field, [])
-            if isinstance(value, list):
-                names.update(item for item in value if isinstance(item, str) and item not in allowed)
+            if isinstance(value, list) and all(isinstance(item, str) for item in value):
+                names.update(set(value) - allowed - glass_allowed - set(basis))
+            else:
+                self.add("extension.unsupported", f"{field} must be an array of extension names")
 
-        def visit(value: Any, *, material: bool = False) -> None:
+        def visit(value: Any, *, material: bool = False, texture: bool = False) -> None:
             if isinstance(value, dict):
                 extensions = value.get("extensions")
                 if isinstance(extensions, dict):
+                    accepted_material = allowed | self._glass_accepted.get(id(value), set())
                     names.update(name for name, payload in extensions.items()
-                                 if not material or name not in allowed or not isinstance(payload, dict))
+                                 if not ((material and name in accepted_material)
+                                         or (texture and name in basis))
+                                 or not isinstance(payload, dict))
                 elif "extensions" in value:
                     self.add("extension.unsupported", "extensions must be an object")
                 for child in value.values():
                     visit(child)
             elif isinstance(value, list):
                 for child in value:
-                    visit(child, material=value is materials)
+                    visit(child, material=value is materials, texture=value is textures)
 
         visit(self.document)
+        if self.finish and isinstance(textures, list) and any(
+                isinstance(tex, dict) and isinstance(tex.get("extensions"), dict)
+                and "KHR_texture_basisu" in tex["extensions"] for tex in textures):
+            import kit_basis
+            kit_basis.prepare(self)
         for name in sorted(names):
             self.add(
                 "extension.unsupported",
@@ -510,11 +556,17 @@ class Validator:
             and math.isfinite(alpha)
             and 0.0 < alpha <= 1.0
         )
-        if not valid_alpha or (not textured and alpha >= 1.0):
+        transmission = (
+            self.profile == "kit"
+            and not self.document.get("skins")
+            and not self.document.get("animations")
+            and glass_finish()["candidate"](material)
+        )
+        if not valid_alpha or (not transmission and not textured and alpha >= 1.0):
             self.add(
                 "material.glass_alpha",
-                f"{label}: glass baseColorFactor alpha must be in (0, 1); with a base colour "
-                "texture the alpha channel may carry the coverage instead and the factor may be 1",
+                f"{label}: glass baseColorFactor alpha must be in (0, 1). A base colour "
+                "texture or refractive transmission permits a factor of 1",
             )
 
     def _validate_emission(self, label: str, material: dict[str, Any], texture_count: int) -> dict[str, Any]:
@@ -712,6 +764,11 @@ class Validator:
         materials = self.document.get("materials", [])
         if "material" not in primitive:
             return "TEXCOORD_0"
+        if type(material_index) is int and material_index in self._glass_uv:
+            preferred = f"TEXCOORD_{self._glass_uv[material_index]}"
+            if preferred not in primitive.get("attributes", {}):
+                self.add("material.glass_volume", f"missing glass UV attribute {preferred}")
+            return preferred
         if (type(material_index) is not int or not isinstance(materials, list)
                 or not 0 <= material_index < len(materials)):
             self.add("material.slot", "primitive must reference an existing material")
@@ -1317,8 +1374,9 @@ def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
             "validation_profile": profile,
             "findings": [finding],
         }, 1
-    return report_for_validator(Validator(path, document, binary, profile, matlib))
-
+    validator = Validator(path, document, binary, profile, matlib)
+    validator.processor = processor
+    return report_for_validator(validator)
 
 def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
     """Run the CLI profile on already decoded bytes, preserving the accessor cache."""

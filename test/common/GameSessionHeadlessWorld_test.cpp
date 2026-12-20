@@ -2040,7 +2040,7 @@ TEST_P(SavedWorldPresetTest, UnmarkedLegacySaveUsesFrozenPresetAndEmbedsItOnResa
     WriteSavedPresetTestJson(save / "world_info.json",
                              {{"container_version", 2},
                               {"terrainGenerationRevision", 1},
-                              {"authorityRulesRevision", 23},
+                              {"authorityRulesRevision", 24},
                               {"worldType", "default"}});
     ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(save, [] { return true; }));
     const auto before = SavedPresetTestDiskBytes(Root().path());
@@ -4319,7 +4319,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
         {"terrainMesherRevision", 1},
         {"renderCalendar", WorldClock(0, Luminumbra::world::WorldCalendar{}).calendar_metadata()},
         {"terrainGenerationRevision", 1},
-        {"authorityRulesRevision", 23},
+        {"authorityRulesRevision", 24},
         {"presetFormat", 1},
         {"presetIdentity",
          P::StableChecksum(
@@ -5040,7 +5040,7 @@ TEST(GameSessionHeadlessWorldTest, RegionScheduleAndWorldHashResumeAcrossBothHol
     ASSERT_TRUE(original.CreateWorld("Region resume", "1337", "default"));
     ASSERT_TRUE(uninterrupted.CreateTransientWorld("Uninterrupted", "1337", "default"));
     ASSERT_TRUE(render_only.CreateWorld("Render variant", "1337", "default"));
-    const Luminumbra::world::RegionKey far{40, -40};
+    const Luminumbra::world::RegionKey far_region{40, -40};
     const Luminumbra::IVec3 coords(1280, 0, -1280);
     for (auto* session : {&original, &uninterrupted, &render_only}) {
         auto chunk = std::make_shared<Luminumbra::Chunk>(coords);
@@ -5058,7 +5058,7 @@ TEST(GameSessionHeadlessWorldTest, RegionScheduleAndWorldHashResumeAcrossBothHol
         ASSERT_TRUE(session->GetWorldSystem()->adopt_streamed_chunk(chunk));
     }
     for (auto* session : {&original, &uninterrupted, &render_only})
-        session->PinActiveRegion(far, true);
+        session->PinActiveRegion(far_region, true);
     const auto dt = original.GetSimulationClock().fixed_dt();
     for (std::uint64_t tick = 1; tick <= 20; ++tick) {
         SCOPED_TRACE(tick);
@@ -5076,7 +5076,7 @@ TEST(GameSessionHeadlessWorldTest, RegionScheduleAndWorldHashResumeAcrossBothHol
             }
         }
         for (auto* session : {&original, &uninterrupted, &render_only}) {
-            session->RecordActiveRegionWork({far, tick <= 9 ? 11u : 10u, 0, 0, 0});
+            session->RecordActiveRegionWork({far_region, tick <= 9 ? 11u : 10u, 0, 0, 0});
             ASSERT_EQ(session->TickSimulation(dt), 1u);
         }
         EXPECT_EQ(original.GetRegionSchedule(), uninterrupted.GetRegionSchedule());
@@ -5086,13 +5086,13 @@ TEST(GameSessionHeadlessWorldTest, RegionScheduleAndWorldHashResumeAcrossBothHol
                   render_only.GetActiveRegionLedger().canonical_bytes());
         EXPECT_EQ(SessionWorldHash(original), SessionWorldHash(render_only));
         if (tick == 7) {
-            ASSERT_EQ(original.GetActiveRegionLedger().records().at(far).state,
+            ASSERT_EQ(original.GetActiveRegionLedger().records().at(far_region).state,
                       Luminumbra::world::RegionState::Frozen);
-            EXPECT_EQ(original.GetActiveRegionLedger().records().at(far).frozen_digest,
-                      uninterrupted.GetActiveRegionLedger().records().at(far).frozen_digest);
+            EXPECT_EQ(original.GetActiveRegionLedger().records().at(far_region).frozen_digest,
+                      uninterrupted.GetActiveRegionLedger().records().at(far_region).frozen_digest);
         }
         if (tick >= 4) {
-            loaded.RecordActiveRegionWork({far, tick <= 9 ? 11u : 10u, 0, 0, 0});
+            loaded.RecordActiveRegionWork({far_region, tick <= 9 ? 11u : 10u, 0, 0, 0});
             ASSERT_EQ(loaded.TickSimulation(dt), 1u);
             EXPECT_EQ(loaded.GetRegionSchedule(), original.GetRegionSchedule());
             EXPECT_EQ(loaded.GetActiveRegionLedger().canonical_bytes(),
@@ -5414,18 +5414,18 @@ TEST(GameSessionHeadlessWorldTest, QueuedRegionWorkRefusesSaveUntilTickCompletes
         s->SetRegionSchedulerConfig({0, 2, 1});
     }
     ASSERT_TRUE(session.CreateWorld("Queued work", "1337", "default"));
-    const Luminumbra::world::RegionKey far{40, -40};
-    session.PinActiveRegion(far, true);
+    const Luminumbra::world::RegionKey far_region{40, -40};
+    session.PinActiveRegion(far_region, true);
     const auto dt = session.GetSimulationClock().fixed_dt();
     ASSERT_EQ(session.TickSimulation(dt), 1u); // consume pin wake
-    session.RecordActiveRegionWork({far, 1, 0, 0, 0});
+    session.RecordActiveRegionWork({far_region, 1, 0, 0, 0});
     ASSERT_EQ(session.TickSimulation(dt), 1u);
-    ASSERT_EQ(session.GetActiveRegionLedger().records().at(far).over_hold, 1u);
+    ASSERT_EQ(session.GetActiveRegionLedger().records().at(far_region).over_hold, 1u);
     ASSERT_TRUE(session.SaveWorldState());
     const auto save = session.GetWorldSaveDir();
     const auto metadata = ReadClockTestFile(save / "world_info.json");
     const auto ledger = ReadClockTestFile(P::WorldSaveService::active_regions_path(save));
-    session.RecordActiveRegionWork({far, 1, 0, 0, 0});
+    session.RecordActiveRegionWork({far_region, 1, 0, 0, 0});
     EXPECT_FALSE(session.IsSimulationTickBoundary());
     EXPECT_EQ(session.TickSimulation(0.0), 0u);
     EXPECT_FALSE(session.IsSimulationTickBoundary());
@@ -5438,13 +5438,13 @@ TEST(GameSessionHeadlessWorldTest, QueuedRegionWorkRefusesSaveUntilTickCompletes
     EXPECT_EQ(ReadClockTestFile(P::WorldSaveService::active_regions_path(save)), ledger);
     ASSERT_EQ(session.TickSimulation(dt), 1u);
     EXPECT_TRUE(session.IsSimulationTickBoundary());
-    EXPECT_EQ(session.GetActiveRegionLedger().records().at(far).state,
+    EXPECT_EQ(session.GetActiveRegionLedger().records().at(far_region).state,
               Luminumbra::world::RegionState::Reduced);
     ASSERT_TRUE(session.SaveWorldState());
     ASSERT_TRUE(loaded.LoadWorld(session.GetMetadata().worldId));
     EXPECT_EQ(SessionWorldHash(loaded), SessionWorldHash(session));
     for (auto* s : {&session, &loaded}) {
-        s->RecordActiveRegionWork({far, 1, 0, 0, 0});
+        s->RecordActiveRegionWork({far_region, 1, 0, 0, 0});
         ASSERT_EQ(s->TickSimulation(dt), 1u);
     }
     EXPECT_EQ(loaded.GetRegionSchedule(), session.GetRegionSchedule());
@@ -10335,7 +10335,7 @@ void WriteSessionFieldInput(const GameSession& session,
     ledger.mark_edited(kFieldOwner, session.GetWorldClock());
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 23}};
+                               {"authorityRulesRevision", 24}};
     session.GetWorldClock().write_metadata(metadata);
     // Field pages are indexed-envelope members, so the fixture is committed through a transaction.
     P::WorldSaveService::SaveFactsScope facts(directory);
@@ -10735,7 +10735,7 @@ void LoadScheduledFieldFixture(GameSession& session,
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 23}};
+                               {"authorityRulesRevision", 24}};
     WorldClock(ledger.tick()).write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(input);
@@ -14915,7 +14915,7 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 23}};
+                               {"authorityRulesRevision", 24}};
     WorldClock(31).write_metadata(metadata);
     ASSERT_TRUE(
         P::WorldSaveService::write_file_durably(input / "world_info.json", metadata.dump()));
@@ -19587,7 +19587,7 @@ void CheckPlantOnlyHistoryLoad(
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 23}};
+                               {"authorityRulesRevision", 24}};
     clock.write_metadata(metadata);
     auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {
@@ -19736,7 +19736,7 @@ void CheckStampedHistoryLoad(StampEvidence evidence) {
     // Saves without the terrain generation marker are refused as obsolete.
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 23}};
+                               {"authorityRulesRevision", 24}};
     clock.write_metadata(metadata);
     const auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {

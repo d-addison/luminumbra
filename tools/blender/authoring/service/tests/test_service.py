@@ -1821,6 +1821,27 @@ class Project(unittest.TestCase):
 
 
 class Formats(unittest.TestCase):
+    def test_static_kit_material_extent_and_bounds(self):
+        geometry = b"LMS4" + triangle()[4:]
+        def material(mode=2, intensity=3):
+            return struct.pack("<I9f", mode, 1, 0, 1, .5, .5, 1, .25, 0, intensity)
+
+        self.assertEqual(mesh_info(geometry + material())["format"], "LMS4")
+        for tail in (b"", material() + b"x", material(3), material(1, 9), material(0, float("nan"))):
+            with self.assertRaises(Refusal):
+                mesh_info(geometry + tail)
+
+    def test_lms4_glass_trailer_is_bounded_and_exact(self):
+        mesh = b"LMS4" + triangle()[4:] + struct.pack("<I9f", 2, 1, 1, 1, 1, .5, 0, 0, 0, 0)
+        def glass(ior=1.5, distance=1, width=.25):
+            return struct.pack("<4s8f5I", b"GLS1", .8, ior, width, distance, .1, 1, 1, .4, 0, 0, 0, 1, 0)
+
+        self.assertEqual(mesh_info(mesh + glass())["format"], "LMS4")
+        for tail in (glass()[:-1], glass() + b"x", glass(ior=.5), glass(distance=-1),
+                     glass(width=3), glass(width=float("nan")), b"GLS2" + glass()[4:]):
+            with self.assertRaises(Refusal):
+                mesh_info(mesh + tail)
+
     def test_known_mesh_and_invalid_extents_indices_attributes(self):
         expected = triangle()
         self.assertEqual(mesh_info(expected)["vertices"], 3)

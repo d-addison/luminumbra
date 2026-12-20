@@ -1,5 +1,6 @@
 #pragma once
 
+#include "body/TerrainLayers.h"
 #include "world/StreamingBounds.h"
 
 #include "../../../include/luminumbra/core/Types.h"
@@ -1223,7 +1224,11 @@ public:
     bool sample_simulation_collision(i32 chunk_x,
                                      i32 chunk_z,
                                      std::span<float> heights,
-                                     std::span<const float> baseline = {}) const;
+                                     std::span<const float> baseline = {},
+                                     ::luminumbra::body::TerrainLayerPtr* layers = nullptr) const;
+    u64 simulation_collision_layer_rebuilds() const {
+        return m_collision_layer_rebuilds;
+    }
     // Owner-thread diagnostic: scalar terrain evaluations performed by collision sampling.
     u64 simulation_collision_terrain_evaluations() const {
         return m_collision_terrain_evaluations;
@@ -1566,6 +1571,9 @@ private:
         bool saved = false;
         bool sdf = false;
         bool projected = false;
+        bool layers_ready = false;
+        ::luminumbra::body::TerrainLayerPtr layers;
+        std::vector<float> layer_heights;
         bool initialized = false;
         bool valid = false;
         bool complete = false;
@@ -1579,6 +1587,25 @@ private:
     mutable u64 m_collision_sdf_samples = 0;
     u64 m_collision_edit_revision = 0;
     mutable u64 m_collision_sample_clock = 0;
+    mutable u64 m_collision_layer_rebuilds = 0;
+    bool sample_collision_layers(CollisionSamples& cached,
+                                 std::span<const float> heights,
+                                 ::luminumbra::body::TerrainLayerPtr& layers,
+                                 std::span<const std::shared_ptr<Chunk>> resolved = {},
+                                 bool heights_are_generated = false) const;
+    bool build_generated_collision_layers(
+        i32 chunk_x,
+        i32 chunk_z,
+        std::span<const float> heights,
+        bool heights_are_generated,
+        i32 first_y,
+        std::size_t slab_count,
+        std::array<std::shared_ptr<const Chunk>, ::luminumbra::body::TerrainLayers::kSlabBudget>&
+            slabs,
+        ::luminumbra::body::TerrainLayerPtr& layers) const;
+    bool refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
+                                        std::span<Luminumbra::Chunk* const> chunks,
+                                        std::size_t* succeeded_count = nullptr);
     bool m_evictions_suspended = false;
     // Only restoration prepares derived seeds; read-only hash/collision probes do no extra work.
     std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords,
@@ -1791,6 +1818,26 @@ private:
     ShapedHeightSample ComputeShapedHeightSample(float world_x, float world_z) const;
     float ComputeShapedHeight(float world_x, float world_z) const;
     struct SamplingCache;
+    struct ChunkSdfScratch {
+        std::vector<float> cave_noise;
+        std::vector<float> spaghetti_noise;
+        std::vector<float> worley_noise;
+    };
+    void populate_chunk_sdf(
+        ::Luminumbra::Chunk& chunk,
+        std::span<const float> shaped_heights,
+        const std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
+        bool any_surface_break,
+        float max_terrain_h,
+        SamplingCache& cache,
+        ChunkSdfScratch& scratch,
+        bool stamp_structures = true,
+        bool write_heightmap = true) const;
+    bool scan_column_surface_breaks(
+        i32 base_x,
+        i32 base_z,
+        std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
+        SamplingCache& cache) const;
     struct ShapingNoiseSample {
         float continentalness = 0.0f;
         float erosion = 0.0f;

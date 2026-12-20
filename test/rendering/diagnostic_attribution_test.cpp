@@ -355,12 +355,14 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
-    // Re-pinned for the four-contributor cap on packed ground material lanes.
+    // Re-pinned for the four-contributor cap on packed ground material lanes and the specular AA
+    // roughness widening of mapped normals.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x9195d52824438497ull);
-    // Re-pinned for the elevation-driven twilight exposure and grass tint.
+              0x8c86478f8097bda3ull);
+    // Re-pinned for the elevation-driven twilight exposure and grass tint, then because
+    // foliage now writes scene-linear radiance for the post pass.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0x2a07ec9fd95471b4ull);
+              0x8a191f89471e92f7ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
@@ -3065,15 +3067,18 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Contains(render, ".lod = 0");
     Contains(render, ".ownership = DiagnosticOwnership::Live");
     EXPECT_LT(render.find("identity.empty()"), render.find("mesh_key.reserve("));
-    Contains(render, "Rhi::StaticIdentity(write_identity)");
-    EXPECT_LT(render.find("capture->write("), render.find("Rhi::StaticIdentity(write_identity)"));
+    Contains(render, "Rhi::StaticIdentity(write_deferred)");
+    Contains(render, "stats.glass.write_identity");
+    Contains(render, ".shader_variant = \"glass_oit\"");
+    EXPECT_LT(render.find("capture->write("), render.find("Rhi::StaticIdentity(write_deferred)"));
     Contains(render, "current_device().graphics().draw_static(batch)");
     const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/StaticDraw.cpp");
     const auto submit = Body(adapter, "void submit(");
     Before(submit, "batch.write_identity(draw)", "glDrawElements,");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x5debfe9365ad1b0cull);
+    // Re-pinned for the specular AA roughness widening of mapped normals.
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x044bf6acd7907c14ull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");
@@ -3805,12 +3810,13 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(entry, "PaneCoverageRefusal pane_coverage;");
     Before(entry, "graphics().draw_glass(", "pane_coverage.disarm();");
     Contains(Body(source, "class PaneCoverageRefusal"), "\"glass_accumulation_unavailable\"");
-    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw)), 0x66a517b94a31ae5ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x65ad88713c0671a3ull);
+    // Re-pinned for static kit glass and refractive glass slab refraction/blur/absorption.
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw)), 0x9106bb4b56f8cb42ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x244972f865ee8776ull);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
                          Body(adapter, "bool Gl::resolve_glass(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0xe50f540ce1c22518ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0x614fe76a828d9778ull);
 }
 
 namespace {

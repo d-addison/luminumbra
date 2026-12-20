@@ -35,6 +35,10 @@ EXPECTED_CASES = frozenset({
         "DistantAuthoredPositionsRemainFiniteBeyondBinary16Range",
         "TransformUpdatesReuseImmutableMeshAndChangeActualPixels",
         "TrueSamplerWrapChangesSamplingWithoutChangingRawGeometry",
+        "KitGlassTintsVisibleBackgroundWithoutWritingDepth",
+        "KitGlassStripeOffsetGrowsWithIndexAndThickness",
+        "KitGlassAbsorbsPerChannelWithThicknessAndLinearMasks",
+        "KitGlassFrostReducesStripeContrast",
         "MaskUsesNumericCutoffAndOpaqueIgnoresTextureAlpha",
         "NormalBasisUsesRawUvAndNormalScaleChangesActualLighting",
         "FullAffineMirrorPreservesWindingAndShearRemainsVisible",
@@ -54,7 +58,10 @@ EXPECTED_CASES = frozenset({
 SHADER_CASES = frozenset({("ShaderScene", name) for name in (
     "MaterialLinearReferenceAndOcclusionBlend", "TreeImpostorAtlasCutout",
     "NightSkyHorizonAndRadialStars", "DuskSkyAzimuthContinuity", "TerrainMaterialTransition",
-    "GrassHasSeparatedBladesAndClutterHasCutoutCorners")})
+    "GrassHasSeparatedBladesAndClutterHasCutoutCorners")} | {
+        ("HdrScene", name) for name in ("GlossyMetalVarianceAgainstSixteenSamples",
+                                        "IndirectSpecularUsesViewDependentOcclusion",
+                                        "EmissionBloomThresholdAndTonemapOnly")})
 
 SHADERBALL_CASES = frozenset({("ShaderBallCapture", "EveryFinishClassUnderEveryPinnedRig")})
 SHADERBALL_CHECK = Path(__file__).resolve().parents[1] / 'shaderball' / 'band_check.py'

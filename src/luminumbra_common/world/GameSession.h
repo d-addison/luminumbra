@@ -91,6 +91,7 @@ class JobSystem;
 
 namespace Systems {
 class SHIELD_WorldSystem;
+struct TerrainGenParams;
 class PhysicsSystem;
 class WaterSystem;
 enum class WindLayer : int;
@@ -258,6 +259,7 @@ public:
         std::string body_identity{};
         std::string saved_preset_checksum{};
         std::uint32_t owner_world_seed = 0;
+        std::shared_ptr<const Systems::TerrainGenParams> owner_terrain;
         std::string owner_preset_identity;
         std::optional<std::uint32_t> owner_roster_count;
         bool owner_moving_anchor = false;

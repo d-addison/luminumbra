@@ -1736,6 +1736,8 @@ void RmlUiManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
                     std::to_string(values.shadow_resolution));
     SetControlValue(document->GetElementById("graphics_volumetric_quality"),
                     std::to_string(values.volumetric_quality));
+    SetControlValue(document->GetElementById("graphics_bloom_quality"),
+                    std::to_string(values.bloom_quality));
     SetControlValue(document->GetElementById("graphics_grass_enabled"),
                     values.grass_enabled ? "on" : "off");
     SetControlValue(document->GetElementById("graphics_terrain_near_refinement"),

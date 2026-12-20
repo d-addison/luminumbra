@@ -37,14 +37,15 @@ class QualificationTests(unittest.TestCase):
 
     versions = ("5.2.5",)
 
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
-        for version in self.versions:
+    @classmethod
+    def setUpClass(cls):
+        cls._template_temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._template_temp.cleanup)
+        template_root = Path(cls._template_temp.name).resolve()
+        for version in cls.versions:
             for asset in ("prop", "plant", "rig"):
                 for run in ("run1", "run2"):
-                    directory = self.root / version / asset / run
+                    directory = template_root / version / asset / run
                     make_run(directory, version, asset)
                     # The producer hashes its settings file and records the engine commit
                     # of the validator it ran.
@@ -58,11 +59,23 @@ class QualificationTests(unittest.TestCase):
                     save(directory / "blender.json", {"asset": asset, "asset_id": receipt["asset_id"],
                                                       "blender": receipt["blender"]})
                     (directory / "export.log").write_text("INFO: export finished\n", encoding="utf-8")
+        (template_root / "STATUS.md").write_text(PRODUCER_STATUS, encoding="utf-8")
+        (template_root / "COVER.md").write_text("Delivery notes.\n", encoding="utf-8")
+        cls._template_root = template_root
+        cls._template_manifest = None
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "delivery"
+        shutil.copytree(self._template_root, self.root)
         self.run = self.root / CANDIDATE / "run2"
         self.manifest = self.root / "MANIFEST.json"
-        (self.root / "STATUS.md").write_text(PRODUCER_STATUS, encoding="utf-8")
-        (self.root / "COVER.md").write_text("Delivery notes.\n", encoding="utf-8")
-        self.sync_manifest()
+        if type(self)._template_manifest is None:
+            self.sync_manifest()
+            type(self)._template_manifest = self.manifest.read_bytes()
+        else:
+            self.manifest.write_bytes(type(self)._template_manifest)
 
     def change(self, directory, **fields):
         path = directory / "receipt.json"

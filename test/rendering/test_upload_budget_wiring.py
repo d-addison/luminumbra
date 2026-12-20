@@ -1931,6 +1931,21 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn('"' + field + '"', report)
         self.assertNotIn("skybox/water/foliage/lighting/aerial submit", self.main)
 
+    def test_fresh_world_reports_only_drawn_frames_and_preserves_regional_water(self):
+        # A request made before startup has no world or immutable snapshot yet.
+        current = body(self.main, "static bool HasCurrentFarFrame(")
+        self.assertIn("diagnostic.captured && diagnostic.frame == pipeline.far_world_render_frame()", current)
+        self.assertIn("HasCurrentFarFrame(pipeline)", body(self.main, "ObserveWorldPresentation("))
+        self.assertEqual(self.main.count("report_far_transition();"), 1)
+        self.assertIn("HasCurrentFarFrame(renderPipeline); if (far_frame_drawn) report_far_transition();",
+                      compact(self.main))
+        call = self.main.index("PrepareInitialWaterPresentationNear(", self.main.index(
+            "timelapse_presentation_gate.restart_for_view();"))
+        water = compact(self.main[call:self.main.index(";", call)])
+        self.assertIn("InitializeTimelapseWater(", water)
+        self.assertIn("scenario_config.networked_session_smoke()", water)
+        self.assertIn("gameSession->ActiveRegionsEnabled()", water)
+
     def test_normal_play_attaches_and_pumps_session_authority(self):
         enabled = "renderPipeline.enable_far_world_session(jobSystem, far_session_host);"
         self.assertEqual(self.main.count(enabled), 1)
@@ -2357,7 +2372,7 @@ class UploadBudgetWiring(unittest.TestCase):
 
     def test_unmeasured_benchmark_waits_drain_before_drawing(self):
         prepare = body(self.pipeline, "void RenderPipeline::prepare_frame(")
-        guard = "if (!draw_upload_frame(presentation, render_uploads_settled()))"
+        guard = "if (!draw_upload_frame(presentation, render_uploads_settled()) || waiting_for_authority)"
         self.assertLess(prepare.index("m_frame_prepared.valid = false;"),
                         prepare.index("manage_chunk_gpu_resources("))
         self.assertLess(prepare.index("manage_water_gpu_resources("), prepare.index(guard))
@@ -4371,10 +4386,10 @@ class NightLightingSourceTests(unittest.TestCase):
                 'RenderContext RenderPipeline::' + following + '(', 1)[0]
             self.assertIn('ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor)', body)
             self.assertIn('ctx.moon_illumination = m_moonIllumination', body)
-            self.assertIn('m_auto_exposure_metered && m_metered_valid', body)
-            self.assertIn('ctx.exposure = SelectRenderExposure(', body)
-            self.assertIn('MoonScaledAutoExposure(', body)
-            self.assertIn('-m_sun.direction.y, m_moonIllumination, m_moonUpFactor)', body)
+        self.assertIn('m_auto_exposure_metered && m_metered_valid', body)
+        self.assertIn('ctx.exposure = SelectRenderExposure(', body)
+        self.assertIn('MoonScaledAutoExposure(', body)
+        self.assertIn('-m_sun.direction.y, m_moonIllumination, m_moonUpFactor)', body)
         self.assertIn('NightAmbientColor(m_moonIllumination, m_moonUpFactor)', source)
         self.assertNotIn('kStarlightFrac', source)
 
@@ -4410,10 +4425,11 @@ class NightLightingSourceTests(unittest.TestCase):
             self.assertNotIn('const vec3 kMoonColor', source)
         foliage = (ROOT / 'res/shaders/foliage.frag').read_text(encoding='utf-8')
         self.assertIn('float nightExposure = smoothstep(0.0, 0.32, u_sunDirection.y);', foliage)
-        self.assertIn('color *= mix(1.0, u_exposure, nightExposure);', foliage)
+        self.assertNotIn('u_exposure', foliage)
+        self.assertIn('ctx.exposure = m_frame_lighting_ctx.exposure;', read(RENDERING / 'RenderPipeline.cpp'))
         source = read(RENDERING / 'rhi/gl/FoliageDraw.cpp')
         for field, uniform in (('moon_radiance', 'u_moonRadiance'),
-                               ('moon_illumination', 'u_moonIllum'), ('exposure', 'u_exposure')):
+                               ('moon_illumination', 'u_moonIllum')):
             self.assertIn(f'.{field} = glGetUniformLocation(program, "{uniform}")', source)
             self.assertIn(f'm_draw_uniforms.{field}', source)
             self.assertIn(f'ctx.{field}', source)
@@ -4427,7 +4443,7 @@ class NightLightingSourceTests(unittest.TestCase):
         self.assertIn('ambient *= (1.0 - 0.9 * lightLoss);', foliage)
         # Both paths consume the bounded CPU ambient; weather may attenuate it,
         # but the disappearance of the solar key must never erase it entirely.
-        self.assertIn('vec3 ambient = (ambientDiffuse + ambientSpecular) * ao * skyVis;', deferred)
+        self.assertIn('vec3 ambient = (ambientDiffuse * ao + ambientSpecular) * skyVis;', deferred)
 
 
 

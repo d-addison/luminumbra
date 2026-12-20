@@ -768,7 +768,7 @@ add_executable(kit_browser_test client/kit_browser_test.cpp
 target_include_directories(kit_browser_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(kit_browser_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_BROWSER_FIXTURE="${_browser_fixture}")
-target_link_libraries(kit_browser_test PRIVATE gtest_main luminumbra_client)
+target_link_libraries(kit_browser_test PRIVATE gtest_main luminumbra_client kit_texture)
 add_dependencies(kit_browser_test asset_processor)
 luminumbra_configure_first_party_target(kit_browser_test)
 add_test(NAME KitBrowserFixture COMMAND "${Python3_EXECUTABLE}" -I -B
@@ -836,6 +836,23 @@ if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)
 endif()
 add_test(NAME WorldContentKitPartAdmission COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_part_admission.py" --processor "$<TARGET_FILE:asset_processor>")
+add_test(NAME WorldContentKitTextures COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_kit_textures.py" --processor "$<TARGET_FILE:asset_processor>")
+if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)
+    add_executable(kit_texture_render_test rendering/kit_texture_render_test.cpp)
+    target_link_libraries(kit_texture_render_test PRIVATE luminumbra_render_static glm)
+    target_compile_definitions(kit_texture_render_test PRIVATE KIT_SHADER_ROOT="${CMAKE_SOURCE_DIR}")
+    luminumbra_configure_first_party_target(kit_texture_render_test)
+    add_dependencies(kit_texture_render_test asset_processor)
+    # Like the GL gtests, this uses the display CTest runs under (CI wraps CTest
+    # in one Xvfb with -noreset) and forces llvmpipe for the declared tolerance.
+    add_test(NAME WorldContentKitTextureSoftwareGL COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tools/blender/test_kit_textures.py" --processor "$<TARGET_FILE:asset_processor>"
+        --render "$<TARGET_FILE:kit_texture_render_test>")
+    set_tests_properties(WorldContentKitTextureSoftwareGL PROPERTIES
+        ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe;LUMINUMBRA_SHADER_CACHE=0"
+        LABELS "rendering;software-gl" RESOURCE_LOCK luminumbra_gl_context)
+endif()
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>")
 
@@ -1698,7 +1715,13 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
 ../src
 ../src/luminumbra_client
     )
+    add_dependencies(rhi_device_bringup_test asset_processor)
+    add_test(NAME WorldContentKitDiligent COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tools/blender/test_kit_textures.py" --processor "$<TARGET_FILE:asset_processor>"
+        --diligent "$<TARGET_FILE:rhi_device_bringup_test>")
+    set_tests_properties(WorldContentKitDiligent PROPERTIES RESOURCE_LOCK luminumbra_gl_context)
     target_link_libraries(rhi_device_bringup_test PRIVATE
+        kit_texture
         gtest_main
         glfw
         Diligent-GraphicsEngineOpenGL-static
@@ -2544,8 +2567,11 @@ add_test(NAME FractureContractPython COMMAND "${Python3_EXECUTABLE}" -B
 # material seam (SurfaceVertexMaterial vs the legacy Y-band fallback). Drives
 # the real PhysicsSystem + a headless SHIELD_WorldSystem -- no GL needed.
 add_executable(surface_query_test
+    physics/CaveCollision_test.cpp
     physics/surface_query_test.cpp
 )
+
+target_compile_definitions(surface_query_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 
 target_include_directories(surface_query_test PRIVATE
 ../src

@@ -346,6 +346,17 @@ struct Timeline {
     }
 };
 
+TEST(TraversalMediumTimeline, SlideAcceptsPreviouslyResolvedCaveSlope) {
+    auto slope = Sprint();
+    slope.support.kind = SupportKind::Terrain;
+    // A signed Q15 contact on a 49 degree slope, resolved the previous tick.
+    slope.support.normal = {0, 21497, 24730};
+    Timeline lane(slope);
+    lane.step(Press(GroundVerb::Slide));
+    EXPECT_EQ(lane.action(), GroundAction::Slide);
+    EXPECT_GT(lane.state().velocity_mm_s[2], 5800);
+}
+
 void CheckSlideMotion() {
     for (const int speed : {4499, 4500}) {
         Timeline lane(Sprint(speed));

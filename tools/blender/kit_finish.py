@@ -119,6 +119,11 @@ class Texture:
         sampler = lookup(doc, "samplers", texture["sampler"]) if "sampler" in texture else {}
         self.s, self.t = sampler.get("wrapS", 10497), sampler.get("wrapT", 10497)
         require(all(v in (33071, 33648, 10497) for v in (self.s, self.t)), "invalid wrap mode")
+        if info["index"] in validator.basis_images:
+            self.width, self.height, self.channels, self.pixels = validator.basis_images[info["index"]]
+            self.used = bytearray(self.width * self.height)
+            self.grid = (self.attribute, self.width, self.height, self.s, self.t)
+            return
         image = lookup(doc, "images", texture.get("source"))
         require("uri" not in image and image.get("mimeType") == "image/png", "expected embedded PNG")
         view = lookup(doc, "bufferViews", image.get("bufferView"))
@@ -287,9 +292,10 @@ def validate(validator, index, label, material, glass, emission):
     if not isinstance(extensions, dict):
         return  # Already reported by the extension walk.
     extensions = {k: v for k, v in extensions.items() if k != TABLE["emission"]["extension"]}
+    glass_extensions = validator._glass_accepted.get(id(material), set()) if glass else set()
     if "layers" in limits:
         check_layers(kind, limits, extensions, refuse, record)
-    elif extensions.keys() - set(TABLE["legacy_extensions"]):
+    elif extensions.keys() - set(TABLE["legacy_extensions"]) - glass_extensions:
         validator.add("extension.unsupported", f"{label}: unsupported extension for {kind}")
     for name in limits.get("forbid", []):
         if name in extensions:

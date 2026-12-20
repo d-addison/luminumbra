@@ -5,6 +5,7 @@
 #include "../PerfLeverEnvironment.h"
 #include "PassDepthState.h"
 #include "PassGlHelpers.h"
+#include "PostPass.h"
 #include "core/Profiler.h"
 #include "rendering/rhi/DrawResources.h"
 
@@ -345,6 +346,9 @@ void SkyboxPass::execute(const RenderContext& ctx,
         m_skybox_shader->setFloat("u_moonSkyLight",
                                   MoonAdaptation(ctx.moon_illumination, -ctx.moon_direction.y));
         m_skybox_shader->setFloat("u_time", ctx.time_seconds);
+        m_skybox_shader->setFloat("u_displayExposure", PostPass::presented_exposure(ctx));
+        // The reduced dome stays display-encoded until the composite upsamples it.
+        m_skybox_shader->setInt("u_displayEncoded", caller.reduced ? 1 : 0);
         //  bind the Hillaire scattering LUTs. The sky-view LUT supplies the
         // dome COLOR and the transmittance LUT colors the sun disc; both are shared
         // with the lighting pass + aerial-perspective term for a coherent palette.
@@ -533,6 +537,7 @@ void SkyboxPass::composite(const RenderContext& ctx,
     const auto inputs = ctx.fullscreen_inputs();
     const Rhi::SampledTexture textures[] = {{"u_cloudColor", clouds},
                                             {"u_sceneDepth", inputs.sampled_depth}};
+    const Rhi::Parameter parameters[] = {{"u_displayExposure", PostPass::presented_exposure(ctx)}};
     (void)Rhi::current_device().graphics().draw_fullscreen(
         {.program = shader.handle(),
          .resources = *ctx.registry,
@@ -542,7 +547,8 @@ void SkyboxPass::composite(const RenderContext& ctx,
          .geometry = inputs.quad,
          .state = Rhi::Composite{},
          .binding_exit = Rhi::BindingExit::Unbind,
-         .textures = textures});
+         .textures = textures,
+         .parameters = parameters});
 }
 
 } // namespace Luminumbra::Rendering

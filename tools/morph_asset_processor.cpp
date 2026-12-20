@@ -248,7 +248,7 @@ bool Import(const cgltf_data& data, MorphMeshData& out) {
 
 bool CompileMorph(std::span<const std::uint8_t> bytes,
                   std::vector<std::uint8_t>& encoded,
-                  MorphMaterialCheck check) {
+                  const MorphMaterialCheck& check) {
     using namespace luminumbra::animation;
     if (bytes.size() < 20 || bytes.size() > kMorphMaxBytes)
         return Refuse("Invalid morph source size");
@@ -318,7 +318,7 @@ bool process_morph_gltf_checked(const std::string& input_path, const std::string
 
 bool process_morph_gltf_checked(const std::string& input_path,
                                 const std::string& output_path,
-                                MorphMaterialCheck check) {
+                                const MorphMaterialCheck& check) {
     using namespace luminumbra::animation;
     std::ifstream input(input_path, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();

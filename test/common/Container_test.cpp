@@ -1015,9 +1015,9 @@ TEST_F(ContainerTest, EndpointDeliversBudgetedDeltasAndFoldsClientAcks) {
     // One change goes out alone, then the removal of a destroyed container.
     for (const auto e : world.view<C::ContainerComponent>()) {
         if (world.get<SimulationIdentityComponent>(e).id == 5) {
-            auto& jar = world.get<C::ContainerComponent>(e);
-            jar.store.slots[0] = {"test_apple", 1};
-            ++jar.revision;
+            auto& container = world.get<C::ContainerComponent>(e);
+            container.store.slots[0] = {"test_apple", 1};
+            ++container.revision;
         }
     }
     EXPECT_EQ(server.BroadcastContainerDeltas(100, world, budgets), 1u);
@@ -1109,11 +1109,11 @@ TEST_F(ContainerTest, ClientIgnoresStaleReorderedAndMalformedContainerFrames) {
     entt::registry world = MakeJars(*this, 2);
     auto pair = N::MakeLoopbackPair();
     N::ReplicationClient client(1, pair.second.get());
-    const auto deliver = [&](std::uint64_t tick, std::uint32_t apples) {
+    const auto deliver = [&](std::uint64_t frame_tick, std::uint32_t apples) {
         entt::registry local = MakeJars(*this, 2);
         for (const auto e : local.view<C::ContainerComponent>())
             local.get<C::ContainerComponent>(e).store.slots[0] = {"test_apple", apples};
-        const auto delta = C::BuildContainerDelta(local, tick, {});
+        const auto delta = C::BuildContainerDelta(local, frame_tick, {});
         const auto frame = N::EncodeContainerFrame(N::ReplMessageType::ContainerDelta,
                                                    C::EncodeContainerDelta(delta));
         ASSERT_FALSE(frame.empty());

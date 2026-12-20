@@ -15,10 +15,11 @@
 namespace Luminumbra::Rendering::Rhi {
 
 struct DeviceBringupResult {
-    bool created = false;   // a live device was produced
-    std::string backend;    // BackendName of the requested backend
-    std::string adapter;    // GPU/adapter description (when created)
-    int device_type = -1;   // Diligent RENDER_DEVICE_TYPE as an opaque int (no enum leaks)
+    bool created = false; // a live device was produced
+    std::string backend;  // BackendName of the requested backend
+    std::string adapter;  // GPU/adapter description (when created)
+    int device_type = -1; // Diligent RENDER_DEVICE_TYPE as an opaque int (no enum leaks)
+    unsigned kit_textures = 0, compressed_kit_textures = 0;
     std::string diagnostic; // failure/context detail (empty on success)
 };
 
@@ -26,6 +27,7 @@ struct DeviceBringupResult {
 // (bring-up only, so no device is retained). For Backend::Gl
 // a current GL context MUST already exist on the calling thread (Diligent attaches
 // to the active context).
-DeviceBringupResult CreateHeadlessDevice(Backend backend);
+// A mesh path also exercises immutable shader-resource creation on this device.
+DeviceBringupResult CreateHeadlessDevice(Backend backend, const std::string& kit_mesh = {});
 
 } // namespace Luminumbra::Rendering::Rhi

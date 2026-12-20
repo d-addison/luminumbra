@@ -1,5 +1,5 @@
 get_filename_component(STATIC_PREVIEW_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
-foreach(dependency IN ITEMS luminumbra_prefab_runtime luminumbra_static_scene glad glfw spdlog)
+foreach(dependency IN ITEMS kit_texture basisu_transcoder basisu_encoder luminumbra_prefab_runtime luminumbra_static_scene glad glfw spdlog)
     set_property(TARGET ${dependency} PROPERTY POSITION_INDEPENDENT_CODE ON)
 endforeach()
 # This independent image compiles the exact production units below. The game
@@ -11,6 +11,7 @@ add_library(luminumbra_render_static SHARED
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/passes/StaticDrawPass.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/passes/LightingPass.cpp"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/passes/GlassOitPass.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/GBufferTargets.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/DiagnosticCapture.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/Shader.cpp"
@@ -50,7 +51,7 @@ target_include_directories(luminumbra_render_static PUBLIC
     "$<BUILD_INTERFACE:${STATIC_PREVIEW_ROOT}/include>" "$<INSTALL_INTERFACE:include>"
     PRIVATE "${STATIC_PREVIEW_ROOT}/src/luminumbra_client" "${STATIC_PREVIEW_ROOT}/src"
             "${STATIC_PREVIEW_ROOT}/src/luminumbra_common")
-target_link_libraries(luminumbra_render_static PRIVATE luminumbra_prefab_runtime
+target_link_libraries(luminumbra_render_static PRIVATE luminumbra_prefab_runtime kit_texture
     glad glfw spdlog glm ${CMAKE_DL_LIBS})
 set_target_properties(luminumbra_render_static PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON
     EXPORT_NAME StaticPreview)
@@ -81,11 +82,19 @@ install(FILES "${STATIC_PREVIEW_ROOT}/include/luminumbra/rendering/RenderView.h"
 install(FILES "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.frag"
               "${STATIC_PREVIEW_ROOT}/res/shaders/static_wear.glsl"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/glass_oit.vert"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/glass_oit.frag"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/glass_oit_resolve.frag"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/volumetric_lighting.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lighting_pass.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lighting_pass.frag"
-              "${STATIC_PREVIEW_ROOT}/res/shaders/config_constants.gen.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/far_world_position.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/surface_weather.glsl"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/gbuffer_finish.glsl"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/specular_aa.glsl"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/ssao.vert"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/post.frag"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/config_constants.gen.glsl"
     DESTINATION share/luminumbra-static/res/shaders COMPONENT StaticPreview)
 if(BUILD_TESTING AND NOT CMAKE_SOURCE_DIR STREQUAL STATIC_PREVIEW_ROOT)
     add_executable(render_view_test "${STATIC_PREVIEW_ROOT}/test/rendering/render_view_test.cpp")
@@ -121,6 +130,11 @@ if(NOT PREVIEW_STATUS STREQUAL "")
 endif()
 get_target_property(PREVIEW_SOURCES luminumbra_render_static SOURCES)
 file(GLOB_RECURSE PREVIEW_IDENTITY_INPUTS CONFIGURE_DEPENDS
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/kit/KitTexture.cpp"
+    "${STATIC_PREVIEW_ROOT}/vendor/basisu/transcoder/*"
+    "${STATIC_PREVIEW_ROOT}/vendor/basisu/encoder/*"
+    "${STATIC_PREVIEW_ROOT}/vendor/basisu/zstd/*"
+    "${STATIC_PREVIEW_ROOT}/vendor/basisu/CMakeLists.txt"
     "${STATIC_PREVIEW_ROOT}/include/luminumbra/rendering/*.h"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/authoring/*.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/authoring/*.h"
@@ -163,7 +177,8 @@ list(APPEND PREVIEW_IDENTITY_INPUTS ${PREVIEW_SOURCES} "${CMAKE_CURRENT_LIST_FIL
     "${STATIC_PREVIEW_ROOT}/tools/prefab_runtime/CMakeLists.txt"
     "${STATIC_PREVIEW_ROOT}/tools/static_scene/CMakeLists.txt")
 foreach(shader IN ITEMS static_asset.vert static_asset.frag static_wear.glsl surface_weather.glsl lighting_pass.vert lighting_pass.frag
-                       config_constants.gen.glsl far_world_position.glsl)
+                        glass_oit.vert glass_oit.frag glass_oit_resolve.frag volumetric_lighting.vert
+                        far_world_position.glsl gbuffer_finish.glsl specular_aa.glsl ssao.vert post.frag config_constants.gen.glsl)
     list(APPEND PREVIEW_IDENTITY_INPUTS "${STATIC_PREVIEW_ROOT}/res/shaders/${shader}")
 endforeach()
 list(SORT PREVIEW_IDENTITY_INPUTS)

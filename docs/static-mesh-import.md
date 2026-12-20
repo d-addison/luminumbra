@@ -1,7 +1,7 @@
 # Static mesh import
 
 `asset_processor source.glb output.lmesh` compiles unskinned glTF 2.0 geometry
-into the existing LMSH format. Both `.gltf` and `.glb` inputs are accepted.
+into a static `.lmesh` file. Both `.gltf` and `.glb` inputs are accepted.
 Positions remain in glTF's right-handed, Y-up coordinates and meter units.
 
 The importer traverses the default scene, composing each node's transform with
@@ -16,15 +16,38 @@ Multiple scenes require an explicit default. Documents without scenes use their
 root nodes; a library with neither scenes nor nodes imports each mesh definition
 once at identity. An empty selected scene does not fall back to unused meshes.
 
-This command produces one combined mesh: node hierarchy, object identities and
-material bindings are not stored in LMSH. To compile a material part, use
-`--primitive N`. This zero-based index counts source primitives across mesh
-definitions; every selected scene instance of that primitive contributes to the
-output. Bind the resulting mesh to its material in the consuming application.
+This command produces one combined mesh. It flattens node hierarchy and object
+identities. Ordinary opaque geometry still uses LMSH and loads as OPAQUE with
+zero emission. LMS2 remains reserved for skinned meshes, and LMS3 carries the
+optional per-vertex baked wear channel described [below](@ref static-mesh-wear).
+MASK, BLEND and emissive materials use LMS4 (`--bake-wear` cannot be combined
+with an LMS4 material/glass trailer).
+
+LMS4 retains the 28-byte header and LMSH geometry offsets. A 40-byte record
+after the indices holds a 32-bit alpha mode (0 OPAQUE, 1 MASK, 2 BLEND) and
+nine floats for base RGBA, cutoff, linear emissive RGB and intensity in [0, 8]
+without clipping the RGB factor. The consumer supplies texture bindings. Static
+prefabs store materials and textures separately from shared LMSH/LMS3 geometry.
+
+[Refractive glass](@ref prop-kit-refractive-glass) adds a 56-byte trailer
+only after an LMS4 BLEND record. Its `GLS1` tag precedes eight floats in order
+of transmission, IOR, thickness, attenuation distance (0 encodes infinity),
+linear attenuation RGB and roughness. Five unsigned 32-bit source texture
+indices follow for base colour, metallic-roughness, emission, thickness and
+transmission. Each index is stored plus one, with zero indicating no map.
+All maps use a single UV set. Older exact-size readers reject the trailer.
+Existing extension-free files retain their original bytes.
+
+Selected primitives with differing compiled material records cannot share a
+single output. Use `--primitive N` for each part. This zero-based index counts
+source primitives across mesh definitions. Every selected scene instance of
+that primitive contributes to the output.
 
 Each selected primitive must provide indexed triangles, `POSITION`, `NORMAL`
 and the base-color material's texture-coordinate set (set zero without a
-base-color texture). `KHR_texture_transform`, including its coordinate-set
+base-color texture). Refractive glass uses the UV set of its bound maps even
+when base colour is flat. For ordinary materials, `KHR_texture_transform`,
+including its coordinate-set
 override, is baked into the single output UV lane. Missing requested coordinates
 are an error. Separate normal/ARM map coordinates and arbitrary shader graphs
 are not represented by this format; prepare maps using the same coordinates.

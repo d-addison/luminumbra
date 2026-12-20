@@ -1,4 +1,5 @@
 #version 450 core
+#include "specular_aa.glsl"
 #include "surface_weather.glsl"
 
 #ifdef LUMIN_DIAG_IDS
@@ -750,6 +751,9 @@ void main()
     bool naturalCoverage = coverage > 0.999 && fs_in.MaterialID >= 1u && fs_in.MaterialID <= 5u;
     float retentionMask = 1.0;
     bool textured = false;
+    // Only authored tangent-space normal maps widen roughness for specular AA.
+    bool normalMapped = false;
+    float normalLength = 1.0;
     if (proceduralLeaf || u_leafSurface == 1) {
         // The same leaf reflectance at every mesh LOD avoids a bright green
         // distance band. Keep ground textures and their normal maps off leaves.
@@ -801,6 +805,9 @@ void main()
             vec3 tn = (u_staticNormalsBound == 1
                 ? sampleBias(u_staticNormals, vec3(fs_in.UV, float(u_skinnedNormalLayer)))
                 : sampleBias(u_skinnedTextures, vec3(fs_in.UV, float(u_skinnedNormalLayer)))).xyz * 2.0 - 1.0;
+            normalMapped = true;
+            // Mip-filtered normals shorten where texels disagree (Toksvig).
+            normalLength = length(tn);
             // Derivatives align tangent-space normals to the authored UVs, including mirrors.
             vec3 dp1 = dFdx(fs_in.WorldPos), dp2 = dFdy(fs_in.WorldPos);
             vec2 duv1 = dFdx(fs_in.UV), duv2 = dFdy(fs_in.UV);
@@ -902,6 +909,8 @@ void main()
     float material_id_normalized = float(fs_in.MaterialID) / 255.0;
     gNormalMaterial = vec4(encoded_normal * 0.5 + 0.5, 0.0, material_id_normalized);
 
+    // Specular AA: widen normal-mapped roughness by the in-pixel normal variance.
+    roughness = filteredRoughness(roughness, worldN, normalLength, normalMapped);
     gAlbedoRoughness = vec4(albedo * fs_in.Tint, roughness);
     if (fs_in.MaterialID != 200u) {
         vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);

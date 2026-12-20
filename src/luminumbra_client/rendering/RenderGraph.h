@@ -87,7 +87,7 @@ struct RenderGraphPlan {
 // the mapping here (pure CPU, no GL) lets the conditional stages be tested without a context.
 struct FrameGraphFacts {
     bool water_has_draws = false;      // the prepared water draw list is not empty
-    bool glass_has_work = false;       // glass panes exist and the pane quad VAO is present
+    bool glass_has_work = false;       // glass panes with their quad VAO, or static glass meshes
     bool glass_can_resolve = true;     // the resolve stage can run (fullscreen quad, usable shader)
     bool glass_capture_active = false; // a diagnostic capture reads the accumulation draws
     bool snapshot_read_outside = false; // terrain coverage or water visibility reads the snapshot

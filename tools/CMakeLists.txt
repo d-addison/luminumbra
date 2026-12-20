@@ -67,10 +67,18 @@ target_link_libraries(luminumbra_matlib PRIVATE nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(luminumbra_matlib)
 luminumbra_pin_fp_determinism(luminumbra_matlib)
 
-add_library(kit_finish STATIC kit/KitFinish.cpp kit/KitLibrary.cpp)
+add_library(kit_texture STATIC
+    ../src/luminumbra_client/rendering/kit/KitTexture.cpp
+    ../src/luminumbra_common/authoring/PrefabDigest.cpp)
+target_include_directories(kit_texture PUBLIC ../include ../src/luminumbra_client PRIVATE ../src)
+target_link_libraries(kit_texture PRIVATE basisu_encoder nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(kit_texture)
+luminumbra_pin_fp_determinism(kit_texture)
+
+add_library(kit_finish STATIC kit/KitFinish.cpp kit/KitLibrary.cpp kit/KitTextures.cpp)
 target_include_directories(kit_finish PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
 # KitLibrary resolves kit materials against the shared material library.
-target_link_libraries(kit_finish PRIVATE kit_mesh_codec luminumbra_matlib)
+target_link_libraries(kit_finish PUBLIC kit_texture PRIVATE kit_mesh_codec basisu_encoder luminumbra_matlib)
 target_include_directories(kit_finish PRIVATE "${CMAKE_BINARY_DIR}/generated/kit")
 target_include_directories(kit_finish SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor/cgltf")
 target_link_libraries(kit_finish PRIVATE stb_headers nlohmann_json::nlohmann_json)
@@ -98,7 +106,6 @@ add_executable(asset_processor
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/MorphMesh.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/RigCompanion.cpp"
-    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/authoring/PrefabDigest.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/FilesystemPath.cpp"
 )
 
@@ -183,7 +190,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTI
             ../src/luminumbra_common/authoring/PrefabScene.cpp
             ../src/luminumbra_client/rendering/static_scene/StaticScene.cpp
             ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
-        target_link_libraries(kit_turntable PRIVATE luminumbra_client ${CMAKE_DL_LIBS})
+        target_link_libraries(kit_turntable PRIVATE luminumbra_client kit_texture ${CMAKE_DL_LIBS})
     endif()
     luminumbra_configure_first_party_target(kit_turntable)
     luminumbra_pin_fp_determinism(kit_turntable)

@@ -1121,10 +1121,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 15302,
+      "bytes": 15981,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "12cc8aaff78f2d6b84461f320d80618dd9271911a1eefc179152f37dfc284a8c",
+      "sha256": "2c2699bd9994f7df7dbbfb5abb169cafe7a977ed2f7e23c22014ac9c2271ce44",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1418,21 +1418,21 @@
       "bytes": 525,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/plant-entities.json",
-      "sha256": "8918a5ee1f3e7bc651b9d32fa964cf8072b011dcd7635f7cd97118688a46f2ef",
+      "sha256": "f63e7dd1e258b3e767e4ee52e936dc02bad7a4031c0d3fc85c7a776d6f254da2",
       "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 509,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/snapshot.json",
-      "sha256": "9b3781df4c9a75779cbc243ca65e54a8558833a58391779a6e3a9a74f22ac896",
+      "sha256": "d0cc00f4121f2cc1fc2ac262830420b87af0f8cec4d183d11889b6c43d166022",
       "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 184,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/world-manifest.json",
-      "sha256": "913df567514cb3353a1a7f4b3ae2b6e9d9d26795ea3cf6bec7523eda75fb50e9",
+      "sha256": "16c414fa8b3b1d9743c5ffa44915c32b2f61a74d6fcd904770add50157c39f0a",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1453,21 +1453,21 @@
       "bytes": 188,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/v2/plant-entities.json",
-      "sha256": "985a314d11f6c2f22ebd286542d55c2e7935e15b6313941eaa5a6a4ded121ec1",
+      "sha256": "4f38505637440d7d176d030d34fd501dd5b5a4922291eeb9ce7462ca90b54bd9",
       "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 509,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/v2/snapshot.json",
-      "sha256": "16f7e4063c511f9739216ff60ea466840fa873557ad80a36b8f29308a7bf9688",
+      "sha256": "1b4fe866b98f44e16ff9a90be30d065da18b1281ccca26ce9c6567854df77558",
       "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 184,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/v2/world-manifest.json",
-      "sha256": "913df567514cb3353a1a7f4b3ae2b6e9d9d26795ea3cf6bec7523eda75fb50e9",
+      "sha256": "16c414fa8b3b1d9743c5ffa44915c32b2f61a74d6fcd904770add50157c39f0a",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1537,7 +1537,7 @@
       "bytes": 4477,
       "license": "MIT",
       "path": "test/fixtures/extraction/outer.json",
-      "sha256": "95ea530b977b4eb988d1cd997d7ef850de8cbe11afc80667ca4c516a8e304067",
+      "sha256": "a88bb8660d789c8e41501aa443d24a1d988af68a6e507eb95df14dfc9748868d",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1551,7 +1551,7 @@
       "bytes": 4563,
       "license": "MIT",
       "path": "test/fixtures/extraction/regional.json",
-      "sha256": "44a52ed7603dba7c49af0803df9aab66fb5c91024c5bce4aaccf43f0b7eaf394",
+      "sha256": "5d63e88241535012fcde8e66720dac875652d3a83c2a715e1a3181fa9c9bc883",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1614,7 +1614,7 @@
       "bytes": 302,
       "license": "MIT",
       "path": "test/fixtures/saves/revision6-hills/world_info.json",
-      "sha256": "7876dae4bf7d972895ac95812a3ecda53c6dd51b90abc78ace7571e3e9010d96",
+      "sha256": "c712e54d823382f4d70e72c1fccdf35669789f718b0fd0f5114a0e224eae16d0",
       "source": "Luminumbra test fixtures"
     },
     {

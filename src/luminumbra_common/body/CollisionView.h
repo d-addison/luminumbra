@@ -13,6 +13,8 @@
 // Owner tokens and group spans are opaque integers supplied by the caller; this
 // header deliberately knows nothing about typed actor identities.
 
+#include "TerrainLayers.h"
+
 #include <glm/glm.hpp>
 
 #include <algorithm>
@@ -118,6 +120,7 @@ struct ViewColumn {
     std::int32_t x = 0; // chunk coordinates
     std::int32_t z = 0;
     std::array<float, kColumnSamples> heights{}; // [z * 17 + x], absolute Y
+    TerrainLayerPtr layers;
 };
 
 enum class TraversalTag : std::uint8_t {
@@ -149,12 +152,16 @@ enum class GeometryKind : std::uint8_t {
     SolidFace = 2
 };
 
+// Reserve a distinct generation for SDF faces. Subshape holds the signed
+// voxel Y encoded as u32. The ordinary grid uses generation and subshape zero.
+inline constexpr std::uint32_t kLayerGeneration = 2;
+
 // Stable across registration, storage and allocation order. Terrain faces are
 // named by column, cell and face; explicit solids by provider, generation,
 // subshape and triangle.
 struct GeometryId {
     GeometryKind kind = GeometryKind::TerrainFace;
-    std::uint8_t face = 0;  // terrain: 0 or 1; solid: triangle 0..11
+    std::uint8_t face = 0;  // terrain: grid 0..1 or SDF 0..4, solid: 0..11
     std::uint16_t cell = 0; // terrain: z * 16 + x within the column
     std::uint32_t generation = 0;
     std::uint32_t subshape = 0;
@@ -192,7 +199,7 @@ struct PreparedCollisionView {
     std::uint64_t generation = 0;
     std::uint64_t tick = 0;
     std::uint64_t edit_revision = 0;
-    std::uint64_t content_hash = 0; // the published column heights
+    std::uint64_t content_hash = 0; // the published heights and any SDF geometry
     std::uint64_t owner_set_id = 0; // ordered tokens, anchors and group spans
     std::uint64_t solid_tick = 0;   // tick of the read-point freeze
     ViewCounters counters{};
@@ -253,6 +260,8 @@ inline void fold_float(std::uint64_t& hash, float value) {
         for (const float height : column.heights) {
             detail::fold(hash, std::bit_cast<std::uint32_t>(height));
         }
+        if (column.layers)
+            detail::fold(hash, column.layers->digest);
     }
     return hash;
 }
@@ -461,6 +470,36 @@ TerrainTriangle(const ViewColumn& column, int cell_x, int cell_z, int face) {
     return triangle;
 }
 
+// Emit a complete cell, either the historical pair or the ordered SDF
+// crossings. A nonzero generation separates layer faces from the upper grid.
+template<class Visitor>
+inline bool VisitTerrain(const ViewColumn& column, int x, int z, Visitor visit) {
+    const auto cell = static_cast<std::size_t>(z) * kColumnCells + static_cast<std::size_t>(x);
+    const auto& layers = column.layers;
+    if (!layers || !layers->replaced[cell])
+        return visit(TerrainTriangle(column, x, z, 0)) && visit(TerrainTriangle(column, x, z, 1));
+    for (auto i = layers->offsets[cell]; i < layers->offsets[cell + 1]; ++i) {
+        const auto& f = layers->facets[i];
+        const auto point = [&](const auto& p) {
+            return glm::vec3(static_cast<float>(column.x * 16 + x) + p[0] / 1000.0f,
+                             static_cast<float>(f.y) + p[1] / 1000.0f,
+                             static_cast<float>(column.z * 16 + z) + p[2] / 1000.0f);
+        };
+        const Triangle tri{{GeometryKind::TerrainFace,
+                            f.face,
+                            f.cell,
+                            kLayerGeneration,
+                            static_cast<std::uint32_t>(f.y),
+                            column.id},
+                           point(f.vertices[0]),
+                           point(f.vertices[1]),
+                           point(f.vertices[2])};
+        if (!visit(tri))
+            return false;
+    }
+    return true;
+}
+
 [[nodiscard]] inline std::int32_t ChunkOf(float world) {
     return static_cast<std::int32_t>(std::floor(static_cast<double>(world) / kColumnCells));
 }
@@ -539,19 +578,21 @@ GatherGeometry(const PreparedCollisionView& view, const GatherBox& box, Geometry
                                     static_cast<int>(std::floor(hi.z - base_z)) + 1);
             for (int z = z0; z <= z1; ++z) {
                 for (int x = x0; x <= x1; ++x) {
-                    for (int face = 0; face < 2; ++face) {
-                        const auto triangle = detail::TerrainTriangle(*column, x, z, face);
-                        const auto tri_lo = glm::min(triangle.a, glm::min(triangle.b, triangle.c));
-                        const auto tri_hi = glm::max(triangle.a, glm::max(triangle.b, triangle.c));
-                        if (!detail::Overlaps(tri_lo, tri_hi, lo, hi)) {
-                            continue;
-                        }
-                        if (out.triangles.size() >= kGatherTriangleBudget) {
-                            out.truncated = true;
-                            return;
-                        }
-                        out.triangles.push_back(triangle);
-                    }
+                    if (!detail::VisitTerrain(*column, x, z, [&](const Triangle& triangle) {
+                            const auto tri_lo =
+                                glm::min(triangle.a, glm::min(triangle.b, triangle.c));
+                            const auto tri_hi =
+                                glm::max(triangle.a, glm::max(triangle.b, triangle.c));
+                            if (!detail::Overlaps(tri_lo, tri_hi, lo, hi))
+                                return true;
+                            if (out.triangles.size() >= kGatherTriangleBudget) {
+                                out.truncated = true;
+                                return false;
+                            }
+                            out.triangles.push_back(triangle);
+                            return true;
+                        }))
+                        return;
                 }
             }
         }
@@ -634,21 +675,37 @@ SampleSupport(const PreparedCollisionView& view, const glm::vec3& probe, float m
     const float fx = lx - static_cast<float>(cell_x);
     const float fz = lz - static_cast<float>(cell_z);
     const int face = fz >= fx ? 0 : 1; // the diagonal belongs to face 0
-    const auto triangle = detail::TerrainTriangle(*column, cell_x, cell_z, face);
-    const auto n = glm::normalize(glm::cross(triangle.b - triangle.a, triangle.c - triangle.a));
-    if (n.y > 0.0f) {
-        // Solve the plane for Y at the probe's XZ.
-        const float d = glm::dot(n, triangle.a);
-        const float y = (d - n.x * probe.x - n.z * probe.z) / n.y;
-        if (y <= limit) {
+    detail::VisitTerrain(*column, cell_x, cell_z, [&](const Triangle& triangle) {
+        const auto ab = triangle.b - triangle.a;
+        const auto ac = triangle.c - triangle.a;
+        const auto normal = glm::cross(ab, ac);
+        if (normal.y <= 0.0f)
+            return true;
+        const auto n = glm::normalize(normal);
+        float y = 0;
+        if (triangle.id.generation == 0) {
+            if (triangle.id.face != face)
+                return true;
+            // Keep the original plane evaluation order for unlayered cells.
+            y = (glm::dot(n, triangle.a) - n.x * probe.x - n.z * probe.z) / n.y;
+        } else {
+            const auto rel = probe - triangle.a;
+            const float u = rel.z * ac.x - rel.x * ac.z;
+            const float v = ab.z * rel.x - ab.x * rel.z;
+            if (u < 0 || v < 0 || u + v > normal.y)
+                return true;
+            y = triangle.a.y + (u * ab.y + v * ac.y) / normal.y;
+        }
+        if (y <= limit && (best.status != SupportStatus::Supported || y > best.point.y ||
+                           (y == best.point.y && triangle.id < best.id))) {
             best.status = SupportStatus::Supported;
             best.id = triangle.id;
             best.point = {probe.x, y, probe.z};
             best.normal = n;
             best.local_anchor = {probe.x - base_x, y, probe.z - base_z};
-            best.velocity = glm::vec3(0.0f);
         }
-    }
+        return true;
+    });
     for (std::size_t i = 0; i < view.solid_count; ++i) {
         const auto& solid = view.solids[i];
         const auto frame = detail::FrameOf(solid);

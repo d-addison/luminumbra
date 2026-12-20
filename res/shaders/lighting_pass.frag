@@ -1,6 +1,7 @@
 #version 450 core
 #include "far_world_position.glsl"
 #include "config_constants.gen.glsl"
+#include "gbuffer_finish.glsl"
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
 layout(location = 0)
 #endif
@@ -268,22 +269,8 @@ float cloudShadow(vec3 worldPos) {
 //  commit for the full before/after transfer table.
 const float SUN_IRRADIANCE_SCALE = PI;
 
-//  realistic-lighting grade (controllable). The flat sky-ambient fill plus
-// the desaturating filmic tonemap leave noon terrain washed and low-contrast.
-// These grade controls restore punch: exposure lifts midtones before the curve;
-// saturation/contrast/warmth are applied after it. All default to identity so an
-// unset pipeline reproduces the prior look exactly. Driven from the pipeline
-// (LightingPass) and tunable via the LUMIN_GRADE env override.
-uniform float u_exposure = 1.0;
-uniform float u_saturation = 1.0;
-uniform float u_contrast = 1.0;
-uniform vec3 u_lightWarmth = vec3(1.0, 1.0, 1.0);
-//  cinematic split-tone (warm palette-style key/fill): tint shadows toward
-// u_shadowTint (cool) and highlights toward u_highlightTint (warm), blended by
-// luma, scaled by u_splitToneStrength. Defaults identity (no tint).
-uniform vec3 u_shadowTint = vec3(1.0, 1.0, 1.0);
-uniform vec3 u_highlightTint = vec3(1.0, 1.0, 1.0);
-uniform float u_splitToneStrength = 0.0;
+// Output is scene-linear HDR radiance. Exposure, the filmic curve, the grade
+// and gamma run once in post.frag after water, glass and TAAU (docs/hdr-post.md).
 
 // Optimized PBR functions with precalculated values
 float DistributionGGX(float NdotH, float a2) {
@@ -309,6 +296,12 @@ vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
     vec3 Fr = max(vec3(1.0 - roughness), F0);
     return F0 + (Fr - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
+// Lagarde specular occlusion: indirect specular keeps more of its energy than
+// diffuse at normal incidence and on glossy surfaces. Unit AO is exactly one.
+float specularOcclusion(float NdotV, float ao, float roughness) {
+    return clamp(pow(NdotV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
 // Integrated GGX/Schlick response. Quadratic N.V coordinates resolve the grazing
 // lobe; endpoints map to texel centres in the 64x64 RG16F table. See its generator
 // for the model and sample count. Incident radiance is supplied separately.
@@ -453,12 +446,12 @@ vec3 TriPlanar(vec3 worldPos, vec3 normal, sampler2DArray texArray, float layer,
 
 // StaticFinishKind. Legacy draws never reinterpret normal.ba or authored RGB.
 const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7, SUBSURFACE = 8;
-struct SurfaceFinish {
+struct KitFinish {
     int kind;
     float f0;
     vec4 layer;
 };
-SurfaceFinish finish = SurfaceFinish(0, .04, vec4(0.0));
+KitFinish finish = KitFinish(0, .04, vec4(0.0));
 
 void readFinish(float tag, vec2 packedBytes, vec3 normal) {
     uint code = uint(round(tag));
@@ -747,27 +740,6 @@ float computeSkyVisibility(vec3 viewPosFrag, vec3 viewNrm) {
     return mix(1.0, u_caveAmbientFloor, clamp(occluded, 0.0, 1.0));
 }
 
-// Twelve neighbouring HDR texels, with twice the weight at distance one.
-// Extract only the portion above unit peak while preserving hue. Both the
-// source and its local bloom go through the same exposure and filmic curve.
-vec3 authoredBloom() {
-    ivec2 size = textureSize(u_authoredSurface, 0);
-    ivec2 center = ivec2(TexCoords * vec2(size));
-    vec3 sum = vec3(0.0);
-    for (int y = -2; y <= 2; ++y) {
-        for (int x = -2; x <= 2; ++x) {
-            int radius = abs(x) + abs(y);
-            if (radius == 0 || radius > 2) continue;
-            ivec2 p = clamp(center + ivec2(x, y), ivec2(0), size - 1);
-            vec4 source = texelFetch(u_authoredSurface, p, 0);
-            float peak = max(source.r, max(source.g, source.b));
-            if (source.a > .5 && peak > 1.0)
-                sum += source.rgb * (1.0 - 1.0 / peak) * float(3 - radius);
-        }
-    }
-    return sum * (.08 / 16.0);
-}
-
 void main() {
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
     {
@@ -859,7 +831,7 @@ void main() {
     // viewer at every fragment, including off-center orthographic views.
     vec3 V = u_orthographic != 0 ? normalize(u_inverseView[2].xyz)
                                  : normalize(u_viewPos - FragPos);
-    vec3 F0 = mix(vec3(0.04), Albedo, Metallic);
+    vec3 F0 = finishF0(decodeFinish(authoredSurface.a, vec4(0.0)), Metallic, Albedo);
     if (finish.kind != 0) F0 = mix(vec3(finish.f0), Albedo, Metallic);
     // the far-water sheet (material 200) is a flat
     // albedo-only sky-reflection-tint approximation. With ANY F0, grazing-angle
@@ -1149,7 +1121,9 @@ void main() {
     if (u_caveAmbientOcclusion > 0.5) {
         skyVis = computeSkyVisibility(viewPos, viewNormal);
     }
-    vec3 ambient = (ambientDiffuse + ambientSpecular) * ao * skyVis;
+    // Diffuse keeps its AO. Indirect specular uses view-dependent occlusion.
+    ambientSpecular *= specularOcclusion(NdotV_amb, ao, Roughness);
+    vec3 ambient = (ambientDiffuse * ao + ambientSpecular) * skyVis;
 
     // EMISSIVE GAMEPLAY MARKERS: PlantProcgenPass beacons (creatures/foragers/food/
     // nest/crystals) pack a per-fragment emissive strength into gNormalMaterial.b
@@ -1170,7 +1144,7 @@ void main() {
     // Finish tags (256 and above) carry no glow response.
     float response = authoredSurface.a < 256.0 ? clamp(authoredSurface.a - 1.0, 0.0, 1.0) : 0.0;
     vec3 authoredGlow = authored ? authoredSurface.rgb *
-        (1.0 + response * clamp(aetherLocal, 0.0, 1.0) * u_authoredModulation) + authoredBloom() : vec3(0.0);
+        (1.0 + response * clamp(aetherLocal, 0.0, 1.0) * u_authoredModulation) : vec3(0.0);
     vec3 color = ambient + Lo + crystalGlow + aetherGlow + markerGlow + authoredGlow;
 
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
@@ -1185,7 +1159,7 @@ void main() {
     else if (u_contributionMode == 15) diagnosticValue = vec3(diagnosticShadow);
     else if (u_contributionMode == 16) diagnosticValue = vec3(ao);
     else if (u_contributionMode == 17) diagnosticValue = crystalGlow + aetherGlow + markerGlow + authoredGlow;
-    else if (u_contributionMode == 19) diagnosticValue = diagnosticSpecular + ambientSpecular * ao * skyVis;
+    else if (u_contributionMode == 19) diagnosticValue = diagnosticSpecular + ambientSpecular * skyVis;
     else if (u_contributionMode == 20) diagnosticValue = vec3(Roughness);
     else if (u_contributionMode == 21) diagnosticValue = vec3(Metallic);
     else if (u_contributionMode == 22) diagnosticValue = viewNormal * 0.5 + 0.5;
@@ -1205,46 +1179,6 @@ void main() {
     // shades only G-buffer geometry; the skybox later overwrites sky pixels, so a
     // sky-spanning bolt injected here would be painted over.) See LightingPass.
 
-    //  realistic-lighting grade: exposure lifts midtones BEFORE the filmic
-    // curve so the noon scene is no longer dim/washed.
-    color *= u_exposure;
-
-    // Enhanced HDR tone mapping for magical effects
-    // Use filmic tone mapping to preserve magical highlights
-    color = color * (2.51 * color + 0.03) / (color * (2.43 * color + 0.59) + 0.14);
-
-    //  grade: restore saturation + contrast the flat ambient/filmic wash out,
-    // and apply a subtle sun warmth tint. Applied in tonemapped [0,1] space.
-    float gradeLuma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    color = mix(vec3(gradeLuma), color, u_saturation);
-    // Contrast must preserve black and retain shaded material detail. Subtracting
-    // a fixed offset per channel crushed foliage to black and left blue fringes.
-    // Apply an endpoint-preserving curve to luminance, then scale RGB together.
-    float y = clamp(gradeLuma, 0.0, 1.0);
-    float contrast = max(u_contrast, 0.01);
-    float toe = min(y, 1.0 - y);
-    float curvedToe = toe / (contrast + (1.0 - contrast) * 2.0 * toe);
-    float gradedY = y < 0.5 ? curvedToe : 1.0 - curvedToe;
-    color = clamp(color * (gradedY / max(y, 0.000001)), 0.0, 1.0);
-    // Cinematic split-tone: cool shadows -> warm highlights, blended by luma.
-    float toneT = smoothstep(0.12, 0.88, gradeLuma);
-    vec3 splitTint = mix(u_shadowTint, u_highlightTint, toneT);
-    color = mix(color, color * splitTint, clamp(u_splitToneStrength, 0.0, 1.0));
-    color *= u_lightWarmth;
-    color = clamp(color, 0.0, 1.0);
-
-    // Gamma correction
-    color = pow(color, vec3(1.0/2.2));
-
-    // tiny black floor on LIT GEOMETRY so a deep-shadow surface (e.g. dark rock
-    // in an eroded crevice at the camera's feet, now darker with the real 1024 PBR
-    // albedo) never renders a PURE-black (<=2/255) pixel. The PlayerView void-cluster
-    // gate flags contiguous max(r,g,b)<=2 regions as geometry holes; legitimately-dark
-    // lit terrain is not a hole. This pass shades only G-buffer geometry (the skybox
-    // overwrites sky pixels afterward), and a TRUE hole shows the skybox dome (not <=2
-    // black), so the floor cannot mask a real void. ~4/255 is imperceptible and keeps
-    // pixels within the near-black (<=14) band the night-darkness gates measure.
-    color = max(color, vec3(4.0/255.0));
-
+    // Scene-linear radiance; post.frag owns the display transform and black floor.
     FragColor = vec4(color, 1.0);
 }

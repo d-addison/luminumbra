@@ -362,7 +362,7 @@ void Plant(CreatureWorld& world, unsigned cap, entt::entity& e) {
 }
 TEST(GameSessionCreatures, PlantCadenceUsesSpeciesPhaseWithoutAdvancingPages) {
     CreatureWorld world;
-    entt::entity e;
+    entt::entity e = entt::null;
     ASSERT_NO_FATAL_FAILURE(Plant(world, 2, e));
     auto& game = world.game;
     auto& r = game.GetRegistry();
@@ -401,7 +401,7 @@ void Thaw(CreatureWorld& world) {
 TEST(GameSessionCreatures, PlantResumeIsClippedAndAcknowledgedOnce) {
     CreatureWorld world;
     world.schedule = {.work_limit = 0, .hold_ticks = 1, .reduced_shift = 4};
-    entt::entity e;
+    entt::entity e = entt::null;
     ASSERT_NO_FATAL_FAILURE(Plant(world, 2, e));
     auto& game = world.game;
     auto& r = game.GetRegistry();
@@ -419,7 +419,7 @@ TEST(GameSessionCreatures, PlantResumeIsClippedAndAcknowledgedOnce) {
 TEST(GameSessionCreatures, PlantZeroResumePreventsUptakeAcrossRestart) {
     CreatureWorld world;
     world.schedule = {.work_limit = 0, .hold_ticks = 1, .reduced_shift = 4};
-    entt::entity e;
+    entt::entity e = entt::null;
     ASSERT_NO_FATAL_FAILURE(Plant(world, 0, e));
     auto& game = world.game;
     auto& r = game.GetRegistry();

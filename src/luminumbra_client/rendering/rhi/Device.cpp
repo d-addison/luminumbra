@@ -1,21 +1,114 @@
 #include "rendering/rhi/Device.h"
+#include "rendering/kit/KitTexture.h"
+
+#include <map>
+#include <memory>
+#include <stdexcept>
 
 // The ONLY place Diligent headers are included on the client side (rhi/ boundary).
 #include "DeviceContext.h"
 #include "EngineFactoryOpenGL.h"
 #include "EngineFactoryVk.h"
 #include "RenderDevice.h"
+#include "Texture.h"
 
 namespace Luminumbra::Rendering::Rhi {
 
 namespace {
+
+Diligent::TEXTURE_FORMAT TextureFormat(const StaticTexture& texture) {
+    using namespace Diligent;
+    const bool srgb = texture.encoding == StaticEncoding::Srgb;
+    switch (texture.storage) {
+        case StaticStorage::Bc1:
+            return TEX_FORMAT_BC1_UNORM_SRGB;
+        case StaticStorage::Bc5:
+            return TEX_FORMAT_BC5_UNORM;
+        case StaticStorage::Bc7:
+            return srgb ? TEX_FORMAT_BC7_UNORM_SRGB : TEX_FORMAT_BC7_UNORM;
+        case StaticStorage::Bc4:
+            return TEX_FORMAT_BC4_UNORM;
+        case StaticStorage::Bc6h:
+            return TEX_FORMAT_BC6H_UF16;
+        case StaticStorage::Rgba16f:
+            return TEX_FORMAT_RGBA16_FLOAT;
+        case StaticStorage::Rgba8:
+            return srgb ? TEX_FORMAT_RGBA8_UNORM_SRGB : TEX_FORMAT_RGBA8_UNORM;
+    }
+    throw std::invalid_argument("Unknown kit storage");
+}
+
+struct ReleaseTexture {
+    void operator()(Diligent::ITexture* texture) const {
+        texture->Release();
+    }
+};
+using KitResource = std::unique_ptr<Diligent::ITexture, ReleaseTexture>;
+
+KitResource UploadKitTexture(Diligent::IRenderDevice& device, const StaticTexture& texture) {
+    using namespace Diligent;
+    TextureDesc desc;
+    desc.Name = texture.identity.c_str();
+    desc.Type = RESOURCE_DIM_TEX_2D;
+    desc.Width = texture.mips.front().width;
+    desc.Height = texture.mips.front().height;
+    desc.MipLevels = static_cast<Uint32>(texture.mips.size());
+    desc.Format = TextureFormat(texture);
+    desc.Usage = USAGE_IMMUTABLE;
+    desc.BindFlags = BIND_SHADER_RESOURCE;
+    std::vector<TextureSubResData> levels;
+    for (const auto& mip : texture.mips) {
+        const bool texels =
+            texture.storage == StaticStorage::Rgba8 || texture.storage == StaticStorage::Rgba16f;
+        const auto rows = texels ? mip.height : (mip.height + 3) / 4;
+        levels.emplace_back(mip.rgba8.data(), mip.rgba8.size() / rows, mip.rgba8.size());
+    }
+    const TextureData data(levels.data(), desc.MipLevels);
+    ITexture* created = nullptr;
+    device.CreateTexture(desc, &data, &created);
+    KitResource resource(created);
+    if (!resource || !resource->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE))
+        throw std::runtime_error("KTX2: could not create sampled texture");
+    return resource;
+}
+
+void LoadKitMaterial(Diligent::IRenderDevice& device,
+                     const std::string& mesh,
+                     DeviceBringupResult& result) {
+    using namespace Diligent;
+    const auto sampled = [&](TEXTURE_FORMAT format) {
+        const auto& info = device.GetTextureFormatInfoExt(format);
+        return info.Supported && (info.BindFlags & BIND_SHADER_RESOURCE) != 0 &&
+               (info.Dimensions & RESOURCE_DIMENSION_SUPPORT_TEX_2D) != 0;
+    };
+    const Kit::TextureSupport support{.bc1 = sampled(TEX_FORMAT_BC1_UNORM_SRGB),
+                                      .bc5 = sampled(TEX_FORMAT_BC5_UNORM),
+                                      .bc7 = sampled(TEX_FORMAT_BC7_UNORM) &&
+                                             sampled(TEX_FORMAT_BC7_UNORM_SRGB),
+                                      .bc4 = sampled(TEX_FORMAT_BC4_UNORM),
+                                      .bc6h = sampled(TEX_FORMAT_BC6H_UF16)};
+    StaticMaterial material;
+    material.identity = mesh;
+    Kit::LoadTextures(material, mesh, 0, support);
+    std::map<const StaticTexture*, KitResource> resources;
+    for (const auto& slot : material.textures) {
+        if (slot.texture && !resources.contains(slot.texture.get())) {
+            resources.emplace(slot.texture.get(), UploadKitTexture(device, *slot.texture));
+            if (slot.texture->storage != StaticStorage::Rgba8 &&
+                slot.texture->storage != StaticStorage::Rgba16f)
+                ++result.compressed_kit_textures;
+        }
+    }
+    result.kit_textures = static_cast<unsigned>(resources.size());
+}
 
 // Query a freshly-created device for its adapter/type, then tear it down. The
 // immediate context is Flush'ed before release -- Diligent logs an error on
 // teardown of a context with outstanding (never-submitted) commands otherwise.
 DeviceBringupResult QueryAndRelease(Diligent::IRenderDevice* device,
                                     Diligent::IDeviceContext* context,
-                                    Backend backend) {
+                                    Backend backend,
+                                    const std::string& kit_mesh) {
     DeviceBringupResult result;
     result.backend = BackendName(backend);
     if (device == nullptr) {
@@ -32,6 +125,13 @@ DeviceBringupResult QueryAndRelease(Diligent::IRenderDevice* device,
     result.created = true;
     result.adapter = adapter.Description;
     result.device_type = static_cast<int>(info.Type);
+    if (!kit_mesh.empty()) {
+        try {
+            LoadKitMaterial(*device, kit_mesh, result);
+        } catch (const std::exception& error) {
+            result.diagnostic = error.what();
+        }
+    }
     if (context != nullptr) {
         context->Flush();
         context->Release();
@@ -42,7 +142,7 @@ DeviceBringupResult QueryAndRelease(Diligent::IRenderDevice* device,
 
 } // namespace
 
-DeviceBringupResult CreateHeadlessDevice(Backend backend) {
+DeviceBringupResult CreateHeadlessDevice(Backend backend, const std::string& kit_mesh) {
     using namespace Diligent;
     switch (backend) {
         case Backend::Gl: {
@@ -53,7 +153,7 @@ DeviceBringupResult CreateHeadlessDevice(Backend backend) {
             // Attaches to the GL context current on this thread (headless: the
             // caller stands one up first). No window/swapchain is created.
             factory->AttachToActiveGLContext(create_info, &device, &context);
-            return QueryAndRelease(device, context, backend);
+            return QueryAndRelease(device, context, backend, kit_mesh);
         }
         case Backend::Vulkan: {
             IEngineFactoryVk* factory = GetEngineFactoryVk();
@@ -63,7 +163,7 @@ DeviceBringupResult CreateHeadlessDevice(Backend backend) {
             // Creates its own Vulkan instance/device with no swapchain -- the
             // natural headless shape (device-no-swapchain).
             factory->CreateDeviceAndContextsVk(create_info, &device, &context);
-            return QueryAndRelease(device, context, backend);
+            return QueryAndRelease(device, context, backend, kit_mesh);
         }
         default: {
             DeviceBringupResult result;

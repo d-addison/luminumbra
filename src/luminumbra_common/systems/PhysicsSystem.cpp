@@ -24,6 +24,7 @@
 #include <Jolt/Physics/Collision/PhysicsMaterial.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/EmptyShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
@@ -840,6 +841,13 @@ bool ReferencesExist(const OwnerRecipe& recipe,
     return true;
 }
 
+JPH::CharacterVirtual::ExtendedUpdateSettings TerrainStepSettings() {
+    JPH::CharacterVirtual::ExtendedUpdateSettings settings;
+    settings.mWalkStairsStepUp = JPH::Vec3(0.0f, 0.7f, 0.0f);
+    settings.mWalkStairsStepDownExtra = -settings.mWalkStairsStepUp;
+    return settings;
+}
+
 JPH::Ref<JPH::Shape> FeetCapsule(float half_height, float offset) {
     const JPH::Ref<JPH::Shape> capsule =
         JPH::CapsuleShapeSettings(half_height, 0.4f).Create().Get();
@@ -1193,14 +1201,195 @@ void SetOwnerVelocityWithoutActivation(JPH::PhysicsSystem& system,
 }
 } // namespace
 
+namespace {
+// One static shape per column preserves the private body pool and saved IDs.
+// Regional shapes are column-relative; legacy shapes bake in their world origin.
+JPH::ShapeSettings::ShapeResult TerrainShape(const body::ViewColumn& column) {
+    if (!column.layers) {
+        JPH::HeightFieldShapeSettings settings(
+            column.heights.data(),
+            JPH::Vec3(static_cast<float>(column.x * CHUNK_SIZE_X),
+                      0,
+                      static_cast<float>(column.z * CHUNK_SIZE_Z)),
+            JPH::Vec3::sReplicate(1.0f),
+            CHUNK_SIZE_X + 1);
+        settings.mBlockSize = 2;
+        return settings.Create();
+    }
+    JPH::MeshShapeSettings settings;
+    settings.mBuildQuality = JPH::MeshShapeSettings::EBuildQuality::FavorBuildSpeed;
+    const auto& layers = *column.layers;
+    const std::size_t max_tris = layers.facets.size() + 2u * CHUNK_SIZE_X * CHUNK_SIZE_Z;
+    settings.mIndexedTriangles.reserve(max_tris);
+
+    std::size_t table_size = 256u;
+    const std::size_t target_slots = std::max<std::size_t>(256u, max_tris * 2u);
+    while (table_size < target_slots)
+        table_size <<= 1u;
+    constexpr std::uint32_t kEmpty = std::numeric_limits<std::uint32_t>::max();
+    thread_local std::vector<std::uint32_t> table;
+    table.assign(table_size, kEmpty);
+    settings.mTriangleVertices.reserve(std::min<std::size_t>(max_tris, table_size / 2u));
+
+    const auto hash_bits = [](std::uint32_t bx, std::uint32_t by, std::uint32_t bz) -> std::size_t {
+        std::size_t h = (static_cast<std::size_t>(bx) * 0x9e3779b1u) ^
+                        (static_cast<std::size_t>(by) * 0x85ebca77u) ^
+                        (static_cast<std::size_t>(bz) * 0xc2b2ae3du);
+        h ^= h >> 16u;
+        return h;
+    };
+    const auto rehash = [&](std::size_t new_size) {
+        std::vector<std::uint32_t> next(new_size, kEmpty);
+        const std::size_t mask = new_size - 1u;
+        for (std::uint32_t idx = 0; idx < settings.mTriangleVertices.size(); ++idx) {
+            const JPH::Float3& existing = settings.mTriangleVertices[idx];
+            std::size_t slot = hash_bits(std::bit_cast<std::uint32_t>(existing.x),
+                                         std::bit_cast<std::uint32_t>(existing.y),
+                                         std::bit_cast<std::uint32_t>(existing.z)) &
+                               mask;
+            while (next[slot] != kEmpty)
+                slot = (slot + 1u) & mask;
+            next[slot] = idx;
+        }
+        table = std::move(next);
+    };
+
+    JPH::AABox bounds;
+    const auto intern = [&](float px, float py, float pz) -> std::uint32_t {
+        if ((settings.mTriangleVertices.size() + 1u) * 2u >= table.size())
+            rehash(table.size() * 2u);
+        const float fx = px + 0.0f;
+        const float fy = py + 0.0f;
+        const float fz = pz + 0.0f;
+        const std::uint32_t bx = std::bit_cast<std::uint32_t>(fx);
+        const std::uint32_t by = std::bit_cast<std::uint32_t>(fy);
+        const std::uint32_t bz = std::bit_cast<std::uint32_t>(fz);
+        const std::size_t mask = table.size() - 1u;
+        std::size_t slot = hash_bits(bx, by, bz) & mask;
+        for (;;) {
+            const std::uint32_t idx = table[slot];
+            if (idx == kEmpty) {
+                const auto new_idx = static_cast<std::uint32_t>(settings.mTriangleVertices.size());
+                settings.mTriangleVertices.emplace_back(fx, fy, fz);
+                bounds.Encapsulate(JPH::Vec3(fx, fy, fz));
+                table[slot] = new_idx;
+                return new_idx;
+            }
+            const JPH::Float3& existing = settings.mTriangleVertices[idx];
+            if (std::bit_cast<std::uint32_t>(existing.x) == bx &&
+                std::bit_cast<std::uint32_t>(existing.y) == by &&
+                std::bit_cast<std::uint32_t>(existing.z) == bz) {
+                return idx;
+            }
+            slot = (slot + 1u) & mask;
+        }
+    };
+
+    const float base_x = static_cast<float>(column.x * CHUNK_SIZE_X);
+    const float base_z = static_cast<float>(column.z * CHUNK_SIZE_Z);
+    std::array<std::uint32_t, body::kColumnSamples> height_indices;
+    height_indices.fill(kEmpty);
+    const auto height_vertex = [&](int cx, int cz) -> std::uint32_t {
+        const auto hidx = static_cast<std::size_t>(cz * static_cast<int>(body::kColumnSide) + cx);
+        std::uint32_t& cached_idx = height_indices[hidx];
+        if (cached_idx == kEmpty) {
+            cached_idx = intern(base_x + static_cast<float>(cx),
+                                column.heights[hidx],
+                                base_z + static_cast<float>(cz));
+        }
+        return cached_idx;
+    };
+
+    for (int z = 0; z < CHUNK_SIZE_Z; ++z) {
+        for (int x = 0; x < CHUNK_SIZE_X; ++x) {
+            const auto cell = static_cast<std::size_t>(z * CHUNK_SIZE_X + x);
+            if (!layers.replaced[cell]) {
+                const std::uint32_t v00 = height_vertex(x, z);
+                const std::uint32_t v01 = height_vertex(x, z + 1);
+                const std::uint32_t v11 = height_vertex(x + 1, z + 1);
+                const std::uint32_t v10 = height_vertex(x + 1, z);
+                if (v00 != v01 && v01 != v11 && v00 != v11)
+                    settings.mIndexedTriangles.emplace_back(v00, v01, v11);
+                if (v00 != v11 && v11 != v10 && v00 != v10)
+                    settings.mIndexedTriangles.emplace_back(v00, v11, v10);
+                continue;
+            }
+            const float cell_x = base_x + static_cast<float>(x);
+            const float cell_z = base_z + static_cast<float>(z);
+            for (std::uint32_t fi = layers.offsets[cell]; fi < layers.offsets[cell + 1]; ++fi) {
+                const auto& f = layers.facets[fi];
+                const float fy = static_cast<float>(f.y);
+                const auto& va = f.vertices[0];
+                const auto& vb = f.vertices[1];
+                const auto& vc = f.vertices[2];
+                const std::uint32_t i0 = intern(cell_x + static_cast<float>(va[0]) / 1000.0f,
+                                                fy + static_cast<float>(va[1]) / 1000.0f,
+                                                cell_z + static_cast<float>(va[2]) / 1000.0f);
+                const std::uint32_t i1 = intern(cell_x + static_cast<float>(vb[0]) / 1000.0f,
+                                                fy + static_cast<float>(vb[1]) / 1000.0f,
+                                                cell_z + static_cast<float>(vb[2]) / 1000.0f);
+                const std::uint32_t i2 = intern(cell_x + static_cast<float>(vc[0]) / 1000.0f,
+                                                fy + static_cast<float>(vc[1]) / 1000.0f,
+                                                cell_z + static_cast<float>(vc[2]) / 1000.0f);
+                if (i0 != i1 && i1 != i2 && i0 != i2)
+                    settings.mIndexedTriangles.emplace_back(i0, i1, i2);
+            }
+        }
+    }
+
+    if (settings.mIndexedTriangles.empty())
+        return JPH::EmptyShapeSettings().Create();
+
+    // Filter float-degenerate and 21-bit quantized-degenerate triangles directly
+    // instead of running MeshShapeSettings::Sanitize()'s full UnorderedSet pass.
+    constexpr std::uint32_t kQuantMask = (1u << 21u) - 1u;
+    const JPH::Vec3 compress_scale =
+        JPH::Vec3::sReplicate(static_cast<float>(kQuantMask)) /
+        JPH::Vec3::sMax(bounds.GetSize(), JPH::Vec3::sReplicate(1.0e-20f));
+    const auto quantize = [&](std::uint32_t idx) {
+        return ((JPH::Vec3(settings.mTriangleVertices[idx]) - bounds.mMin) * compress_scale +
+                JPH::Vec3::sReplicate(0.5f))
+            .ToInt();
+    };
+    bool removed_any = false;
+    for (int t = static_cast<int>(settings.mIndexedTriangles.size()) - 1; t >= 0; --t) {
+        const JPH::IndexedTriangle& tri = settings.mIndexedTriangles[static_cast<std::size_t>(t)];
+        const JPH::UVec4 q0 = quantize(tri.mIdx[0]);
+        const JPH::UVec4 q1 = quantize(tri.mIdx[1]);
+        const JPH::UVec4 q2 = quantize(tri.mIdx[2]);
+        if (tri.IsDegenerate(settings.mTriangleVertices) || q0 == q1 || q1 == q2 || q0 == q2) {
+            settings.mIndexedTriangles[static_cast<std::size_t>(t)] =
+                settings.mIndexedTriangles.back();
+            settings.mIndexedTriangles.pop_back();
+            removed_any = true;
+        }
+    }
+    if (settings.mIndexedTriangles.empty())
+        return JPH::EmptyShapeSettings().Create();
+
+    auto result = settings.Create();
+    if (removed_any && (result.HasError() || !result.Get())) {
+        JPH::MeshShapeSettings fallback(std::move(settings.mTriangleVertices),
+                                        std::move(settings.mIndexedTriangles));
+        fallback.mBuildQuality = JPH::MeshShapeSettings::EBuildQuality::FavorBuildSpeed;
+        if (fallback.mIndexedTriangles.empty())
+            return JPH::EmptyShapeSettings().Create();
+        result = fallback.Create();
+    }
+    return result;
+}
+
+bool SameLayers(const body::TerrainLayerPtr& a, const body::TerrainLayerPtr& b) {
+    return a == b || (a && b && a->digest == b->digest && a->replaced == b->replaced &&
+                      a->facets == b->facets);
+}
+} // namespace
+
 // --- PhysicsSystem implementation -------------------------------------------
 // Only simulation owners enter this fixed-capacity cache. Render admission never
 // consumes its body ids, so asynchronous render order cannot reorder solver inputs.
 struct PhysicsSystem::SimulationCollisions {
-    static constexpr std::size_t kSamples = (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1);
-    struct Column {
-        ChunkID id = 0;
-        std::array<float, kSamples> heights{};
+    struct Column : body::ViewColumn {
         JPH::RefConst<JPH::Shape> shape;
     };
     JPH::RefConst<JPH::Shape> placeholder;
@@ -1330,6 +1519,8 @@ std::uint64_t PhysicsSystem::simulation_collision_hash() const {
             for (const float height : state.published[i].heights) {
                 fold(std::bit_cast<std::uint32_t>(height));
             }
+            if (state.published[i].layers)
+                fold(state.published[i].layers->digest);
         }
     } else {
         fold(0);
@@ -1484,7 +1675,8 @@ PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners
         column.x = coords.x;
         column.z = coords.z;
         ++samples;
-        if (!m_world_system->sample_simulation_collision(coords.x, coords.z, column.heights)) {
+        if (!m_world_system->sample_simulation_collision(
+                coords.x, coords.z, column.heights, {}, &column.layers)) {
             ++state.totals.refusals;
             return {body::Refusal::SamplingFailed, {}};
         }
@@ -1781,8 +1973,8 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
     }
     // Validate every participating position, but do not stall an existing world
     // when movement or authority activation puts its population over budget.
-    // Complete rings are admitted in stable owner order; sampling stays <=128
-    // columns x 289 heights, with no resident-world traversal or growing scratch.
+    // Complete rings are admitted in stable owner order. Each of at most 128
+    // columns has a fixed height grid and a bounded band of SDF slabs.
     const auto include_existing = [&horizon, &state](const Vec3& position) {
         ++state.owner_visit_count;
         if (!SimulationHorizon::valid(position)) {
@@ -1816,32 +2008,33 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
     // Everything that can refuse happens before publication. Staged shapes have fixed
     // slots and replace old references; steady ticks allocate nothing. Changed geometry
     // holds at most two sets of 128 shapes, independent of world size or tick count.
+    // Both lists are sorted by column id. Extending an edit's horizon can
+    // move a retained column to a different body slot without changing its mesh.
+    std::size_t previous = 0;
     for (std::size_t i = 0; i < count; ++i) {
         auto& staged = state.staged[i];
         staged.id = horizon.columns[i];
         const auto coords = Chunk::decode_id(staged.id);
         ++state.sampled_count;
-        if (!m_world_system->sample_simulation_collision(coords.x, coords.z, staged.heights)) {
+        if (!m_world_system->sample_simulation_collision(
+                coords.x, coords.z, staged.heights, {}, &staged.layers)) {
             return false;
         }
-        const auto& published = state.published[i];
-        if (i < state.published_count && staged.id == published.id &&
+        while (previous < state.published_count && state.published[previous].id < staged.id)
+            ++previous;
+        if (previous < state.published_count && staged.id == state.published[previous].id &&
+            SameLayers(staged.layers, state.published[previous].layers) &&
             std::equal(staged.heights.begin(),
                        staged.heights.end(),
-                       published.heights.begin(),
+                       state.published[previous].heights.begin(),
                        [](float left, float right) {
                            return std::bit_cast<std::uint32_t>(left) ==
                                   std::bit_cast<std::uint32_t>(right);
                        })) {
-            staged.shape = published.shape;
+            staged.shape = state.published[previous].shape;
             continue;
         }
-        JPH::HeightFieldShapeSettings settings(staged.heights.data(),
-                                               JPH::Vec3::sZero(),
-                                               JPH::Vec3::sReplicate(1.0f),
-                                               CHUNK_SIZE_X + 1);
-        settings.mBlockSize = 2;
-        const auto result = settings.Create();
+        const auto result = TerrainShape(staged);
         if (result.HasError() || !result.Get()) {
             return false;
         }
@@ -1895,9 +2088,11 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
         m_body_interface->SetShape(
             state.bodies[i], state.placeholder.GetPtr(), false, JPH::EActivation::DontActivate);
         state.published[i].shape = nullptr;
+        state.published[i].layers.reset();
     }
     for (auto& staged : state.staged) {
         staged.shape = nullptr;
+        staged.layers.reset();
     }
     state.published_count = count;
     state.horizon = horizon;
@@ -1976,16 +2171,19 @@ bool PhysicsSystem::restore_simulation_terrain(const SimulationTerrainState& inp
             })) {
             return false;
         }
-        JPH::HeightFieldShapeSettings settings(column.heights.data(),
-                                               JPH::Vec3::sZero(),
-                                               JPH::Vec3::sReplicate(1.0f),
-                                               CHUNK_SIZE_X + 1);
-        settings.mBlockSize = 2;
-        const auto shape = settings.Create();
-        if (shape.HasError() || !shape.Get()) {
-            return false;
+        auto& restored = state->published[i];
+        restored.id = column.id;
+        restored.heights = column.heights;
+        if (m_world_system) {
+            auto samples = column.heights;
+            if (!m_world_system->sample_simulation_collision(
+                    coords.x, coords.z, samples, {}, &restored.layers))
+                return false;
         }
-        state->published[i] = {.id = column.id, .heights = column.heights, .shape = shape.Get()};
+        const auto shape = TerrainShape(restored);
+        if (shape.HasError() || !shape.Get())
+            return false;
+        restored.shape = shape.Get();
     }
     for (std::size_t i = 0; i < input.bodies.size(); ++i) {
         const JPH::BodyID id(input.bodies[i]);
@@ -2196,6 +2394,44 @@ bool PhysicsSystem::refresh_chunk_collision(Chunk& chunk) {
     return add_chunk_collision_impl(chunk, JPH::BodyID(), {}, true);
 }
 
+JPH::ShapeSettings::ShapeResult PhysicsSystem::build_terrain_shape(const body::ViewColumn& column) {
+    return TerrainShape(column);
+}
+
+bool PhysicsSystem::publish_chunk_collision(Chunk& chunk,
+                                            const JPH::RefConst<JPH::Shape>& shape,
+                                            bool replace_existing) {
+    if (simulation_collisions_enabled()) {
+        return true;
+    }
+    if (!m_body_interface)
+        return true;
+    if (!replace_existing && m_chunk_bodies.find(chunk.get_id()) != m_chunk_bodies.end())
+        return true;
+    if (!shape)
+        return false;
+
+    if (replace_existing)
+        remove_chunk_collision(chunk.get_id());
+
+    const glm::ivec3 cc = chunk.get_coords();
+    JPH::BodyCreationSettings body_settings(shape,
+                                            JPH::RVec3::sZero(),
+                                            JPH::Quat::sIdentity(),
+                                            JPH::EMotionType::Static,
+                                            Layers::NON_MOVING);
+    JPH::Body* body = m_body_interface->CreateBody(body_settings);
+    if (body == nullptr) {
+        LUMINUMBRA_CORE_WARN(
+            "Body pool refused chunk collision for chunk ({},{},{})", cc.x, cc.y, cc.z);
+        return false;
+    }
+    record_body_allocation(body->GetID());
+    m_body_interface->AddBody(body->GetID(), JPH::EActivation::DontActivate);
+    m_chunk_bodies[chunk.get_id()] = ChunkCollisionData{body->GetID()};
+    return true;
+}
+
 bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
                                              JPH::BodyID restored_id,
                                              std::span<const float> restored_heights,
@@ -2218,24 +2454,9 @@ bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
         return !replace_existing;
     }
 
-    // 1. Copy the cached heightmap data into a Jolt-compatible array.
-    // The resolution of our heightmap includes the +1 padding for seamless chunk borders.
-    const int resolution = CHUNK_SIZE_X + 1;
-    JPH::Array<float> height_samples;
-    height_samples.resize(resolution * resolution);
-
-    float min_h = 99999.0f;
-    float max_h = -99999.0f;
-
-    for (int i = 0; i < resolution * resolution; ++i) {
-        float h = chunk.heightmap_data[static_cast<std::size_t>(i)];
-        height_samples[static_cast<std::size_t>(i)] = h;
-        if (h < min_h)
-            min_h = h;
-        if (h > max_h)
-            max_h = h;
-    }
-
+    body::ViewColumn column;
+    std::copy(chunk.heightmap_data.begin(), chunk.heightmap_data.end(), column.heights.begin());
+    constexpr int resolution = CHUNK_SIZE_X + 1;
     glm::ivec3 cc = chunk.get_coords();
     const float chunk_min_y = static_cast<float>(cc.y) * static_cast<float>(CHUNK_SIZE_Y);
     const float chunk_max_y = static_cast<float>(cc.y + 1) * static_cast<float>(CHUNK_SIZE_Y);
@@ -2249,7 +2470,16 @@ bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
 
     // Keep generated heightmaps and persistence bytes unchanged. Both live paths
     // use the same authoritative SDF projection, including other vertical slabs.
-    std::span<float> collision_heights(height_samples.data(), height_samples.size());
+    column.x = cc.x;
+    column.z = cc.z;
+    std::span<float> collision_heights(column.heights);
+    // A standalone heightmap may describe a custom surface unrelated to
+    // the generator. Only derive its layers from an available lattice.
+    const bool standalone =
+        !m_world_system || m_world_system->find_streamed_chunk(cc).get() != &chunk;
+    auto* layers = standalone && (chunk.sdf_data.empty() || chunk.has_terrain_authority())
+                       ? nullptr
+                       : &column.layers;
     if (!restored_heights.empty()) {
         if (restored_heights.size() != collision_heights.size() ||
             !std::all_of(restored_heights.begin(), restored_heights.end(), [](float height) {
@@ -2258,40 +2488,30 @@ bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
                        height < (static_cast<float>(Chunk::kPackedMaxY) + 1) * CHUNK_SIZE_Y;
             }))
             return false;
+        if (m_world_system && !m_world_system->sample_simulation_collision(
+                                  cc.x, cc.z, collision_heights, restored_heights, layers))
+            return false;
         std::copy(restored_heights.begin(), restored_heights.end(), collision_heights.begin());
     } else if (m_world_system) {
         if (!m_world_system->sample_simulation_collision(
-                cc.x, cc.z, collision_heights, chunk.heightmap_data))
+                cc.x, cc.z, collision_heights, chunk.heightmap_data, layers))
             return false;
     }
-    // Also cover callers that have not adopted this chunk into the world yet.
-    if (restored_heights.empty() && !World::OverlayTerrainCollision(chunk, collision_heights)) {
+    // A standalone chunk can precede streaming adoption. Use its actual
+    // edited lattice, without publishing it into the world's resident cache.
+    if (standalone && chunk.has_terrain_authority() && !chunk.sdf_data.empty()) {
+        const Chunk* source = &chunk;
+        if ((restored_heights.empty() &&
+             !World::OverlayTerrainCollision(chunk, collision_heights)) ||
+            !World::BuildTerrainLayers(std::span(&source, 1), collision_heights, column.layers))
+            return false;
+    }
+
+    const auto result = TerrainShape(column);
+    if (result.HasError() || !result.Get()) {
+        LUMINUMBRA_CORE_ERROR(
+            "Terrain shape creation failed for chunk ({},{},{})", cc.x, cc.y, cc.z);
         return false;
-    }
-
-    // 2. Create the HeightFieldShape.
-    // The height samples are in absolute world coordinates. We provide Jolt with the
-    // world-space position of the heightmap's origin (the corner of the chunk).
-    glm::vec3 chunk_base_pos(cc.x * CHUNK_SIZE_X, 0.0f, cc.z * CHUNK_SIZE_Z);
-    JPH::HeightFieldShapeSettings shape_settings(
-        height_samples.data(),
-        JPH::Vec3(chunk_base_pos.x, 0.0f, chunk_base_pos.z),
-        JPH::Vec3(1.0f, 1.0f, 1.0f),
-        resolution);
-    shape_settings.mBlockSize = 2; // Recommended default for good performance
-
-    JPH::ShapeSettings::ShapeResult result = shape_settings.Create();
-    if (result.HasError()) {
-        LUMINUMBRA_CORE_ERROR(
-            "HeightFieldShape error for chunk ({},{},{}): {}", cc.x, cc.y, cc.z, result.GetError());
-        return !replace_existing;
-    }
-
-    // Additional safety check
-    if (!result.Get()) {
-        LUMINUMBRA_CORE_ERROR(
-            "HeightFieldShape creation returned null for chunk ({},{},{})", cc.x, cc.y, cc.z);
-        return !replace_existing;
     }
 
     // Retain the published body through every sample/shape refusal. Removal frees
@@ -2434,27 +2654,7 @@ void PhysicsSystem::update_player(const glm::vec3& wish_velocity,
     // Update the character controller, which will handle movement and collision.
     // The gravity parameter here is used for ground detection, not for applying acceleration.
     //
-    // TRAVERSAL-LITE step-up / mantle: use Jolt's ExtendedUpdate
-    // instead of the plain Update. ExtendedUpdate runs WalkStairs internally, which
-    // robustly lifts the capsule over short ledges (up to mWalkStairsStepUp high)
-    // when forward motion is blocked by a low obstacle that has clear space above --
-    // exactly the "step up a ledge without jumping" behaviour we want. This is NOT a
-    // climb FSM and NOT wall-scaling: mMaxSlopeAngle still blocks steep faces taller
-    // than the step, and the lift only triggers when there's horizontal wish motion.
-    //
-    // All settings are FIXED constants (no wall-clock / no random) so the path stays
-    // deterministic. NOTE: this is the CLIENT-ONLY local player controller; the
-    // server-authoritative avatars (update_avatars, which fold into the entities
-    // sub-hash) are deliberately left on plain Update -> no world_hash change.
-    JPH::CharacterVirtual::ExtendedUpdateSettings step_settings;
-    // Lift over ledges up to ~0.7 m (knee/waist height) -- mounts short steps and
-    // small ledges without a jump. Jolt default is 0.4 m; we raise it for traversal.
-    step_settings.mWalkStairsStepUp = JPH::Vec3(0.0f, 0.7f, 0.0f);
-    // Match the step-down sweep so the character settles back onto the surface after
-    // cresting a step (otherwise it can briefly float off the top of the ledge).
-    step_settings.mWalkStairsStepDownExtra = JPH::Vec3(0.0f, -0.7f, 0.0f);
-    // Keep the default stick-to-floor sweep so it tracks down the far side of a step.
-    // (mStickToFloorStepDown left at its default of {0,-0.5,0}.)
+    const auto step_settings = TerrainStepSettings();
     m_player_character->ExtendedUpdate(dt,
                                        m_jolt_system->GetGravity(),
                                        step_settings,
@@ -2783,13 +2983,14 @@ void PhysicsSystem::step_character(JPH::CharacterVirtual& character,
         desired_velocity.SetY(current_velocity.GetY() + gravity.GetY() * dt);
     }
     character.SetLinearVelocity(desired_velocity);
-    character.Update(dt,
-                     gravity,
-                     BroadPhaseLayerFilterAll(),
-                     ObjectLayerFilterAll(),
-                     JPH::BodyFilter(),
-                     JPH::ShapeFilter(),
-                     *m_temp_allocator);
+    character.ExtendedUpdate(dt,
+                             gravity,
+                             TerrainStepSettings(),
+                             BroadPhaseLayerFilterAll(),
+                             ObjectLayerFilterAll(),
+                             JPH::BodyFilter(),
+                             JPH::ShapeFilter(),
+                             *m_temp_allocator);
 }
 
 std::size_t
@@ -3645,7 +3846,8 @@ PhysicsSystem::AudioRaycastResult PhysicsSystem::audio_raycast(const glm::vec3& 
                 normal = -normal;
             }
             result.surface_normal = {normal.GetX(), normal.GetY(), normal.GetZ()};
-            terrain_hit = body.GetShape()->GetSubType() == JPH::EShapeSubType::HeightField;
+            terrain_hit = body.GetShape()->GetSubType() == JPH::EShapeSubType::HeightField ||
+                          body.GetShape()->GetSubType() == JPH::EShapeSubType::Mesh;
         }
 
         if (terrain_hit && m_world_system) {

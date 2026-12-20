@@ -74,7 +74,7 @@ struct FoliageInputs {
     LitScene scene;
     const DirectionalLight& sun;
     Vec3 sky_ambient_color, moon_light_dir, moon_radiance;
-    float moon_illumination, exposure;
+    float moon_illumination;
     const CloudRenderState& cloud_state;
 };
 FoliageInputs foliage_inputs(const RenderContext&, RenderResourceRegistry&);

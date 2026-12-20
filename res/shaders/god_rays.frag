@@ -10,7 +10,7 @@ out vec4 FragColor;
 
 in vec2 TexCoords;
 
-uniform sampler2D u_scene;   // post-sky scene snapshot (display-space)
+uniform sampler2D u_scene;   // post-sky scene snapshot (scene-linear HDR)
 uniform sampler2D u_sceneDepth; // opaque depth: only cleared pixels supply sky light
 uniform vec2 u_sunUV;        // sun screen-space position [0,1]
 uniform float u_sunVisible;  // 0..1 master gate (above horizon + on screen)

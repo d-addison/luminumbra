@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -33,14 +34,24 @@ enum class StaticEncoding {
     Linear,
     Srgb
 };
+enum class StaticStorage {
+    Rgba8,
+    Bc1,
+    Bc5,
+    Bc7,
+    Bc4,
+    Bc6h,
+    Rgba16f // Half-float RGBA, the CPU fallback for BC6H.
+};
 struct StaticMip {
     std::uint32_t width = 0, height = 0;
-    std::vector<std::uint8_t> rgba8;
+    std::vector<std::uint8_t> rgba8; // Packed pixels or 4x4 blocks according to storage.
 };
 struct StaticTexture {
     std::string identity; // Includes generation manifest, member and encoding.
     StaticEncoding encoding = StaticEncoding::Linear;
     std::vector<StaticMip> mips; // Exact complete authored chain; no regeneration.
+    StaticStorage storage = StaticStorage::Rgba8;
 };
 struct StaticSampler {
     std::uint32_t wrap_s = 10497, wrap_t = 10497;
@@ -58,11 +69,24 @@ enum class StaticTextureRole : std::size_t {
     MetallicRoughness,
     Normal,
     Occlusion,
-    Emissive
+    Emissive,
+    Thickness,
+    Transmission,
+    Count
+};
+inline constexpr auto kStaticTextureCount = static_cast<std::size_t>(StaticTextureRole::Count);
+
+struct StaticGlassVolume {
+    double transmission = 1;
+    double ior = 1.5;
+    double thickness = 0;            // Mesh metres before instance scale.
+    double attenuation_distance = 0; // Zero encodes omitted (infinite).
+    std::array<double, 3> attenuation_color{1, 1, 1};
 };
 enum class StaticAlphaMode {
     Opaque,
-    Mask
+    Mask,
+    Blend
 };
 // Numeric tags are shared by static_asset.frag and lighting_pass.frag.
 enum class StaticFinishKind {
@@ -114,8 +138,9 @@ struct StaticMaterial {
     StaticAlphaMode alpha_mode = StaticAlphaMode::Opaque;
     double alpha_cutoff = .5;
     bool double_sided = false;
-    std::array<StaticTextureBinding, 5> textures;
+    std::array<StaticTextureBinding, kStaticTextureCount> textures;
     StaticFinish finish;
+    std::optional<StaticGlassVolume> glass; // Absent for extension-free BLEND meshes.
     std::shared_ptr<const StaticTextureArray> library;
     std::uint32_t first_layer = 0;
     std::array<float, 2> strip_v{0, 1}; // Offset and scale. Identity means a repeating tile.
@@ -128,7 +153,7 @@ struct StaticMaterial {
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.
-// project_root is UTF-8. Initial rendering profile refuses BLEND.
+// project_root is UTF-8. BLEND draws share the glass OIT pass.
 // No file access after successful load.
 class StaticPrefab {
 public:

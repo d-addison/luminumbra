@@ -1,0 +1,10 @@
+{
+  "class": "glass",
+  "variants": {
+    "clear":   {"roughnessFactor": 0,    "attenuationColor": [1, 1, 1]},
+    "tinted":  {"roughnessFactor": 0.08, "attenuationColor": [0.3, 0.8, 1], "attenuationDistance": 0.1},
+    "smoked":  {"roughnessFactor": 0.12, "attenuationColor": [0.25, 0.25, 0.25], "attenuationDistance": 0.1},
+    "frosted": {"roughnessFactor": 0.95, "attenuationColor": [1, 1, 1]},
+    "stained": {"roughnessFactor": 0.15, "attenuationColor": [1, 1, 1], "baseColorTexture": {"index": 0}}
+  }
+}

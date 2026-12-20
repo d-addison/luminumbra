@@ -152,7 +152,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $files = @(git ls-files -- 'worlds/atlas/presets-rev6/*.json')
+          $files = @(git ls-files -- ':(attr:eol=lf)' ':(attr:-text)')
           if ($LASTEXITCODE -ne 0 -or $files.Count -eq 0) { throw 'Frozen preset inventory unavailable' }
           foreach ($file in $files) { Remove-Item -LiteralPath $file -Force }
           git checkout-index --force -- $files

@@ -262,6 +262,31 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
     return destination
 
 
+TEXTURE_BYTES = ("source_bytes", "ktx2_bytes", "rgba8_bytes", "desktop_bytes")
+
+
+def texture_counts(output):
+    index = parse_json(Path(f"{output}.textures.json").read_bytes())
+    if (not isinstance(index, dict) or index.get("schema") != "luminumbra.kit_textures.v1"
+            or not isinstance(index.get("maps"), list)):
+        raise ValueError("invalid kit texture index")
+    totals = dict.fromkeys(TEXTURE_BYTES, 0)
+    sources = set()
+    for number, row in enumerate(index["maps"]):
+        suffix = f".{number}.ktx2"
+        if (not isinstance(row, dict) or row.get("suffix") != suffix
+                or any(type(row.get(k)) is not int or row[k] < 0 for k in (*TEXTURE_BYTES, "image"))):
+            raise ValueError("invalid kit texture entry")
+        path = Path(f"{output}{suffix}")
+        if path.stat().st_size != row["ktx2_bytes"] or file_digest(path) != row.get("sha256"):
+            raise ValueError("KTX2 byte count or SHA-256 mismatch")
+        for key in totals:
+            if key != "source_bytes" or row["image"] not in sources:
+                totals[key] += row[key]
+        sources.add(row["image"])
+    return totals
+
+
 def validate_parts(kit, directory, processor, library=None):
     profiles = {}
     for name in kit.members:
@@ -313,6 +338,7 @@ def admit(kit, directory, checker, processor, library_args=None):
         if kit.part_sound is not None:
             command.extend(kit.part_sound)
         subprocess.run(command, check=True)
+    totals = dict.fromkeys(TEXTURE_BYTES, 0)
     for name, (profile, finishes) in profiles.items():
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.
@@ -330,7 +356,11 @@ def admit(kit, directory, checker, processor, library_args=None):
                     print(f"{name}: LMOR")
                     continue
                 info = mesh_info(output.read_bytes())
-                if info["format"] != {"static": "LMSH", "skinned": "LMS2"}[profile]:
+                # Library-bound parts sample shared tiles and write no texture index.
+                if library is None or Path(f"{output}.textures.json").exists():
+                    for key, count in texture_counts(output).items():
+                        totals[key] += count
+                if info["format"] not in {"static": ("LMSH", "LMS3", "LMS4"), "skinned": ("LMS2",)}[profile]:
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
                     clip_info(clip.read_bytes(), info["joint_ids"])
@@ -342,6 +372,9 @@ def admit(kit, directory, checker, processor, library_args=None):
             except (OSError, ValueError) as error:
                 raise ValueError(f"{name}: compiled readback failed: {error}") from error
             print(f"{name}: {info['format']}, vertices={info['vertices']}, triangles={info['triangles']}")
+    print("Kit textures", *[f"{key}={value}" for key, value in totals.items()],
+          f"saved_bytes={totals['source_bytes'] - totals['ktx2_bytes']}",
+          f"saved_vram_bytes={totals['rgba8_bytes'] - totals['desktop_bytes']}")
     return compiled
 
 
