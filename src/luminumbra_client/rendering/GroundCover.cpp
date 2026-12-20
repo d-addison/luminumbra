@@ -41,7 +41,8 @@ CoverCard Card(const Json& node, const std::string& key) {
 GroundCover GroundCover::Compile(const Json& document,
                                  const World::BiomeTable* biomes,
                                  int world_seed,
-                                 std::optional<glm::vec2> route) {
+                                 std::optional<glm::vec2> route,
+                                 const Client::App::WorldContentKit* kit) {
     GroundCover table;
     // Standalone previews without a biome table retain their explicit palette.
     if (!biomes) {
@@ -85,10 +86,16 @@ GroundCover GroundCover::Compile(const Json& document,
                     variants.size() <= 256 - table.cards.size(),
                 "invalid cover variants " + key);
         CoverKey group{table.cards.size(), variants.size(), Positive(profile, "weight"), 0};
+        const std::vector<std::string>* ids = nullptr;
+        if (kit && kit->speciesVariants.contains(part)) {
+            ids = &kit->speciesVariants.at(part);
+            Require(ids->size() == group.count, "cover variant count mismatch " + key);
+            group.meshVariants = true;
+        }
         float clearance = 0;
         for (const auto& variant : variants) {
             auto card = Card(variant, key);
-            card.part = part;
+            card.part = ids ? ids->at(table.cards.size() - group.first) : part;
             card.sound = {sound, event, Client::App::AcousticClass::Rustle, levels};
             card.density_weight = Positive(variant, "weight");
             group.variant_weight += card.density_weight;

@@ -81,7 +81,8 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
                             Luminumbra::Rendering::PlantProcgenPass* pp,
                             const entt::registry& reg,
                             const glm::vec3& sunDir,
-                            float season);
+                            float season,
+                            const glm::vec3* camera = nullptr);
 
 // Promote the decoration-tier scatter plant nearest `aim` (within `reach`) into
 // a sim-tier PlantTag entity. Returns the new entity, or entt::null.

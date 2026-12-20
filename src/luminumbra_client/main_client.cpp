@@ -7301,7 +7301,8 @@ int main(int argc, char* argv[]) {
                                             ppp,
                                             gameSession->GetRegistry(),
                                             g_procgen.sunDir,
-                                            g_procgen.season);
+                                            g_procgen.season,
+                                            g_camera ? &g_camera->Position : nullptr);
                         rb_rebake_ms = std::chrono::duration<double, std::milli>(
                                            std::chrono::steady_clock::now() - _fb0)
                                            .count();

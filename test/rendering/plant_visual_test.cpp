@@ -298,7 +298,13 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
                          {{1, 0, 0}, {0, 0, 1}, {1, 0}},
                          {{0, static_cast<float>(meshes.size()), 0}, {0, 0, 1}, {0, 1}}};
         mesh.indices = {0, 1, 2};
+        const auto far = std::string(id) + "_far.glb";
+        kit.parts[id].lodGlbs.push_back(far);
+        auto& coarse = meshes[far];
+        coarse = mesh;
+        coarse.vertices.back().pos.y += 10.f;
     }
+    const glm::vec3 distantCamera{256, 0, 1200};
     std::vector<std::uint64_t> signatures;
     for (const bool variants : {false, true, false}) {
         state.live.bind_variants(variants ? kit : WorldContentKit{}, meshes);
@@ -307,15 +313,24 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
         signatures.push_back(pass.signature());
         if (variants) {
             const auto& id = kit.scatterPart("tuft", F::PlantSimulationId(reg, plant));
-            const auto& src = meshes.at(kit.parts.at(id).lodGlbs.front());
-            const auto vertices = Vertices();
-            ASSERT_EQ(vertices.size(), 3u);
-            EXPECT_NEAR(Height(),
-                        src.vertices.back().pos.y *
-                            glm::length(vertices.at(1).pos - vertices.front().pos),
-                        .001f);
+            const auto checkLevel = [&](std::size_t level) {
+                const auto& src = meshes.at(kit.parts.at(id).lodGlbs.at(level));
+                const auto vertices = Vertices();
+                ASSERT_EQ(pass.index_count(), 3u);
+                ASSERT_GE(vertices.size(), 3u);
+                EXPECT_NEAR(vertices.at(2).pos.y - vertices.front().pos.y,
+                            src.vertices.back().pos.y *
+                                glm::length(vertices.at(1).pos - vertices.front().pos),
+                            .001f);
+            };
+            ASSERT_NO_FATAL_FAILURE(checkLevel(0));
+            pass.begin_plant_frame();
+            ASSERT_EQ(
+                RebakeAllPlants(state, &pass, reg, state.sunDir, state.season, &distantCamera), 1u);
+            EXPECT_NE(pass.signature(), signatures.back());
+            ASSERT_NO_FATAL_FAILURE(checkLevel(1));
         } else {
-            EXPECT_GT(Vertices().size(), 3u);
+            EXPECT_GT(pass.index_count(), 3u);
         }
         const auto after = session.CaptureAuthorityHashes();
         ASSERT_TRUE(after.capture);

@@ -159,6 +159,8 @@ struct FoliagePlacement {
             pick -= key.weight;
         }
         auto index = chosen->first;
+        if (chosen->meshVariants)
+            return index + Client::App::SpeciesVariantIndex(hash, chosen->count);
         if (chosen->count > 1) {
             float variant = foliage_hash_unit(foliage_splitmix64(hash ^ 0x56415249414E5401ull)) *
                             chosen->variant_weight;

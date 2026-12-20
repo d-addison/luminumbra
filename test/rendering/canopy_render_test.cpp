@@ -49,8 +49,11 @@ struct Capture {
         ++c.draws;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &c.quad);
         glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &c.stream);
-        GLint image = 0;
-        glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 0, &image);
+        GLint unit = 0, image = 0;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &image);
+        glActiveTexture(static_cast<GLenum>(unit));
         c.atlases.insert(image);
         c.quads += static_cast<std::size_t>(instances);
         c.triangles += static_cast<std::size_t>(n - 2) * static_cast<std::size_t>(instances);
