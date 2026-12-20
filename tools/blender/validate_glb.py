@@ -412,12 +412,15 @@ class Validator:
         texcoord_name = self._selected_texcoord(primitive)
         texcoord = None
         if texcoord_name not in attributes:
-            self.add(
-                "attribute.texcoord",
-                f"primitive is missing {texcoord_name} required by the base colour (default set 0)",
-                attribute=texcoord_name,
-                **context,
-            )
+            material_index = primitive.get("material")
+            if type(material_index) is not int or material_index not in self._glass_uv:
+                self.add(
+                    "attribute.texcoord",
+                    f"primitive is missing {texcoord_name} required by the base colour "
+                    "(default set 0)",
+                    attribute=texcoord_name,
+                    **context,
+                )
         else:
             texcoord = self._accessor_for_attribute(
                 attributes, texcoord_name, mesh_index, primitive_index
