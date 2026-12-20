@@ -224,6 +224,38 @@ def run_direct(processor, root, original, basis, process):
     return blobs
 
 
+def png_reference(processor, image, doc, binary, index, mode):
+    view = doc["bufferViews"][doc["images"][index]["bufferView"]]
+    start = view["byteOffset"]
+    image.write_bytes(binary[start:start + view["byteLength"]])
+    subprocess.run([processor, image, image.with_suffix(".ltex"), mode], check=True)
+
+
+def normal_fixtures(processor, root, process):
+    """Feed the identical embedded PNG to the kit encoder and the RGBA8 reference."""
+    def normal(x, y):
+        z = math.sqrt(1 - x * x - y * y)
+        return tuple(round((c + 1) * 127.5) for c in (x, y, z))
+
+    # The tilted plane rounds to (201, 54, 200), length 0.99397 with no variance.
+    # Also exercise a smooth periodic bump spanning many BC blocks and
+    # alternating slopes with constant Z and a known derivative on each axis.
+    angles = [math.tau * (i + .5) / WIDTH for i in range(WIDTH)]
+    for name, pixels in (
+            ("flat", [normal(.58, -.58)] * WIDTH**2),
+            ("curved", [normal(.32 * math.sin(u) * math.cos(v), .24 * math.cos(u) * math.sin(v))
+                        for v in angles for u in angles]),
+            ("fine", [normal(.24 if x % 2 else -.24, .18 if y % 2 else -.18)
+                      for y in range(WIDTH) for x in range(WIDTH)])):
+        doc, binary = texture(part(surface()), "normalTexture", pixels, width=WIDTH)
+        material = doc["materials"][0]
+        material["normalTexture"] = material["pbrMetallicRoughness"].pop("normalTexture")
+        write_glb(root / f"{name}.glb", doc, binary)
+        blob, = process(name, mode="bc", kinds=("normal",), maps=(0,))
+        check_direct(blob, "normal", WIDTH, WIDTH)
+        png_reference(processor, root / f"{name}.png", doc, binary, 0, "--normal-map")
+
+
 def run(processor, root, render, diligent):
     def process(name, error=None, mode="basis", kinds=KINDS, maps=(0, 1, 2, 1, 3)):
         path = root / f"{name}.glb"
@@ -323,13 +355,10 @@ def run(processor, root, render, diligent):
     assert sum((a - b[3])**2 for a, b in zip(output.read_bytes()[3::4], rgba, strict=True)) <= len(rgba) * 16
     direct = run_direct(processor, root, original, blobs, process)
     if render:
+        normal_fixtures(processor, root, process)
         doc, binary = original
         for i, mode in enumerate(("--srgb", "--linear", "--normal-map", "--srgb")):
-            view = doc["bufferViews"][doc["images"][i]["bufferView"]]
-            start = view["byteOffset"]
-            image = root / f"{i}.png"
-            image.write_bytes(binary[start:start+view["byteLength"]])
-            subprocess.run([processor, image, image.with_suffix(".ltex"), mode], check=True)
+            png_reference(processor, root / f"{i}.png", doc, binary, i, mode)
         # Keep a valid index with one same-size corrupted payload for runtime readback.
         (root / "damaged.lmesh.textures.json").write_bytes(first_index)
         (root / "damaged.lmesh.0.ktx2").write_bytes(blobs[0][:-1] + bytes([blobs[0][-1] ^ 1]))
