@@ -76,7 +76,7 @@ class SharedFileIOTests(unittest.TestCase):
         contracts.atomic_json(self.target, self.old)
 
     def test_path_validation_survives_lease_and_ancestor_disappearance(self):
-        original = Path.stat
+        original = Path.lstat
         for ancestor in (False, True):
             with self.subTest(ancestor=ancestor):
                 transient = self.root / ('transient-directory' if ancestor else 'frame-0.lease')
@@ -93,7 +93,7 @@ class SharedFileIOTests(unittest.TestCase):
                         observed.append(path)
                         (path.rmdir if ancestor else path.unlink)()
                     return info
-                with mock.patch.object(Path, 'stat', disappear):
+                with mock.patch.object(Path, 'lstat', disappear):
                     self.assertEqual(file_io.safe_path(target), target)
                 self.assertEqual(observed, [transient])
                 self.assertFalse(transient.exists())
@@ -112,7 +112,7 @@ class SharedFileIOTests(unittest.TestCase):
 
     def test_publication_destination_disappearance_matches_retained_directory_semantics(self):
         temporary = self.root / 'complete'
-        original = Path.stat
+        original = Path.lstat
         for error in (None, PermissionError('unreadable'), OSError('metadata unavailable')):
             with self.subTest(error=error):
                 temporary.write_bytes(b'complete')
@@ -126,7 +126,7 @@ class SharedFileIOTests(unittest.TestCase):
                             if error is not None: raise error
                             path.unlink()
                     return info
-                with mock.patch.object(Path, 'stat', disappear):
+                with mock.patch.object(Path, 'lstat', disappear):
                     if error is None:
                         file_io.replace_file(temporary, self.target)
                     else:
