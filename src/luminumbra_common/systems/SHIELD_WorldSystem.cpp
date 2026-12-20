@@ -7450,13 +7450,168 @@ void SHIELD_WorldSystem::StampStructuresIntoChunk(Luminumbra::Chunk& chunk,
     }
 }
 
-void SHIELD_WorldSystem::GenerateChunkData(Luminumbra::Chunk& chunk, int target_step) const {
+bool SHIELD_WorldSystem::scan_column_surface_breaks(
+    i32 base_x,
+    i32 base_z,
+    std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
+    SamplingCache& cache) const {
+    column_has_break.fill(false);
+    if (!m_params.caves_enabled || !m_params.surface_breaks_enabled ||
+        m_params.feature_cell_size <= 0.0f) {
+        return false;
+    }
+    constexpr int size_x = CHUNK_SIZE_X + 1;
+    constexpr int size_z = CHUNK_SIZE_Z + 1;
+    const float cs = m_params.feature_cell_size;
+    const int min_cx = static_cast<int>(std::floor(static_cast<float>(base_x) / cs)) - 1;
+    const int max_cx =
+        static_cast<int>(std::floor(static_cast<float>(base_x + CHUNK_SIZE_X) / cs)) + 1;
+    const int min_cz = static_cast<int>(std::floor(static_cast<float>(base_z) / cs)) - 1;
+    const int max_cz =
+        static_cast<int>(std::floor(static_cast<float>(base_z + CHUNK_SIZE_Z) / cs)) + 1;
+    bool any_break = false;
+    for (int cz = min_cz; cz <= max_cz; ++cz) {
+        for (int cx = min_cx; cx <= max_cx; ++cx) {
+            const SurfaceBreakFeature f = CachedSurfaceBreakCell(
+                m_seed, cx, cz, m_params, cache.features, cache.work.surface_break_cells);
+            if (!f.valid) {
+                continue;
+            }
+            const float r2 = f.radius * f.radius;
+            for (int z = 0; z < size_z; ++z) {
+                const float ddz = static_cast<float>(base_z + z) - f.center_z;
+                const float ddz2 = ddz * ddz;
+                if (ddz2 >= r2) {
+                    continue;
+                }
+                for (int x = 0; x < size_x; ++x) {
+                    const float ddx = static_cast<float>(base_x + x) - f.center_x;
+                    if (ddx * ddx + ddz2 < r2) {
+                        column_has_break[static_cast<std::size_t>(x) +
+                                         static_cast<std::size_t>(z) * size_x] = true;
+                        any_break = true;
+                    }
+                }
+            }
+        }
+    }
+    return any_break;
+}
+
+void SHIELD_WorldSystem::populate_chunk_sdf(
+    Luminumbra::Chunk& chunk,
+    std::span<const float> shaped_heights,
+    const std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
+    bool any_surface_break,
+    float max_terrain_h,
+    SamplingCache& cache) const {
     const IVec3 coords = chunk.get_coords();
     const IVec3 base_pos = coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
     const int size_x = CHUNK_SIZE_X + 1;
     const int size_y = CHUNK_SIZE_Y + 1;
     const int size_z = CHUNK_SIZE_Z + 1;
     const size_t padded_volume = static_cast<size_t>(size_x) * size_y * size_z;
+    const size_t heightmap_size = static_cast<size_t>(size_x) * size_z;
+
+    chunk.sdf_data.resize(padded_volume);
+    chunk.heightmap_data.assign(shaped_heights.begin(), shaped_heights.end());
+    (void)heightmap_size;
+
+    const bool slab_needs_caves =
+        m_params.caves_enabled &&
+        (any_surface_break || cave_surface_blend(static_cast<float>(base_pos.y) - max_terrain_h,
+                                                 kCaveSurfaceCapDepth) > 0.0f);
+
+    std::vector<float> cave_noise;
+    std::vector<float> spaghetti_noise;
+    std::vector<float> worley_noise;
+    if (slab_needs_caves) {
+        cave_noise.resize(padded_volume);
+        spaghetti_noise.resize(padded_volume);
+        worley_noise.resize(padded_volume);
+        m_cave_generator->GenUniformGrid3D(cave_noise.data(),
+                                           base_pos.x,
+                                           base_pos.y,
+                                           base_pos.z,
+                                           size_x,
+                                           size_y,
+                                           size_z,
+                                           m_params.cave_frequency,
+                                           m_seed + 1);
+        m_spaghetti_generator->GenUniformGrid3D(spaghetti_noise.data(),
+                                                base_pos.x,
+                                                base_pos.y,
+                                                base_pos.z,
+                                                size_x,
+                                                size_y,
+                                                size_z,
+                                                m_params.spaghetti_frequency,
+                                                m_seed + 20);
+        m_worley_generator->GenUniformGrid3D(worley_noise.data(),
+                                             base_pos.x,
+                                             base_pos.y,
+                                             base_pos.z,
+                                             size_x,
+                                             size_y,
+                                             size_z,
+                                             m_params.worley_frequency,
+                                             m_seed + 21);
+    }
+
+    for (int z = 0; z < size_z; ++z) {
+        for (int y = 0; y < size_y; ++y) {
+            const float current_world_y = static_cast<float>(base_pos.y + y);
+            const size_t yz_offset =
+                static_cast<size_t>(y) * size_x + static_cast<size_t>(z) * size_x * size_y;
+            const size_t z_offset = static_cast<size_t>(z) * size_x;
+            for (int x = 0; x < size_x; ++x) {
+                const size_t index_2d = static_cast<size_t>(x) + z_offset;
+                const size_t sdf_idx = static_cast<size_t>(x) + yz_offset;
+                const float terrain_h = shaped_heights[index_2d];
+                float terrain_density = current_world_y - terrain_h;
+
+                if (slab_needs_caves) {
+                    const SurfaceBreakSample sb =
+                        column_has_break[index_2d]
+                            ? sample_surface_breaks(Vec3(static_cast<float>(base_pos.x + x),
+                                                         current_world_y,
+                                                         static_cast<float>(base_pos.z + z)),
+                                                    terrain_h,
+                                                    &cache)
+                            : SurfaceBreakSample{kCaveSurfaceCapDepth, 0.0f};
+                    if (cave_surface_blend(terrain_density, sb.effective_cap) == 0.0f) {
+                        if (sb.carve > 0.0f) {
+                            terrain_density =
+                                m_params.surface_sampling_revision >= kClimateTerrainRevision
+                                    ? terrain_density + sb.carve
+                                    : exp_smax(
+                                          terrain_density, -sb.carve, m_params.carve_smoothness);
+                        }
+                    } else {
+                        terrain_density = CombineCaveDensity(m_params,
+                                                             terrain_density,
+                                                             sb.effective_cap,
+                                                             sb.carve,
+                                                             cave_noise[sdf_idx],
+                                                             spaghetti_noise[sdf_idx],
+                                                             worley_noise[sdf_idx]);
+                    }
+                }
+                chunk.sdf_data[sdf_idx] = terrain_density;
+            }
+        }
+    }
+
+    StampStructuresIntoChunk(chunk, base_pos);
+    chunk.mark_sdf_generated_current_params();
+    chunk.clear_voxel_data_dirty_after_generation();
+}
+
+void SHIELD_WorldSystem::GenerateChunkData(Luminumbra::Chunk& chunk, int target_step) const {
+    const IVec3 coords = chunk.get_coords();
+    const IVec3 base_pos = coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+    const int size_x = CHUNK_SIZE_X + 1;
+    const int size_z = CHUNK_SIZE_Z + 1;
 
     //  SDF skip: chunks generated for a coarse meshing step (> 1) are
     // only ever meshed by GenerateCoarseHeightfieldTerrain (which samples
@@ -7483,107 +7638,19 @@ void SHIELD_WorldSystem::GenerateChunkData(Luminumbra::Chunk& chunk, int target_
         return;
     }
 
-    // Generate the authoritative CPU SDF and matching heightmap.
-    chunk.sdf_data.resize(padded_volume);
-
     const size_t heightmap_size = static_cast<size_t>(size_x) * size_z;
-    chunk.heightmap_data.resize(heightmap_size);
-
-    // --- Step 1: Generate all noise data for the chunk in large, SIMD-accelerated batches ---
-    std::vector<float> cave_noise;
-    if (m_params.caves_enabled) {
-        cave_noise.resize(padded_volume);
-    }
-
-    // SIMD-batched heights share the scalar sampler's unconditional shaping.
-    std::vector<float> shaped_heights(heightmap_size);
+    std::array<float, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> shaped_heights{};
     ComputeShapedHeightGrid(base_pos.x, base_pos.z, size_x, size_z, shaped_heights.data());
-
-    // FastNoise GenUniformGrid3D populates its buffer in [x][y][z] layout where x varies fastest
-    if (m_params.caves_enabled) {
-        m_cave_generator->GenUniformGrid3D(cave_noise.data(),
-                                           base_pos.x,
-                                           base_pos.y,
-                                           base_pos.z,
-                                           size_x,
-                                           size_y,
-                                           size_z,
-                                           m_params.cave_frequency,
-                                           m_seed + 1);
+    float max_terrain_h = shaped_heights[0];
+    for (size_t i = 1; i < heightmap_size; ++i) {
+        max_terrain_h = std::max(max_terrain_h, shaped_heights[i]);
     }
-
-    // --- Step 2: Combine the pre-generated noise to calculate the final SDF values ---
-    for (int z = 0; z < size_z; ++z) {
-        for (int y = 0; y < size_y; ++y) {
-            for (int x = 0; x < size_x; ++x) {
-                // For 2D noise buffers in [x][z] layout (x varies fastest):
-                size_t index_2d_read = static_cast<size_t>(x) + static_cast<size_t>(z) * size_x;
-
-                // Index for WRITING to our sdf_data and heightmap_data with bounds checking
-                size_t sdf_write_idx = static_cast<size_t>(x) + static_cast<size_t>(y) * size_x +
-                                       static_cast<size_t>(z) * size_x * size_y;
-                size_t heightmap_write_idx =
-                    static_cast<size_t>(x) + static_cast<size_t>(z) * size_x;
-
-                // Bounds checking
-                if (sdf_write_idx >= chunk.sdf_data.size()) {
-                    LUMINUMBRA_CORE_ERROR(
-                        "SDF index out of bounds: {} >= {}", sdf_write_idx, chunk.sdf_data.size());
-                    continue;
-                }
-                if (y == 0 && heightmap_write_idx >= chunk.heightmap_data.size()) {
-                    LUMINUMBRA_CORE_ERROR("Heightmap index out of bounds: {} >= {}",
-                                          heightmap_write_idx,
-                                          chunk.heightmap_data.size());
-                    continue;
-                }
-
-                // A. Calculate final terrain height for this (x,z) column
-                const float terrain_h = shaped_heights[index_2d_read];
-
-                // B. Calculate base terrain density
-                float current_world_y = static_cast<float>(base_pos.y + y);
-                float terrain_density = current_world_y - terrain_h;
-
-                // C. Carve caves using the 3D noise buffer
-                if (m_params.caves_enabled) {
-                    // For 3D noise buffer in [x][y][z] layout (x varies fastest):
-                    size_t cave_read_idx = static_cast<size_t>(x) +
-                                           static_cast<size_t>(y) * size_x +
-                                           static_cast<size_t>(z) * size_x * size_y;
-                    const Vec3 cave_world_pos(static_cast<float>(base_pos.x + x),
-                                              current_world_y,
-                                              static_cast<float>(base_pos.z + z));
-                    const SurfaceBreakSample sb = sample_surface_breaks(cave_world_pos, terrain_h);
-                    // Pass the precomputed batch cheese noise through the single composition point;
-                    // the hot path skips a re-sample while the noise router adds tunnels per voxel.
-                    terrain_density = EvaluateCaveDensity(cave_world_pos,
-                                                          terrain_density,
-                                                          sb.effective_cap,
-                                                          sb.carve,
-                                                          &cave_noise[cave_read_idx]);
-                }
-
-                if (y == 0) {
-                    chunk.heightmap_data[heightmap_write_idx] = terrain_h;
-                }
-
-                // D. Write final density to chunk data using our consistent internal layout.
-                // SDF debug logging removed to prevent segfault
-                chunk.sdf_data[sdf_write_idx] = terrain_density;
-            }
-        }
-    }
-
-    // stamp authored structure voxels into the populated SDF (solid
-    // density + per-voxel material) before the dirty flag is cleared. No-op when
-    // structures are disabled or sdf_data is empty (coarse step>1 path).
-    StampStructuresIntoChunk(chunk, base_pos);
-
-    // Generation produces the canonical voxel data; only post-generation edits
-    // count as unsaved dirty state.
-    chunk.mark_sdf_generated_current_params();
-    chunk.clear_voxel_data_dirty_after_generation();
+    SamplingCache cache;
+    std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> column_has_break{};
+    const bool any_surface_break =
+        scan_column_surface_breaks(base_pos.x, base_pos.z, column_has_break, cache);
+    populate_chunk_sdf(
+        chunk, shaped_heights, column_has_break, any_surface_break, max_terrain_h, cache);
 }
 
 std::shared_ptr<HighWaterSeedInputs>
@@ -8926,6 +8993,12 @@ bool SHIELD_WorldSystem::sample_collision_layers(
     std::size_t count = 0;
     const auto key = World::ActivationResidencyIndex::column_key(cached.x, cached.z);
     const auto column = m_collision_columns.find(key);
+    bool generated_column_ready = false;
+    std::array<float, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> generated_heights{};
+    std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> column_has_break{};
+    bool any_surface_break = false;
+    float max_generated_h = 0.0f;
+    SamplingCache break_cache;
     for (i32 y = first; y <= last; ++y) {
         const IVec3 coords(cached.x, y, cached.z);
         bool authoritative = false;
@@ -8967,14 +9040,30 @@ bool SHIELD_WorldSystem::sample_collision_layers(
             }
             const bool heights_only =
                 resident && resident->has_terrain_authority() && resident->sdf_data.empty();
-            auto generated = std::make_shared<Chunk>(coords);
-            GenerateChunkData(*generated);
-            if (heights_only && !std::ranges::equal(generated->heightmap_data, heights)) {
+            if (!generated_column_ready) {
+                const i32 base_x = cached.x * CHUNK_SIZE_X;
+                const i32 base_z = cached.z * CHUNK_SIZE_Z;
+                ComputeShapedHeightGrid(
+                    base_x, base_z, CHUNK_SIZE_X + 1, CHUNK_SIZE_Z + 1, generated_heights.data());
+                max_generated_h =
+                    *std::max_element(generated_heights.begin(), generated_heights.end());
+                any_surface_break =
+                    scan_column_surface_breaks(base_x, base_z, column_has_break, break_cache);
+                generated_column_ready = true;
+            }
+            if (heights_only && !std::ranges::equal(generated_heights, heights)) {
                 cached.layer_heights.assign(heights.begin(), heights.end());
                 cached.layers.reset();
                 cached.layers_ready = true;
                 return true;
             }
+            auto generated = std::make_shared<Chunk>(coords);
+            populate_chunk_sdf(*generated,
+                               generated_heights,
+                               column_has_break,
+                               any_surface_break,
+                               max_generated_h,
+                               break_cache);
             slabs[count++] = std::move(generated);
         }
     }

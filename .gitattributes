@@ -46,6 +46,11 @@ vendor/CMakeLists.txt text eol=lf
 # Linear image reference bytes are identical on every checkout.
 test/rendering/shader_scenes/references/*.ppm -text
 
+# Authoritative game data, active terrain presets and fixture manifests are
+# byte-hashed or LF-validated across platforms.
+data/common/**/*.json text eol=lf
+worlds/atlas/presets/*.json text eol=lf
+
 # The fixture ZIP and release manifests pin exact member bytes.
-test/fixtures/world_content/atlas_kit.json text eol=lf
+test/fixtures/world_content/*.json text eol=lf
 parts-library/manifests/*.json text eol=lf

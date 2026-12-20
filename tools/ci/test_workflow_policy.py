@@ -1817,9 +1817,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn("  workflow_call:", reusable)
         self.assertNotIn("actions/cache", reusable)
         daily = (ROOT / ".github/workflows/windows-daily.yml").read_text(encoding="utf-8")
-        old_refresh = ("git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | "
+        old_refresh = ("git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | "
                        "git checkout-index --force -z --stdin")
-        refresh_script = ("git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | "
+        refresh_script = ("git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | "
                           "xargs -0 rm -f --\n" + old_refresh)
         for workflow in (reusable, daily):
             for job_id, job in jobs(workflow).items():
@@ -1859,6 +1859,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             attributes.write_bytes(b"*.json text eol=crlf\n")
             preset_dir = directory / "worlds/atlas/presets-rev6"
             preset_dir.mkdir(parents=True)
+            data_file = directory / "data/common/items/items.json"
+            data_file.parent.mkdir(parents=True)
+            data_expected = b'{"items": []}\n'
+            data_file.write_bytes(data_expected)
             expected = {path.name: path.read_bytes()
                         for path in sorted((ROOT / "worlds/atlas/presets-rev6").glob("*.json"))}
             expected["quoted space 'name'.json"] = b'{"value": 1}\n'
@@ -1867,29 +1871,31 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             git("add", ".")
             git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                 "-c", "commit.gpgsign=false", "commit", "-qm", "Frozen presets")
-            for path in preset_dir.iterdir():
+            for path in (*preset_dir.iterdir(), data_file):
                 path.unlink()
             git("checkout-index", "--all", "--force")
-            for path in preset_dir.iterdir():
+            for path in (*preset_dir.iterdir(), data_file):
                 # Avoid Git's racy-clean fallback, which would compare bytes.
                 os.utime(path, (1600000000, 1600000000))
-            git("add", "--renormalize", "--", "worlds/atlas/presets-rev6")
+            git("add", "--renormalize", "--", "worlds/atlas/presets-rev6", "data/common/items/items.json")
             git("diff", "--cached", "--exit-code")
-            attributes.write_bytes(b"*.json -text\n")
+            attributes.write_bytes(b"worlds/atlas/presets-rev6/*.json -text\ndata/common/**/*.json text eol=lf\n")
             sentinel = directory / "unrelated.txt"
             sentinel.write_bytes(b"keep\r\n")
-            git("diff-files", "--quiet", "--", "worlds/atlas/presets-rev6/*.json")
+            git("diff-files", "--quiet", "--", "worlds/atlas/presets-rev6/*.json", "data/common/items/items.json")
             result = run_bash_script(old_refresh, cwd=directory, env=env,
                                      capture_output=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 0, result.stderr)
             for name, raw in expected.items():
                 self.assertEqual((preset_dir / name).read_bytes(), raw.replace(b"\n", b"\r\n"))
-            git("diff-files", "--quiet", "--", "worlds/atlas/presets-rev6/*.json")
+            self.assertEqual(data_file.read_bytes(), data_expected.replace(b"\n", b"\r\n"))
+            git("diff-files", "--quiet", "--", "worlds/atlas/presets-rev6/*.json", "data/common/items/items.json")
             result = run_bash_script(refresh_script, cwd=directory, env=env,
                                      capture_output=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 0, result.stderr)
             for name, raw in expected.items():
                 self.assertEqual((preset_dir / name).read_bytes(), raw, name)
+            self.assertEqual(data_file.read_bytes(), data_expected)
             self.assertEqual(sentinel.read_bytes(), b"keep\r\n")
             for failed in ("ls-files", "checkout-index", "xargs"):
                 refusal = ('git() { if [[ "$1" == "' + failed + '" ]]; then return 7; fi; '
@@ -1905,7 +1911,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             for name, raw in expected.items():
                 self.assertEqual((preset_dir / name).read_bytes(), raw, name)
-            git("rm", "-q", "-r", "-f", "--", "worlds/atlas/presets-rev6")
+            self.assertEqual(data_file.read_bytes(), data_expected)
+            git("rm", "-q", "-r", "-f", "--", "worlds/atlas/presets-rev6", "data/common/items/items.json")
             result = run_bash_script(refresh_script, cwd=directory, env=env,
                                      capture_output=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -2679,14 +2686,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_relocated_windows_job_definitions_are_pinned(self):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
-            "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
+            "changes": "cde04fe1b54c923676238583c77a569680b84c25fc8066a8e546eb3b94209a34",
             # The ccache report runs its setup-python call as its own single-command step, and the
             # standalone Python contracts always run in the required companion job.
-            "windows-msvc": "84fc8de4ed4f42e1930241d6393ed2cbd3665ad4b148eda45d1ec4665bac39dc",
-            "windows-msvc-python-contracts": "d58fa18ecb57c3af3fa368ba79907c2b75bf053c11977a2c609e4633af9dd2b8",
-            "windows-ucrt64": "f7353a818cddf5c72f07980a86600da72da58bf259e69d9a9d9b899aa00faa09",
-            "windows-msvc-result": "0d00ab772df204dd4dadb565d200c5f054e40c5861121b73d3f50d4c8691f454",
-            "windows-ucrt64-result": "032569c8ffb374fb7359ebf94ea61f0d7b811b681a1892b3099eed808473ca19",
+            "windows-msvc": "b38b0c610b0d2d59c2e6e888fe5398dc7c8b9386961d7b3494ca2405ebfa0fd3",
+            "windows-msvc-python-contracts": "36df8c03f1873d26400cb6d3ad90e96c90c12f2ee1745311319cb2e3af9fd9f5",
+            "windows-ucrt64": "4220dc2a69ea79049d9c23103373bd19ab62c51fc96f33d3fb2f2553221e73a4",
+            "windows-msvc-result": "fd6e257b35ce7f37dd847e43230e35bc3d5cd886260e414508c618ffb87b1a3f",
+            "windows-ucrt64-result": "32c46a2ac2c306ea76d9e94208b48fe24ca0df41f1ccd8e29987aac6102bc87e",
         }
         actual = jobs(self.workflows["windows-build.yml"])
         self.assertEqual(set(actual), set(expected))

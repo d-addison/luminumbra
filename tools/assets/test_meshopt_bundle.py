@@ -282,8 +282,12 @@ class MeshoptBundle(unittest.TestCase):
         self.assertEqual(report, meshopt_bundle.encode(kit, source, b, PROCESSOR))
         self.assertEqual(a.read_bytes(), b.read_bytes())
         self.assertLess(report["after_bytes"], report["before_bytes"])
-        # A repeat-run check alone would permit a different result on each host.
-        self.assertEqual(report["sha256"], "4c453d31b9f2e5985cdab5a4a94fc87df0e34e7fb9b32e13393ea833591149a6")
+        # Pin every encoded member byte across hosts; ZIP_DEFLATED framing varies across zlib builds.
+        self.assertEqual(report["members"], {
+            "far.glb": {"size": 1832, "sha256": "8d3065967ffff7fef800b440ff24190d8f7a9a45995eca031116ffb8421d9d2f"},
+            "manifest.json": {"size": 1852, "sha256": "f5835ed9f67d93a84e381a2c5ab0da82e667c2b285a9bd436224dd7609967639"},
+            "near.glb": {"size": 1840, "sha256": "a6c9349d8765aa8c75c4a33af7fb12c25fe3d06d938442f3ce2e9b535320a5f8"},
+        })
         candidate = replace(kit, archive=meshopt_bundle.identity(a), members=report["members"],
                             world_content_sha256="be30e0d1746d564353a223fd8dea5efec3d30443297176e4e1636c6aa3ce6dd3")
         root, cache = self.base / "tree", self.base / "encoded"

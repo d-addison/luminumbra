@@ -28,8 +28,12 @@ def check_placement(check, instance, baked):
     }
     nodes = {node["id"]: node for node in instance["nodes"]}
     data = baked.read_bytes()
-    check("baked LMSH v1 contains two triangles",
-          struct.unpack_from("<4sII", data) == (b"LMSH", 6, 6) and len(data) == 28 + 6*32 + 6*4)
+    trailer = 28 + 6*32 + 6*4
+    material = struct.unpack_from("<I9f", data, trailer) if len(data) == trailer + 40 else None
+    check("baked LMS4 contains two triangles and MASK material trailer",
+          struct.unpack_from("<4sII", data) == (b"LMS4", 6, 6) and material is not None
+          and material[0] == 1 and math.isclose(material[4], .8, rel_tol=0, abs_tol=1e-6)
+          and math.isclose(material[5], .002, rel_tol=0, abs_tol=1e-6))
     vertices = [struct.unpack_from("<8f", data, 28 + i*32) for i in range(6)]
     indices = struct.unpack_from("<6I", data, 28 + 6*32)
     for name, (points, normal) in expected.items():

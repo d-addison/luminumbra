@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "full_tree_inputs": "b5455c32ec267682289cc63b8dc2fed749510d7409d7fec24ed8024452debd35",
+  "full_tree_inputs": "c93d71206919d04e879a97facd77197175d8b170d726c9f8495e538bc9a3a341",
   "reason": "The December 19 integration batch B merges three chains on top of batch A: the HDR post split with specular anti-aliasing, bloom and their settings; KTX2 kit textures with direct BC and Basis Universal encoding in the asset processor; and layered terrain cave collision, which moves the authority rules revision to 24 (20 without active regions). Together they edit the top-level, source, tools and test CMake lists and the shared renderer, static draw, physics and system configuration headers, which select every client compile unit. Each chain's changed sources were covered by the per-file ratchet and the strict clang-tidy jobs on its own pull request, the required GCC, clang and ASan builds compile every unit of the batch, and each chain's per-branch record is folded into this one."
 }

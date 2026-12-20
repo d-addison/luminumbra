@@ -335,7 +335,8 @@ constexpr int readlink(const char* name, char* buffer, std::size_t) {{
             root = Path(temporary)
             probe = root / "native-path.cpp"
             probe.write_text(declarations + '\n'.join(checks), encoding="utf-8")
-            command = (("cl", "/nologo", "/std:c++20", "/Zs", str(probe)) if sys.platform == "win32"
+            command = (("cl", "/nologo", "/std:c++20", "/Zs", str(probe))
+                       if sys.platform == "win32" and shutil.which("cl")
                        else ("c++", "-std=c++20", "-fsyntax-only", str(probe)))
             run(*command, cwd=root)
 

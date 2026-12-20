@@ -2956,8 +2956,8 @@ TEST(PassContext, SpecularAntialiasingSettingsReachAuthoredRoughness) {
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0, 0, 0, 0);
     // Stored roughness at the centre of the quad for one pair of settings.
-    const auto roughness = [&](SpecularAntialiasing settings) {
-        pass.set_specular_antialiasing(settings);
+    const auto roughness = [&](SpecularAntialiasing aa) {
+        pass.set_specular_antialiasing(aa);
         pass.execute(context, entities, input);
         std::array<float, 4> texel{};
         glBindFramebuffer(GL_READ_FRAMEBUFFER, pass.gbuffer().fbo_id);

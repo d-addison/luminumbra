@@ -1804,6 +1804,18 @@ private:
     ShapedHeightSample ComputeShapedHeightSample(float world_x, float world_z) const;
     float ComputeShapedHeight(float world_x, float world_z) const;
     struct SamplingCache;
+    void populate_chunk_sdf(
+        ::Luminumbra::Chunk& chunk,
+        std::span<const float> shaped_heights,
+        const std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
+        bool any_surface_break,
+        float max_terrain_h,
+        SamplingCache& cache) const;
+    bool scan_column_surface_breaks(
+        i32 base_x,
+        i32 base_z,
+        std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
+        SamplingCache& cache) const;
     struct ShapingNoiseSample {
         float continentalness = 0.0f;
         float erosion = 0.0f;

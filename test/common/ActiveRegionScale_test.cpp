@@ -157,7 +157,14 @@ TEST_P(ActiveRegionDurability, ProducerPhasesHaveBoundedDurableWork) {
         // Ancestors may be established once per transaction, plus the initial
         // preset publication. Directory budgets vary only with path depth.
         EXPECT_LE(counts.directory_flushes, directory_budget);
-        EXPECT_LE(counts.file_flushes, 160u);
+#if defined(_WIN32)
+        // Windows has no POSIX directory fsync barrier; kNeedsFileReceipts
+        // records per-file undo and retirement completion barriers in the journal.
+        constexpr std::size_t kFileFlushBudget = 440u;
+#else
+        constexpr std::size_t kFileFlushBudget = 160u;
+#endif
+        EXPECT_LE(counts.file_flushes, kFileFlushBudget);
         EXPECT_LE(counts.write_through_moves, 16u);
         EXPECT_LE(counts.journal_file_flushes, counts.file_flushes);
         EXPECT_GT(counts.journal_appends, 0u);
