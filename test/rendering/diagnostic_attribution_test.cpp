@@ -3204,7 +3204,7 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     const auto fragment = Read("res/shaders/static_asset.frag");
     // Includes specular AA roughness widening, finish glow bloom threshold, authored variation
     // uniform and baked wear path.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0xd15fbb1399915429ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0xad1344c5a6fa189full);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");
