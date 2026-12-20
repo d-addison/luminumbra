@@ -236,6 +236,16 @@ TEST_F(WorldContentKitTest, SpeciesVariantsValidateBeforePinAndResolveAllLods) {
         atlas, bindings, Read(root / "test/fixtures/world_content/atlas_kit.json"), glbs, pin);
     EXPECT_EQ(legacy.scatterPart("fern", 7), "fern");
     EXPECT_FALSE(legacy.warnings.empty());
+    KitLoadOptions strict;
+    strict.strictVariants = true;
+    EXPECT_THROW(
+        (void)LoadWorldContentKit(atlas,
+                                  bindings,
+                                  Read(root / "test/fixtures/world_content/atlas_kit.json"),
+                                  glbs,
+                                  pin,
+                                  strict),
+        std::invalid_argument);
 }
 
 TEST_F(WorldContentKitTest, ResolvesShippingAtlas) {
@@ -921,6 +931,8 @@ int main(int argc, char** argv) {
         }
         try {
             const auto kit = AdmitSnapshot(argv[2], argv[3]);
+            for (const auto& warning : kit.warnings)
+                std::cerr << "Warning: " << warning << '\n';
             if (argc == 6) {
                 const auto sidecar = Read(argv[4]);
                 if (Luminumbra::Authoring::Detail::Sha256(Bytes(sidecar)) != argv[5])

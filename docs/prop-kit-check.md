@@ -32,6 +32,11 @@ identifies this version's checks and module digests.
   addition to the legacy metadata checks. Supply
   `--world BIOMES BINDINGS SHA256` to check the ordered v1 biome join.
   The atlas fixture has 36 surface uses and 18 scatter uses.
+* The `asset_kit.v2` profile accepts an unsplit surface and scatter kit.
+  The [vegetation contract](prop-kit-contract.md#prop-kit-variety) requires
+  one ordered group of three to five part IDs per species. World bindings
+  use the first ID. Use `tools/assets/asset_kit.py` for props and split kits.
+  V1 scatter parts produce report warnings. Supply `--strict` to refuse them.
 * For the [rig profile](@ref prop-check-rig), supply one
   `luminumbra.prop_rig.v1` sidecar as the entry document, its GLBs and
   `materials.json`. The sidecar hash appears separately in the report.

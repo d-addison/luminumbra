@@ -303,7 +303,12 @@ def validate_parts(kit, directory, processor, library=None):
     return profiles
 
 
-def admit(kit, directory, checker, processor, library_args=None):
+def admit(kit, directory, checker, processor, library_args=None, *, strict=False):
+    manifest = parse_json((directory / MANIFEST).read_bytes())
+    # Only apply the migration gate to the requested bundle. A legacy kit
+    # elsewhere in the reviewed catalog must not block a strict v2 import.
+    if strict and manifest["schema"] == asset_kit.SCHEMA_V1:
+        asset_kit.load_manifest(manifest, strict=True)
     library = None
     options = []
     if library_args:
@@ -313,9 +318,9 @@ def admit(kit, directory, checker, processor, library_args=None):
         options = ["--matlib", *library_args]
     profiles = validate_parts(kit, directory, processor, library)
 
-    manifest = parse_json((directory / MANIFEST).read_bytes())
     compiled = None
-    if manifest["schema"] == "luminumbra.asset_kit.v2":
+    if (manifest["schema"] == asset_kit.SCHEMA_V2
+            and all(part["kind"] == "prop" for part in manifest["parts"])):
         # Standalone prop bundles use LoadAssetKit and its canonical manifest
         # pin. The processor compiles all render levels in one clean directory.
         if kit.part_sound is not None:
@@ -392,6 +397,7 @@ def main():
         command.add_argument("--archive", type=Path, help="verify a local ZIP even on cache hits")
         command.add_argument("--offline", action="store_true")
         if action == "admit":
+            command.add_argument("--strict", action="store_true", help="reject legacy single-part species")
             command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
             command.add_argument("--checker", type=Path, help="world_content_kit_test binary, required for Atlas")
         command.add_argument("--processor", type=Path, required=action == "admit", help="asset_processor binary")
@@ -411,7 +417,7 @@ def main():
                           processor=args.processor)
         print(f"Verified {name} at {directory}", flush=True)
         if args.action == "admit":
-            compiled = admit(kit, directory, args.checker, args.processor, args.matlib)
+            compiled = admit(kit, directory, args.checker, args.processor, args.matlib, strict=args.strict)
             if compiled is not None:
                 print(json.dumps(compiled, sort_keys=True, separators=(",", ":")))
 

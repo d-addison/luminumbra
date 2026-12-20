@@ -257,6 +257,12 @@ class SchemaTests(unittest.TestCase):
         self.schema = json.loads((ROOT / "docs/schemas/asset-kit.v2.schema.json").read_text(encoding="utf-8"))
         self.defs = self.schema["$defs"]
 
+    def test_species_arrays_have_unique_bounded_ids(self) -> None:
+        ids = self.schema["properties"]["species_variants"]["additionalProperties"]
+        self.assertEqual((ids["minItems"], ids["maxItems"]), (3, 5))
+        self.assertTrue(ids["uniqueItems"])
+        self.assertEqual(ids["items"], {"$ref": "#/$defs/id"})
+
     def test_prop_fields_match_the_validator(self) -> None:
         prop = self.defs["prop"]
         self.assertEqual(set(prop["required"]), set(ak.PROP_KEYS))
@@ -361,6 +367,12 @@ class CommandLineTests(unittest.TestCase):
     def run_tool(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-B", str(HERE / "asset_kit.py"), *args], check=False,
                               capture_output=True, text=True, encoding="utf-8")
+
+    def test_cli_legacy_warning_and_strict_refusal(self) -> None:
+        for flags, expected in (([], 0), (["--strict"], 1)):
+            result = self.run_tool(str(ATLAS_KIT), *flags)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertIn("3 to 5 variants", result.stderr)
 
     def test_cli_accepts_the_prop_fixture(self) -> None:
         result = self.run_tool(str(PROP_KIT), "--materials", str(ROOT / "data/common/physical_materials.json"))
