@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main, devel]
   pull_request:
@@ -37,8 +39,27 @@ concurrency:
   # groups and never cancel. PR runs share workflow/ref and cancel older runs,
   # except edited events without changes.base: these use a unique, non-cancelling
   # group so title/body edits cannot interrupt validation on the same PR ref.
-  group: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && !github.event.changes.base) && format('{0}-metadata-{1}', github.workflow, github.run_id) || github.event_name == 'workflow_dispatch' && format('{0}-manual-{1}', github.workflow, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-{1}-{2}-{3}', github.workflow, github.ref, github.sha, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/devel' && format('{0}-{1}-push', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.ref) }}
-  cancel-in-progress: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && !github.event.changes.base) && github.event_name != 'push' && github.event_name != 'workflow_dispatch' }}
+  # Queue revisions must finish independently even if GitHub reuses the ref.
+  group: >-
+    ${{ github.event_name == 'merge_group' &&
+    format('{0}-queue-{1}', github.workflow, github.sha) ||
+    (github.event_name == 'pull_request' && github.event.action == 'edited' &&
+    !github.event.changes.base) &&
+    format('{0}-metadata-{1}', github.workflow, github.run_id) ||
+    github.event_name == 'workflow_dispatch' &&
+    format('{0}-manual-{1}', github.workflow, github.run_id) ||
+    github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+    format('{0}-{1}-{2}-{3}', github.workflow, github.ref, github.sha, github.run_id) ||
+    github.event_name == 'push' && github.ref == 'refs/heads/devel' &&
+    format('{0}-{1}-push', github.workflow, github.ref) ||
+    format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: >-
+    ${{ github.event_name != 'merge_group' &&
+    !(github.event_name == 'pull_request' &&
+    github.event.action == 'edited' &&
+    !github.event.changes.base) &&
+    github.event_name != 'push' &&
+    github.event_name != 'workflow_dispatch' }}
 
 env:
   QUALIFICATION_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -66,15 +87,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Classify merge-base diff (all lanes for non-PR events)
+      - name: Classify PR or merge group diff
         id: paths
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_REPOSITORY: ${{ github.repository }}
-          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          CI_BASE_REF: ${{ github.base_ref }}
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_HEAD_REPOSITORY: ${{ github.event_name == 'merge_group' && github.repository || github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.event.merge_group.base_ref == 'refs/heads/devel' && 'devel' || github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           # Use already-fetched base history; never execute the PR's classifier.
           # The explicit guard also handles bases predating the fail-open rules.
@@ -82,7 +103,8 @@ jobs:
             echo 'Classification uncertain or CI inputs changed; running all lanes'
             printf 'needs_cpp=true\nneeds_python=true\nneeds_heavy=true\nheavy_reason=classification_uncertain\n' >> "$GITHUB_OUTPUT"
           }
-          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+          if { [ "$CI_EVENT" != pull_request ] && [ "$CI_EVENT" != merge_group ]; } ||
+             [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
              [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
              [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
             all_lanes
@@ -116,17 +138,18 @@ jobs:
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_REPOSITORY: ${{ github.repository }}
-          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          CI_BASE_REF: ${{ github.base_ref }}
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_HEAD_REPOSITORY: ${{ github.event_name == 'merge_group' && github.repository || github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.event.merge_group.base_ref == 'refs/heads/devel' && 'devel' || github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           # Load policy from the base; old or invalid policy keeps native lanes on.
           # Only documentation and reviewed Python PRs route these lanes to a skip.
           all_native() {
             echo 'needs_native=true' >> "$GITHUB_OUTPUT"
           }
-          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+          if { [ "$CI_EVENT" != pull_request ] && [ "$CI_EVENT" != merge_group ]; } ||
+             [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
              [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
              [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
             all_native
@@ -950,7 +973,7 @@ jobs:
         id: compare-base
         env:
           CI_EVENT: ${{ github.event_name }}
-          CI_PAYLOAD_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_PAYLOAD_BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
           CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           # GitHub can build the pull-request merge commit against a newer base than
@@ -979,7 +1002,7 @@ jobs:
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha || github.sha }}
         run: python3 -I -B tools/ci/ci_paths.py classify-shader-scenes
       - name: Validate shader scene contracts
         run: python3 -I -B tools/gates/test_shader_scenes.py
@@ -1282,9 +1305,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check naming baseline against PR base
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           # Trust the base checker so a PR cannot weaken its own ratchet. Bases
           # predating the checker use the PR copy to seed it; pushes skip this step.
@@ -1296,9 +1319,9 @@ jobs:
             python3 -I -B tools/ci/check_naming.py --root "$GITHUB_WORKSPACE" --target "$BASE"
           fi
       - name: Check Python text encoding baseline against PR base
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           # The python-tests copy compares with HEAD, which already holds a raised
           # allowance; the trusted base checker refuses growth against the base.
@@ -1310,14 +1333,14 @@ jobs:
             python3 -I -B tools/ci/check_python_text_encoding.py --root "$GITHUB_WORKSPACE" --target "$BASE"
           fi
       - name: Check workflow trusted checkout
-        if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          # Use trusted policy on pull requests; bootstrap only if the base
+          # Load policy from the base for PRs and merge groups. Bootstrap if it
           # predates the checker. Pushes validate with their in-tree policy.
-          if [ "$EVENT_NAME" = 'pull_request' ]; then
+          if [ "$EVENT_NAME" = 'pull_request' ] || [ "$EVENT_NAME" = 'merge_group' ]; then
             checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_workflow_trusted_checkout.py)
             if [ -n "$checker_entry" ]; then
               git show "$BASE:tools/ci/check_workflow_trusted_checkout.py" > "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py"
@@ -1338,7 +1361,7 @@ jobs:
       - name: Check literal array sizes against the integration base
         shell: python3 -I -B tools/ci/image/runner.py run {0}
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
         run: python3 -I -B tools/ci/check_literal_arrays.py --base-ref "$BASE"
       - name: Validate publishable tree
         shell: python3 -I -B tools/ci/image/runner.py run {0}

@@ -2245,7 +2245,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(steps(fast)[2], "run", 8), "python3 -I -B tools/ci/image/runner.py select")
         compare = steps(fast)[3]
         self.assertEqual(value(compare, "- name", 6), "Resolve the merged comparison base")
-        self.assertIn("CI_PAYLOAD_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}", compare)
+        self.assertEqual(value(compare, "CI_PAYLOAD_BASE", 10),
+                         "${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}")
         self.assertIn("CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}", compare)
         self.assertIn("""if [ "$(git rev-parse -q --verify 'HEAD^2' || true)" = "$CI_PR_HEAD" ]; then""", compare)
         self.assertIn('base="$(git rev-parse \'HEAD^1\')"', compare)
@@ -2573,12 +2574,15 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         named = {value(step, "- name", 6): step for step in steps(job)}
         self.assertIn("Check workflow trusted checkout", named)
         step = named["Check workflow trusted checkout"]
-        self.assertEqual(value(step, "if", 8), "github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'")
-        self.assertEqual(value(step, "BASE", 10), "${{ github.event.pull_request.base.sha }}")
+        self.assertEqual(value(step, "if", 8),
+                         "github.event_name == 'pull_request' || github.event_name == 'merge_group' || "
+                         "github.event_name == 'push' || github.event_name == 'workflow_dispatch'")
+        self.assertEqual(value(step, "BASE", 10),
+                         "${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}")
         self.assertEqual(value(step, "EVENT_NAME", 10), "${{ github.event_name }}")
         self.assertEqual(value(named["Check out repository"], "fetch-depth", 10), "0")
         script = value(step, "run", 8)
-        for fragment in ('if [ "$EVENT_NAME" = \'pull_request\' ]; then',
+        for fragment in ("""if [ "$EVENT_NAME" = 'pull_request' ] || [ "$EVENT_NAME" = 'merge_group' ]; then""",
                          'checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_workflow_trusted_checkout.py)',
                          'if [ -n "$checker_entry" ]; then',
                          'git show "$BASE:tools/ci/check_workflow_trusted_checkout.py" > "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py"',
@@ -2624,6 +2628,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # All selection branches, failed lookup/extraction (including partial output),
         # failed destination open and each selected checker's nonzero exit are covered.
         cases = (("pull_request", "present", 0, True, 0),
+                 ("merge_group", "present", 0, True, 0),
+                 ("merge_group", "show-error", 0, None, 18),
                  ("pull_request", "missing", 0, False, 0),
                  ("push", "ls-error", 0, False, 0),
                  ("workflow_dispatch", "ls-error", 0, False, 0),
@@ -2655,8 +2661,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Pin literal check names and existing limits and gates.
         expected = {
             "python-floor": "00f3775eecb1f7ec37fc7c700e072c2603060cbabdc142ca4676ba0a6d0d490e",
-            # Adds the base-loaded native route used by Static analysis and the GNS probe.
-            "changes": "baf3c8cd5f15f8167705406754147ddfa80ff245387783b09903e9078528d736",
+            # Adds the base-loaded native route and merge_group diff classification.
+            "changes": "93a2957b182abcc9219c26cbf97d591ef9e261410e6bdc323c19f420f1140580",
             # Qualification target partitions and their required-name aggregate.
             "linux-gcc-build-1": "202328720fec33624cb1df7c270a73c5179c8d00e569df41389d7ad4754d2f3a",
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
@@ -2672,8 +2678,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             # Runs in the pinned image and follows the base-loaded native route.
             "tidy-shard": "3d4b52822d2c92c62a954086639c70365a4ee14dd202150b6edafe40299468a5",
             "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
-            # Includes the literal array check against the integration base.
-            "public-tree": "32f6f86b97f4c23bc6d138ae09dd7ebf1b56a3128b7dbcf6b0b6df6127624bd2",
+            # Includes the literal array check against the integration base and merge_group base.
+            "public-tree": "4535d1beeb097b148cf81bc438183bbd7741e9a74ae3f28045457f6a62242173",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
@@ -2852,6 +2858,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             ("pull_request", "true", 1),
             ("pull_request", "", 1),  # Fail closed if PR metadata is absent.
             ("pull_request", "false", 0),
+            ("merge_group", "", 0),
             ("push", "", 0),
             ("schedule", "", 0),
             ("workflow_dispatch", "", 0),
@@ -3436,12 +3443,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                                              ("", "owner/repo"), ("owner/repo", "fork/repo")))
         for filename in ("ci.yml", "asan.yml", "performance.yml", "ucrt-attribution.yml"):
             classifier = jobs((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"))["changes"]
-            step = next(step for step in steps(classifier) if "name: Classify merge-base diff" in step)
-            self.assertEqual(value(step, "CI_BASE_REF", 10), "${{ github.base_ref }}")
+            step = next(step for step in steps(classifier) if value(step, "id", 8) == "paths")
+            queue = filename in ("ci.yml", "performance.yml")
+            self.assertEqual(value(step, "CI_BASE_REF", 10),
+                             "${{ github.event.merge_group.base_ref == 'refs/heads/devel' && 'devel' || github.base_ref }}"
+                             if queue else "${{ github.base_ref }}")
             script = value(step, "run", 8)
             self.assertIn('git show "$CI_BASE_SHA:tools/ci/ci_paths.py"', script)
             self.assertNotIn("git fetch", script)
-            for event, base_ref, outputs, full, repo, head_repo in cases:
+            queue_cases = [("merge_group", base, light, full, "owner/repo", "owner/repo")
+                           for base, full in (("devel", False), ("main", True), ("", True))]
+            for event, base_ref, outputs, full, repo, head_repo in cases + (queue_cases if queue else []):
                 with self.subTest(workflow=filename, event=event, base_ref=base_ref, outputs=outputs), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory).resolve(strict=True)
                     fixtures = (
@@ -4314,6 +4326,12 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     expected_group = group.replace("${{ ", "${{ github.event_name == 'pull_request' && "
                                                    "github.event.action == 'labeled' && github.event.label.name != 'ci:asan' && "
                                                    "format('{0}-label-{1}', github.workflow, github.run_id) || ", 1)
+                if filename in ("ci.yml", "performance.yml", "docs.yml"):
+                    expected_group = expected_group.replace(
+                        "${{ ", "${{ github.event_name == 'merge_group' && "
+                        "format('{0}-queue-{1}', github.workflow, github.sha) || ", 1)
+                    expected_cancellation = expected_cancellation.replace(
+                        "${{ ", "${{ github.event_name != 'merge_group' && ", 1)
                 self.assertEqual(value(workflow, "group", 2), expected_group)
                 self.assertEqual(value(workflow, "cancel-in-progress", 2), expected_cancellation)
 
@@ -4892,16 +4910,14 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
         trigger = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         expected = ["opened", "synchronize", "reopened", "ready_for_review",
                     "converted_to_draft", "edited"]
-        self.assertEqual(trigger.strip(), "pull_request:\n    types: [" + ", ".join(expected) + "]")
+        self.assertEqual(trigger.strip(), "merge_group:\n    types: [checks_requested]\n"
+                         "  pull_request:\n    types: [" + ", ".join(expected) + "]")
         ci_trigger = self.workflow.split("  pull_request:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
         self.assertEqual(set(value(ci_trigger, "types", 4).strip("[]").split(", ")),
                          set(expected) - {"edited"})
         self.assertEqual(base_match.CI_EVENTS, set(expected) - {"edited"})
         self.assertNotIn("pull_request_target", workflow)
         self.assertEqual(set(jobs(workflow)), {"base-retarget"})
-        self.assertEqual(value(workflow, "group", 2),
-                         "${{ github.workflow }}-${{ github.event.pull_request.number }}")
-        self.assertEqual(value(workflow, "cancel-in-progress", 2), "false")
 
     def test_base_retarget_check_always_computes_with_static_context(self):
         workflow = self.retarget_workflow()
@@ -4912,9 +4928,14 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
         self.assertEqual(value(job, "runs-on", 4), "ubuntu-24.04")
         permissions = workflow.split("\npermissions:\n", 1)[1].split("\nconcurrency:", 1)[0]
         self.assertEqual(permissions.strip(), "actions: read\n  contents: read\n  pull-requests: read")
-        checkout, check = steps(job)
+        queue, checkout, check = steps(job)
+        self.assertEqual(value(queue, "if", 8), "github.event_name == 'merge_group'")
+        self.assertEqual(value(queue, "HEAD_SHA", 10), "${{ github.event.merge_group.head_sha }}")
+        self.assertIn('"$HEAD_SHA" == "$GITHUB_SHA"', value(queue, "run", 8))
+        self.assertNotIn("pull_request", queue)
+        self.assertNotIn("github.token", queue)
         for step in (checkout, check):
-            self.assertIsNone(value(step, "if", 8))
+            self.assertEqual(value(step, "if", 8), "github.event_name == 'pull_request'")
             self.assertIsNone(value(step, "continue-on-error", 8))
         self.assertEqual(value(checkout, "uses", 8),
                          "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1")
@@ -5557,8 +5578,9 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
 
     def test_base_retarget_concurrency_never_cancels_running_guard(self):
         workflow = self.retarget_workflow()
-        self.assertEqual(value(workflow, "group", 2),
-                         "${{ github.workflow }}-${{ github.event.pull_request.number }}")
+        context = {"github.workflow": "Base retarget", "github.event_name": "pull_request",
+                   "github.event.pull_request.number": 17}
+        self.assertEqual(actions_eval(value(workflow, "group", 2), context), "Base retarget-17")
         self.assertEqual(value(workflow, "cancel-in-progress", 2), "false")
 
     def test_base_match_retarget_and_title_edit_require_new_ci(self):
@@ -6183,15 +6205,28 @@ class WorkflowAttributionPolicyTests(unittest.TestCase):
         self.assertIsNone(value(pr, "paths-ignore", 4))
 
     def test_side_lanes_reuse_the_trusted_classifier_and_required_skip_pattern(self):
+        def pr_classifier(block):
+            # Compare the entire PR bootstrap across workflows, including the lanes
+            # that do not subscribe to merge groups. Remove only the queue alternatives.
+            block = block.replace("Classify PR or merge group diff",
+                                  "Classify merge-base diff (all lanes for non-PR events)")
+            for prefix in ("github.event_name == 'merge_group' && github.repository",
+                           "github.event.merge_group.base_ref == 'refs/heads/devel' && 'devel'",
+                           "github.event.merge_group.base_sha", "github.event.merge_group.head_sha"):
+                block = block.replace(prefix + " || ", "")
+            return block.replace(
+                '{ [ "$CI_EVENT" != pull_request ] && [ "$CI_EVENT" != merge_group ]; } ||\n             ',
+                '[ "$CI_EVENT" != pull_request ] || ')
+
         performance = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
-        reference = jobs(performance)["changes"]
+        reference = pr_classifier(jobs(performance)["changes"])
         reference = reference.split("      - name: Classify server performance paths\n", 1)[0]
         reference = reference.replace(
             "      needs_server_perf: ${{ steps.server-paths.outputs.needs_server_perf }}\n", "", 1)
         native_steps = {}
         for filename in ("ci.yml", "asan.yml", "ucrt-attribution.yml"):
             workflow = (ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
-            classifier = jobs(workflow)["changes"]
+            classifier = pr_classifier(jobs(workflow)["changes"])
             # The native route is one extra trusted step; the shared classifier stays identical.
             classifier, _, native = classifier.partition("      - name: Classify native analysis paths\n")
             if native:
@@ -8516,6 +8551,133 @@ class WorkflowRunnerEfficiencyPolicyTests(unittest.TestCase):
     def setUpClass(cls):
         cls.workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files(ROOT)}
 
+    queue_workflows = ("ci.yml", "docs.yml", "performance.yml", "base-retarget.yml")
+    queue = {
+        "github.event_name": "merge_group", "github.repository": "owner/repo",
+        "github.event.merge_group.base_ref": "refs/heads/devel",
+        "github.event.merge_group.base_sha": "b" * 40, "github.event.merge_group.head_sha": "c" * 40,
+        "github.sha": "c" * 40, "github.ref": "refs/heads/gh-readonly-queue/devel/candidate",
+        "needs.changes.outputs.needs_cpp": "true", "needs.changes.outputs.needs_native": "true",
+    }
+
+    def test_merge_group_reports_every_required_devel_check(self):
+        producers = {}
+        for filename in self.queue_workflows:
+            workflow = load_yaml(self.workflows[filename])
+            with self.subTest(workflow=filename):
+                self.assertEqual(workflow["on"]["merge_group"], {"types": ["checks_requested"]})
+                concurrency = workflow["concurrency"]
+                context = {**self.queue, "github.workflow": workflow["name"]}
+                group = actions_eval(concurrency["group"], context)
+                self.assertIn(context["github.sha"], group)
+                self.assertIn(workflow["name"], group)
+                cancel = concurrency["cancel-in-progress"]
+                self.assertFalse(actions_eval(cancel, context) if isinstance(cancel, str) else cancel)
+            for job_id, job in workflow["jobs"].items():
+                self.assertNotRegex(json.dumps(job.get("env", {})), r"\brunner\.", job_id)
+                name = job.get("name", job_id)
+                systems = job["strategy"]["matrix"]["os"] if "${{ matrix.os }}" in name else [""]
+                for system in systems:
+                    check = name.replace("${{ matrix.os }}", system)
+                    if check in REQUIRED_DEVEL_CHECKS:
+                        with self.subTest(check=check):
+                            self.assertTrue(actions_eval(job.get("if", "success()"), self.queue))
+                            self.assertNotIn(check, producers)
+                        producers[check] = filename
+        self.assertCountEqual(producers, REQUIRED_DEVEL_CHECKS)
+        self.assertEqual(set(producers.values()), set(self.queue_workflows))
+
+    def test_merge_group_skips_comparisons_and_captures_reserved_for_other_events(self):
+        for filename, excluded in (
+                ("performance.yml", ("server-smoke-comparison", "qualification-capture")),
+                ("ci.yml", tuple(f"linux-gcc-build-{index}" for index in range(1, 5)))):
+            blocks = jobs(self.workflows[filename])
+            for job_id in excluded:
+                with self.subTest(job=job_id):
+                    self.assertFalse(actions_eval(value(blocks[job_id], "if", 4), self.queue))
+
+    def test_merge_group_uses_queue_revisions_without_pull_request_metadata(self):
+        for filename, extra in (("ci.yml", "native-paths"), ("performance.yml", "server-paths")):
+            job = load_yaml(self.workflows[filename])["jobs"]["changes"]
+            checkout, *classifiers = job["steps"]
+            self.assertEqual(str(checkout["with"]["fetch-depth"]), "0")
+            self.assertNotIn("ref", checkout["with"])
+            self.assertEqual([step["id"] for step in classifiers], ["paths", extra])
+            for step in classifiers:
+                with self.subTest(workflow=filename, classifier=step["id"]):
+                    env = {key: actions_eval(expr, self.queue) for key, expr in step["env"].items()}
+                    self.assertEqual(env, {
+                        "CI_EVENT": "merge_group", "CI_REPOSITORY": "owner/repo",
+                        "CI_HEAD_REPOSITORY": "owner/repo", "CI_BASE_REF": "devel",
+                        "CI_BASE_SHA": "b" * 40, "CI_HEAD_SHA": "c" * 40,
+                    })
+                    self.assertIn('git diff --quiet "$CI_BASE_SHA" "$CI_HEAD_SHA" --', step["run"])
+                    self.assertIn('git show "$CI_BASE_SHA:tools/ci/ci_paths.py"', step["run"])
+                    self.assertIn('[ "$CI_EVENT" != merge_group ]', step["run"])
+        ci = load_yaml(self.workflows["ci.yml"])["jobs"]
+        fast = {step.get("id"): step for step in ci["fast-compile"]["steps"]}
+        base = self.queue["github.event.merge_group.base_sha"]
+        self.assertEqual(actions_eval(fast["compare-base"]["env"]["CI_PAYLOAD_BASE"], self.queue), base)
+        self.assertEqual(actions_eval(fast["shader-scenes"]["env"]["CI_HEAD_SHA"], self.queue),
+                         self.queue["github.event.merge_group.head_sha"])
+        baselines = [step for step in ci["public-tree"]["steps"] if "BASE" in step.get("env", {})]
+        self.assertEqual(len(baselines), 4)
+        for step in baselines:
+            with self.subTest(step=step["name"]):
+                self.assertTrue(actions_eval(step.get("if", "success()"), self.queue))
+                self.assertEqual(actions_eval(step["env"]["BASE"], self.queue), base)
+
+    def test_merge_group_classifiers_diff_the_exact_pair(self):
+        import ci_paths
+
+        for classify in (ci_paths.classify, ci_paths.classify_native, ci_paths.classify_performance,
+                         ci_paths.classify_shader_scenes):
+            args = (() if classify is ci_paths.classify_shader_scenes
+                    else ("owner/repo", "owner/repo", "devel"))
+            history = [] if not args else ["false\n"]
+            with self.subTest(classifier=classify.__name__), patch.object(
+                    ci_paths.subprocess, "check_output", side_effect=[*history, b"README.md\0"]) as git:
+                result = classify(ROOT, "merge_group", "base", "head", *args)
+                self.assertFalse(result[0] if classify is ci_paths.classify else result)
+                self.assertEqual(git.call_args.args[0], [
+                    "git", "diff", "--name-only", "--no-renames", "-z", "base", "head", "--",
+                ])
+
+    def test_merge_group_cannot_write_caches_or_publish_pages(self):
+        # Use a trusted ref and a successful cache miss so only the event gate can stop a save.
+        context = {
+            **self.queue, "github.ref": "refs/heads/main", "matrix.shard": 1,
+            "env.CI_TOOLCHAIN_IMAGE": "", "steps.stage-deps.outputs.cacheable": "true",
+            "steps.stage.outputs.oversize": "false", "steps.compiler-cache.outcome": "success",
+            **{f"steps.{step}.outputs.cache-hit": "false" for step in (
+                "compiler-cache", "fast-deps", "tidy-cache", "restore", "sources")},
+        }
+        groups = {}
+        for filename in self.queue_workflows:
+            for job_id, job in load_yaml(self.workflows[filename])["jobs"].items():
+                groups[filename, job_id] = job
+        for action in ("sources", "packages"):
+            path = ROOT / "tools/ci" / action / "action.yml"
+            groups[action, "composite"] = load_yaml(path.read_text(encoding="utf-8"))["runs"]
+        writes = {"actions/cache/save", "actions/upload-pages-artifact", "actions/deploy-pages"}
+        found = set()
+        for location, group in groups.items():
+            for step in group.get("steps", []):
+                action = step.get("uses", "").split("@")[0]
+                self.assertNotEqual(action, "actions/cache", location)
+                if action not in writes:
+                    continue
+                found.add(action)
+                with self.subTest(location=location, action=action):
+                    condition = group["if"] if action == "actions/deploy-pages" else step["if"]
+                    self.assertFalse(actions_eval(condition, context))
+                    self.assertFalse(actions_eval(condition, {
+                        **context, "github.event_name": "pull_request",
+                        "github.event.pull_request.draft": False,
+                    }))
+                    self.assertTrue(actions_eval(condition, {**context, "github.event_name": "push"}))
+        self.assertEqual(found, writes)
+
     def test_actions_eval_matches_actions_operators(self):
         context = {"github.event_name": "push", "github.ref": "refs/heads/devel", "github.run_id": 7,
                    "github.event.pull_request.labels.*.name": ["CI:ASAN"]}
@@ -8599,7 +8761,8 @@ class WorkflowRunnerEfficiencyPolicyTests(unittest.TestCase):
         # Label events may only return once a job reads labels again.
         self.assertNotRegex(ci, r"github\.event\.label\b|pull_request\.labels")
         retarget = workflow_triggers(self.workflows["base-retarget.yml"])
-        self.assertEqual(retarget.strip(), "pull_request:\n    types: [" + ", ".join(types + ["edited"]) + "]")
+        self.assertEqual(retarget.strip(), "merge_group:\n    types: [checks_requested]\n"
+                         "  pull_request:\n    types: [" + ", ".join(types + ["edited"]) + "]")
         self.assertEqual(base_match.CI_EVENTS, frozenset(types))
 
     def test_heavy_jobs_skip_native_inert_prs_and_required_checks_still_report(self):

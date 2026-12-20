@@ -798,8 +798,8 @@ class RepositoryTests(unittest.TestCase):
         self.assertNotRegex(job, r"(?m)^    (?:if|needs|continue-on-error):")
         checkout = job.split("      - name: Check naming baseline", 1)[0]
         self.assertIn("          fetch-depth: 0\n", checkout)
-        self.assertIn("        if: github.event_name == 'pull_request'\n", step)
-        self.assertIn("          BASE: ${{ github.event.pull_request.base.sha }}\n", step)
+        self.assertIn("        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'\n", step)
+        self.assertIn("          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}\n", step)
         self.assertIn('checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_naming.py)', step)
         self.assertIn('git show "$BASE:tools/ci/check_naming.py" > "$RUNNER_TEMP/check_naming_base.py"', step)
         for checker in ('"$RUNNER_TEMP/check_naming_base.py"', "tools/ci/check_naming.py"):
