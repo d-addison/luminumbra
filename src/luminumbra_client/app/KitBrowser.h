@@ -7,10 +7,15 @@
 #include <luminumbra/rendering/StaticScene.h>
 #include <memory>
 
+namespace Luminumbra::Rendering {
+class MaterialLibrary;
+}
+
 namespace Luminumbra::Client::App {
 
 struct BrowserLod {
     std::string source, generation, digest, unsupported;
+    std::string libraryPin, bindings;
     std::map<std::string, std::string> finishes;
 };
 
@@ -31,6 +36,8 @@ struct KitPlacement {
     std::string bundle, kit, part;
     std::string pin; // The bundle's manifest pin, so the host joins against the same review.
     glm::dvec3 position{};
+    // World-space part at the requested pivot, without inspection rotation or debug colours.
+    std::shared_ptr<const Rendering::StaticDrawSnapshot> draws{};
 };
 
 struct KitPreview {
@@ -59,7 +66,7 @@ public:
     bool Place();
     void Clear();
     bool Active() const {
-        return prefab != nullptr;
+        return local != nullptr;
     }
     // A prop part is selected and a host placement handler exists.
     bool CanPlace() const {
@@ -72,17 +79,22 @@ public:
 
 private:
     Placement place;
-    std::filesystem::path project;
+    std::shared_ptr<const Rendering::StaticDrawSnapshot>
+    LoadLibraryPart(const BrowserLod& lod,
+                    const std::vector<KitLibrarySlot>& slots,
+                    const std::optional<KitProp>& prop);
+    std::filesystem::path project, registry;
+    std::map<std::string, std::shared_ptr<const Rendering::MaterialLibrary>> libraries;
     std::map<std::string, BrowserKit> kits;
     std::string selectedKit, selectedPart;
     std::size_t selectedLevel = 0;
-    std::shared_ptr<const Rendering::StaticPrefab> prefab;
+    std::shared_ptr<const Rendering::StaticDrawSnapshot> local;
+    std::uint64_t revision = 0;
     KitPreview current;
     Rendering::StaticMatrix4 lastPlacement{};
     bool lastFinish = false, placeable = false;
     glm::dvec3 center{}, pivot{};
     double distance = 0;
-    Rendering::StaticScene scene;
 };
 
 } // namespace Luminumbra::Client::App

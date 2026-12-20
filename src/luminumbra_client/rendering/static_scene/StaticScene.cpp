@@ -39,6 +39,16 @@ StaticMatrix4 Matrix(const glm::dmat4& matrix) {
         }
     return values;
 }
+StaticMatrix3 NormalMatrix(const glm::dmat3& matrix) {
+    StaticMatrix3 normal;
+    for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 3; ++r) {
+            const auto value = matrix[c][r];
+            GpuNumber(value);
+            normal[static_cast<std::size_t>(c * 3 + r)] = value;
+        }
+    return normal;
+}
 StaticBounds Bounds(const Authoring::PrefabBounds& source, const glm::dmat4& matrix) {
     StaticBounds bounds;
     for (unsigned mask = 0; mask < 8; ++mask) {
@@ -176,6 +186,32 @@ StaticFinish DecodeFinish(const nlohmann::json& value) {
     return result;
 }
 } // namespace
+
+std::shared_ptr<const StaticDrawSnapshot> PlaceStaticDraws(const StaticDrawSnapshot& source,
+                                                           const std::string& instance,
+                                                           const StaticMatrix4& placement,
+                                                           std::uint64_t revision) {
+    Require(Authoring::Detail::Identifier(instance) && source.draws.size() <= kDrawLimit,
+            "Invalid static part instance");
+    const auto transform = Matrix(placement);
+    auto snapshot = std::make_shared<StaticDrawSnapshot>(source);
+    snapshot->revision = revision;
+    for (auto& draw : snapshot->draws) {
+        Require(draw.mesh && draw.material, "Missing static part mesh or material");
+        draw.key.instance_id = instance;
+        const auto model = transform * Matrix(draw.model);
+        Authoring::Detail::Affine(model);
+        draw.model = Matrix(model);
+        const glm::dmat3 linear(model);
+        draw.normal = NormalMatrix(glm::transpose(glm::inverse(linear)));
+        draw.reverse_front_face = glm::determinant(linear) < 0;
+        const auto& box = draw.mesh->bounds;
+        draw.world_bounds = Bounds({{box.minimum[0], box.minimum[1], box.minimum[2]},
+                                    {box.maximum[0], box.maximum[1], box.maximum[2]}},
+                                   model);
+    }
+    return snapshot;
+}
 
 struct StaticPrefab::Impl {
     std::shared_ptr<const Authoring::PrefabAsset> asset;
@@ -372,13 +408,7 @@ struct StaticScene::Impl {
                 component.reverse_front_face =
                     glm::determinant(glm::dmat3(component.world_matrix)) < 0;
                 const auto model = Matrix(component.world_matrix);
-                StaticMatrix3 normal;
-                for (int c = 0; c < 3; ++c)
-                    for (int r = 0; r < 3; ++r) {
-                        const auto value = component.normal_matrix[c][r];
-                        GpuNumber(value);
-                        normal[static_cast<std::size_t>(c * 3 + r)] = value;
-                    }
+                const auto normal = NormalMatrix(component.normal_matrix);
                 for (std::size_t i = 0; i < node.draws.size(); ++i) {
                     Require(snapshot->draws.size() < kDrawLimit,
                             "Static scene draw budget exceeded");

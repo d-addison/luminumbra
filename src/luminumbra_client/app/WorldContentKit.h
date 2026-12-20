@@ -143,6 +143,10 @@ struct VariationSets {
     VariationPools soundscape;
 };
 
+struct KitLibrarySlot {
+    std::string name, pin, id, strip, finish;
+};
+
 struct WorldContentKit {
     static constexpr int materialVersion = 1;
     static constexpr int acousticVersion = 1;
@@ -150,6 +154,8 @@ struct WorldContentKit {
     std::string kitId;
     KitBundle bundle;                              // {0,1} unless a v2 kit is split.
     std::map<std::string, std::string> glbDigests; // GLB key to sha256, for bundle merging.
+    // Taken from the pinned GLB, independent of any compiled cache receipt.
+    std::map<std::string, std::vector<KitLibrarySlot>> librarySlots;
     std::map<std::string, KitPart> parts;
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
     std::map<std::string, std::vector<std::string>> speciesVariants;

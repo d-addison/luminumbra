@@ -30,6 +30,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/HangWatchdog.h"
 #include "app/InputCallbacks.h"
 #include "app/KitBrowserPanel.h"
+#include "app/KitGroundDraws.h"
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
 #include "app/QualificationBake.h"
@@ -4170,19 +4171,25 @@ int main(int argc, char* argv[]) {
     AuthoringPreview authoringPreview;
     // Place spawns the game item whose render reference names the pinned part, through the
     // ground object path, with the same rules as any other ground spawn.
+    KitGroundDraws kitGround;
+    std::uint64_t placedGroundId = 0;
     const auto placeKitItem = luminumbra::game::PlaceKitItems(
         [&] { return luminumbra::game::KitItemJoin::Load(root_dir); },
         [&](const luminumbra::game::ItemDefinition& item, const glm::dvec3& at) {
-            return gameSession && gameSession->SpawnGroundObject(item.type,
-                                                                 Luminumbra::Vec3(glm::vec3(at)),
-                                                                 item.despawn_after,
-                                                                 item.payload) != 0;
+            if (!gameSession)
+                return false;
+            placedGroundId = gameSession->SpawnGroundObject(
+                item.type, Luminumbra::Vec3(glm::vec3(at)), item.despawn_after, item.payload);
+            return placedGroundId != 0;
         },
         [](const std::string& reason) {
             LUMINUMBRA_CORE_WARN("Kit browser placement refused: {}", reason);
         });
-    KitBrowserPanel kitBrowser(root_dir, [placeKitItem](const KitPlacement& request) {
-        return placeKitItem({request.bundle, request.part, request.pin, request.position});
+    KitBrowserPanel kitBrowser(root_dir, [&](const KitPlacement& request) {
+        if (!placeKitItem({request.bundle, request.part, request.pin, request.position}))
+            return false;
+        kitGround.Track(placedGroundId, request);
+        return true;
     });
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
@@ -5929,10 +5936,14 @@ int main(int argc, char* argv[]) {
                                                             : gameStateManager.GetCurrentState();
 
         try {
-            kitBrowser.BeginFrame(renderPipeline,
-                                  currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
-                                      developerConsole.Widgets().Visible("assets.kits"),
-                                  currentState == GameState::IN_GAME && g_app.capture.scene_active);
+            kitBrowser.BeginFrame(
+                renderPipeline,
+                currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
+                    developerConsole.Widgets().Visible("assets.kits"),
+                currentState == GameState::IN_GAME && g_app.capture.scene_active,
+                kitGround.Snapshot(currentState == GameState::IN_GAME && gameSession
+                                       ? &gameSession->GetGroundObjects()
+                                       : nullptr));
         } catch (const std::exception& error) {
             LUMINUMBRA_CORE_ERROR("Kit preview refused: {}", error.what());
             exit_code = 2;

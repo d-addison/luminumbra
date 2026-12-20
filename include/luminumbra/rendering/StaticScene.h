@@ -192,6 +192,13 @@ struct StaticDrawSnapshot {
     std::vector<StaticDraw>
         draws; // Stable instance ID, authored parent-first node, primitive order.
 };
+// Place an immutable group of draws, preserving the authored transforms and
+// shared resources. Recompute bounds from local meshes to avoid AABB inflation.
+std::shared_ptr<const StaticDrawSnapshot> PlaceStaticDraws(const StaticDrawSnapshot& source,
+                                                           const std::string& instance,
+                                                           const StaticMatrix4& placement,
+                                                           std::uint64_t revision);
+
 struct StaticLocalMatrixUpdate {
     std::string instance_id, node_id;
     StaticMatrix4 local = kStaticIdentity;
