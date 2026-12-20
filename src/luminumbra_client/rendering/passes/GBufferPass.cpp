@@ -856,6 +856,7 @@ void GBufferPass::destroy_gbuffer(RenderResourceRegistry& registry) {
 }
 
 void GBufferPass::destroy_instanced_static_mesh() {
+    m_runtime_glass.clear();
     m_instances.reset();
 }
 
@@ -874,6 +875,7 @@ void GBufferPass::reset_shaders() {
     m_bodyCaster = nullptr;
     m_bodyShader.reset();
     m_static_glass = {};
+    m_runtime_glass.clear();
     m_authored_pass.reset();
     // Detach the generation observers before destroying their Shader owners.
     m_geometry_far_uniforms.Cache(nullptr);
@@ -936,8 +938,9 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             }
         };
     ReplayRollback rollback(std::move(restore));
-    // Only publish glass for a successfully prepared, visible authored layer.
+    // An isolated or refused frame must not redraw either source of glass.
     m_static_glass = {};
+    m_runtime_glass.clear();
     GBufferDrawStats stats;
     // Direct pass hosts need not populate ctx.registry. Never let a missing
     // or retired offscreen target fall through to a window draw.
@@ -1791,6 +1794,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     if (m_impostorSelection.Finish())
         impostorInstances.resize(m_impostorSelection.size());
     const bool cull_was_enabled = caller.cull_enabled;
+    // A debug surface replay traverses the same batches again.
+    m_runtime_glass.clear();
     const auto submitBatch = [&](const InstanceBatchCached& batch) {
         const std::vector<glm::mat4>& matrices = batch.mats;
         Mesh* mesh = batch.mesh;
@@ -1862,6 +1867,19 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                           .provenance = unattributed ? DiagnosticProvenance::Unsupported
                                                      : DiagnosticProvenance::Mesh,
                           .generated_mesh = generated_key};
+        }
+        if (mesh->material.alpha_mode == Authoring::LMeshAlphaMode::Blend) {
+            // Forward glass samples the opaque snapshot. Writing its depth here
+            // would both hide the background and reject the later glass draw.
+            m_runtime_glass.push_back({mesh->geometry(),
+                                       mesh->indexCount,
+                                       mesh->material,
+                                       mesh->glass,
+                                       matrices,
+                                       std::string(submission.mesh_path),
+                                       std::move(generated_key),
+                                       submission.lod});
+            return;
         }
         const auto join = [&](Rhi::ProgramHandle) {
             if (capture)

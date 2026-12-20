@@ -5314,8 +5314,12 @@ TEST(PassContext, RuntimeMeshGlassFiltersAndAttenuatesTheOpaqueSnapshot) {
     EXPECT_GT(energy(clear), 250000);
     EXPECT_LT(energy(frosted), energy(clear) / 2);
 
-    // Orthographic projection and a rotated normal give a four-pixel shift at IOR 2.
+    // The rotated normal gives two and four pixels of displacement on this chart.
     optics.roughness = 0;
+    optics.ior = 4.f / 3.f;
+    const auto shifted = render();
+    EXPECT_NEAR(sample(shifted, 33), sample(clear, 35), 10);
+    EXPECT_NEAR(sample(shifted, 34), sample(clear, 36), 10);
     optics.ior = 2;
     const auto refracted = render();
     EXPECT_GT(sample(clear, 33) - sample(refracted, 33), 150);
@@ -5338,6 +5342,15 @@ TEST(PassContext, RuntimeMeshGlassFiltersAndAttenuatesTheOpaqueSnapshot) {
     EXPECT_NEAR(sample(thick, 33, 2), sample(clear, 33, 2), 2);
     optics.attenuation_distance = 0;
     EXPECT_EQ(render(), clear);
+
+    // Mirroring changes winding. Doubling the normal scale doubles the optical path.
+    entities.patch<C::TransformComponent>(entity,
+                                          [](auto& transform) { transform.scale = {-1, 1, 2}; });
+    optics.thickness = .5f;
+    optics.attenuation_distance = .5f;
+    const auto scaled = render();
+    EXPECT_NEAR(sample(scaled, 33), sample(thick, 33), 2);
+    EXPECT_NEAR(sample(scaled, 33, 2), sample(thick, 33, 2), 2);
 
     isolation.layer_mask = 0;
     geometry.execute_external(ctx, entities, input);

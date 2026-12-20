@@ -38,6 +38,27 @@ transmission. Each index is stored plus one, with zero indicating no map.
 All maps use a single UV set. Older exact-size readers reject the trailer.
 Existing extension-free files retain their original bytes.
 
+At runtime, visible BLEND instances skip opaque depth writes and enter the
+weighted glass pass. Standalone meshes use the compiled base colour, coverage
+and emission factors. The source texture indices identify maps in the original
+glTF file. The runtime mesh loader has no image bindings for them, so use a
+static prefab for textured glass.
+
+With a `GLS1` trailer, roughness widens the blur of the lit opaque snapshot.
+The index of refraction and transformed thickness control the sample offset.
+The transmitted colour is multiplied by
+`attenuationColor ^ (worldThickness / attenuationDistance)` per channel.
+Omitting the distance disables absorption. Transmission blends this result
+with the tinted surface contribution before the Fresnel highlight. Base alpha
+controls coverage independently. Without the trailer, BLEND instances use
+the legacy glass tint and highlight.
+
+**Known OIT limitation.** A transparent object behind a pane is absent from
+the opaque snapshot. Its image cannot be refracted, blurred or tinted through
+that pane. Overlapping glass shares the same snapshot and contributes to a
+weighted average. Use opaque or masked geometry for details that must appear
+in the refraction.
+
 Selected primitives with differing compiled material records cannot share a
 single output. Use `--primitive N` for each part. This zero-based index counts
 source primitives across mesh definitions. Every selected scene instance of

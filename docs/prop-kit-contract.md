@@ -508,8 +508,8 @@ set `metallicFactor` to 0 and add
 [`KHR_materials_transmission`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_transmission).
 The base alpha now represents coverage in (0, 1], multiplied by texture
 alpha. Use 1 for an unbroken slab. Extension-free glass keeps its original
-shading and coverage rules. Only static `kit` glass admits these three
-extensions (`morph` keeps its ban on transmission).
+shading and coverage rules. Static kits and standalone static meshes admit
+these three extensions. Morph targets still exclude transmission.
 
 | Material input | Kit limits and interpretation |
 | --- | --- |
@@ -560,6 +560,11 @@ screen edge, the shader fades to the unshifted sharp sample. Off-screen
 content, water and other glass are unavailable, and opaque foreground edges
 can leak into the displaced sample. Shared reverse-Z depth still hides
 occluded glass.
+
+**Known OIT limitation.** Transparent occluders behind glass are missing
+from the opaque snapshot. A second pane may contribute to the weighted
+composite, but the front pane cannot refract or attenuate its image. This
+also applies to [standalone runtime meshes](static-mesh-import.md).
 
 The approximation uses the authored thickness scaled by the distance
 between transformed parallel faces along the normal as the path length

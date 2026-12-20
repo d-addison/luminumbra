@@ -422,7 +422,8 @@ TEST(DiagnosticAttribution, DeferredVertexSiblingsSelectVariantsAndUploadInteger
     Contains(instances, "std::numeric_limits<std::int32_t>::max()");
     Before(instances, "diagnostic_static_mesh_index_count", "encoder.draw_instances(");
     const auto adapter = Read(kGBufferAdapter);
-    Contains(Body(adapter, "bool valid_instances("), "std::numeric_limits<GLsizei>::max()");
+    Contains(Body(adapter, "bool valid_instances("), "Gl::valid_static_mesh(mesh, batch.indices)");
+    Contains(Body(adapter, "bool Gl::valid_static_mesh("), "std::numeric_limits<GLsizei>::max()");
     Before(Body(adapter, "bool Gl::draw_instances("),
            "valid_instances(",
            "glDrawElementsInstancedBaseInstance");
@@ -3810,9 +3811,17 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(entry, "PaneCoverageRefusal pane_coverage;");
     Before(entry, "graphics().draw_glass(", "pane_coverage.disarm();");
     Contains(Body(source, "class PaneCoverageRefusal"), "\"glass_accumulation_unavailable\"");
-    // Re-pinned for static kit glass and refractive glass slab refraction/blur/absorption.
-    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw)), 0x9106bb4b56f8cb42ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x244972f865ee8776ull);
+    Before(draw, "valid_runtime_glass", "glClearBufferfv(GL_COLOR, 0");
+    Before(draw, "diagnostic_attachment.emplace(", "draw_runtime_glass(");
+    const auto runtime = Body(adapter, "void draw_runtime_glass(");
+    const auto instances = Body(runtime, "for (const auto& model : batch.models)");
+    Before(instances, "capture->write_current(", "AttributedGl::Submit(glDrawElements,");
+    Contains(instances, ".mesh_path = batch.mesh_path");
+    Contains(instances, ".generated_mesh = batch.generated_mesh");
+    Contains(instances, ".lod = batch.lod");
+    Contains(instances, ".pass = DiagnosticPass::Forward");
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0x6e37f92a734f2f69ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x0a1f2e1f0da07398ull);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
                          Body(adapter, "bool Gl::resolve_glass(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);

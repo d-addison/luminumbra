@@ -354,7 +354,8 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
         impl.lighting->copy_lighting_color_to_opaque_texture(context);
         context.view = glm::make_mat4(view.view().data());
         context.projection = glm::make_mat4(view.projection().data());
-        const GlassOitPassInput input{.root_path = impl.resource_root, .meshes = stats.glass};
+        const GlassOitPassInput input{.root_path = impl.resource_root,
+                                      .meshes = {.authored = stats.glass}};
         impl.glass.execute_accum(context, input);
         if (!impl.glass.accumulated())
             throw std::runtime_error("Static glass accumulation failed");
