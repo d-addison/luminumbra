@@ -390,6 +390,12 @@ void RenderPipeline::set_canopy(Canopy tree) {
     m_canopy = std::make_shared<const Canopy>(std::move(tree));
 }
 
+float RenderPipeline::tree_height_bound() const {
+    if (m_canopy)
+        return m_canopy->center.y + m_canopy->radius;
+    return m_treeImpostorRadius > 0 ? m_treeImpostorCenter.y + m_treeImpostorRadius : 0;
+}
+
 CanopySource RenderPipeline::canopy_source(const glm::vec3& camera) const {
     return m_gbuffer_pass->canopy_source(camera, tree_impostor_enabled());
 }

@@ -277,6 +277,52 @@ pass. Defer variety if batching, alpha clipping and culling cannot pay for it.
 No save changes. Adding simulated plants or changing grazing rates would
 require separate authority and persistence review.
 
+### Landmark sightlines and trails
+
+Build a `Rendering::LandmarkVolumes` snapshot from
+`src/luminumbra_client/rendering/LandmarkVolumes.h` in world XZ metres. Publish it with
+`FoliagePass::set_landmark_volumes` after world entry clears previous terrain
+and before world dressing dispatch. Keep
+authored instances in the scene and reserve their sites before scattering.
+These rules operate independently of camera position, light selection and LOD.
+
+```cpp
+Luminumbra::Rendering::LandmarkVolumes rules;
+rules.protect_radius({40, 0}, 4, 0);
+rules.protect_cone({{0, 0}, {40, 0}, 0.1f}, 0.5f);
+rules.frame({{0, 0}, {40, 0}, 0.3f});
+foliage.set_landmark_volumes(rules);
+```
+
+The radius and finite cone include their boundaries. A cone's slope gives
+its half-width per metre along the eye-to-landmark axis. Protection rejects
+anchors whose height above support exceeds the ceiling. Cover uses the
+jittered card height, trees use the scaled canopy or atlas sphere top, and
+rocks and bushes use the settled palette top. Missing bounds count as tall.
+Framing retains a fraction equal to lateral distance divided by local
+half-width, capped at one. Overlapping frames use the lowest fraction and
+one stable rank per candidate.
+
+Passing `{}` retires cached cover and outstanding worker results on the next
+rebuild. Trees, rocks and bushes take the snapshot once per dressing pass.
+Recompute dressing with no snapshot to restore the original placement stream.
+Neither filter advances the scatter generator or changes structure stamps,
+wildlife, saved state or authority hashes.
+
+For cosmetic markers call `rules.attract(path, corridor, per_segment, seed, height)`.
+Order the polyline toward the landmark. The result contains XZ anchors for
+the caller to ground and bind to parts. Each segment gets evenly spaced
+candidates with seeded perpendicular offsets inside the corridor distance.
+Filtering a candidate leaves later positions unchanged. Invalid dimensions,
+nonfinite inputs, coincident adjacent points and requests outside 1–4096
+total candidates throw `std::invalid_argument`.
+
+An authority placement rule may explicitly call
+`rules.allows_prop(prop, world_contact, height)` with an admitted kit v2
+prop at unit scale. The query conservatively encloses its footprint around
+the contact centroid for any yaw and applies only protection. The caller
+owns site admission and any resulting authority changes.
+
 ## 3. Terrain layers and materials
 
 **Today.** `common/world/MaterialRegistry.h` bridges names to bytes and

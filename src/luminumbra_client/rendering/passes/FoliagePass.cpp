@@ -399,7 +399,8 @@ const std::vector<glm::vec4>* FoliagePass::prepare_ground_samples(const ChunkSca
     // allocating a snapshot when the shared executor is already flooded.
     if (!m_ground_queue_available || !m_ground_queue.can_enqueue(surface_key))
         return nullptr;
-    FoliageGroundRequest input{surface_key, version, chunk, {}, m_cover, m_density_scale};
+    FoliageGroundRequest input{
+        surface_key, version, chunk, {}, m_cover, m_density_scale, m_landmarks};
     const auto column = m_ground_meshes.find(key);
     if (column != m_ground_meshes.end()) {
         const auto count = column->second.meshes.size();
@@ -567,6 +568,15 @@ void FoliagePass::destroy_compute() {
     m_instances_from_gpu_readback = false;
     m_readback_submitted_generation = 0;
     m_scatter_built = false;
+}
+
+void FoliagePass::set_landmark_volumes(LandmarkVolumes volumes) {
+    if (volumes.empty() && !m_landmarks)
+        return;
+    m_landmarks =
+        volumes.empty() ? nullptr : std::make_shared<const LandmarkVolumes>(std::move(volumes));
+    invalidate_placement();
+    m_qualification = {};
 }
 
 bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
@@ -1053,7 +1063,7 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
         surface->second.support_revision == ground_version(chunk).mesh)
         samples = &surface->second.samples;
 
-    const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale);
+    const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale, m_landmarks.get());
     if (Attribution::foliage_frame_active())
         m_rebuild_attribution.surface_samples += placement_data.count;
     for (std::uint32_t idx = 0; idx < placement_data.count; ++idx) {
@@ -1075,7 +1085,7 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
         rec.pos[1] = sample.y;
         rec.pos[2] = sample.z;
         // Slight per-instance size jitter (deterministic).
-        const float size_jit = 0.8f + 0.4f * hash_unit(splitmix64(h3 ^ 0x123456789ABCDEFull));
+        const float size_jit = foliage_size_jitter(h3);
         rec.size[0] = arch.half_width * size_jit;
         rec.size[1] = arch.height * size_jit;
 
@@ -1197,7 +1207,8 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     std::array<bool, kMaxGpuChunks> dirty_slots{};
     for (const auto* admitted_chunk : admitted) {
         const auto& chunk = *admitted_chunk;
-        const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale);
+        const FoliagePlacement placement_data(
+            chunk, m_cover.get(), m_density_scale, m_landmarks.get());
 
         const std::uint64_t key =
             detail::pack_foliage_chunk_key(chunk.chunk_xz.x, chunk.chunk_xz.y);

@@ -7,8 +7,11 @@
 #include "luminumbra_common/systems/CreatureProcgen.h"   // genome -> body-proportion build
 #include "luminumbra_common/systems/PlantGrowthSystem.h" //  phenotype/genome
 
+#include "rendering/LandmarkVolumes.h"
+
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 
 namespace Luminumbra::Client {
@@ -46,6 +49,24 @@ std::optional<float> PropGround(const WorldDressingParams& params,
         above = below;
     }
     return std::nullopt;
+}
+
+// The stream state after the last draw is already unique to this candidate.
+// Reading it as a site key preserves every draw and cap, even for rejected sites.
+bool KeepScatter(const Rendering::LandmarkVolumes& volumes,
+                 glm::vec3 position,
+                 float top,
+                 float scale,
+                 float settle,
+                 std::uint64_t site) {
+    const float height = top > 0 && std::isfinite(top) ? std::max(0.f, top * scale - settle)
+                                                       : std::numeric_limits<float>::max();
+    return volumes.allows({position.x, position.z}, height, site);
+}
+
+float PaletteTop(const std::vector<float>& tops, int index) {
+    const auto slot = static_cast<std::size_t>(index);
+    return slot < tops.size() ? tops[slot] : 0.f;
 }
 
 // The legacy per-candidate frand: a SplitMix64 step over the SHARED scatter
@@ -177,6 +198,10 @@ std::vector<TreePlacement> ComputeTreePlacements(const WorldDressingParams& para
             if (!ground || *ground < min_ground)
                 continue;
             t.position.y = *ground;
+            if (params.landmarks &&
+                !KeepScatter(
+                    *params.landmarks, t.position, params.tree_height_m, t.eff_scale, 0, rng))
+                continue;
             out.push_back(t);
         }
     }
@@ -233,7 +258,15 @@ std::vector<RockPlacement> ComputeRockPlacements(const WorldDressingParams& para
             const auto ground = PropGround(params, cbs, rx, hC, rz);
             if (!ground || *ground <= min_ground)
                 continue;
-            r.position = glm::vec3(rx, *ground - 0.35f * s, rz);
+            const float settle = 0.35f * s;
+            r.position = glm::vec3(rx, *ground - settle, rz);
+            if (params.landmarks && !KeepScatter(*params.landmarks,
+                                                 r.position,
+                                                 PaletteTop(params.rock_tops, pidx),
+                                                 r.scale.y,
+                                                 settle,
+                                                 rng))
+                continue;
             out.push_back(r);
         }
     }
@@ -296,7 +329,15 @@ std::vector<BushPlacement> ComputeBushPlacements(const WorldDressingParams& para
             const auto ground = PropGround(params, cbs, bx, hC, bz);
             if (!ground || *ground <= min_ground)
                 continue;
-            b.position = glm::vec3(bx, *ground - 0.12f * s, bz);
+            const float settle = 0.12f * s;
+            b.position = glm::vec3(bx, *ground - settle, bz);
+            if (params.landmarks && !KeepScatter(*params.landmarks,
+                                                 b.position,
+                                                 PaletteTop(params.bush_tops, pidx),
+                                                 b.scale.y,
+                                                 settle,
+                                                 rng))
+                continue;
             out.push_back(b);
         }
     }

@@ -2005,6 +2005,7 @@ public:
     // camera-facing quad per far tree sampling it. Read-only accessors for GBufferPass.
     // Optional authored replacement, supplied by the content owner before startup.
     void set_canopy(Canopy tree);
+    float tree_height_bound() const;
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
         return m_treeImpostorsEnabled && m_treeImpostorCoverage.usable();

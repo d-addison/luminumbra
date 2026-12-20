@@ -64,6 +64,8 @@ struct ProcgenPlantState {
     int treePaletteCount = 0;
     int rockPaletteCount = 0;
     int bushPaletteCount = 0;
+    std::vector<float> rockTops;
+    std::vector<float> bushTops;
 };
 
 // Instanced-mesh material-key suffixes the palette builders register bark/leaf

@@ -268,6 +268,13 @@ public:
         return m_foliage_build_backlog;
     }
 
+    // Publish before dispatching world dressing. An empty snapshot restores
+    // ordinary scatter on the next rebuild, including previously resident slots.
+    void set_landmark_volumes(LandmarkVolumes volumes);
+    std::shared_ptr<const LandmarkVolumes> landmark_volumes() const {
+        return m_landmarks;
+    }
+
     // Compile once per world. Only callers without a biome table use the standalone palette.
     // On failure the pass stays empty (no foliage). Returns true on success.
     bool load_scatter_set(const std::filesystem::path& json_path,
@@ -628,6 +635,7 @@ private:
     bool m_instances_from_gpu_readback = false;
 
     std::shared_ptr<const GroundCover> m_cover;
+    std::shared_ptr<const LandmarkVolumes> m_landmarks;
     RustleSource m_rustle;
     std::uint64_t m_rustle_column = 0;
     std::uint32_t column_quota(const ChunkScatter& chunk, const glm::vec3& camera) const;

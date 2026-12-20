@@ -4786,6 +4786,8 @@ int main(int argc, char* argv[]) {
             g_camera->Zoom = g_systemConfig.user().fov; // user.video.fov
             if (g_app.loading.world_render_data_initialized) {
                 renderPipeline.clear_all_chunk_data();
+                if (auto* foliage = renderPipeline.foliage())
+                    foliage->set_landmark_volumes({});
             }
             g_app.loading.world_render_data_initialized = true;
         }
@@ -6756,6 +6758,13 @@ int main(int argc, char* argv[]) {
                         dparams.tree_palette_count = g_procgen.treePaletteCount;
                         dparams.rock_palette_count = g_procgen.rockPaletteCount;
                         dparams.bush_palette_count = g_procgen.bushPaletteCount;
+                        if (const auto* foliage = renderPipeline.foliage())
+                            dparams.landmarks = foliage->landmark_volumes();
+                        if (dparams.landmarks) {
+                            dparams.tree_height_m = renderPipeline.tree_height_bound();
+                            dparams.rock_tops = g_procgen.rockTops;
+                            dparams.bush_tops = g_procgen.bushTops;
+                        }
                         dparams.compute_wildlife = pending->wildlife_ok;
                         {
                             // Full control: ambient spawn count/speeds from systems.json
