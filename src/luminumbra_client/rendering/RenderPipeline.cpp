@@ -6600,6 +6600,16 @@ bool RenderPipeline::load_skinned_texture_set(const std::filesystem::path& albed
 void RenderPipeline::init_static_model_texture_array() {
     const int res = kStaticModelTextureResolution;
     const int layers = kStaticModelTextureLayers;
+    // At grazing angles an isotropic mip averages across the gaps between
+    // leaves even when they span several pixels along the row. Keep opacity,
+    // normals and surface properties on the same bounded footprint.
+    GLfloat anisotropy = 1.0f;
+    if (GLAD_GL_VERSION_4_6 ||
+        glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") == GLFW_TRUE ||
+        glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE) {
+        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &anisotropy);
+        anisotropy = std::clamp(anisotropy, 1.0f, 8.0f);
+    }
     for (int kind = 0; kind < 3; ++kind) {
         auto& texture = kind == 0
                             ? m_staticModelTextureArray
@@ -6637,6 +6647,8 @@ void RenderPipeline::init_static_model_texture_array() {
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        if (anisotropy > 1.0f)
+            glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, anisotropy);
         glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     }
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
