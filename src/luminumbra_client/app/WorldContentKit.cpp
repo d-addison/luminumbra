@@ -480,7 +480,6 @@ void CheckVersions(const Json& document) {
             "unsupported acoustic version");
 }
 
-<<<<<<< HEAD
 using Bytes = std::span<const std::uint8_t>;
 
 std::uint32_t Word(Bytes data, std::size_t offset, bool bigEndian = false) {

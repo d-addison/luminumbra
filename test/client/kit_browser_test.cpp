@@ -350,7 +350,7 @@ TEST(KitBrowser, LibraryLodsSharePixelsAndFinishOverlayIsTemporary) {
     ASSERT_EQ(rail.draws->draws.size(), 1u);
     const auto first = rail.draws->draws.front().material;
     ASSERT_NE(first->library, nullptr);
-    EXPECT_EQ(first->first_layer, 3u);
+    EXPECT_EQ(first->library_entry, 1u);
     EXPECT_EQ(first->strip_v[0], .0625f);
     EXPECT_FALSE(browser.Frame(glm::dmat4(1), 30, true).draws->draws.front().material->library);
     EXPECT_EQ(browser.Frame(glm::dmat4(1), 30, false).draws->draws.front().material, first);
@@ -504,7 +504,7 @@ TEST(KitBrowserCapture, PlacedLibraryTrimMatchesOrdinaryTwin) {
     ASSERT_GT(std::ranges::count(twin.coverage8, 1), 1900);
     ASSERT_EQ(linked.coverage8, twin.coverage8);
     EXPECT_EQ(twin.uploaded_textures, 0u);
-    EXPECT_EQ(linked.uploaded_textures, 1u);
+    EXPECT_EQ(linked.uploaded_textures, 2u);
     // Permit one G-buffer quantization step and two display levels for the
     // encoded flat normal (128,128,255) versus the twin's geometric normal.
     float materialError = 0;

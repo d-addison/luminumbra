@@ -69,6 +69,7 @@
 #include "rendering/PerfLeverEnvironment.h"
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
+#include "rendering/rhi/gl/LegacyResources.h"
 #include "rendering/rhi/gl/Resources.h"
 #include "rhi/FarDraw.h"
 #include "rhi/Replay.h"
@@ -410,8 +411,13 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
 }
 
 float RenderPipeline::tree_height_bound() const {
-    if (m_canopy)
-        return m_canopy->center.y + m_canopy->radius;
+    float bound = 0.0f;
+    for (const auto& canopy : m_canopies) {
+        if (canopy)
+            bound = std::max(bound, canopy->center.y + canopy->radius);
+    }
+    if (bound > 0.0f)
+        return bound;
     return m_treeImpostorRadius > 0 ? m_treeImpostorCenter.y + m_treeImpostorRadius : 0;
 }
 
@@ -6658,12 +6664,11 @@ void RenderPipeline::init_static_model_texture_array() {
     // At grazing angles an isotropic mip averages across the gaps between
     // leaves even when they span several pixels along the row. Keep opacity,
     // normals and surface properties on the same bounded footprint.
-    GLfloat anisotropy = 1.0f;
+    float anisotropy = 1.0f;
     if (GLAD_GL_VERSION_4_6 ||
         glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") == GLFW_TRUE ||
         glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE) {
-        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &anisotropy);
-        anisotropy = std::clamp(anisotropy, 1.0f, 8.0f);
+        anisotropy = Rhi::Gl::query_max_texture_anisotropy(8.0f);
     }
     for (int kind = 0; kind < 3; ++kind) {
         auto& texture = kind == 0
@@ -6702,8 +6707,7 @@ void RenderPipeline::init_static_model_texture_array() {
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        if (anisotropy > 1.0f)
-            glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, anisotropy);
+        Rhi::Gl::set_bound_texture_array_anisotropy(anisotropy);
         glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     }
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
