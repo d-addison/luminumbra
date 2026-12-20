@@ -313,11 +313,12 @@ class PartsLibraryTest(unittest.TestCase):
         sidecar = Path(f"{mesh}.0.ktx2")
         sidecar.write_bytes(b"original")
         binding = dict(material=0, role="normalTexture")
-        expected = [dict(binding, image=2, sha256=identity(sidecar)["sha256"], source_bytes=8)]
+        expected = [dict(binding, image=2, kind="normal", sha256=identity(sidecar)["sha256"],
+                         source_bytes=8)]
         index = Path(f"{mesh}.textures.json")
 
         def update():
-            row = dict(image=2, suffix=".0.ktx2", source_bytes=8, ktx2_bytes=8,
+            row = dict(image=2, kind="normal", suffix=".0.ktx2", source_bytes=8, ktx2_bytes=8,
                        rgba8_bytes=64, desktop_bytes=16, sha256=identity(sidecar)["sha256"])
             index.write_text(json.dumps(dict(schema="luminumbra.kit_textures.v1", maps=[row],
                                              bindings=[dict(binding, map=0)])), encoding="utf-8")

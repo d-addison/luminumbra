@@ -115,7 +115,7 @@ def rgbe(red, green, blue):
     return bytes((int(red * scale), int(green * scale), int(blue * scale), exponent + 128))
 
 
-def producer_maps(root, original, direct, basis, process):
+def producer_maps(processor, root, original, direct, basis, process):
     # Distinguish passthrough from a deterministic re-encode of the same PNG.
     supplied = [b.replace(b"luminumbra.payloadSha256", b"unrelated_.payloadSha256")
                 for b in direct]
@@ -123,6 +123,10 @@ def producer_maps(root, original, direct, basis, process):
     path = root / "producer.glb"
     doc, binary = twin(original, supplied, path, fallback=True, extension=DIRECT)
     assert process("producer", mode="bc") == supplied
+    subprocess.run([sys.executable, "-B", Path(__file__).with_name("validate_glb.py"),
+                    "--profile", "kit", path],
+                   env=dict(os.environ, LUMINUMBRA_ASSET_PROCESSOR=str(processor)),
+                   stdout=subprocess.PIPE, check=True)
     assert report_for_path(path, profile="ordinary")[1] == 1
     index = json.loads((root / "producer.lmesh.textures.json").read_bytes())
     for i, row in enumerate(index["maps"]):
@@ -134,6 +138,10 @@ def producer_maps(root, original, direct, basis, process):
     standard = twin(original, basis, root / "standard.glb")
     twin(standard, supplied, root / "portable.glb", fallback=True, extension=DIRECT)
     assert process("portable", mode="basis") == supplied
+    # Supplying a good PNG as well cannot hide an unrelated Basis fallback.
+    mixed = twin(original, [basis[3], *basis[1:]], root / "mixed.glb", fallback=True)
+    twin(mixed, supplied, root / "invalid.glb", fallback=True, extension=DIRECT)
+    process("invalid", "round-trip error", mode="bc")
 
     def refuse(changed, message):
         write_glb(root / "invalid.glb", changed, binary)
@@ -147,6 +155,9 @@ def producer_maps(root, original, direct, basis, process):
     wrong = copy.deepcopy(doc)
     wrong["textures"][0]["extensions"][DIRECT]["source"] = len(doc["images"])
     refuse(wrong, "source")
+    unbound = copy.deepcopy(doc)
+    unbound["textures"].append(unbound["textures"][0])
+    refuse(unbound, "unbound")
     # A second binding of the same map must also match its own fallback.
     shared = copy.deepcopy(doc)
     shared["textures"].append(dict(shared["textures"][1], source=3))
@@ -154,15 +165,37 @@ def producer_maps(root, original, direct, basis, process):
     refuse(shared, "round-trip error")
 
     dfd = struct.unpack_from("<I", supplied[0], 48)[0]
+    smallest = struct.unpack_from("<Q", supplied[0], 80 + 24 * 6)[0]
     for blob, message in (
             (supplied[2], "does not match map kind"),
             (supplied[0][:79], "truncated"),
             (supplied[0][:-1], "KTX2"),
             (change(supplied[0], dfd + 14, b"\x01"), "data format descriptor"),
+            (change(supplied[0], smallest, b"\0" * 4), "invalid Zstd level"),
             (basis[0], "direct BC payload"),
             (supplied[3], "round-trip error")):
         twin(original, [blob, *supplied[1:]], root / "invalid.glb", fallback=True, extension=DIRECT)
         process("invalid", message, mode="bc")
+
+    # A small colour shift is within budget but crosses the matte luminance floor.
+    # Finish validation must sample BC texels even when the core image passes.
+    def flat(colour, width=4):
+        return texture(part(surface(grey=1)), "baseColorTexture", [colour] * 16, width=width)
+
+    light = flat((52, 52, 52))
+    write_glb(root / "light.glb", *light)
+    process("light", mode="bc", kinds=("color",), maps=(0,))
+    dark, pixels = flat((44, 44, 44))
+    view = dark["bufferViews"][dark["images"][0]["bufferView"]]
+    image = root / "flat.png"
+    image.write_bytes(pixels[view["byteOffset"]:view["byteOffset"] + view["byteLength"]])
+    encoded = root / "flat.ktx2"
+    subprocess.run([processor, "--encode-ktx2", "color", image, encoded], check=True)
+    for fallback, error in ((light, "material.luminance"),
+                            (flat((52, 52, 52, 244)), "round-trip error"),
+                            (flat((52, 52, 52), width=8), "fallback extent mismatch")):
+        twin(fallback, [encoded.read_bytes()], root / "invalid.glb", fallback=True, extension=DIRECT)
+        process("invalid", error, mode="bc")
 
 
 def run_direct(processor, root, original, basis, process):
@@ -170,7 +203,7 @@ def run_direct(processor, root, original, basis, process):
     shutil.copyfile(root / "png.glb", root / "bc.glb")
     blobs = process("bc", mode="bc")
     assert blobs == process("bc", mode="bc"), "non-deterministic BC encoder"
-    producer_maps(root, original, blobs, basis, process)
+    producer_maps(processor, root, original, blobs, basis, process)
     index = json.loads((root / "bc.lmesh.textures.json").read_bytes())
     for i, (kind, blob, row) in enumerate(zip(KINDS, blobs, index["maps"], strict=True)):
         check_direct(blob, kind, WIDTH, HEIGHT)
@@ -266,6 +299,8 @@ def run_direct(processor, root, original, basis, process):
     assert result.returncode == 1 and "exceeds HDR round-trip error budget" in result.stderr, result.stderr
     assert set(halves[3::4]) == {1.0}
     decode(processor, root, "color", sky, "does not match map kind")
+    twin(original, [sky, *blobs[1:]], root / "hdr_slot.glb", fallback=True, extension=DIRECT)
+    process("hdr_slot", "does not match map kind", mode="bc")
     return blobs
 
 
