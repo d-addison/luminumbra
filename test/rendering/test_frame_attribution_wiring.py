@@ -2094,7 +2094,7 @@ class FrameAttributionWiring(unittest.TestCase):
                          'm_water_system->update(registry, m_streaming_state.chunks);')
         self.assertEqual(multi.count('m_water_system->update('), water.count('m_water_system->update('))
         for fragment in ('publish_completed_generation_jobs(', 'update_chunk_activation(',
-                         'dispatch_deferred_meshing(', 'replace_chunk_collision('):
+                         'dispatch_deferred_meshing(', 'refresh_chunk_collisions_batch('):
             self.assertIn(fragment, multi)
             self.assertNotIn(fragment, water)
         header = read(ROOT / 'src/luminumbra_common/systems/SHIELD_WorldSystem.h')
