@@ -167,6 +167,7 @@ int main(int argc, char** argv) {
         const auto reference = Render(renderer, root, "png", nullptr, false);
         for (const bool fallback : {false, true}) {
             Compare(reference, Render(renderer, root, "basis", &kBasis, fallback));
+            Compare(reference, Render(renderer, root, "producer", &kDirect, fallback));
             Compare(reference, Render(renderer, root, "bc", &kDirect, fallback));
             // A separate occlusion mask changes shading, so check coverage. The
             // other maps match the direct part's bytes, and a frame retires only

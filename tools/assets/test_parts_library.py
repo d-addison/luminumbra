@@ -308,6 +308,27 @@ class PartsLibraryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "KTX2 byte count or SHA-256 mismatch"):
                 parts.texture_counts(mesh)
 
+    def test_direct_payload_must_match_producer_even_with_consistent_index(self):
+        mesh = self.base / "part.lmesh"
+        sidecar = Path(f"{mesh}.0.ktx2")
+        sidecar.write_bytes(b"original")
+        binding = dict(material=0, role="normalTexture")
+        expected = [dict(binding, image=2, sha256=identity(sidecar)["sha256"], source_bytes=8)]
+        index = Path(f"{mesh}.textures.json")
+
+        def update():
+            row = dict(image=2, suffix=".0.ktx2", source_bytes=8, ktx2_bytes=8,
+                       rgba8_bytes=64, desktop_bytes=16, sha256=identity(sidecar)["sha256"])
+            index.write_text(json.dumps(dict(schema="luminumbra.kit_textures.v1", maps=[row],
+                                             bindings=[dict(binding, map=0)])), encoding="utf-8")
+
+        update()
+        self.assertEqual(parts.texture_counts(mesh, expected)["source_bytes"], 8)
+        sidecar.write_bytes(b"repacked")
+        update()
+        with self.assertRaisesRegex(ValueError, "direct BC"):
+            parts.texture_counts(mesh, expected)
+
     def test_successful_processor_must_emit_readable_mesh(self):
         def compile_mesh(command, **kwargs):
             if command[0] == "processor":
