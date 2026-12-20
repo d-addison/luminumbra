@@ -77,6 +77,73 @@ binding needs every part. The loader takes a `KitLoadOptions` resolver for mater
 IDs, so a prop with no resolver is refused. `tools/assets/asset_kit.py` mirrors the
 loader and its refusal messages; a parity test keeps them aligned.
 
+## Shared variation sets {#prop-kit-variation-sets}
+
+An optional [variation sidecar](schemas/variation-set.v1.schema.json) binds
+names in several consumers to the same ordered pool of kit parts. Load it with
+`WorldContentKit::loadVariationSets` after admitting the complete kit or merging
+its bundles. It works with both asset kit versions. The sidecar is separate
+from the manifest and its digest. Kits without it keep their existing choices.
+A failed reload leaves the previous bindings intact.
+
+```json
+{
+  "schema": "luminumbra.variation_set.v1",
+  "kit_id": "atlas",
+  "sets": [{
+    "id": "understory",
+    "pool": [{"part": "fern", "weight": 0.5}, {"part": "moss", "weight": 1.5}],
+    "tint_ramp": [[0, 0.35, 0.15], [0.75, 1, 0.5]],
+    "wear_range": [0, 1],
+    "scale_range": [0.8, 1.2],
+    "season_ramp": [0.5, 1, 0.75, 0]
+  }],
+  "bindings": {
+    "cover": {"fern": "understory"},
+    "canopy": {"fixture_oak": "understory"},
+    "vignette_slots": {"bank_edge": "understory"},
+    "loot": {"forage": "understory"},
+    "soundscape": {"forest": "understory"}
+  }
+}
+```
+
+All four top-level keys and all fields of each set and pool entry are required.
+Only the five binding groups shown above are allowed, each optional. All names
+use the kit ID syntax. The kit ID must match. Duplicate JSON keys, extra fields,
+unknown references and non-finite numbers fail admission.
+
+| Field | Contract |
+| --- | --- |
+| `sets` | One or more sets with unique IDs |
+| `pool` | One or more distinct kit part IDs in selection order. Relative weights are nonnegative with a finite, positive sum. Zero keeps the part in the pool but disables selection. |
+| `tint_ramp` | Two linear RGB endpoints with channels in [0, 1] |
+| `wear_range` | Minimum and maximum wear in [0, 1], in ascending order or equal |
+| `scale_range` | Minimum and maximum scale multipliers in [0.01, 10], in ascending order or equal |
+| `season_ramp` | Four intensity samples in [0, 1] in spring, summer, autumn, winter order |
+
+Each binding maps a consumer key to a set ID. For example,
+`kit.variations.vignetteSlots.at("bank_edge")`, `kit.variations.loot.at("forage")`
+and `kit.variations.soundscape.at("forest")` share one immutable set.
+Use `pool->select(seed).part` to resolve a part and look up its event in
+`PartSounds` for a soundscape. Ramps are presentation metadata. Cosmetic picks
+never consume simulation RNG, change inventory or enter authority hashes.
+
+Pass the kit to `GroundCover::Compile` or `FoliagePass::load_scatter_set` to
+bind cover profile keys. Each member needs a matching scatter profile and
+approval in every biome that uses the key. The key keeps its density share.
+The selected part supplies its own card variants, LOD count and rustle.
+Canopy bindings use the tree's part name. They choose a rustle donor by site
+across all LODs while retaining the tree's pinned meshes and impostor.
+
+For a 64-bit seed take the high 53 bits of one SplitMix64 step, including
+the initial increment, and divide by 2^53. Select the first cumulative weight
+divided by the total that strictly exceeds this draw. Accumulate in file
+order using binary64. In the example, seed 3 selects fern and seed 4 selects
+moss. The offline mirror exposes `load_variation_sets` and `select_variation`.
+Validate a sidecar with
+`python3 -B tools/assets/asset_kit.py MANIFEST.json --variations SETS.json`.
+
 ## Static prop LODs {#prop-kit-generated-lods}
 
 A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
