@@ -1,16 +1,20 @@
 #include "app/ProcgenPalettes.h"
 
+#include "app/WorldContentKit.h"
 #include "core/Log.h"
 #include "luminumbra_common/components/GrazeableComponent.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/PlantProcgen.h"
+#include "rendering/Mesh.h"
+#include "rendering/TreeLod.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <bit>
+#include <span>
 #include <stdexcept>
 
 namespace Luminumbra::Client::App {
@@ -48,6 +52,7 @@ bool PlantVisuals::load(const std::filesystem::path& scatterSet) {
         }
         enabled = visuals.value("enabled", true);
         profiles = std::move(candidate);
+        variants.clear();
         return true;
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_WARN("Plant visuals: {}", error.what());
@@ -55,10 +60,45 @@ bool PlantVisuals::load(const std::filesystem::path& scatterSet) {
     }
 }
 
+void PlantVisuals::bind_variants(const WorldContentKit& kit,
+                                 const std::map<std::string, Rendering::MeshPayload>& meshes) {
+    decltype(variants) candidate;
+    for (const auto& [species, profile] : profiles) {
+        const auto group = kit.speciesVariants.find(profile.part);
+        if (group == kit.speciesVariants.end())
+            continue;
+        auto& choices = candidate[species];
+        for (const auto& id : group->second) {
+            auto& chain = choices.emplace_back();
+            for (const auto& glb : kit.parts.at(id).lodGlbs) {
+                const auto& source = meshes.at(glb);
+                if (source.vertices.empty() || source.indices.empty() ||
+                    source.indices.size() % 3 != 0 ||
+                    std::any_of(source.indices.begin(), source.indices.end(), [&](auto index) {
+                        return index >= source.vertices.size();
+                    }))
+                    throw std::invalid_argument("invalid plant mesh " + glb);
+                auto& mesh = chain.emplace_back();
+                mesh.indices = source.indices;
+                mesh.vertices.reserve(source.vertices.size());
+                for (const auto& v : source.vertices)
+                    mesh.vertices.push_back({v.pos, v.norm, v.uv, {}});
+                auto hash = Core::Fnv1a64(id.data(), id.size(), Core::kFnv1a64HistoricalBasis);
+                hash = Core::Fnv1a64(
+                    source.vertices.data(), std::span(source.vertices).size_bytes(), hash);
+                mesh.signature = Core::Fnv1a64(
+                    source.indices.data(), std::span(source.indices).size_bytes(), hash);
+            }
+        }
+    }
+    variants = std::move(candidate);
+}
+
 namespace {
 namespace C = Luminumbra::Components;
 namespace F = luminumbra::foliage;
 using Rendering::PlantProcgenPass;
+using Rendering::Rhi::PlantScale;
 
 // Only the quantized appearance crosses the tick boundary. No ECS references,
 // field grids, pending bite events or elapsed render time enter the mesh cache.
@@ -74,26 +114,32 @@ struct PlantSnapshot {
     glm::vec3 tint;
     glm::vec3 sun;
     float season;
+    const PlantVisuals::Mesh* authored;
 
-    std::uint64_t signature() const {
+    std::uint64_t shape() const {
         auto hash = Core::kFnv1a64HistoricalBasis;
         auto mix = [&](std::uint64_t word) {
             hash = (hash ^ word) * 1099511628211ull;
         };
         mix(id);
+        if (authored)
+            mix(authored->signature);
         mix(species);
         mix(useProfile);
         mix(stage);
-        mix(static_cast<std::uint8_t>(band));
         for (const auto value : {position, tint, sun}) {
             for (int i = 0; i < 3; ++i)
                 mix(std::bit_cast<std::uint32_t>(value[i]));
         }
         for (const auto gene : genome.genes)
             mix(std::bit_cast<std::uint32_t>(gene));
-        mix(std::bit_cast<std::uint32_t>(scale));
         mix(std::bit_cast<std::uint32_t>(season));
         return hash;
+    }
+
+    std::uint64_t signature(std::uint64_t shapeKey) const {
+        const auto key = (shapeKey ^ static_cast<std::uint8_t>(band)) * 1099511628211ull;
+        return (key ^ std::bit_cast<std::uint32_t>(scale)) * 1099511628211ull;
     }
 };
 
@@ -108,7 +154,8 @@ BiomassBand Band(float biomass) {
 std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
                                     const PlantVisuals& visuals,
                                     const glm::vec3& sun,
-                                    float season) {
+                                    float season,
+                                    const glm::vec3* camera) {
     const auto view = registry.view<const C::PlantTag,
                                     const C::PlantGenomeComponent,
                                     const C::PlantGrowthComponent,
@@ -123,9 +170,20 @@ std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
         const auto band = useProfile ? Band(grazeable->biomass) : BiomassBand::Healthy;
         const auto found = visuals.profiles.find(growth.species_id);
         const auto& profile = found == visuals.profiles.end() ? fallback : found->second;
+        const auto id = F::PlantSimulationId(registry, entity);
+        const auto position = view.get<const C::TransformComponent>(entity).position;
+        const PlantVisuals::Mesh* authored = nullptr;
+        const auto choices = visuals.variants.find(growth.species_id);
+        if (visuals.enabled && choices != visuals.variants.end()) {
+            const auto& group = choices->second;
+            const auto& chain = group.at(SpeciesVariantIndex(id, group.size()));
+            const auto distance = camera ? glm::distance(*camera, position) : 0.f;
+            const auto lod = static_cast<std::size_t>(Rendering::SelectTreeLod(distance, {}));
+            authored = &chain.at(std::min(lod, chain.size() - 1));
+        }
         result.push_back(
-            {F::PlantSimulationId(registry, entity),
-             view.get<const C::TransformComponent>(entity).position,
+            {id,
+             position,
              view.get<const C::PlantGenomeComponent>(entity),
              growth.species_id,
              std::min(growth.stage, static_cast<std::uint8_t>(C::PlantStage::Fruiting)),
@@ -134,7 +192,8 @@ std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
              useProfile ? profile.scale[static_cast<std::size_t>(band)] : 1.0f,
              profile.tint,
              sun,
-             season});
+             season,
+             authored});
     }
     std::sort(
         result.begin(), result.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
@@ -148,17 +207,15 @@ void AppendPlant(PlantVisuals::Mesh& mesh,
                  float stageF,
                  const glm::vec3& sun,
                  float season,
-                 const glm::vec3* profileTint = nullptr) {
+                 const glm::vec3* profileTint = nullptr,
+                 const PlantVisuals::Mesh* authored = nullptr) {
     using G = C::PlantGene;
     constexpr auto fruiting = static_cast<float>(C::PlantStage::Fruiting);
     const float growth = std::clamp(stageF, 0.0f, fruiting);
     const auto stage = static_cast<std::uint8_t>(growth);
     const float scale = plant.effScale * (0.16f + 0.84f * (growth / fruiting));
     const auto& genome = plant.genome;
-    const auto structure = F::GeneratePlant(genome, stage, {sun, 0.5f});
-    const auto local = F::TessellatePlant(structure);
     const auto rot = glm::mat3_cast(plant.rot);
-    const auto leafStart = local.vertices.size() - structure.leaves.size() * 4u;
     const float hue = genome.gene(G::LeafDensity);
     const float value = genome.gene(G::Hardiness);
     const glm::vec3 summer(0.11f + 0.06f * hue, 0.24f + 0.10f * value, 0.09f + 0.05f * hue);
@@ -167,92 +224,124 @@ void AppendPlant(PlantVisuals::Mesh& mesh,
     const auto leaf = glm::mix(color, autumn, std::clamp(season, 0.0f, 1.0f));
     const glm::vec3 bark(0.12f + 0.035f * value, 0.095f + 0.025f * value, 0.078f);
 
-    if (mesh.vertices.empty()) {
-        mesh.vertices.reserve(local.vertices.size());
-        mesh.indices.reserve(local.indices.size());
+    const auto append = [&](const auto& local, std::size_t leafStart) {
+        if (mesh.vertices.empty()) {
+            mesh.vertices.reserve(local.vertices.size());
+            mesh.indices.reserve(local.indices.size());
+        }
+        const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
+        const bool ready = profileTint && stage >= static_cast<std::uint8_t>(C::PlantStage::Mature);
+        for (std::size_t i = 0; i < local.vertices.size(); ++i) {
+            const auto& src = local.vertices[i];
+            const bool isLeaf = i >= leafStart;
+            // Preserve both UV axes. The sign tags leaf (+) or bark (-) for
+            // plant_procgen.vert/frag, leaving zero for the emissive markers.
+            const float u = (isLeaf ? 1.0f : -1.0f) * (1.0f + src.uv.x);
+            const bool cue = ready && isLeaf && ((i - leafStart) / 4) % 5 == 4;
+            mesh.vertices.push_back(
+                {rot * (src.pos * scale) + plant.worldPos,
+                 glm::normalize(rot * src.normal),
+                 {u, src.uv.y},
+                 cue ? glm::vec3(0.93f, 0.55f, 0.09f) : (isLeaf ? leaf : bark)});
+        }
+        for (const auto index : local.indices)
+            mesh.indices.push_back(base + index);
+    };
+    if (authored) {
+        // Scatter meshes use the foliage material across the whole draw.
+        append(*authored, 0);
+    } else {
+        const auto structure = F::GeneratePlant(genome, stage, {sun, 0.5f});
+        const auto local = F::TessellatePlant(structure);
+        append(local, local.vertices.size() - structure.leaves.size() * 4u);
     }
-    const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
-    const bool ready = profileTint && stage >= static_cast<std::uint8_t>(C::PlantStage::Mature);
-    for (std::size_t i = 0; i < local.vertices.size(); ++i) {
-        const auto& src = local.vertices[i];
-        const bool isLeaf = i >= leafStart;
-        // Preserve both UV axes. The sign tags leaf (+) or bark (-) for
-        // plant_procgen.vert/frag, leaving zero for the emissive markers.
-        const float u = (isLeaf ? 1.0f : -1.0f) * (1.0f + src.uv.x);
-        const bool cue = ready && isLeaf && ((i - leafStart) / 4) % 5 == 4;
-        mesh.vertices.push_back({rot * (src.pos * scale) + plant.worldPos,
-                                 glm::normalize(rot * src.normal),
-                                 {u, src.uv.y},
-                                 cue ? glm::vec3(0.93f, 0.55f, 0.09f) : (isLeaf ? leaf : bark)});
-    }
-    for (const auto index : local.indices)
-        mesh.indices.push_back(base + index);
 }
 
-PlantVisuals::Mesh Bake(const PlantSnapshot& plant, std::uint64_t signature) {
+PlantVisuals::LiveMesh Bake(const PlantSnapshot& plant, std::uint64_t shape) {
     const auto seed =
         static_cast<std::uint32_t>(plant.id ^ ((plant.id & ~F::kLegacyPlantIdTag) >> 32));
     const float yaw = (static_cast<float>((seed * 2654435761u) >> 8) / 16777216.0f) * 6.2831853f;
-    const float scale = (0.6f + 1.8f * plant.genome.gene(C::PlantGene::MaxScale)) * plant.scale;
-    PlantVisuals::Mesh result;
-    result.signature = signature;
+    const float scale = 0.6f + 1.8f * plant.genome.gene(C::PlantGene::MaxScale);
+    PlantVisuals::LiveMesh result;
+    result.shape = shape;
+    result.signature = plant.signature(shape);
+    result.scale = plant.scale;
+    result.root = plant.position;
     AppendPlant(result,
-                {plant.position, glm::angleAxis(yaw, glm::vec3(0, 1, 0)), scale, plant.genome},
+                {glm::vec3(0), glm::angleAxis(yaw, glm::vec3(0, 1, 0)), scale, plant.genome},
                 static_cast<float>(plant.stage),
                 plant.sun,
                 plant.season,
-                plant.useProfile ? &plant.tint : nullptr);
+                plant.useProfile ? &plant.tint : nullptr,
+                plant.authored);
     return result;
 }
 
-// Merge in stable plant order. Recompute the difference from the latest tick
-// on every call, so deferred work cannot resurrect a harvest or a stale band.
+struct Changes {
+    std::array<PlantScale, PlantProcgenPass::kMaxChangesPerFrame> scales;
+    std::size_t count = 0;
+    bool rebuild = false;
+};
+
+// Merge in stable order, resuming at the first deferred ID. Reconcile against
+// this tick even when resuming so a harvested plant or stale band cannot return.
 void ApplyChanges(PlantVisuals& visuals,
                   PlantProcgenPass& pass,
-                  const std::vector<PlantSnapshot>& snapshot) {
-    struct Change {
-        std::uint64_t id;
-        const PlantSnapshot* plant;
-        std::uint64_t signature;
+                  std::span<const PlantSnapshot> snapshot,
+                  Changes& changes) {
+    auto& applied = visuals.applied;
+    const auto resume = visuals.nextId;
+    const auto split = std::ranges::lower_bound(snapshot, resume, {}, &PlantSnapshot::id);
+    auto merge = [&](auto plant, auto last, auto current, auto end) {
+        while (plant != last || current != end) {
+            if (plant == last || (current != end && current->first < plant->id)) {
+                if (!pass.admit_plant_change()) {
+                    visuals.nextId = current->first;
+                    return false;
+                }
+                current = applied.erase(current);
+                changes.rebuild = true;
+                continue;
+            }
+            const auto shape = plant->shape();
+            const auto signature = plant->signature(shape);
+            const bool exists = current != end && current->first == plant->id;
+            if (!exists || current->second.signature != signature) {
+                if (!pass.admit_plant_change()) {
+                    visuals.nextId = plant->id;
+                    return false;
+                }
+                if (exists && current->second.shape == shape) {
+                    auto& mesh = current->second;
+                    mesh.signature = signature;
+                    mesh.scale = plant->scale;
+                    changes.scales[changes.count++] = {
+                        mesh.first,
+                        static_cast<std::uint32_t>(mesh.vertices.size()),
+                        mesh.root,
+                        mesh.scale};
+                } else {
+                    applied.insert_or_assign(current, plant->id, Bake(*plant, shape));
+                    changes.rebuild = true;
+                }
+            }
+            if (exists)
+                ++current;
+            ++plant;
+        }
+        return true;
     };
-    std::vector<Change> dirty;
-    auto current = visuals.applied.begin();
-    for (const auto& plant : snapshot) {
-        while (current != visuals.applied.end() && current->first < plant.id) {
-            dirty.push_back({current->first, nullptr, 0});
-            ++current;
-        }
-        const auto sig = plant.signature();
-        if (current == visuals.applied.end() || current->first != plant.id) {
-            dirty.push_back({plant.id, &plant, sig});
-        } else {
-            if (current->second.signature != sig)
-                dirty.push_back({plant.id, &plant, sig});
-            ++current;
-        }
-    }
-    for (; current != visuals.applied.end(); ++current)
-        dirty.push_back({current->first, nullptr, 0});
 
-    // Rotate after saturation so frequently changing low IDs cannot starve the tail.
-    auto change = std::lower_bound(dirty.begin(),
-                                   dirty.end(),
-                                   visuals.nextId,
-                                   [](const Change& c, std::uint64_t id) { return c.id < id; });
-    for (std::size_t i = 0; i < dirty.size(); ++i) {
-        if (change == dirty.end())
-            change = dirty.begin();
-        if (!pass.admit_plant_change()) {
-            visuals.nextId = change->id;
-            return;
-        }
-        if (change->plant)
-            visuals.applied.insert_or_assign(change->id, Bake(*change->plant, change->signature));
-        else
-            visuals.applied.erase(change->id);
-        ++change;
-    }
-    visuals.nextId = 0;
+    if (!merge(split, snapshot.end(), applied.lower_bound(resume), applied.end()))
+        return;
+    const auto tail = changes.count;
+    if (merge(snapshot.begin(), split, applied.begin(), applied.lower_bound(resume)))
+        visuals.nextId = 0;
+    // Restore increasing vertex ranges after admission wrapped around the roster.
+    if (tail && tail < changes.count)
+        std::rotate(changes.scales.begin(),
+                    changes.scales.begin() + tail,
+                    changes.scales.begin() + changes.count);
 }
 } // namespace
 
@@ -307,18 +396,30 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
                             PlantProcgenPass* pp,
                             const entt::registry& reg,
                             const glm::vec3& sunDir,
-                            float season) {
+                            float season,
+                            const glm::vec3* camera) {
     if (!pp)
         return 0;
-    const auto snapshot = Snapshot(reg, state.live, sunDir, season);
-    ApplyChanges(state.live, *pp, snapshot);
-
-    // Only admitted changes enter the batch key. Reuse the existing decoration
-    // geometry and the last admitted mesh of each plant in a single upload.
+    const auto snapshot = Snapshot(reg, state.live, sunDir, season, camera);
+    Changes changes;
+    ApplyChanges(state.live, *pp, snapshot, changes);
     const auto sig = CombinedPlantSignature(state);
-    if (sig == state.lastCombinedPlantSig)
+    // Restore a cleared plant store, but leave an active creature or fire
+    // capture in the shared pass until the plant batch itself changes.
+    const bool empty = state.live.applied.empty() && state.scatter.indices.empty();
+    if (sig == state.lastCombinedPlantSig && (empty || pp->index_count()))
         return snapshot.size();
+    const bool sameBatch = pp->signature() == state.lastCombinedPlantSig &&
+                           state.scatter.signature == state.live.uploadedScatter;
+    if (sameBatch && !changes.rebuild && changes.count &&
+        pp->scale_plants(std::span(changes.scales).first(changes.count), sig)) {
+        state.lastCombinedPlantSig = sig;
+        return snapshot.size();
+    }
+
+    // Structural edits, decoration changes and lost uploads need a fresh batch.
     state.lastCombinedPlantSig = sig;
+    state.live.uploadedScatter = state.scatter.signature;
     if (state.live.applied.empty()) {
         pp->set_plants(state.scatter.vertices, state.scatter.indices, sig);
         pp->set_enabled(!state.scatter.vertices.empty());
@@ -336,13 +437,20 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
     indices.reserve(indexCount);
     vertices = state.scatter.vertices;
     indices = state.scatter.indices;
-    for (const auto& [id, mesh] : state.live.applied) {
+    std::vector<glm::vec3> offsets;
+    offsets.reserve(vertexCount - vertices.size());
+    for (auto& [id, mesh] : state.live.applied) {
         const auto base = static_cast<std::uint32_t>(vertices.size());
-        vertices.insert(vertices.end(), mesh.vertices.begin(), mesh.vertices.end());
+        mesh.first = static_cast<std::uint32_t>(offsets.size());
+        for (const auto& vertex : mesh.vertices) {
+            offsets.push_back(vertex.pos);
+            vertices.push_back(vertex);
+            vertices.back().pos = vertex.pos * mesh.scale + mesh.root;
+        }
         for (const auto index : mesh.indices)
             indices.push_back(base + index);
     }
-    pp->set_plants(vertices, indices, sig);
+    pp->set_plants(vertices, indices, sig, offsets);
     pp->set_enabled(!vertices.empty());
     return snapshot.size();
 }

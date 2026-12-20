@@ -35,10 +35,12 @@ network access.
 ## Export a static prop once {#parts-static-lods}
 
 1. Keep the Blender LOD0 pass, material extras, split UV islands and atlas
-   bake. Disable the LOD1–3 decimation, unwrap, bake and GLB export passes.
+   bake. Disable the LOD1–4 decimation, unwrap, bake and GLB export passes.
    Keep only the authored rows and measurements described in the
    [static prop contract](@ref prop-kit-generated-lods). To retain a custom
    level, export through that level and list each file in order from LOD0.
+   An authored LOD4 must have 1 to 600 triangles across all draws and
+   instances in the selected scene.
 2. Validate each exported GLB and preview the generated meshes. Use an
    output directory outside the delivery. Run these commands from the
    engine root with the processor on the path and an existing `build/preview`
@@ -70,8 +72,11 @@ network access.
      "$world_content_sha256" data/common/physical_materials.json
    ```
 
-   Only use a successful build with its `kit.lods.json`. Keep it and all
-   compiled meshes out of the producer ZIP.
+   Check that `kit.lods.json` has five ordered rows per part and that
+   `<id>.lod4.lmesh` contains at most 600 triangles. Generated rows carry
+   `generator_version` 2, `error_ppm` and material draws. Authored rows
+   carry `generated: false` and omit those fields. Keep the compiled meshes
+   and manifest out of the producer ZIP.
 
 ## Part sounds
 
@@ -139,6 +144,20 @@ biomass below 25% selects grazed, 25% to below 75% selects recovering, and
 world entry to compare against the original stage alone. Plants without
 grazing state always use their original stage. The renderer reconstructs
 the band from saved biomass where persistent plant identities are enabled.
+
+The client admits up to 256 live plant changes per frame, including repeated
+captures. Deferred plants use the latest snapshot when their turn comes.
+For a biomass change alone, the client sends the root, scale and vertex range
+to `plant_scale.comp`. It scales the original offsets, preserving harvest
+colours and avoiding drift over repeated grazing cycles. Roster or growth
+stage changes rebuild the batch. CPU composition also handles unavailable
+compute resources. Rustle playback stays with the ground-cover patch.
+
+`PlantVisualTest.SaturatedBandUpdatesStayWithinCpuBudget` measures 100 frames
+of 256 band changes after warmup. The release limit is 0.15 ms at p95 for
+snapshot selection through submission. The test records total time as well
+as CPU time. On llvmpipe and softpipe only, the CPU figure excludes the
+dispatch call that executes the shader in software.
 
 ## Game item render references
 
@@ -458,22 +477,35 @@ world content digest intact. No game library is pinned yet.
 
 ### Runtime and deterministic qualification
 
-Distribute the compiled `.lmesh` and its `.lmesh.matlib.json` together.
-The companion records the library digest, mesh digest and ordered index
-counts with a material and optional strip per range. Use a fresh output
-directory and publish only a successful conversion. Load one
+For a static library part, add `--emit-lods` to the single-file conversion
+to generate LOD1 through LOD3 alongside the unchanged LOD0.
+
+```sh
+asset_processor part.glb build/preview/part.lmesh --kit --emit-lods \
+  --matlib "$lib" "$pin" "$registry"
+```
+
+Distribute each LMSH mesh with its own `.lmesh.matlib.json` companion,
+including pairs such as `part.lod2.lmesh` and `part.lod2.lmesh.matlib.json`.
+All levels share the library digest and ordered material and strip references.
+Each `luminumbra.matlib.draws.v2` companion records its own mesh digest and
+index counts after simplification and requires `base_color_space` to be
+`"srgb"` (existing v1 companions use the same implicit sRGB convention as
+the pinned source maps). Library LODs require an unmodified reference mesh,
+so omit `--max-tris` and `--bake-wear`. Use a fresh output directory and
+publish only a successful conversion. Load one
 `Rendering::MaterialLibrary` per pinned generation with `Load(directory,
 manifest_sha256, physical_registry)`. Call `LoadPart(mesh, instance)` to
 obtain identity-placed static draws and retain those draws for reuse.
 Apply placement, bounds and inverse transpose as for any static snapshot.
 `Resolve(id, strip)` exposes the shared material, finish and physical ID.
 No file access takes place during draw submission. The first use uploads
-one linear array and subsequent snapshots reuse it while resident. A
-generation switch can require another binding. Base colour is decoded to
-linear RGBA8 like the other roles, which costs some precision in dark tones;
-issue #2764 tracks a separate sRGB base-colour array. The existing placement
-system remains responsible for submitting the snapshot, and kit placement
-does not route parts through the library yet; issue #2763 tracks that.
+two arrays per generation. Base colour retains its original sRGB bytes in
+`GL_SRGB8_ALPHA8` so sampling decodes RGB to linear light before filtering.
+Normal and ORM occupy consecutive `GL_RGBA8` layers with linear height in
+normal alpha. Subsequent snapshots reuse both arrays while resident.
+The placement system remains responsible for submitting the snapshot.
+Kit placement does not route parts through the library yet.
 
 To reproduce offline with synthetic content, use a clean working directory
 under `build` and the fixture-only pin in the `fixtures` section.
@@ -488,5 +520,6 @@ With testing and `LUMINUMBRA_ENABLE_STATIC_PREVIEW` enabled on Linux, build
 `matlib_render_test` and run `MaterialLibrarySoftwareGL` under CTest.
 The test compiles a generated GLB, counts the driver's array uploads and
 bindings for 16 parts and reads mean linear colour and roughness from the
-production G-buffer under llvmpipe. Repeat the producer and appearance
-checks on real art before promotion.
+production G-buffer under llvmpipe. A dark gradient checks linear sampling
+precision directly from the bound array before G-buffer quantization.
+Repeat the producer and appearance checks on real art before promotion.

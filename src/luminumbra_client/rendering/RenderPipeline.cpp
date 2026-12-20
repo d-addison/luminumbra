@@ -69,6 +69,7 @@
 #include "rendering/PerfLeverEnvironment.h"
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
+#include "rendering/rhi/gl/LegacyResources.h"
 #include "rendering/rhi/gl/Resources.h"
 #include "rhi/FarDraw.h"
 #include "rhi/Replay.h"
@@ -387,7 +388,26 @@ bool RenderPipeline::taau_history_valid() const {
 void RenderPipeline::set_canopy(Canopy tree) {
     if (m_started)
         throw std::logic_error("canopy replacement requires startup");
-    m_canopy = std::make_shared<const Canopy>(std::move(tree));
+    m_canopies = {std::make_shared<const Canopy>(std::move(tree))};
+}
+
+void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit,
+                                         const std::string& anchor,
+                                         std::vector<Canopy> trees) {
+    if (m_started)
+        throw std::logic_error("canopy replacement requires startup");
+    const auto& parts = kit.speciesVariants.at(anchor);
+    if (parts.size() != trees.size() || parts.size() < 3 || parts.size() > 5)
+        throw std::invalid_argument("missing canopy variants for " + anchor);
+    decltype(m_canopies) ordered;
+    for (const auto& part : parts) {
+        const auto match = std::find_if(
+            trees.begin(), trees.end(), [&](const auto& tree) { return tree.part == part; });
+        if (match == trees.end())
+            throw std::invalid_argument("missing canopy part " + part);
+        ordered.push_back(std::make_shared<const Canopy>(std::move(*match)));
+    }
+    m_canopies = std::move(ordered);
 }
 
 CanopySource RenderPipeline::canopy_source(const glm::vec3& camera) const {
@@ -482,35 +502,47 @@ bool RenderPipeline::startup(u32 screen_width,
         // Bake the atlas now that the tree textures are loaded; the GBuffer LOD3 path samples it.
         const bool requested =
             TreeImpostorsRequested(Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS"));
-        if (m_staticModelContentEnabled && (requested || m_canopy)) {
-            const auto g = m_canopy ? m_canopy->grid : OctaImpostorGrid{12, 384};
-            auto ia = m_canopy ? BakeCanopyAtlas(*m_canopy, TreeMaterials(*this))
+        if (m_staticModelContentEnabled && (requested || !m_canopies.empty())) {
+            const auto count = std::max(std::size_t{1}, m_canopies.size());
+            m_treeVariantImages.reserve(count - 1);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto* tree = m_canopies.empty() ? nullptr : m_canopies[i].get();
+                const auto g = tree ? tree->grid : OctaImpostorGrid{12, 384};
+                auto ia = tree ? BakeCanopyAtlas(*tree, TreeMaterials(*this))
                                : BakeTreeImpostorAtlasToTextures(m_root_path.string(), *this, g);
-            if (m_canopy && !ia.drawable())
-                throw std::runtime_error("canopy refused: " + ia.error);
-            if (!requested) {
-                ia.discard();
-            } else if (ia.drawable()) {
-                m_treeImpostorGrid = ia.grid;
-                m_treeImpostorAtlasSize = g.gridResolution * g.tileResolution;
-                m_treeImpostorImages =
-                    ia.adopt(m_render_registry, static_cast<u32>(m_treeImpostorAtlasSize));
-                m_treeImpostorRadius = ia.radius;
-                m_treeImpostorCenter = glm::vec3(ia.center.x, ia.center.y, ia.center.z);
-                m_treeImpostorsEnabled = true;
-                LUMINUMBRA_CORE_INFO(
-                    "Tree impostors ON: atlas baked ({}x{} grid, {}px tiles, radius {:.1f})",
-                    ia.grid,
-                    ia.grid,
-                    g.tileResolution,
-                    ia.radius);
-            } else if (!ia.alpha_coverage.refused()) {
-                LUMINUMBRA_CORE_WARN("Tree impostor bake failed: {}", ia.error);
+                if (tree && !ia.drawable()) {
+                    ia.discard();
+                    throw std::runtime_error("canopy refused " + tree->part + ": " + ia.error);
+                }
+                if (!requested) {
+                    ia.discard();
+                } else if (ia.drawable()) {
+                    const int side = g.gridResolution * g.tileResolution;
+                    if (i == 0) {
+                        m_treeImpostorGrid = ia.grid;
+                        m_treeImpostorAtlasSize = side;
+                        m_treeImpostorImages = ia.adopt(m_render_registry, static_cast<u32>(side));
+                        m_treeImpostorRadius = ia.radius;
+                        m_treeImpostorCenter = glm::vec3(ia.center.x, ia.center.y, ia.center.z);
+                        m_treeImpostorsEnabled = true;
+                    } else {
+                        m_treeVariantImages.push_back(
+                            ia.adopt(m_render_registry, static_cast<u32>(side), tree->part));
+                    }
+                    LUMINUMBRA_CORE_INFO(
+                        "Tree impostors ON: atlas baked ({}x{} grid, {}px tiles, radius {:.1f})",
+                        ia.grid,
+                        ia.grid,
+                        g.tileResolution,
+                        ia.radius);
+                } else if (!ia.alpha_coverage.refused()) {
+                    LUMINUMBRA_CORE_WARN("Tree impostor bake failed: {}", ia.error);
+                }
+                if (requested && i == 0)
+                    m_treeImpostorCoverage = ia.alpha_coverage;
             }
-            if (requested)
-                m_treeImpostorCoverage = ia.alpha_coverage;
-            if (m_canopy)
-                m_gbuffer_pass->bind_canopy(m_canopy);
+            if (!m_canopies.empty())
+                m_gbuffer_pass->bind_canopies(m_canopies);
         }
         init_material_lut();
         m_water_pass->init_water_fallback_textures(m_render_registry);
@@ -1940,6 +1972,16 @@ RenderPipeline::RuntimeRenderStats RenderPipeline::get_runtime_render_stats() co
             stats.tree_impostor_texture_bytes +=
                 RenderResourceRegistry::texture_allocation_bytes(atlas);
     }
+    for (std::size_t i = 0; i < m_treeVariantImages.size(); ++i) {
+        const auto& grid = m_canopies.at(i + 1)->grid;
+        atlas.width = atlas.height = static_cast<u32>(grid.gridResolution * grid.tileResolution);
+        const auto& images = m_treeVariantImages[i];
+        for (const auto texture : {images.albedo, images.normal}) {
+            if (m_render_registry.valid(texture))
+                stats.tree_impostor_texture_bytes +=
+                    RenderResourceRegistry::texture_allocation_bytes(atlas);
+        }
+    }
     stats.estimated_vram_bytes = m_render_registry.allocated_bytes();
 
     stats.geometry_shader_ok =
@@ -2138,6 +2180,10 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.textures += count(m_staticModelSurfaceArray);
     stats.textures += m_render_registry.valid(m_treeImpostorImages.albedo) ? 1u : 0u;
     stats.textures += m_render_registry.valid(m_treeImpostorImages.normal) ? 1u : 0u;
+    for (const auto& images : m_treeVariantImages) {
+        stats.textures += m_render_registry.valid(images.albedo) ? 1u : 0u;
+        stats.textures += m_render_registry.valid(images.normal) ? 1u : 0u;
+    }
     stats.textures += count(m_materialLUT);
     stats.textures += count(GlResources::name(m_render_registry, m_post_pass->lut()));
     stats.textures += count(m_lighting_pass->environment_brdf_texture());
@@ -3904,6 +3950,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         };
         gbuffer_input.tree_impostor_enabled = tree_impostor_enabled();
         gbuffer_input.tree_impostor_images = m_treeImpostorImages;
+        gbuffer_input.tree_variant_images = m_treeVariantImages;
         gbuffer_input.tree_impostor_grid = tree_impostor_grid();
         gbuffer_input.tree_impostor_radius = tree_impostor_radius();
         gbuffer_input.tree_impostor_center = tree_impostor_center();
@@ -4336,9 +4383,9 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     m_glass_oit_pass->set_borrowed_reveal_target(
         reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
-    if (input.meshes && m_glass_oit_pass->accumulated()) {
-        m_last_render_pass_stats.authored_draws += input.meshes.draws;
-        m_last_render_pass_stats.authored_indices_drawn += input.meshes.indices;
+    if (input.meshes.authored && m_glass_oit_pass->accumulated()) {
+        m_last_render_pass_stats.authored_draws += input.meshes.authored.draws;
+        m_last_render_pass_stats.authored_indices_drawn += input.meshes.authored.indices;
     }
 }
 
@@ -5468,6 +5515,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_staticModelTextures.clear();
     m_staticModelNextLayer = 0;
     m_treeImpostorImages.retire(m_render_registry);
+    for (auto& images : m_treeVariantImages)
+        images.retire(m_render_registry);
+    m_treeVariantImages.clear();
     m_treeImpostorsEnabled = false;
     m_treeImpostorCoverage = {};
     m_treeImpostorGrid = 0;
@@ -6600,6 +6650,15 @@ bool RenderPipeline::load_skinned_texture_set(const std::filesystem::path& albed
 void RenderPipeline::init_static_model_texture_array() {
     const int res = kStaticModelTextureResolution;
     const int layers = kStaticModelTextureLayers;
+    // At grazing angles an isotropic mip averages across the gaps between
+    // leaves even when they span several pixels along the row. Keep opacity,
+    // normals and surface properties on the same bounded footprint.
+    float anisotropy = 1.0f;
+    if (GLAD_GL_VERSION_4_6 ||
+        glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") == GLFW_TRUE ||
+        glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE) {
+        anisotropy = Rhi::Gl::query_max_texture_anisotropy(8.0f);
+    }
     for (int kind = 0; kind < 3; ++kind) {
         auto& texture = kind == 0
                             ? m_staticModelTextureArray
@@ -6637,6 +6696,7 @@ void RenderPipeline::init_static_model_texture_array() {
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        Rhi::Gl::set_bound_texture_array_anisotropy(anisotropy);
         glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     }
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);

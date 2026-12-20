@@ -76,7 +76,7 @@ class StaticPropSpatialIndex {
 public:
     struct Item {
         std::array<float, 3> position{};
-        std::array<StaticPropBounds, kTreeLodCount> lodBounds{};
+        std::array<StaticPropBounds, kStaticPropLodCount> lodBounds{};
     };
     struct Work {
         std::size_t cells = 0;
@@ -124,7 +124,7 @@ private:
     static constexpr std::size_t kLeafSize = 32;
     struct Node {
         StaticPropBounds positions;
-        std::array<StaticPropBounds, kTreeLodCount> lodBounds{};
+        std::array<StaticPropBounds, kStaticPropLodCount> lodBounds{};
         std::size_t begin = 0;
         std::size_t end = 0;
         std::size_t left = 0;
@@ -143,7 +143,7 @@ private:
         for (std::size_t offset = begin; offset < end; ++offset) {
             const Item& item = items[m_order[offset]];
             m_nodes[index].positions.Include(item.position, 0.0f);
-            for (std::size_t lod = 0; lod < kTreeLodCount; ++lod)
+            for (std::size_t lod = 0; lod < kStaticPropLodCount; ++lod)
                 m_nodes[index].lodBounds[lod].Include(item.lodBounds[lod]);
         }
         if (end - begin > kLeafSize) {
@@ -177,12 +177,13 @@ private:
 
     static unsigned
     LodMask(const StaticPropBounds& positions, const std::array<float, 3>& camera, bool impostors) {
+        constexpr unsigned allLods = (1u << kStaticPropLodCount) - 1u;
         if (positions.unbounded)
-            return 15u;
+            return allLods;
         double nearSquared = 0, farSquared = 0;
         for (std::size_t axis = 0; axis < 3; ++axis) {
             if (!std::isfinite(camera[axis]))
-                return 15u;
+                return allLods;
             const double below = positions.low[axis] - camera[axis];
             const double above = double{camera[axis]} - positions.high[axis];
             const double nearest = std::max({0.0, below, above});
@@ -194,17 +195,23 @@ private:
         const double nearest = std::max(0.0, std::sqrt(nearSquared) * (1.0 - 0.00001));
         const double farthest = std::sqrt(farSquared) * (1.0 + 0.00001);
         unsigned mask = 0;
-        for (const auto& config : {TreeLodConfig{}, AuthoredTreeLodConfig(impostors)}) {
-            const std::array<double, 5> edges{
-                0.0, config.lod1Distance, config.lod2Distance, config.lod3Distance, INFINITY};
-            for (unsigned lod = 0; lod < kTreeLodCount; ++lod) {
+        const auto include = [&](const TreeLodConfig& config, double lod4Distance) {
+            const std::array<double, kStaticPropLodCount + 1> edges{0.0,
+                                                                    config.lod1Distance,
+                                                                    config.lod2Distance,
+                                                                    config.lod3Distance,
+                                                                    lod4Distance,
+                                                                    INFINITY};
+            for (unsigned lod = 0; lod < kStaticPropLodCount; ++lod) {
                 if (nearest <= edges[lod + 1] && farthest >= edges[lod])
                     mask |= 1u << lod;
             }
-        }
-        // Non-authored tree parts clamp LOD3 to LOD2.
-        if ((mask & 8u) != 0)
-            mask |= 4u;
+        };
+        include(TreeLodConfig{}, kStaticPropLod4Distance);
+        include(AuthoredTreeLodConfig(impostors), INFINITY);
+        // Non-authored tree parts stay on LOD2 throughout both far bands.
+        if (mask & ((1u << 3) | (1u << 4)))
+            mask |= 1u << 2;
         return mask;
     }
     void QueryNode(std::size_t index,
@@ -215,7 +222,7 @@ private:
         const Node& node = m_nodes[index];
         const unsigned mask = LodMask(node.positions, camera, impostors);
         bool outside = true;
-        for (unsigned lod = 0; lod < kTreeLodCount; ++lod) {
+        for (unsigned lod = 0; lod < kStaticPropLodCount; ++lod) {
             if ((mask & (1u << lod)) != 0 && !node.lodBounds[lod].Outside(planes)) {
                 outside = false;
                 break;

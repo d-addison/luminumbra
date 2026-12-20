@@ -84,6 +84,8 @@ class LibraryAdmission(unittest.TestCase):
                     self.assertEqual(sidecar.exists(), not rule)
                     if not rule:
                         binding = json.loads(sidecar.read_bytes())
+                        self.assertEqual(binding["schema"], "luminumbra.matlib.draws.v2")
+                        self.assertEqual(binding["base_color_space"], "srgb")
                         self.assertEqual(binding["mesh_sha256"], digest(target))
                         self.assertEqual(binding["sha256"], self.pin)
                         self.assertEqual([item["id"] for item in binding["ranges"]],
@@ -115,6 +117,23 @@ class LibraryAdmission(unittest.TestCase):
         result = subprocess.run([PROCESSOR, source, target], capture_output=True, text=True)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("matlib.stale", result.stderr)
+
+    def test_processor_refuses_stale_textures(self):
+        if PROCESSOR is None:
+            self.skipTest("requires --processor")
+        source = self.root / "part.glb"
+        write_part(source, [self.material])
+        target = self.root / "part.lmesh"
+        target.write_bytes(b"previous mesh")
+        index = self.root / "part.lmesh.textures.json"
+        index.write_bytes(b"previous index")
+        result = subprocess.run([PROCESSOR, source, target, "--kit", "--matlib",
+                                 self.library, self.pin, REGISTRY], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Error [textures.stale]", result.stderr)
+        self.assertEqual(target.read_bytes(), b"previous mesh")
+        self.assertEqual(index.read_bytes(), b"previous index")
+        self.assertFalse((self.root / "part.lmesh.matlib.json").exists())
 
     def test_required_resolution(self):
         self.check("matlib", resolved=False)
@@ -282,10 +301,19 @@ if __name__ == "__main__":
     args, rest = parser.parse_known_args()
     if args.render_fixture:
         root = args.render_fixture
-        pin = make_matlib_seed.generate(root / "seed")
+        pin = make_matlib_seed.generate(root / "seed", dark_ramp=True)
         write_part(root / "part.glb", [surface(pin)])
         subprocess.run([args.processor, root / "part.glb", root / "part.lmesh", "--kit",
                         "--matlib", root / "seed", pin, REGISTRY], check=True)
+        # Vary only the compiled colour-space contract, preserving both pins.
+        binding = json.loads((root / "part.lmesh.matlib.json").read_bytes())
+        untagged = dict(binding)
+        del untagged["base_color_space"]
+        for name, variant in (("legacy", dict(untagged, schema="luminumbra.matlib.draws.v1")),
+                              ("missing", untagged),
+                              ("linear", dict(binding, base_color_space="linear"))):
+            (root / f"{name}.lmesh").write_bytes((root / "part.lmesh").read_bytes())
+            (root / f"{name}.lmesh.matlib.json").write_text(json.dumps(variant), encoding="ascii")
         (root / "pin").write_text(pin, encoding="ascii")
         sys.exit(0)
     PROCESSOR = args.processor

@@ -807,6 +807,8 @@ luminumbra_configure_first_party_target(decal_stamps_test)
 add_test(NAME DecalStamps COMMAND decal_stamps_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+add_test(NAME WorldContentKitDetail COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/assets/test_asset_kit.py" --checker "$<TARGET_FILE:world_content_kit_test>")
 add_test(NAME WorldContentKitLodGeneration COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_lods.py" --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME WorldContentKitMaterialLibrary COMMAND "${Python3_EXECUTABLE}" -I -B
@@ -815,6 +817,9 @@ if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)
     set(matlib_fixture "${CMAKE_CURRENT_BINARY_DIR}/matlib")
     add_custom_command(OUTPUT "${matlib_fixture}/pin" "${matlib_fixture}/part.lmesh"
                               "${matlib_fixture}/part.lmesh.matlib.json"
+        BYPRODUCTS "${matlib_fixture}/legacy.lmesh" "${matlib_fixture}/legacy.lmesh.matlib.json"
+                   "${matlib_fixture}/missing.lmesh" "${matlib_fixture}/missing.lmesh.matlib.json"
+                   "${matlib_fixture}/linear.lmesh" "${matlib_fixture}/linear.lmesh.matlib.json"
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_matlib.py"
                 --processor "$<TARGET_FILE:asset_processor>" --render-fixture "${matlib_fixture}"
         DEPENDS asset_processor "${CMAKE_SOURCE_DIR}/tools/assets/test_matlib.py"
@@ -1724,6 +1729,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         kit_texture
         gtest_main
         glfw
+        Diligent-Common
         Diligent-GraphicsEngineOpenGL-static
         Diligent-GraphicsEngineVk-static
     )

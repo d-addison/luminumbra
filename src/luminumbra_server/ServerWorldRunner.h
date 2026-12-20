@@ -188,6 +188,9 @@ struct ServerWorldRunnerConfig {
     bool water_smoke = false;
     // Workload input only; dormant unless the session host authority profile is enabled.
     bool simulation_smoke = false;
+    // Heavy exercises regional persistence with a live spawn anchor when there are no
+    // avatars. Its creature roster needs durable identities even on the first tick.
+    bool heavy_snapshot = false;
     RegionalCadenceSelection regional_cadence_workload{}; // Explicit distributed smoke inputs.
     bool regional_diagnostics = false; // Independent observation toggle for parity checks.
     bool sim_residency = false;        // Only scan payloads for explicit residency profiles.

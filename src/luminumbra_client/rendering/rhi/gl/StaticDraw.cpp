@@ -115,6 +115,7 @@ bool valid_program(GLuint program, bool diagnostic) {
     return true;
 }
 
+constexpr GLuint base_unit = 5, data_unit = 6;
 struct GlState {
     GLint program{}, vao{}, front_face{}, active{}, array_buffer{}, unpack_buffer{};
     GLboolean blend{}, framebuffer_srgb{};
@@ -129,8 +130,9 @@ struct GlState {
                                                                 GL_UNPACK_SWAP_BYTES,
                                                                 GL_UNPACK_LSB_FIRST});
     std::array<GLint, 8> unpack_values{};
-    std::array<GLint, 6> textures{}, samplers{};
-    GLint library{};
+    std::array<GLint, 6> textures{};
+    std::array<GLint, data_unit + 1> samplers{};
+    GLint library_base{}, library_data{};
     explicit GlState(const StaticCallerState* known_caller) {
         if (known_caller) {
             raster = RasterState::QueryWithKnownDepth(known_caller->depth);
@@ -158,21 +160,25 @@ struct GlState {
         glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
         blend = glIsEnabled(GL_BLEND);
         framebuffer_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
-        glActiveTexture(GL_TEXTURE5);
-        glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &library);
+        glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, base_unit, &library_base);
+        glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, data_unit, &library_data);
+        for (GLuint i = 0; i < samplers.size(); ++i)
+            glGetIntegeri_v(GL_SAMPLER_BINDING, i, &samplers[i]);
         for (GLuint i = 0; i < textures.size(); ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &textures[i]);
-            glGetIntegeri_v(GL_SAMPLER_BINDING, i, &samplers[i]);
         }
     }
     ~GlState() {
-        glActiveTexture(GL_TEXTURE5);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(library));
+        glActiveTexture(GL_TEXTURE0 + base_unit);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(library_base));
+        glActiveTexture(GL_TEXTURE0 + data_unit);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(library_data));
+        for (GLuint i = 0; i < samplers.size(); ++i)
+            glBindSampler(i, static_cast<GLuint>(samplers[i]));
         for (GLuint i = 0; i < textures.size(); ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(textures[i]));
-            glBindSampler(i, static_cast<GLuint>(samplers[i]));
         }
         glActiveTexture(static_cast<GLenum>(active));
         AttributedGl::UseProgram(glUseProgram, static_cast<GLuint>(program));
@@ -228,25 +234,44 @@ struct TextureObject : Residency {
 };
 
 struct LibraryObject : Residency {
-    GLuint name = 0;
+    GLuint base = 0, data = 0;
     std::shared_ptr<const StaticTextureArray> source;
     ~LibraryObject() {
-        if (name)
-            glDeleteTextures(1, &name);
+        if (base)
+            glDeleteTextures(1, &base);
+        if (data)
+            glDeleteTextures(1, &data);
     }
 
-    void upload() {
+    void upload_array(GLuint& name,
+                      GLenum format,
+                      GLsizei layers,
+                      const std::uint8_t* pixels,
+                      const char* label) const {
         const auto edge = static_cast<GLsizei>(source->edge);
-        const auto layers = static_cast<GLsizei>(source->layers);
         const auto levels = static_cast<GLsizei>(std::bit_width(source->edge));
         glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
-        Gl::label_gl_object(GL_TEXTURE, name, "static_draw_pass.material_library");
-        glTextureStorage3D(name, levels, GL_RGBA8, edge, edge, layers);
+        Gl::label_gl_object(GL_TEXTURE, name, label);
+        glTextureStorage3D(name, levels, format, edge, edge, layers);
         glTextureSubImage3D(
-            name, 0, 0, 0, 0, edge, edge, layers, GL_RGBA, GL_UNSIGNED_BYTE, source->pixels.data());
+            name, 0, 0, 0, 0, edge, edge, layers, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
         glGenerateTextureMipmap(name);
         glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         Require(name && glGetError() == GL_NO_ERROR, "Static material library upload failed");
+    }
+
+    void upload() {
+        const auto entries = static_cast<GLsizei>(source->entries);
+        upload_array(base,
+                     GL_SRGB8_ALPHA8,
+                     entries,
+                     source->base_srgb8_alpha8.data(),
+                     "static_draw_pass.material_library.base");
+        upload_array(data,
+                     GL_RGBA8,
+                     2 * entries,
+                     source->data_rgba8.data(),
+                     "static_draw_pass.material_library.data");
     }
 };
 
@@ -287,23 +312,26 @@ void validate_mesh(const StaticMesh& mesh) {
 void validate_texture(const StaticTexture& texture) {
     Require(texture.encoding == StaticEncoding::Linear || texture.encoding == StaticEncoding::Srgb,
             "Unsupported static texture encoding");
-    Require(texture.storage == StaticStorage::Rgba8 || texture.storage == StaticStorage::Bc7 ||
-                ((texture.storage == StaticStorage::Bc5 || texture.storage == StaticStorage::Bc4) &&
-                 texture.encoding == StaticEncoding::Linear) ||
-                (texture.storage == StaticStorage::Bc1 && texture.encoding == StaticEncoding::Srgb),
+    const auto storage = texture.storage;
+    const bool linear = texture.encoding == StaticEncoding::Linear;
+    Require(storage == StaticStorage::Rgba8 || storage == StaticStorage::Bc7 ||
+                (linear && (storage == StaticStorage::Bc4 || storage == StaticStorage::Bc5 ||
+                            storage == StaticStorage::Bc6h || storage == StaticStorage::Rgba16f)) ||
+                (storage == StaticStorage::Bc1 && texture.encoding == StaticEncoding::Srgb),
             "Unsupported static texture storage");
     Require(texture.mips.size() <= 15, "Too many static texture mips");
     std::uint32_t width = texture.mips.front().width, height = texture.mips.front().height;
     Require(width > 0 && height > 0 && width <= 16384 && height <= 16384,
             "Unsupported static texture extent");
+    const auto pixelBytes = storage == StaticStorage::Rgba8     ? 4ull
+                            : storage == StaticStorage::Rgba16f ? 8ull
+                                                                : 0ull;
+    const auto blockBytes =
+        storage == StaticStorage::Bc1 || storage == StaticStorage::Bc4 ? 8u : 16u;
     for (size_t i = 0; i < texture.mips.size(); ++i) {
         const auto& mip = texture.mips[i];
-        const auto blockBytes =
-            texture.storage == StaticStorage::Bc1 || texture.storage == StaticStorage::Bc4 ? 8u
-                                                                                           : 16u;
-        const auto size = texture.storage == StaticStorage::Rgba8
-                              ? 4ull * width * height
-                              : ((width + 3) / 4) * ((height + 3) / 4) * blockBytes;
+        const auto size = pixelBytes != 0 ? pixelBytes * width * height
+                                          : ((width + 3) / 4) * ((height + 3) / 4) * blockBytes;
         Require(mip.width == width && mip.height == height && mip.rgba8.size() == size,
                 "Static texture mip extent mismatch");
         if (i + 1 == texture.mips.size())
@@ -556,8 +584,8 @@ void submit(const auto& batch, const StaticDraw& draw, const Prepared& prepared)
                     : normal->storage == StaticStorage::Bc5 ? 2
                                                             : 1);
         set_uniform(program,
-                    "u_matlibFirst",
-                    prepared.library ? static_cast<int>(material.first_layer) + 1 : 0);
+                    "u_matlibEntry",
+                    prepared.library ? static_cast<int>(material.library_entry) + 1 : 0);
         if (prepared.library)
             set_uniform(program, "u_matlibStrip", material.strip_v[0], material.strip_v[1]);
         // Wear runs only for baked meshes with an enabled material; otherwise the
@@ -735,18 +763,22 @@ struct StaticResources::Storage {
     LibraryObject* library_for(const StaticMaterial& material) {
         const auto& array = material.library;
         Require(!array->identity.empty() && array->edge >= 4 && array->edge <= 2048 &&
-                    std::has_single_bit(array->edge) && array->layers >= 3 &&
-                    array->layers <= 189 && array->layers % 3 == 0 &&
-                    material.first_layer % 3 == 0 && material.first_layer <= array->layers - 3 &&
-                    array->pixels.size() == 4ull * array->edge * array->edge * array->layers,
+                    std::has_single_bit(array->edge) && array->entries <= 63 &&
+                    material.library_entry < array->entries,
                 "Invalid static material array");
+        const auto pixels = 1ull * array->edge * array->edge * array->entries;
+        Require(pixels <= (1u << 24) && array->base_srgb8_alpha8.size() == 4 * pixels &&
+                    array->data_rgba8.size() == 8 * pixels,
+                "Invalid static material array storage");
         const auto [offset, scale] = material.strip_v;
         Require(offset >= 0 && scale > 0 && offset + scale <= 1, "Invalid material band");
         auto& result = libraries.try_emplace(array->identity).first->second;
         if (!result.source)
             result.source = array;
         else if (result.source != array)
-            Require(result.source->edge == array->edge && result.source->pixels == array->pixels,
+            Require(result.source->edge == array->edge &&
+                        result.source->base_srgb8_alpha8 == array->base_srgb8_alpha8 &&
+                        result.source->data_rgba8 == array->data_rgba8,
                     "Library identity reused for different bytes");
         result.used = true;
         return &result;
@@ -824,9 +856,9 @@ bool Gl::draw_static(const StaticBatch& batch) {
                 ++batch.stats.uploaded_meshes;
             }
             if (item.library) {
-                if (!item.library->name) {
+                if (!item.library->base) {
                     item.library->upload();
-                    ++batch.stats.uploaded_textures;
+                    batch.stats.uploaded_textures += 2;
                 }
                 continue;
             }
@@ -861,17 +893,19 @@ bool Gl::draw_static(const StaticBatch& batch) {
     for (size_t i = 0; i < sampler_names.size(); ++i)
         set_uniform(program, sampler_names[i], static_cast<int>(i));
 
-    // Unit five is independent of all legacy bindings. Preserve draw order
-    // and keep it live across ordinary draws and changes of material index.
+    // Both arrays stay bound across ordinary draws and changes of material index.
     const LibraryObject* bound = nullptr;
     for (size_t i = 0; i < draws.size(); ++i) {
         if (draws[i].material->alpha_mode == StaticAlphaMode::Blend)
             continue;
         const auto* library = storage.prepared[i].library;
         if (library && library != bound) {
-            glActiveTexture(GL_TEXTURE5);
-            glBindTexture(GL_TEXTURE_2D_ARRAY, library->name);
-            glBindSampler(5, 0);
+            glActiveTexture(GL_TEXTURE0 + base_unit);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, library->base);
+            glBindSampler(base_unit, 0);
+            glActiveTexture(GL_TEXTURE0 + data_unit);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, library->data);
+            glBindSampler(data_unit, 0);
             bound = library;
         }
         submit(batch, draws[i], storage.prepared[i]);

@@ -572,7 +572,8 @@ void FoliagePass::destroy_compute() {
 bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
                                    const World::BiomeTable* biomes,
                                    int seed,
-                                   std::optional<glm::vec2> spawn) {
+                                   std::optional<glm::vec2> spawn,
+                                   const Client::App::WorldContentKit* kit) {
     invalidate_placement();
     m_palette_dirty = true;
     m_palette_uploaded = false;
@@ -613,7 +614,7 @@ bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
     }
     try {
         m_cover = std::make_shared<const GroundCover>(
-            GroundCover::Compile(nlohmann::json::parse(in), biomes, seed, spawn));
+            GroundCover::Compile(nlohmann::json::parse(in), biomes, seed, spawn, kit));
     } catch (const std::exception& e) {
         LUMINUMBRA_CORE_WARN(
             "FoliagePass: failed to parse scatter set '{}': {}", json_path.string(), e.what());

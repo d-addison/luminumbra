@@ -330,12 +330,25 @@ TEST_F(RhiDraw, LightingDepthDomeAndOverlays) {
     const auto dome = capture("domeLut", lit, w, h);
     EXPECT_NE(analytic, dome);
     EXPECT_EQ(sky_count, 2u);
+    // Simulate coverage in one of the cleared-depth columns. Fullscreen
+    // overlays must keep both the mark and the uncovered dome next to it.
+    const glm::vec4 water(.1f, .2f, .3f, .125f);
+    glTextureSubImage2D(color, 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, &water.x);
+    const auto check_coverage = [&] {
+        std::array<glm::vec4, 2> pair{};
+        glGetTextureSubImage(
+            color, 0, 0, 0, 0, 2, 1, 1, GL_RGBA, GL_FLOAT, sizeof(pair), pair.data());
+        EXPECT_FLOAT_EQ(pair[0].a, water.a);
+        EXPECT_FLOAT_EQ(pair[1].a, 1);
+    };
+    const auto marked = capture("marked", lit, w, h);
     lighting.copy_lighting_color_to_opaque_texture(ctx);
     ctx.weather_type = WeatherType::Fog;
     ctx.weather_intensity = 0.85f;
     sky.execute_weather_overlay(ctx, camera);
     const auto fog = capture("weather", lit, w, h);
-    EXPECT_NE(fog, dome);
+    EXPECT_NE(fog, marked);
+    check_coverage();
     strike.active = true;
     strike.pulse_intensity = 0.9f;
     strike.ground_flash = 1.0f;
@@ -344,6 +357,7 @@ TEST_F(RhiDraw, LightingDepthDomeAndOverlays) {
     strike.ground_ndc = {0.125f, 1.0f / 6.0f};
     lighting.execute_lightning_overlay(ctx);
     EXPECT_NE(fog, capture("strike", lit, w, h));
+    check_coverage();
 }
 
 TEST_F(RhiDraw, RetiredBindings) {

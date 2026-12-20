@@ -5148,7 +5148,7 @@ TEST(PassContext, LuminanceMeterPrewarmBufferFailureLeavesNoProgramAndCanRetry) 
 // One tinted pane in front of cleared sky over a lit scene, rendered through the glass
 // accumulation and resolve entries.
 struct GlassPrewarmScene {
-    static constexpr int extent = 16;
+    static constexpr int extent = 64;
     Luminumbra::Rendering::Camera camera{glm::vec3(0, 0, 2)};
     std::vector<Luminumbra::Rendering::GlassPaneItem> panes{1};
     RenderTarget target;
@@ -5224,6 +5224,141 @@ struct GlassPrewarmScene {
         return ReadTarget(target);
     }
 };
+
+TEST(PassContext, RuntimeMeshGlassFiltersAndAttenuatesTheOpaqueSnapshot) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    namespace SH = Luminumbra::Client::ScenarioHarness;
+    namespace C = Luminumbra::Components;
+    namespace A = Luminumbra::Authoring;
+    GlassPrewarmScene scene;
+    constexpr int side = GlassPrewarmScene::extent;
+    scene.input.glass_items = nullptr;
+    scene.input.glass_vao = 0;
+    std::vector<float> stripes(side * side * 4, 1.f);
+    for (std::size_t pixel = 0; pixel < stripes.size() / 4; ++pixel) {
+        const float light = pixel % 8 < 4 ? .9f : .1f;
+        std::fill_n(stripes.data() + pixel * 4, 3, light);
+    }
+    glTextureSubImage2D(scene.opaque, 0, 0, 0, side, side, GL_RGBA, GL_FLOAT, stripes.data());
+
+    RenderResourceRegistry resources;
+    GBufferPass geometry;
+    GlassOitPass glass;
+    geometry.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
+    geometry.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    geometry.init_gbuffer(resources, side, side);
+    entt::registry entities;
+    const auto entity = entities.create();
+    entities.emplace<C::StaticMeshComponent>(entity).meshPath = "window.lmesh";
+    entities.emplace<C::TransformComponent>(entity).rotation =
+        glm::angleAxis(glm::radians(30.f), glm::vec3(0, 1, 0));
+    MeshPayload payload;
+    payload.vertices = {{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
+                        {{1, -1, 0}, {0, 0, 1}, {1, 0}},
+                        {{1, 1, 0}, {0, 0, 1}, {1, 1}},
+                        {{-1, 1, 0}, {0, 0, 1}, {0, 1}}};
+    payload.indices = {0, 1, 2, 0, 2, 3};
+    payload.boundingSphere = {0, 0, 0, 1.5f};
+    payload.material.alpha_mode = A::LMeshAlphaMode::Blend;
+    payload.glass.transmission = 1;
+    payload.glass.roughness = 0;
+    payload.glass.ior = 1;
+    payload.glass.thickness = .5f;
+    auto mesh = MeshLoader::Adopt(payload);
+    ASSERT_NE(mesh, nullptr);
+    auto& optics = mesh->glass;
+    geometry.register_cached_mesh("window.lmesh", std::move(mesh));
+
+    glm::vec4 planes[6];
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    SH::IsolationConfig isolation;
+    isolation.layer_mask = SH::IsolationLayer::Terrain;
+    RenderContext ctx = scene.ctx;
+    ctx.registry = &resources;
+    ctx.isolation = &isolation;
+    ctx.frustum_planes = planes;
+    GBufferPassInput input;
+    input.root_path = LUMINUMBRA_SOURCE_ROOT;
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    const auto render = [&] {
+        const auto stats = geometry.execute_external(ctx, entities, input);
+        EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+        float depth = 1;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, geometry.gbuffer().fbo_id);
+        glReadPixels(side / 2, side / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        EXPECT_FLOAT_EQ(depth, 0.f);
+        scene.input.meshes = geometry.static_glass();
+        const auto pixels = scene.frame(glass);
+        EXPECT_TRUE(glass.accumulated());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return pixels;
+    };
+    const auto sample = [](const auto& pixels, std::size_t x, std::size_t channel = 0) {
+        return static_cast<int>(pixels[(side * (side / 2) + x) * 4 + channel]);
+    };
+    const auto energy = [&](const auto& pixels) {
+        int sum = 0;
+        for (std::size_t x = 16; x < 48; ++x) {
+            const int delta = sample(pixels, x) - sample(pixels, x - 1);
+            sum += delta * delta;
+        }
+        return sum;
+    };
+    const auto clear = render();
+    optics.roughness = .95f;
+    const auto frosted = render();
+    EXPECT_GT(energy(clear), 250000);
+    EXPECT_LT(energy(frosted), energy(clear) / 2);
+
+    // The rotated normal gives two and four pixels of displacement on this chart.
+    optics.roughness = 0;
+    optics.ior = 4.f / 3.f;
+    const auto shifted = render();
+    EXPECT_NEAR(sample(shifted, 33), sample(clear, 35), 10);
+    EXPECT_NEAR(sample(shifted, 34), sample(clear, 36), 10);
+    optics.ior = 2;
+    const auto refracted = render();
+    EXPECT_GT(sample(clear, 33) - sample(refracted, 33), 150);
+    EXPECT_GT(sample(refracted, 37) - sample(clear, 37), 150);
+
+    optics.ior = 1;
+    optics.transmission = .25f;
+    const auto partial = render();
+    EXPECT_LT(sample(partial, 33), sample(clear, 33) - 80);
+    EXPECT_GT(sample(partial, 37), sample(clear, 37) + 30);
+
+    optics.transmission = 1;
+    optics.attenuation_color = {.5f, 1, 1};
+    optics.attenuation_distance = .5f;
+    const auto thin = render();
+    optics.thickness = 1;
+    const auto thick = render();
+    EXPECT_NEAR(sample(thin, 33), sample(clear, 33) * .5, 2);
+    EXPECT_NEAR(sample(thick, 33), sample(clear, 33) * .25, 2);
+    EXPECT_NEAR(sample(thick, 33, 2), sample(clear, 33, 2), 2);
+    optics.attenuation_distance = 0;
+    EXPECT_EQ(render(), clear);
+
+    // Mirroring changes winding. Doubling the normal scale doubles the optical path.
+    entities.patch<C::TransformComponent>(entity,
+                                          [](auto& transform) { transform.scale = {-1, 1, 2}; });
+    optics.thickness = .5f;
+    optics.attenuation_distance = .5f;
+    const auto scaled = render();
+    EXPECT_NEAR(sample(scaled, 33), sample(thick, 33), 2);
+    EXPECT_NEAR(sample(scaled, 33, 2), sample(thick, 33, 2), 2);
+
+    isolation.layer_mask = 0;
+    geometry.execute_external(ctx, entities, input);
+    EXPECT_FALSE(geometry.static_glass());
+    glass.destroy();
+    geometry.destroy_instanced_static_mesh();
+    geometry.destroy_gbuffer(resources);
+}
 
 TEST(PassContext, GlassPrewarmBuildsOnlyShadersAndFirstFrameReusesThemWithIdenticalPixels) {
     HiddenGlContext gl;

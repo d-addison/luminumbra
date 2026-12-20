@@ -132,10 +132,11 @@ def texture_info(data):
 def mesh_info(data):
     reader = Reader(data)
     magic, = reader.take("4s")
-    require(magic in (b"LMSH", b"LMS2", b"LMS3", b"LMS4"), "output.format", "Unknown mesh format.")
+    require(magic in (b"LMSH", b"LMS2", b"LMS3", b"LMS4", b"LMS5"), "output.format", "Unknown mesh format.")
     skinned = magic == b"LMS2"
     # LMS3 is LMSH plus four wear bytes per vertex after the indices.
-    wear = magic == b"LMS3"
+    # LMS5 uses the same offsets for the normalized four-byte wind stream.
+    vertex_trailer = magic in (b"LMS3", b"LMS5")
     # LMS4 is LMSH plus a 40-byte material record and an optional 56-byte GLS1 trailer.
     material = magic == b"LMS4"
     if skinned:
@@ -148,7 +149,8 @@ def mesh_info(data):
     finite(sphere)
     require(sphere[3] >= 0 and vertices > 0 and indices > 0 and indices % 3 == 0,
             "output.mesh", "Invalid mesh counts or bounding sphere.")
-    size = vertices * (40 if skinned else 36 if wear else 32) + indices * 4 + joints * 112 + (40 if material else 0)
+    vertex_bytes = 40 if skinned else 36 if vertex_trailer else 32
+    size = vertices * vertex_bytes + indices * 4 + joints * 112 + (40 if material else 0)
     optical = material and len(data) - reader.at == size + 56
     reader.extent(size + (56 if optical else 0))
     for _ in range(vertices):
@@ -159,7 +161,7 @@ def mesh_info(data):
                     "output.weights", "Invalid compiled influence indices/weights.")
     for _ in range(indices):
         require(reader.take("I")[0] < vertices, "output.index", "Mesh index is out of bounds.")
-    for _ in range(vertices if wear else 0):
+    for _ in range(vertices if vertex_trailer else 0):
         reader.take("4B")
     if material:
         mode, *factors, intensity = reader.take("I9f")

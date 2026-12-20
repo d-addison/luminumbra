@@ -138,15 +138,17 @@ struct Maps {
                 const Band& band,
                 const Json& limits,
                 const Materials::PhysicalMaterial& physical,
-                std::size_t offset) const {
+                std::size_t entry) const {
         const std::size_t first = band.first * array.edge, count = band.rows * array.edge;
         const std::size_t stride = 4ull * array.edge * array.edge;
+        const auto base_offset = entry * stride;
+        const auto data_offset = 2 * base_offset;
         const double threshold = limits.value("luminance_when_metallic_above", -1.);
         const double low = limits.at("luminance_min"), high = limits.value("luminance_max", 1.);
         Histogram greens{}, blues{};
         double total = 0;
         for (std::size_t i = first; i < first + count; ++i) {
-            const auto src = 3 * i, dst = offset + 4 * i;
+            const auto src = 3 * i, dst = 4 * i;
             Require(normal[src + 2] >= 128, "matlib.normal");
             ++greens[orm[src + 1]];
             ++blues[orm[src + 2]];
@@ -155,15 +157,14 @@ struct Maps {
             total += y;
             if (orm[src + 2] / 255. > threshold)
                 Require(y >= low - 1e-12 && y <= high + 1e-12, "matlib.luminance");
-            // Convert before filtering so the single array uses one linear encoding.
+            // Luminance checks need linear light. Keep the original codes for the GPU.
             for (std::size_t c = 0; c < 3; ++c) {
-                array.pixels[dst + c] =
-                    static_cast<std::uint8_t>(std::lround(255 * linear[base[src + c]]));
-                array.pixels[dst + stride + c] = normal[src + c];
-                array.pixels[dst + 2 * stride + c] = orm[src + c];
+                array.base_srgb8_alpha8[base_offset + dst + c] = base[src + c];
+                array.data_rgba8[data_offset + dst + c] = normal[src + c];
+                array.data_rgba8[data_offset + stride + dst + c] = orm[src + c];
             }
             if (!height.empty())
-                array.pixels[dst + stride + 3] = height[i];
+                array.data_rgba8[data_offset + dst + 3] = height[i];
         }
         const double median = (Rank(greens, (count + 1) / 2) + Rank(greens, count / 2 + 1)) * .5;
         Require(median >= limits.at("roughness_median_min") &&
@@ -203,13 +204,14 @@ MaterialLibrary MaterialLibrary::Load(const Path& directory,
     auto array = std::make_shared<StaticTextureArray>();
     array->identity = manifest_sha256;
     array->edge = edge;
-    array->layers = static_cast<std::uint32_t>(3 * rows.size());
-    array->pixels.resize(4 * pixels * array->layers, 255);
+    array->entries = static_cast<std::uint32_t>(rows.size());
+    array->base_srgb8_alpha8.resize(4 * pixels * array->entries, 255);
+    array->data_rgba8.resize(8 * pixels * array->entries, 255);
     MaterialLibrary library;
     library.pin_ = manifest_sha256;
     std::set<std::string> files{"matlib.json"};
     std::string previous;
-    std::uint32_t layer = 0;
+    std::uint32_t entry = 0;
     for (const auto& row : rows) {
         Fields(row,
                {"id",
@@ -252,12 +254,12 @@ MaterialLibrary MaterialLibrary::Load(const Path& directory,
                         map("orm"),
                         hashes.contains("height") ? map("height") : Bytes{}};
         for (const auto& band : Bands(row, edge)) {
-            maps.Append(*array, band, limits, *physical, 4 * pixels * layer);
+            maps.Append(*array, band, limits, *physical, entry);
             auto material = std::make_shared<StaticMaterial>();
             material->identity = manifest_sha256 + "/" + id + "/" + band.id;
             material->metallic = limits.at("metallic_max").get<double>();
             material->library = array;
-            material->first_layer = layer;
+            material->library_entry = entry;
             if (!band.id.empty()) {
                 material->strip_v = {(static_cast<float>(band.first) + .5f) /
                                          static_cast<float>(edge),
@@ -266,7 +268,7 @@ MaterialLibrary MaterialLibrary::Load(const Path& directory,
             library.surfaces_.emplace(std::pair{id, band.id},
                                       Surface{finish, physical->id, material});
         }
-        layer += 3;
+        ++entry;
     }
     for (const auto& member : std::filesystem::directory_iterator(directory))
         Require(files.erase(member.path().filename().string()) == 1, "matlib.inventory");
@@ -289,16 +291,26 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
     path += ".matlib.json";
     const auto raw = Read(path, 1 << 20, "matlib.bindings");
     const auto doc = Document(raw);
-    Fields(doc, {"schema", "sha256", "mesh_sha256", "ranges"});
-    Require(doc.at("schema") == "luminumbra.matlib.draws.v1" && doc.at("sha256") == pin_,
-            "matlib.pin");
+    if (doc.contains("schema") && doc.at("schema") == "luminumbra.matlib.draws.v1") {
+        // The original source contract already required sRGB base colour.
+        Fields(doc, {"schema", "sha256", "mesh_sha256", "ranges"});
+    } else {
+        Fields(doc, {"schema", "sha256", "mesh_sha256", "base_color_space", "ranges"});
+        Require(doc.at("schema") == "luminumbra.matlib.draws.v2" &&
+                    doc.at("base_color_space") == "srgb",
+                "matlib.bindings");
+    }
+    Require(doc.at("sha256") == pin_, "matlib.pin");
     const auto& ranges = doc.at("ranges");
     Require(ranges.is_array() && !ranges.empty() && ranges.size() <= 65536, "matlib.ranges");
     const auto bytes = Read(mesh, 256u << 20, "matlib.mesh");
     constexpr std::size_t header = 28;
     static_assert(sizeof(StaticVertex) == 32);
+    // Static previews draw at rest, but the pinned file may carry the
+    // instanced renderer's wind stream after its indices.
+    const bool wind = Text(bytes).starts_with("LMS5");
     Require(doc.at("mesh_sha256") == Sha256(bytes) && bytes.size() >= header &&
-                Text(bytes).starts_with("LMSH"),
+                (wind || Text(bytes).starts_with("LMSH")),
             "matlib.mesh");
     const auto word = [&](std::size_t offset) {
         std::uint32_t result{};
@@ -308,7 +320,7 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
     const auto vertices = word(4), indices = word(8);
     const auto start = header + sizeof(StaticVertex) * vertices;
     Require(vertices > 0 && vertices <= 4000000 && indices <= 12000000 &&
-                bytes.size() == start + 4ull * indices,
+                bytes.size() == start + 4ull * indices + (wind ? 4ull * vertices : 0),
             "matlib.mesh");
 
     // Compact each draw independently. A vertex shared by two ranges must

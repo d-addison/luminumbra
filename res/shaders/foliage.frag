@@ -27,12 +27,9 @@
 //      tracks sun-up (bright day, ~10x dimmer night) so the grass darkens with
 //      the scene. A faint sky tint is folded back in for cohesion, capped so it
 //      can never re-introduce a blue-dominant result.
-//   2) CLOUD darkening: replicate the lighting pass' projected cloud cast shadow
-//      and attenuate BOTH the ambient and the direct sun by the cloud coverage
-//      overhead, so an overcast cell drives the blades DARK exactly like the
-//      ground beside them (the old shader left ambient un-attenuated -> glow).
-//      The global storm grade is applied later by weather_system.frag to the
-//      composited terrain and grass; cloud cover and storm intensity are distinct.
+//   2) Project the same cloud shadows as terrain in daylight. At low sun
+//      distinguish diffuse sky light from the direct key under broken cloud.
+//      weather_system.frag grades the composited scene for storms later.
 //   3) Sun-weighted: the GREEN-hued direct sun term (albedo/PI * sunRadiance) is
 //      what lifts the daytime grass; u_sunColor is pre-scaled by sun intensity/
 //      transmittance on the CPU so it collapses to ~0 at night.
@@ -57,12 +54,8 @@ uniform vec3  u_sunColor;      // CPU-side: already scaled by sun intensity/tran
 uniform float u_sunIntensity;  // [0,1] sun-up factor (0 at night)
 uniform vec3  u_ambientColor;  // == u_skyAmbientColor (already PI-scaled)
 
-// foliage-night: MOON toward-light direction, SAME convention as u_sunDirection
-// negated (i.e. -u_moonDir is the moon TRAVEL dir). Uploaded by FoliagePass from
-// pipeline.m_moonLightDir, the identical value the deferred lighting pass keys its
-// moon term + night cascades off (moon-shadows workstream). Defaults to overhead
-// (anti-sun at midnight) so a missing-uniform path still lights blades sanely.
-uniform vec3  u_moonDir;        // toward-light dir of the moon (anti-sun)
+// Same ray travel direction as the deferred key and night cascades.
+uniform vec3  u_moonDir;
 uniform vec3  u_moonRadiance;   // includes horizon attenuation
 uniform float u_moonIllum;
 
@@ -215,7 +208,7 @@ void main() {
         coreShadow = fol_cloudShadow(fs_in.worldPos);
     }
     // Combined [0,1] light loss; overcast sets the floor, the core shadow deepens it.
-    float lightLoss = clamp(overcast + (1.0 - overcast) * coreShadow, 0.0, 1.0);
+    float directLoss = clamp(overcast + (1.0 - overcast) * coreShadow, 0.0, 1.0);
 
     // (1) HUED AMBIENT -- the cyan fix. Take the sky-ambient BRIGHTNESS but apply
     // it through the blade's OWN green albedo hue so the blue sky channel can
@@ -235,20 +228,24 @@ void main() {
     // gating it again here caused grass to lose the entire twilight handoff.
     float sunLum = max(max(u_sunColor.r, u_sunColor.g), u_sunColor.b);
     float nightFactor = 1.0 - smoothstep(0.0, 0.06, sunLum);
-    // Lunar adaptation removes 40% of material chroma, preserving recognisable
-    // soil and grass hues at the same reflectance luminance under the cool key.
+    // Temper the ambient hue once. The direct key has its own cool shift below.
     const float kMoonAlbedoDesaturation = 0.40;
-    vec3 moonAlbedo = mix(albedo, vec3(dot(albedo, LUMA)), kMoonAlbedoDesaturation);
     float moonAmbientWeight = nightFactor * clamp(u_moonIllum, 0.0, 1.0) *
         clamp(max(u_moonRadiance.r, max(u_moonRadiance.g, u_moonRadiance.b)), 0.0, 1.0);
     // Solar transmittance can vanish within a single capture step. Ease
     // exposure over astronomical twilight instead, and let the cool sky
     // temper the grass hue while the direct key is disappearing.
     float nightExposure = smoothstep(0.0, 0.32, u_sunDirection.y);
-    float twilight = (1.0 - smoothstep(0.0, 0.15, -u_sunDirection.y)) * (1.0 - nightExposure);
+    float lowSun = 1.0 - smoothstep(0.0, 0.15, -u_sunDirection.y);
+    float twilight = lowSun * (1.0 - nightExposure);
     float tint = max(kMoonAlbedoDesaturation * moonAmbientWeight, 0.40 * twilight * fs_in.color.a);
     ambient = mix(ambient, vec3(dot(albedo, LUMA)) * u_ambientColor, tint);
-    // Overcast strongly cuts the diffuse sky light reaching the ground cover.
+    // A broken cloud deck blocks the key but still scatters diffuse light.
+    // Share the ground's twilight and lunar fill under up to half cover, fading
+    // back to the overcast response in storms. Leave starlight and day alone.
+    float skyFill = lowSun * smoothstep(0.02, 0.12, ambientLum);
+    float diffuseLoss = overcast * smoothstep(0.5, 1.0, u_cloudCoverageAmount);
+    float lightLoss = mix(directLoss, diffuseLoss, skyFill);
     ambient *= (1.0 - 0.9 * lightLoss);
 
     // (3) DIRECT SUN -- the green-hued Lambert term that lifts daytime grass and
@@ -259,13 +256,14 @@ void main() {
     // their faces and were blowing out to bright yellow slivers (reading as fake lit decals,
     // not grass). A gentler direct + the existing green ambient keeps a believable lit-grass
     // body with bright TIPS (via the AO gradient) instead of uniform blown-out blades..
-    vec3 direct = (albedo / PI) * sunRadiance * ndl * (1.0 - lightLoss) * 0.6;
+    vec3 direct = (albedo / PI) * sunRadiance * ndl * (1.0 - directLoss) * 0.6;
 
     vec3 color = (ambient + direct) * ao;
     if (surface.a < 0.85) {
         vec3 V = normalize(u_cameraPos - fs_in.worldPos);
         float glint = max(dot(reflect(normalize(u_sunDirection), N), V), 0.0);
-        color += (0.85 - surface.a) * 0.1 * pow(glint, 24.0) * sunRadiance * ndl * (1.0 - lightLoss);
+        color += (0.85 - surface.a) * 0.1 * pow(glint, 24.0) * sunRadiance * ndl
+                 * (1.0 - directLoss);
     }
 
     // Share the deferred key's radiance and scale, including phase and elevation.
@@ -276,11 +274,11 @@ void main() {
     // black under an overhead midnight moon; keep it dim. Blade albedo and the
     // cool moon colour retain a muted green hue with a cool cast.
     float moonWrap = ndlMoon * 0.7 + 0.3;
-    vec3 moonFill = (moonAlbedo / PI) * u_moonRadiance *
+    vec3 moonFill = (albedo / PI) * u_moonRadiance *
                     (kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE) * moonWrap;
     float moonLuma = dot(moonFill, LUMA);
     moonFill = mix(moonFill, moonLuma * vec3(0.70, 0.80, 1.05), 0.55);
-    color += moonFill * (nightFactor * ao) * (1.0 - lightLoss);
+    color += moonFill * (nightFactor * ao) * (1.0 - directLoss);
 
     // Scene-linear radiance: the lighting target this pass blends into is linear
     // HDR, and post.frag owns the display transform and the black floor.

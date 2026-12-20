@@ -511,8 +511,8 @@ void finish_skinned() {
 
 namespace {
 struct BatchLocations {
-    GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind, flat,
-        leaf;
+    GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind,
+        has_wind, flat, leaf;
 };
 
 struct InstanceStorage {
@@ -552,18 +552,25 @@ bool active_program(ProgramHandle handle) {
     return name && static_cast<GLuint>(active) == name;
 }
 
-bool valid_instances(const InstanceBatch& batch, Gl::MeshNames mesh) {
-    if (!mesh.vao || !mesh.vbo || !mesh.ebo || batch.matrices.empty() || !batch.indices ||
-        batch.indices > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
-        buffer_size(mesh.ebo) != static_cast<GLint64>(batch.indices) * 4)
+} // namespace
+
+bool Gl::valid_static_mesh(MeshNames mesh, u32 indices) {
+    if (!mesh.vao || !mesh.vbo || !mesh.ebo || !indices ||
+        indices > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
+        buffer_size(mesh.ebo) != static_cast<GLint64>(indices) * 4)
         return false;
-    // Only LMSH owns free attribute slots 3..7. Never reconfigure an LMS2 palette.
+    // Static geometry reserves attribute slots 3..7. Never reconfigure an LMS2 palette.
     GLint elements = 0, stride = 0, source = 0;
     glGetVertexArrayiv(mesh.vao, GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
     glGetVertexArrayIndexediv(mesh.vao, 0, GL_VERTEX_BINDING_STRIDE, &stride);
     glGetVertexArrayIndexediv(mesh.vao, 0, GL_VERTEX_BINDING_BUFFER, &source);
     return static_cast<GLuint>(elements) == mesh.ebo && stride == sizeof(Vertex) &&
            static_cast<GLuint>(source) == mesh.vbo;
+}
+
+namespace {
+bool valid_instances(const InstanceBatch& batch, Gl::MeshNames mesh) {
+    return !batch.matrices.empty() && Gl::valid_static_mesh(mesh, batch.indices);
 }
 
 template<class T>
@@ -729,6 +736,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
                               get("u_staticDoubleSided"),
                               get("u_staticMetallicFactor"),
                               get("u_windStrength"),
+                              get("u_hasWind"),
                               get("u_forceFlat"),
                               get("u_leafSurface")};
     });
@@ -744,6 +752,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     if (texture)
         glUniform1f(loc.metallic, texture->metallicFactor);
     glUniform1f(loc.wind, draw.wind);
+    glUniform1i(loc.has_wind, mesh.wind != 0);
     glUniform1i(loc.flat, draw.flat);
     glUniform1i(loc.leaf, draw.leaf_surface);
     set_cull(draw.cull);
@@ -809,6 +818,7 @@ bool Gl::draw_casters(const CasterDraw& draw) {
     set_uniform(draw.program, "u_alphaTest", draw.alpha_test);
     set_uniform(draw.program, "u_albedoLayer", draw.albedo_layer);
     set_uniform(draw.program, "u_windStrength", draw.wind);
+    set_uniform(draw.program, "u_hasWind", mesh.wind ? 1 : 0);
     set_cull(!draw.two_sided);
     glCullFace(GL_FRONT);
     glBindVertexArray(mesh.vao);
@@ -929,7 +939,8 @@ void Rhi::ImpostorImages::retire(RenderResourceRegistry& resources) {
         (void)resources.release(std::exchange(normal, {}));
 }
 
-Rhi::ImpostorImages ImpostorAtlasTextures::adopt(RenderResourceRegistry& resources, u32 side) {
+Rhi::ImpostorImages
+ImpostorAtlasTextures::adopt(RenderResourceRegistry& resources, u32 side, const std::string& part) {
     using Rhi::Gl::Resources;
     Rhi::ImpostorImages images;
     try {
@@ -937,10 +948,11 @@ Rhi::ImpostorImages ImpostorAtlasTextures::adopt(RenderResourceRegistry& resourc
             albedoTex == normalTex || static_cast<u32>(Rhi::atlas_side(albedoTex)) != side ||
             static_cast<u32>(Rhi::atlas_side(normalTex)) != side)
             throw std::invalid_argument("Invalid baked impostor atlas");
-        images.albedo =
-            Resources::adopt_atlas_image(resources, "tree_impostor_albedo", albedoTex, side);
-        images.normal =
-            Resources::adopt_atlas_image(resources, "tree_impostor_normal", normalTex, side);
+        const auto suffix = part.empty() ? std::string{} : "_" + part;
+        images.albedo = Resources::adopt_atlas_image(
+            resources, ("tree_impostor_albedo" + suffix).c_str(), albedoTex, side);
+        images.normal = Resources::adopt_atlas_image(
+            resources, ("tree_impostor_normal" + suffix).c_str(), normalTex, side);
         return images;
     } catch (...) {
         // The second insertion may fail. Release only this attempt's generations.

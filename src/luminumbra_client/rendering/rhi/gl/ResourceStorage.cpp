@@ -2,6 +2,7 @@
 // filtering, attachment and labeling sequence on the context thread.
 #include "../../RenderResourceRegistry.h"
 #include "LegacyLabels.h"
+#include "LegacyResources.h"
 #include "ResourceTable.h"
 #include "core/Log.h"
 
@@ -320,5 +321,18 @@ void RenderResourceRegistry::destroy_all_owned() {
     }
     m_owned_renderbuffers.clear();
 }
+
+namespace Rhi::Gl {
+float query_max_texture_anisotropy(float cap) {
+    GLfloat anisotropy = 1.0f;
+    glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &anisotropy);
+    return std::clamp(anisotropy, 1.0f, cap);
+}
+
+void set_bound_texture_array_anisotropy(float anisotropy) {
+    if (anisotropy > 1.0f)
+        glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, anisotropy);
+}
+} // namespace Rhi::Gl
 
 } // namespace Luminumbra::Rendering

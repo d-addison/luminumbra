@@ -226,6 +226,31 @@ class MeshoptBundle(unittest.TestCase):
                     results.append(output.read_bytes())
                 self.assertEqual(results[0], results[1])
 
+    def test_morph_budget_without_static_compilation(self):
+        kit = parts.catalog()[parts.FIXTURE]
+        manifest = json.loads((parts.ROOT / "test/fixtures/world_content/prop_kit.json").read_bytes())
+        part = manifest["parts"][0]
+        part["prop"].pop("fracture")
+        part["prop"]["morph"] = True
+        part["lods"] = [dict(level=0, glb="part.glb")]
+        doc, data = with_targets(1)
+        doc["bufferViews"][3].update(byteOffset=len(data), byteLength=6 * 12001)
+        doc["accessors"][3]["count"] = 3 * 12001
+        write_glb(self.source, doc, data + struct.pack("<3H", 0, 1, 2) * 12001)
+        manifest["glbs"] = {"part.glb": parts.file_digest(self.source)}
+        path = self.base / parts.MANIFEST
+        for role in ("placed", "held"):
+            part["detail_role"] = role
+            path.write_bytes(meshopt_bundle.canonical(manifest))
+            candidate = replace(kit, members={p.name: meshopt_bundle.identity(p) for p in (path, self.source)},
+                                morphs=frozenset({"part.glb"}), part_sound=None,
+                                world_content_sha256=parts.file_digest(path))
+            if role == "placed":
+                with self.assertRaisesRegex(ValueError, "triangle budget exceeded tin_cup LOD0 limit 12000"):
+                    parts.admit(candidate, self.base, None, PROCESSOR)
+            else:
+                parts.admit(candidate, self.base, None, PROCESSOR)
+
     def test_prop_bundle(self):
         # A v2 prop-only delivery has no biome projection. Its manifest pin
         # covers the material, placement, socket and collision records too.

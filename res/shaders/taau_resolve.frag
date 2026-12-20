@@ -45,6 +45,10 @@ vec3 sharpenLuma(vec3 color, vec3 mean, vec3 lower, vec3 upper) {
 
 void main() {
     vec3 curr = texture(u_current, currentUv(TexCoords)).rgb;
+    // The feedback blit copies all four channels. Keep the current frame's
+    // water coverage at the nearest texel, independent of history and filtering.
+    ivec2 texel = ivec2(currentUv(TexCoords) * vec2(textureSize(u_current, 0)));
+    float domeMask = texelFetch(u_current, texel, 0).a;
 
     // The sky is drawn after the G-buffer and has no motion vectors. Reusing
     // zero-motion history smears moving clouds/camera turns; sharpening that
@@ -62,7 +66,7 @@ void main() {
         }
     }
     if (u_history_valid == 0 || skyDepth <= 0.0) {
-        FragColor = vec4(curr, 1.0);
+        FragColor = vec4(curr, domeMask);
         return;
     }
 
@@ -72,7 +76,7 @@ void main() {
 
     // Disoccluded / off-screen history: no reliable sample -> keep the current pixel (no ghosting).
     if (histUV.x < 0.0 || histUV.x > 1.0 || histUV.y < 0.0 || histUV.y > 1.0) {
-        FragColor = vec4(curr, 1.0);
+        FragColor = vec4(curr, domeMask);
         return;
     }
 
@@ -104,5 +108,5 @@ void main() {
 
     vec3 mean = nsum * (1.0 / 9.0);
     resolved = sharpenLuma(resolved, mean, nmin, nmax);
-    FragColor = vec4(resolved, 1.0);
+    FragColor = vec4(resolved, domeMask);
 }

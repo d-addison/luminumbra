@@ -261,7 +261,9 @@ TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturin
     const auto batch = Body(draw, "void GBufferPass::geometry_pass_static_meshes(");
     Contains(batch, "const bool cards = leaf || (bush && !distant);");
     Contains(batch, "const bool two_sided = texture ? texture->doubleSided : cards;");
-    Contains(batch, "const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);");
+    Contains(
+        batch,
+        "const float wind = texture || mesh->hasWind ? batch.windStrength : (cards ? .85f : 0.f);");
     Contains(batch, "const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);");
     Contains(batch, ".wind = wind,");
     Contains(batch, ".alpha_test = alpha,");
@@ -273,6 +275,7 @@ TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturin
                               "bool Gl::draw_instances(");
     Contains(adapter, "glUniform1i(loc.alpha, draw.alpha_test);");
     Contains(adapter, "glUniform1f(loc.wind, draw.wind);");
+    Contains(adapter, "glUniform1i(loc.has_wind, mesh.wind != 0);");
     Contains(adapter, "glUniform1i(loc.flat, draw.flat);");
     Contains(adapter, "glUniform1i(loc.leaf, draw.leaf_surface);");
     Contains(adapter, "set_cull(draw.cull);");
@@ -359,11 +362,10 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // roughness widening of mapped normals.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
               0x8c86478f8097bda3ull);
-    // Re-pinned for the elevation-driven twilight exposure and grass tint, then because
-    // foliage now writes scene-linear radiance for the post pass.
+    // Foliage separates diffuse sky attenuation from direct cloud shadows at low sun.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0x8a191f89471e92f7ull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
+              0x1cb794c663e0bbbaull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0x2015d83e71d7d11full);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");
@@ -422,7 +424,8 @@ TEST(DiagnosticAttribution, DeferredVertexSiblingsSelectVariantsAndUploadInteger
     Contains(instances, "std::numeric_limits<std::int32_t>::max()");
     Before(instances, "diagnostic_static_mesh_index_count", "encoder.draw_instances(");
     const auto adapter = Read(kGBufferAdapter);
-    Contains(Body(adapter, "bool valid_instances("), "std::numeric_limits<GLsizei>::max()");
+    Contains(Body(adapter, "bool valid_instances("), "Gl::valid_static_mesh(mesh, batch.indices)");
+    Contains(Body(adapter, "bool Gl::valid_static_mesh("), "std::numeric_limits<GLsizei>::max()");
     Before(Body(adapter, "bool Gl::draw_instances("),
            "valid_instances(",
            "glDrawElementsInstancedBaseInstance");
@@ -499,7 +502,7 @@ TEST(DiagnosticAttribution, StaticInstancesSubmitOnceEachWithTheResolvedLod) {
     Contains(pass, "batch.basePath.size() > 1024 || batch.drawPath.size() > 1024");
     Contains(pass, "static_mesh_identity_path_limit");
     // An unrecordable identity path still draws; only the index-count refusal skips.
-    Contains(pass, "!identity_path_unrecordable && level < kTreeLodCount");
+    Contains(pass, "!identity_path_unrecordable && level < kStaticPropLodCount");
     EXPECT_EQ(pass.find("capture->unsupported(\"static_mesh_identity_path_limit\")"),
               std::string::npos);
     const auto adapter = Read(kGBufferAdapter);
@@ -3077,8 +3080,8 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Before(submit, "batch.write_identity(draw)", "glDrawElements,");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
-    // Re-pinned for the specular AA roughness widening of mapped normals.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x044bf6acd7907c14ull);
+    // Re-pinned for the specular AA roughness widening and finish glow bloom threshold updates.
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x0dd5966783d161eaull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");
@@ -3594,7 +3597,7 @@ TEST(DiagnosticAttribution, PlantBatchWritesItsUploadedIdentityAtTheOriginalSubm
     Contains(draw, ".generated_mesh = mesh_key");
     EXPECT_LT(draw.find("capture->write("), draw.find("draw_scene(*draw)"));
     EXPECT_EQ(Count(draw, "draw_scene(*draw)"), 1u);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xe3221074e12d5be0ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x64a031196ac79a17ull);
     const auto fragment = Read("res/shaders/plant_procgen.frag");
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x359792e6b6b2b51bull);
     Contains(fragment, "layout (location = 6) out uvec4 gDiagnosticIds;");
@@ -3810,9 +3813,17 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(entry, "PaneCoverageRefusal pane_coverage;");
     Before(entry, "graphics().draw_glass(", "pane_coverage.disarm();");
     Contains(Body(source, "class PaneCoverageRefusal"), "\"glass_accumulation_unavailable\"");
-    // Re-pinned for static kit glass and refractive glass slab refraction/blur/absorption.
-    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw)), 0x9106bb4b56f8cb42ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x244972f865ee8776ull);
+    Before(draw, "valid_runtime_glass", "glClearBufferfv(GL_COLOR, 0");
+    Before(draw, "diagnostic_attachment.emplace(", "draw_runtime_glass(");
+    const auto runtime = Body(adapter, "void draw_runtime_glass(");
+    const auto instances = Body(runtime, "for (const auto& model : batch.models)");
+    Before(instances, "capture->write_current(", "AttributedGl::Submit(glDrawElements,");
+    Contains(instances, ".mesh_path = batch.mesh_path");
+    Contains(instances, ".generated_mesh = batch.generated_mesh");
+    Contains(instances, ".lod = batch.lod");
+    Contains(instances, ".pass = DiagnosticPass::Forward");
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0x6e37f92a734f2f69ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x0a1f2e1f0da07398ull);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
                          Body(adapter, "bool Gl::resolve_glass(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);
@@ -4140,7 +4151,7 @@ TEST(DiagnosticAttribution, ParticleBatchAttributesAllEmitterKindsAtTheOriginalD
     EXPECT_EQ(Count(shader, "discard;"), 2u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_LT(shader.find("FragColor = finalColor;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0xd0d92988a596ae16ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0x419397c1f0e8a360ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xd605807f6f03e791ull);
 }
 

@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -4232,7 +4233,8 @@ class CloudRenderingWiring(unittest.TestCase):
         shader = read(ROOT / "res/shaders/taau_resolve.frag")
         main = block(shader, "void main()")
         early = block(main, "if (u_history_valid == 0 || skyDepth <= 0.0)")
-        self.assertIn("FragColor = vec4(curr, 1.0)", early)
+        self.assertIn("float domeMask = texelFetch(u_current, texel, 0).a;", main)
+        self.assertIn("FragColor = vec4(curr, domeMask)", early)
         self.assertIn("return;", early)
         self.assertLess(main.index("texture(u_sceneDepth"), main.index("texture(u_history"))
         self.assertLess(main.index("texture(u_sceneDepth"), main.index("vec3 mean"))
@@ -4264,7 +4266,7 @@ class CloudRenderingWiring(unittest.TestCase):
                          "skyDepth = max(skyDepth, texture(u_sceneDepth, depthUV).r);")
         bypass = re.search(r"if \((u_history_valid == 0 \|\| [^\n]+)\)", main).group(1)
         early = block(main, "if (" + bypass + ")")
-        self.assertEqual(compact(early), "FragColor = vec4(curr, 1.0); return;")
+        self.assertEqual(compact(early), "FragColor = vec4(curr, domeMask); return;")
         self.assertLess(main.index(scan), main.index(early))
         # Evaluate the production bypass after the pinned max-depth reduction.
         # Cover every neighbour (including diagonals), tiny positive depths, and
@@ -5541,8 +5543,11 @@ class ParticleContributorTests(unittest.TestCase):
             end = draw.index(contents, start) + len(contents) + 1
             draw = draw[:start] + draw[end:]
         original = re.sub(r"\s+", "", host + draw)
+        # Only the lighting target uses particle coverage for the display grade.
+        self.assertIn('apply_particle_blend(draw.target == draw.resources.fbo("lighting_fbo"));',
+                      draw)
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "574692483743fcf8e32d03788499efa7fc155f80435f1964c6a437d56f33944f")
+                         "b5881e26c32e5c54671770d3038a366a6df3f0836ccec3c052af63d3a9dacb08")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
@@ -5709,6 +5714,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
     def test_both_bake_consumers_validate_before_publishing(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")
         render = block(source, "RenderAtlas(const std::string&")
+        self.assertIn("MeshLoader::Read(ImpostorBakeMeshPath(full), true)", render)
         adapter = read(CLIENT / "rendering/rhi/gl/AtlasBake.cpp")
         bake = block(adapter, "BakedAtlas Gl::bake_atlas(")
         self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", bake)), 1)
@@ -5778,7 +5784,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("int lod = tree_level(cp, dist, impostorsOn);", draw)
         level = compact(block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
                               "int GBufferPass::tree_level("))
-        self.assertIn("return m_canopy->select(distance, prop.maxScale, atlas);", level)
+        self.assertIn("return prop.canopy->select(distance, prop.maxScale, atlas);", level)
         self.assertIn("AuthoredTreeLodConfig(atlas)", level)
         canopy = compact(block(read(CLIENT / "rendering/Canopy.h"), "int select("))
         self.assertIn("return atlas ? level : std::min(level, 2);", canopy)
@@ -6546,12 +6552,14 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         offsets = [grade.index(term) for term in order]
         self.assertEqual(offsets, sorted(offsets))
         main = block(post, "void main()")
-        # Cleared sky depth gets exposure and the curve only; everything else is graded.
+        # Only uncovered dome at cleared depth bypasses the grade.
         order = ["color *= u_exposure", "2.51 * color", "texelFetch(u_sceneDepth",
                  "if (skyDome) {", "color = gradeForDisplay(color);", "texture(u_lookLut"]
         offsets = [main.index(term) for term in order]
         self.assertEqual(offsets, sorted(offsets))
         self.assertIn(".r == 0.0;", main)
+        self.assertIn("skyDome = clearedDepth && texelFetch(u_scene, depthTexel, 0).a == 1.0;",
+                      main)
         host = read(CLIENT / "rendering/passes/PostPass.h")
         self.assertNotIn("FinalBlitPass{}", host)
         self.assertIn('"u_bloomStage"', host)
@@ -6566,6 +6574,58 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         preview = read(CLIENT / "rendering/static_preview/StaticRenderer.cpp")
         self.assertLess(preview.index("impl.post.execute("), preview.index("glReadPixels("))
 
+    def test_display_probes_run_the_production_post_shader(self):
+        directory = ROOT / "test/rendering"
+        probes = {
+            "FarWorldFogGl_test.cpp": (
+                "ProductionMistUsesSkyLightAndNightExtinctionIsNeutral",
+                "ProductionMoonlitGroundIsDimAndKeepsMaterialChroma",
+                "GrassDoesNotBrightenOrFlashGreenWhenTheSunSets",
+            ),
+            "render_smoke_test.cpp": (
+                "class SkyDomeProbe", "struct ControlledSkyCapture",
+                "EmissiveCalibrationMonotonic", "RoughAmbientReflectionMatchesIntegratedGgx",
+                "ReversedDepthCloudMaskPreservesDistantGeometry",
+            ),
+            "render_capture_test.cpp": (
+                "ExposureScalesLuminanceMonotonicOnGpu", "TwilightVeilPreservesGroundRatio",
+                "BlackSurfacesKeepTheDisplayFloorWhileClearedSkyStaysBlack",
+                "MoonlitSurfaceHasNavigableLumaAndMoonlessFloor",
+                "MoonlitDarkSoilStaysReadableThroughAstronomicalTwilight",
+            ),
+        }
+        # Inspect raw GLSL strings too. Renaming a replica must not evade the guard.
+        replica = (r"\b(?:NeutralDisplay(?:Level)?|GradedDisplay|CinematicGrade|probeDisplay|"
+                   r"kExposureFrag|DisplayGreySurfaceLuma|curvedToe|gradeLuma)\b|"
+                   r"\b2\.(?:51|43)f?\b|\b1(?:\.0?)?f?\s*/\s*2\.2f?\b|3\.5f?\s*/\s*255|"
+                   r"\b1\.30f\s*,\s*1\.42f")
+        for name, sites in probes.items():
+            source = read(directory / name)
+            with self.subTest(file=name):
+                self.assertIsNone(re.search(replica, source))
+                self.assertIn('#include "DisplayProbe.h"', source)
+                self.assertIn("PostPass::cinematic_defaults()", source)
+                for site in sites:
+                    with self.subTest(site=site):
+                        body = mask_cpp(block(source, site))
+                        self.assertIn("DisplayProbe", body)
+                        self.assertRegex(body, r"\.(pixel|present|bytes)\(|PresentedLuma\(display,")
+        capture = read(directory / "render_capture_test.cpp")
+        self.assertIn("display.pixel(", block(capture, "float PresentedLuma("))
+        helper = read(directory / "DisplayProbe.h")
+        self.assertNotRegex(helper, replica)
+        init = block(helper, "explicit DisplayProbe(")
+        self.assertIn("program_ = ProbeShaders::LinkProgram(", init)
+        self.assertIn('"res/shaders/post.frag"', init)
+        draw = block(helper, "void draw(")
+        for token in ("glUseProgram(program_)", "setGrade(program_, grade)",
+                      "glDrawArrays(GL_TRIANGLES, 0, 3)", "glReadPixels("):
+            self.assertIn(token, draw)
+        for uniform in ("u_scene", "u_lookLut", "u_sceneDepth", "u_skyDomeUngraded",
+                        "u_exposure", "u_saturation", "u_contrast", "u_lightWarmth",
+                        "u_shadowTint", "u_highlightTint", "u_splitToneStrength"):
+            self.assertIn(f'"{uniform}"', helper)
+
     def test_gbuffer_finish_codec_preserves_legacy_channels(self):
         static = read(ROOT / "res/shaders/static_asset.frag")
         self.assertIn('#include "gbuffer_finish.glsl"', static)
@@ -6575,6 +6635,33 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             self.assertIn("filteredRoughness(", source)
         self.assertIn("specularOcclusion(", self.lighting)
         self.assertIn("diagnosticSpecular + ambientSpecular * skyVis", self.lighting)
+
+    def test_authored_glow_bloom_knee_preserves_binary16_steps(self):
+        storage = read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp")
+        self.assertIn("&GBuffer::authored_texture, GL_COLOR_ATTACHMENT5, GL_RGBA16F,",
+                      compact(storage))
+        self.assertIn("gAuthoredSurface = vec4(0.0);", self.fragment)
+        post = read(ROOT / "res/shaders/post.frag")
+        constants = dict(re.findall(r"const float BLOOM_(THRESHOLD|KNEE) = ([0-9.]+);", post))
+        threshold, knee = float(constants["THRESHOLD"]), float(constants["KNEE"])
+
+        def half(value):
+            return struct.unpack("<e", struct.pack("<e", value))[0]
+
+        def extract(peak):
+            over = max(0, half(peak) - threshold)
+            return half(over ** 2 / (4 * knee) if over < 2 * knee else over - knee)
+
+        self.assertEqual([extract(x) for x in (.5, 1, 1.25, 1.5, 2)],
+                         [0, 0, .03125, .125, .5])
+        # Binary16 has ten fraction bits. Check every representable source in
+        # (1, 2] before spatial filtering, gain and display quantization.
+        previous = 0
+        for step in range(1, 1025):
+            peak = 1 + step / 1024
+            kept = extract(peak)
+            self.assertGreater(kept, previous, peak)
+            previous = kept
 
     def test_off_shader_bytes_keep_the_fixed_production_oracles(self):
         def without_guard(source, guard):
@@ -6590,7 +6677,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x3a7b4fc66cedb1b9)
+                         0x6b6eda4c68ee5786)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0x63ed5c52112bfb96)
 
@@ -7060,7 +7147,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
 
     def test_disabled_submissions_preserve_original_uniforms_and_draw_arguments(self):
         # Pin the entire immediate writer, including both diagnostic and ordinary paths.
-        for name, expected in (("PlantProcgenPass", 0xe3221074e12d5be0),
+        for name, expected in (("PlantProcgenPass", 0x64a031196ac79a17),
                                ("GroundDecalPass", 0x89f53aa5090b2348)):
             source = read(CLIENT / f"rendering/passes/{name}.cpp")
             draw = "{" + block(source, f"void {name}::execute(") + "}"
@@ -8045,6 +8132,9 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertNotIn("aOrigin", caster)
         self.assertIn("layout (location = 3) in mat4 aInstanceMatrix", caster)
         self.assertIn("windSway(undisplaced, u_time)", caster)
+        for stage in (visible, caster):
+            self.assertIn("layout (location = 8) in vec4 aWind", stage)
+            self.assertIn("uniform bool u_hasWind", stage)
         fragment = read(ROOT / "res/shaders/shadow_map.frag")
         leaf = compact(block(fragment, "if (u_alphaTest == 2)"))
         visible_leaf = compact(block(read(ROOT / "res/shaders/g_buffer.frag"),

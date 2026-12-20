@@ -63,7 +63,8 @@ struct ImpostorAtlasTextures {
     double min_iou = 0; // Zero for legacy packs without reference views.
 
     void discard();
-    [[nodiscard]] Rhi::ImpostorImages adopt(RenderResourceRegistry& resources, unsigned int side);
+    [[nodiscard]] Rhi::ImpostorImages
+    adopt(RenderResourceRegistry& resources, unsigned int side, const std::string& part = {});
     bool drawable() const {
         return ok && albedoTex != 0 && normalTex != 0 && alpha_coverage.usable();
     }

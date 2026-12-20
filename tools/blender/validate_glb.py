@@ -104,13 +104,15 @@ class Validator:
             import kit_finish
             self.finish = kit_finish
         self.processor = None
-        self.basis_images = {}
+        self.ktx_images = {}
+        self.direct_textures = []
         self.source = source
         self.document = document
         self.binary = binary
         self.findings: list[dict[str, Any]] = []
         self._decoded_accessors: dict[int, list[tuple[float | int, ...]]] = {}
         self._accessor_failures: set[int] = set()
+        self.has_wind = False
         self.mesh_primitives: list[tuple[int, int, dict[str, Any]]] = []
 
     def add(
@@ -157,6 +159,14 @@ class Validator:
         )
         skins = self.document.get("skins", [])
         skinned = bool(skins) or has_skin_attributes
+
+        if self.profile == "kit":
+            self.has_wind = any(
+                "_WIND" in row["attributes"] for _, _, row in self.mesh_primitives
+                if isinstance(row.get("attributes"), dict)
+            )
+            if self.has_wind and skinned:
+                self.add("attribute.wind_static", "_WIND requires static kit geometry")
 
         # Only an explicit profile selects LMOR. Never strip targets or retry a
         # failed ordinary import as a different profile.
@@ -284,7 +294,7 @@ class Validator:
         allowed = self.finish.extensions(self.document) if self.finish else set()
         materials = self.document.get("materials", [])
         textures = self.document.get("textures", [])
-        basis = ("KHR_texture_basisu",) if self.finish else ()
+        ktx = {self.finish.BASIS, self.finish.DIRECT} if self.finish else set()
         if (self.profile == "kit" and isinstance(materials, list)
                 and not self.document.get("skins") and not self.document.get("animations")):
             count = len(textures) if isinstance(textures, list) else 0
@@ -308,7 +318,10 @@ class Validator:
         for field in ("extensionsUsed", "extensionsRequired"):
             value = self.document.get(field, [])
             if isinstance(value, list) and all(isinstance(item, str) for item in value):
-                names.update(set(value) - allowed - glass_allowed - set(basis))
+                names.update(set(value) - allowed - glass_allowed - ktx)
+                if self.finish and field == "extensionsRequired" and self.finish.DIRECT in value:
+                    self.add("extension.unsupported", "direct BC forbidden in extensionsRequired",
+                             extension=self.finish.DIRECT)
             else:
                 self.add("extension.unsupported", f"{field} must be an array of extension names")
 
@@ -319,7 +332,7 @@ class Validator:
                     accepted_material = allowed | self._glass_accepted.get(id(value), set())
                     names.update(name for name, payload in extensions.items()
                                  if not ((material and name in accepted_material)
-                                         or (texture and name in basis))
+                                         or (texture and name in ktx))
                                  or not isinstance(payload, dict))
                 elif "extensions" in value:
                     self.add("extension.unsupported", "extensions must be an object")
@@ -332,7 +345,7 @@ class Validator:
         visit(self.document)
         if self.finish and isinstance(textures, list) and any(
                 isinstance(tex, dict) and isinstance(tex.get("extensions"), dict)
-                and "KHR_texture_basisu" in tex["extensions"] for tex in textures):
+                and ktx.intersection(tex["extensions"]) for tex in textures):
             import kit_basis
             kit_basis.prepare(self)
         for name in sorted(names):
@@ -412,12 +425,15 @@ class Validator:
         texcoord_name = self._selected_texcoord(primitive)
         texcoord = None
         if texcoord_name not in attributes:
-            self.add(
-                "attribute.texcoord",
-                f"primitive is missing {texcoord_name} required by the base colour (default set 0)",
-                attribute=texcoord_name,
-                **context,
-            )
+            material_index = primitive.get("material")
+            if type(material_index) is not int or material_index not in self._glass_uv:
+                self.add(
+                    "attribute.texcoord",
+                    f"primitive is missing {texcoord_name} required by the base colour "
+                    "(default set 0)",
+                    attribute=texcoord_name,
+                    **context,
+                )
         else:
             texcoord = self._accessor_for_attribute(
                 attributes, texcoord_name, mesh_index, primitive_index
@@ -435,8 +451,26 @@ class Validator:
         self._check_accessor_shape(texcoord, "VEC2", {5126}, texcoord_name, **context)
         self._check_accessor_shape(index_accessor, "SCALAR", {5121, 5123, 5125}, "INDICES", **context)
 
+        wind = None
+        if self.profile == "kit":
+            for name in attributes:
+                if name.startswith("_") and name != "_WIND":
+                    self.add("attribute.custom", f"unknown kit attribute {name}",
+                             attribute=name, **context)
+            if self.has_wind and "_WIND" not in attributes:
+                self.add("attribute.wind_missing", "all primitives must supply _WIND",
+                         attribute="_WIND", **context)
+            elif self.has_wind:
+                wind = self._accessor_for_attribute(attributes, "_WIND", mesh_index, primitive_index)
+                self._check_accessor_shape(wind, "VEC4", {5121}, "_WIND", **context)
+                if wind is not None:
+                    if wind[1].get("normalized") is not True:
+                        self.add("attribute.wind_normalized", "_WIND must be normalized",
+                                 accessor=wind[0], attribute="_WIND", **context)
+                    self._decode_accessor(wind[0], mesh_index, primitive_index, "_WIND")
+
         position_count = self._count(position)
-        for name, accessor in (("NORMAL", normal), (texcoord_name, texcoord)):
+        for name, accessor in (("NORMAL", normal), (texcoord_name, texcoord), ("_WIND", wind)):
             if position_count is not None and accessor is not None and self._count(accessor) != position_count:
                 self.add(
                     "attribute.count",
@@ -1355,6 +1389,13 @@ def _decode_kit_geometry(data, processor, json_loader):
         return parse_glb_bytes(decoded.read_bytes(), json_loader=json_loader)
 
 
+def validate_wind_lods(parts, wind_glbs: set[str]) -> None:
+    """A single GLB has no knowledge of its sibling authored levels."""
+    for part in parts:
+        if len({lod["glb"] in wind_glbs for lod in part["lods"]}) > 1:
+            raise GlbError(f"kit.lod.wind: {part['id']} requires _WIND on every LOD")
+
+
 def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
                     processor: Path | None = None) -> tuple[dict[str, Any], int]:
     try:
@@ -1388,10 +1429,14 @@ def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
         "validation_profile": validator.profile,
         "findings": validator.findings,
     }
+    if validator.has_wind:
+        report["wind"] = True
     # Check every slot when a kit uses a layered surface or authored emission.
     if report["valid"] and any(len(record) > 1 or "layers" in validator.finish.TABLE["classes"][record["class"]]
                                for record in validator.finish_records):
         report["finishes"] = {"schema": "luminumbra.kit_finishes.v1", "materials": validator.finish_records}
+    if report["valid"] and validator.direct_textures:
+        report["direct_textures"] = validator.direct_textures
     return report, 0 if report["valid"] else 1
 
 

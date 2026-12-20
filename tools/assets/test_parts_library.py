@@ -248,6 +248,12 @@ class PartsLibraryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GLB pin mismatch far.glb"):
             parts.catalog(library)
 
+    def test_strict_admission_flags_legacy_species_before_processing(self):
+        with mock.patch("subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "3 to 5 variants"):
+                parts.admit(self.kit, self.source, "checker", "processor", strict=True)
+            run.assert_not_called()
+
     def test_unsupported_glb_is_refused_before_native_admission(self):
         (self.source / "near.glb").write_bytes(b"broken")
         with mock.patch("subprocess.run") as run:
@@ -307,6 +313,28 @@ class PartsLibraryTest(unittest.TestCase):
             path.write_bytes(damage)
             with self.assertRaisesRegex(ValueError, "KTX2 byte count or SHA-256 mismatch"):
                 parts.texture_counts(mesh)
+
+    def test_direct_payload_must_match_producer_even_with_consistent_index(self):
+        mesh = self.base / "part.lmesh"
+        sidecar = Path(f"{mesh}.0.ktx2")
+        sidecar.write_bytes(b"original")
+        binding = dict(material=0, role="normalTexture")
+        expected = [dict(binding, image=2, kind="normal", sha256=identity(sidecar)["sha256"],
+                         source_bytes=8)]
+        index = Path(f"{mesh}.textures.json")
+
+        def update():
+            row = dict(image=2, kind="normal", suffix=".0.ktx2", source_bytes=8, ktx2_bytes=8,
+                       rgba8_bytes=64, desktop_bytes=16, sha256=identity(sidecar)["sha256"])
+            index.write_text(json.dumps(dict(schema="luminumbra.kit_textures.v1", maps=[row],
+                                             bindings=[dict(binding, map=0)])), encoding="utf-8")
+
+        update()
+        self.assertEqual(parts.texture_counts(mesh, expected)["source_bytes"], 8)
+        sidecar.write_bytes(b"repacked")
+        update()
+        with self.assertRaisesRegex(ValueError, "direct BC"):
+            parts.texture_counts(mesh, expected)
 
     def test_successful_processor_must_emit_readable_mesh(self):
         def compile_mesh(command, **kwargs):

@@ -50,6 +50,7 @@
 #include <mutex>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <unordered_set>
@@ -199,7 +200,8 @@ GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
     return {.alpha_test = leafCards ? 2 : 0,
             .albedo_layer = -1,
             .two_sided = leafCards,
-            .wind_strength = leafCards ? 0.85f : 0.0f};
+            .wind_strength = batch.mesh && batch.mesh->hasWind ? batch.windStrength
+                                                               : (leafCards ? 0.85f : 0.0f)};
 }
 
 bool GBufferPass::static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp) {
@@ -293,7 +295,7 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
             const auto& cp = m_staticPropCache[index];
             if (!static_prop_supported(ctx, cp))
                 return true;
-            const auto& basePath = m_propMeshPaths[cp.pathIndex];
+            const auto& basePath = m_propMeshPaths[cp.materialPathIndex];
             // Atlas billboards have no caster mesh; use mesh LOD2 for that band,
             // as the camera's mesh fallback does. Other procedural trees clamp to LOD2.
             const int lod =
@@ -348,8 +350,8 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                                                 .selection = {},
                                                 .active = true});
                 batch = std::prev(m_shadowCasterGroups.end());
-                if (m_canopy && cp.authoredTree)
-                    batch->windStrength = m_canopy->windStrength;
+                if (cp.canopy)
+                    batch->windStrength = cp.canopy->windStrength;
             }
             batch->mats.push_back(cp.model);
             m_shadowCasterPositions.push_back(cp.position);
@@ -498,6 +500,14 @@ FarWorldSelection GBufferPass::SelectFarWorldRenderer(FarWorldSelection selectio
 }
 
 namespace {
+// Match the tree pack and procedural tree keys without treating a static kit
+// name such as street_lamp.lmesh as a tree. Use the same bands for prefetch and draw.
+bool IsTreeMesh(std::string_view path) {
+    return path.starts_with("game-assets/tree-small-02/") ||
+           path.find("models/trees/") != std::string_view::npos ||
+           (path.starts_with("procgen://") && path.find("tree") != std::string_view::npos);
+}
+
 bool ValidDrawProgram(const Shader* shader, GBufferDrawStats& stats) {
     if (!shader || !shader->IsValid()) {
         stats.refusal = FarWorldRefusal::ShaderProgramUnavailable;
@@ -528,31 +538,51 @@ void SetSpecularAntialiasing(const Shader& shader, const SpecularAntialiasing& s
 } // namespace
 
 void GBufferPass::bind_canopy(std::shared_ptr<const Canopy> tree) {
-    // Install the same in-memory snapshots used for qualification under the
-    // existing placement/material keys. Do this before any residency requests.
-    for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
-        for (std::size_t level = 0; level < tree->meshes.size(); ++level) {
-            auto mesh = MeshLoader::Adopt(tree->meshes[level][role]);
-            if (!mesh)
-                throw std::runtime_error("cannot upload canopy mesh");
-            register_cached_mesh(LodMeshPath(Canopy::Key(role), static_cast<int>(level)),
-                                 std::move(mesh));
+    bind_canopies({std::move(tree)});
+}
+
+void GBufferPass::bind_canopies(std::vector<std::shared_ptr<const Canopy>> trees) {
+    if (trees.empty() || trees.size() == 2 || trees.size() > 5)
+        throw std::invalid_argument("invalid canopy variant count");
+    std::unordered_set<std::string> parts;
+    for (const auto& tree : trees) {
+        if (!tree || !parts.insert(tree->part).second)
+            throw std::invalid_argument("missing or duplicate canopy variant");
+    }
+    // Invalidate all references before replacing a generation, including the audio index.
+    m_staticPropCachePopulation = SIZE_MAX;
+    m_staticPropCache.clear();
+    m_treeCasterIndex->Build({});
+    m_canopies = std::move(trees);
+    m_canopyPaths.clear();
+    for (const auto& tree : m_canopies) {
+        auto& paths = m_canopyPaths.emplace_back();
+        for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
+            paths[role] = Canopy::Key(role);
+            if (tree != m_canopies.front())
+                paths[role] = "canopy/" + tree->part + "/" + Canopy::roles[role] + ".lmesh";
+            for (std::size_t level = 0; level < tree->meshes.size(); ++level) {
+                auto mesh = MeshLoader::Adopt(tree->meshes[level][role]);
+                if (!mesh)
+                    throw std::runtime_error("cannot upload canopy mesh");
+                register_cached_mesh(LodMeshPath(paths[role], static_cast<int>(level)),
+                                     std::move(mesh));
+            }
         }
     }
-    m_canopy = std::move(tree);
-    m_staticPropCachePopulation = SIZE_MAX;
 }
 
 int GBufferPass::tree_level(const CachedStaticProp& prop, float distance, bool atlas) const {
-    if (prop.authoredTree && m_canopy)
-        return m_canopy->select(distance, prop.maxScale, atlas);
-    return SelectTreeLod(distance,
-                         prop.authoredTree ? AuthoredTreeLodConfig(atlas) : TreeLodConfig{});
+    if (prop.canopy)
+        return prop.canopy->select(distance, prop.maxScale, atlas);
+    if (prop.authoredTree)
+        return SelectTreeLod(distance, AuthoredTreeLodConfig(atlas));
+    return SelectStaticPropLod(distance);
 }
 
 CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) const {
     CanopySource result;
-    if (!m_canopy)
+    if (m_canopies.empty())
         return result;
     // One listener-local loop. Reuse the bounded, content-ordered tree index,
     // independent of visibility and changes to the current mesh batches.
@@ -562,7 +592,7 @@ CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) con
             if (!cp.authoredTree || !cp.impostorLeaf)
                 return true;
             const auto site = Core::Fnv1a64(&cp.model, sizeof(cp.model), 0x43414e4f505901ULL);
-            result = m_canopy->source(
+            result = cp.canopy->source(
                 site, cp.position, glm::length(camera - cp.position), atlas, cp.maxScale);
             return false;
         });
@@ -604,6 +634,11 @@ void GBufferPass::request_mesh(const std::string& key,
     auto& cache = skinned ? m_skinnedMeshCache : m_meshCache;
     if (cache.contains(key))
         return;
+    if (key.starts_with("procgen://")) {
+        // Procedural meshes live only in memory; never probe the filesystem for missing LODs.
+        cache.emplace(key, nullptr);
+        return;
+    }
     auto& preparation = *m_mesh_preparation;
     preparation.pending.push_back({key, skinned, (root_path / key).string(), {}});
     cache.emplace(key, nullptr);
@@ -661,7 +696,8 @@ GBufferPass::prepare_meshes(entt::registry& registry,
         if (!registry.valid(entity))
             continue;
         if (const auto* mesh = registry.try_get<Components::StaticMeshComponent>(entity)) {
-            for (int lod = 0; lod < kTreeLodCount; ++lod)
+            const int levels = IsTreeMesh(mesh->meshPath) ? kTreeLodCount : kStaticPropLodCount;
+            for (int lod = 0; lod < levels; ++lod)
                 request_mesh(LodMeshPath(mesh->meshPath, lod), false, root_path);
         }
         if (const auto* mesh = registry.try_get<Components::SkinnedMeshComponent>(entity))
@@ -856,6 +892,7 @@ void GBufferPass::destroy_gbuffer(RenderResourceRegistry& registry) {
 }
 
 void GBufferPass::destroy_instanced_static_mesh() {
+    m_runtime_glass.clear();
     m_instances.reset();
 }
 
@@ -874,6 +911,7 @@ void GBufferPass::reset_shaders() {
     m_bodyCaster = nullptr;
     m_bodyShader.reset();
     m_static_glass = {};
+    m_runtime_glass.clear();
     m_authored_pass.reset();
     // Detach the generation observers before destroying their Shader owners.
     m_geometry_far_uniforms.Cache(nullptr);
@@ -921,23 +959,22 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     });
     // ON already populated persistent mesh caches. Keep reused per-dispatch
     // scratch exactly as ON left it, including when a later stage throws.
-    auto restore =
-        [this,
-         groups = ctx.frozen_replay ? m_visibleGroups : decltype(m_visibleGroups){},
-         memo = ctx.frozen_replay ? m_resolveMemo : decltype(m_resolveMemo){},
-         impostors = ctx.frozen_replay ? m_impostorInstances : decltype(m_impostorInstances){},
-         impostor_selection = ctx.frozen_replay ? m_impostorSelection : StaticPropStreamSelection{},
-         replay = ctx.frozen_replay]() mutable noexcept {
-            if (replay) {
-                m_visibleGroups.swap(groups);
-                m_resolveMemo.swap(memo);
-                m_impostorInstances.swap(impostors);
-                std::swap(m_impostorSelection, impostor_selection);
-            }
-        };
+    auto restore = [this,
+                    groups = ctx.frozen_replay ? m_visibleGroups : decltype(m_visibleGroups){},
+                    memo = ctx.frozen_replay ? m_resolveMemo : decltype(m_resolveMemo){},
+                    impostors =
+                        ctx.frozen_replay ? m_impostorBatches : decltype(m_impostorBatches){},
+                    replay = ctx.frozen_replay]() mutable noexcept {
+        if (replay) {
+            m_visibleGroups.swap(groups);
+            m_resolveMemo.swap(memo);
+            m_impostorBatches.swap(impostors);
+        }
+    };
     ReplayRollback rollback(std::move(restore));
-    // Only publish glass for a successfully prepared, visible authored layer.
+    // An isolated or refused frame must not redraw either source of glass.
     m_static_glass = {};
+    m_runtime_glass.clear();
     GBufferDrawStats stats;
     // Direct pass hosts need not populate ctx.registry. Never let a missing
     // or retired offscreen target fall through to a window draw.
@@ -1231,8 +1268,7 @@ template<class Props, class ResolveLod>
 StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
                                                    const ResolveLod& resolveLod,
                                                    const glm::vec3& impostorCenter,
-                                                   float impostorRadius,
-                                                   const Canopy* canopy) {
+                                                   float impostorRadius) {
     std::vector<StaticPropSpatialIndex::Item> items;
     if (props.size() > items.max_size())
         throw std::length_error("Static prop bounds too large");
@@ -1240,7 +1276,8 @@ StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
     for (const auto& cp : props) {
         StaticPropSpatialIndex::Item item;
         item.position = {cp.position.x, cp.position.y, cp.position.z};
-        for (int lod = 0; lod < kTreeLodCount; ++lod) {
+        const int levels = cp.impostorTree ? kTreeLodCount : kStaticPropLodCount;
+        for (int lod = 0; lod < levels; ++lod) {
             Mesh* mesh = resolveLod(cp, lod);
             if (mesh) {
                 const glm::vec3 center =
@@ -1259,7 +1296,7 @@ StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
                                           impostorRadius * cp.maxScale);
             }
         }
-        if (canopy && cp.authoredTree) {
+        if (const auto* canopy = cp.canopy) {
             // The spatial index uses legacy distance bands. Bound every
             // custom band by the admitted sphere, including wind and scale.
             const glm::vec3 center(cp.model * glm::vec4(canopy->center, 1));
@@ -1327,8 +1364,8 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
     m_staticPropCache.clear();
     m_mesh_preparation->roots = {};
     m_staticPropIndexValid = false;
-    m_impostorSelection = {};
-    m_impostorInstances.clear();
+    m_impostorBatches.clear();
+    m_impostorBatches.resize(std::max(std::size_t{1}, m_canopies.size()));
     m_propMeshPaths.clear();
     m_propLodPaths.clear();
     m_resolveMemo.clear();
@@ -1359,7 +1396,6 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         registry
             .view<const Components::TransformComponent, const Components::StaticMeshComponent>();
     m_staticPropCache.reserve(view.size_hint());
-    const std::array canopyKeys{Canopy::Key(0), Canopy::Key(1), Canopy::Key(2)};
     for (auto entity : view) {
         auto const& transform = view.get<const Components::TransformComponent>(entity);
         auto const& mesh_info = view.get<const Components::StaticMeshComponent>(entity);
@@ -1392,13 +1428,26 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         //  impostor classification (once here; the per-frame loop must not string-search the far
         //  field).
         cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");
-        cp.impostorTree = bp.find("tree") != std::string::npos;
+        cp.impostorTree = IsTreeMesh(bp);
         cp.impostorLeaf = cp.impostorTree && (bp.find("leaf") != std::string::npos ||
                                               bp.find("leaves") != std::string::npos);
-        if (m_canopy) {
-            cp.authoredTree =
-                std::find(canopyKeys.begin(), canopyKeys.end(), bp) != canopyKeys.end();
+        cp.materialPathIndex = intern(bp);
+        cp.pathIndex = cp.materialPathIndex;
+        if (!m_canopies.empty()) {
+            const auto& canopyKeys = m_canopyPaths.front();
+            const auto role = std::find(canopyKeys.begin(), canopyKeys.end(), bp);
+            cp.authoredTree = role != canopyKeys.end();
             cp.impostorLeaf = bp == canopyKeys.back();
+            if (cp.authoredTree) {
+                // The horizontal site is shared by all three roles and survives terrain settling.
+                const auto seed =
+                    (std::uint64_t{std::bit_cast<std::uint32_t>(cp.position.x)} << 32) |
+                    std::bit_cast<std::uint32_t>(cp.position.z);
+                cp.variant = Client::App::SpeciesVariantIndex(seed, m_canopies.size());
+                cp.canopy = m_canopies[cp.variant].get();
+                cp.pathIndex = intern(
+                    m_canopyPaths[cp.variant][static_cast<std::size_t>(role - canopyKeys.begin())]);
+            }
         }
         cp.terrainAnchored = bp.starts_with("procgen://rock_") || bp.starts_with("procgen://bush_");
         IVec3 anchor_coords{};
@@ -1414,9 +1463,9 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
             }
             cp.anchorSlot = slot->second;
         }
-        cp.baseMeshHash = Core::Fnv1a64(
-            mesh_info.meshPath.data(), mesh_info.meshPath.size(), Core::kFnv1a64HistoricalBasis);
-        cp.pathIndex = intern(mesh_info.meshPath);
+        const auto& meshPath = m_propMeshPaths[cp.pathIndex];
+        cp.baseMeshHash =
+            Core::Fnv1a64(meshPath.data(), meshPath.size(), Core::kFnv1a64HistoricalBasis);
         cp.materialId = mesh_info.materialId;
         if (cp.impostorTree && cp.authoredTree)
             m_mesh_preparation->roots.Include(cp.position);
@@ -1493,9 +1542,9 @@ GBufferPass::ResolvedStaticProps::iterator GBufferPass::resolve_static_prop_lod(
         const std::string& basePath = m_propMeshPaths[cp.pathIndex];
         const std::string candidatePath = LodMeshPath(basePath, lod);
         auto resolved = resolve_mesh(candidatePath, candidatePath);
-        // At most kTreeLodCount probes for authored trees, only on a memo miss.
-        // Cache failed loads too; steady frames do no new probing or allocation.
-        if (cp.authoredTree) {
+        // A missing far mesh should fall back to LOD3 before trying finer levels.
+        // Cache failed loads too so steady frames do no new probing or allocation.
+        if (cp.authoredTree || lod == 4) {
             for (int mesh_lod = lod - 1; !resolved.first && mesh_lod >= 0; --mesh_lod) {
                 const std::string fallbackPath = LodMeshPath(basePath, mesh_lod);
                 resolved = resolve_mesh(fallbackPath, fallbackPath);
@@ -1546,8 +1595,7 @@ GBufferPass::static_prop_candidates(const RenderContext& ctx,
                 return resolve_static_prop_lod(ctx, input, cp, lod)->second.first;
             },
             input.tree_impostor_center,
-            input.tree_impostor_radius,
-            m_canopy.get());
+            input.tree_impostor_radius);
         m_staticPropImpostorBounds = impostorBounds;
         m_staticPropIndexGeneration = m_mesh_preparation->generation;
         m_staticPropIndexValid = true;
@@ -1659,8 +1707,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     // instance picks a LOD bucket from its camera distance (SelectTreeLod) and the
     // group is keyed by the RESOLVED LOD mesh path so distant trees draw a coarser
     // variant; texture/material lookup uses the BASE path so LOD never loses the
-    // bark/leaf textures. Authored trees try lower mesh LODs in descending order;
-    // other props retain the LOD0 fallback when their selected variant is missing.
+    // bark/leaf textures. Authored trees and the far static band try successively
+    // finer levels when their selected mesh is unavailable.
     const glm::vec3 cameraPos = camera.Position;
     const bool impostorsOn = input.tree_impostor_enabled;
     const auto& candidates = static_prop_candidates(ctx, input, cameraPos, frustum_planes);
@@ -1673,9 +1721,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         kv.second.selection.Begin();
         kv.second.active = false;
     }
-    std::vector<ImpostorInstance>& impostorInstances = m_impostorInstances;
-    m_impostorSelection.Begin();
-    int impostorMatId = 0;
+    for (auto& atlas : m_impostorBatches)
+        atlas.selection.Begin();
     for (const std::size_t propIndex : candidates) {
         const CachedStaticProp& cp = m_staticPropCache[propIndex];
         const float dist = glm::length(cp.position - cameraPos);
@@ -1721,9 +1768,10 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         if (submission == StaticPropSubmission::Impostor) {
             if (cp.impostorLeaf) { // the per-tree representative; bark/trunk are folded into the
                                    // billboard
-                const glm::vec3 c =
-                    glm::vec3(cp.model * glm::vec4(input.tree_impostor_center, 1.0f));
-                const float r = input.tree_impostor_radius * cp.maxScale;
+                const auto center = cp.canopy ? cp.canopy->center : input.tree_impostor_center;
+                const glm::vec3 c(cp.model * glm::vec4(center, 1.0f));
+                const float r =
+                    (cp.canopy ? cp.canopy->radius : input.tree_impostor_radius) * cp.maxScale;
                 bool culled = false;
                 for (int i = 0; i < 6; i++) {
                     if (glm::dot(glm::vec4(c, 1.0f), frustum_planes[i]) < -r) {
@@ -1732,11 +1780,13 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                     }
                 }
                 if (!culled) {
-                    if (m_impostorSelection.Select(propIndex)) {
-                        impostorInstances.resize(m_impostorSelection.size() - 1);
+                    auto& atlas = m_impostorBatches[cp.variant];
+                    auto& impostorInstances = atlas.instances;
+                    if (atlas.selection.Select(propIndex)) {
+                        impostorInstances.resize(atlas.selection.size() - 1);
                         impostorInstances.push_back({cp.model, glm::vec4(cp.tint, 1.0f)});
                     }
-                    impostorMatId = static_cast<int>(cp.materialId);
+                    atlas.material = static_cast<int>(cp.materialId);
                 }
             }
             continue; // all LOD3 tree parts are folded into the billboard
@@ -1749,7 +1799,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         const glm::vec3 world_sphere_center =
             glm::vec3(cp.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.0f));
         const float radius = mesh->boundingSphere.w * cp.maxScale +
-                             (authoredTree && m_canopy ? m_canopy->windBound : 0.f);
+                             (cp.canopy ? cp.canopy->windBound : (mesh->hasWind ? .1f : 0.f));
         bool culled = false;
         for (int i = 0; i < 6; i++) {
             if (glm::dot(glm::vec4(world_sphere_center, 1.0f), frustum_planes[i]) < -radius) {
@@ -1767,10 +1817,10 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         auto& batch = BeginStaticPropBatch(m_visibleGroups, gkey);
         if (batch.mesh != mesh) { // adoption can replace a temporary LOD fallback
             batch.drawPath = rit->second.second;
-            batch.basePath = m_propMeshPaths[cp.pathIndex];
+            batch.basePath = m_propMeshPaths[cp.materialPathIndex];
             batch.materialId = cp.materialId;
-            batch.windStrength = authoredTree && m_canopy ? m_canopy->windStrength : 1.f;
-            batch.canopyLevel = authoredTree && m_canopy ? lod : 0;
+            batch.windStrength = cp.canopy ? cp.canopy->windStrength : 1.f;
+            batch.canopyLevel = cp.canopy ? lod : 0;
             batch.mesh = mesh; // acknowledge only after the allocating string assignments
         }
         batch.active = true;
@@ -1788,9 +1838,12 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             kv.second.tints.resize(kv.second.selection.size());
         }
     }
-    if (m_impostorSelection.Finish())
-        impostorInstances.resize(m_impostorSelection.size());
+    for (auto& atlas : m_impostorBatches)
+        if (atlas.selection.Finish())
+            atlas.instances.resize(atlas.selection.size());
     const bool cull_was_enabled = caller.cull_enabled;
+    // A debug surface replay traverses the same batches again.
+    m_runtime_glass.clear();
     const auto submitBatch = [&](const InstanceBatchCached& batch) {
         const std::vector<glm::mat4>& matrices = batch.mats;
         Mesh* mesh = batch.mesh;
@@ -1819,7 +1872,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         const bool distant = batch.drawPath.find(".lod") != std::string::npos;
         const bool cards = leaf || (bush && !distant);
         const bool two_sided = texture ? texture->doubleSided : cards;
-        const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);
+        const float wind = texture || mesh->hasWind ? batch.windStrength : (cards ? .85f : 0.f);
         const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);
 
         if (const auto* frame = ctx.surface_weather) {
@@ -1835,8 +1888,9 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         DiagnosticSubmission submission{};
         std::string generated_key;
         if (capture) {
-            std::uint32_t resolved_lod = 0;
-            for (int level = 1; !identity_path_unrecordable && level < kTreeLodCount; ++level) {
+            std::uint32_t resolved_lod = static_cast<std::uint32_t>(batch.canopyLevel);
+            for (int level = 1; !identity_path_unrecordable && level < kStaticPropLodCount;
+                 ++level) {
                 if (batch.drawPath == LodMeshPath(batch.basePath, level)) {
                     resolved_lod = static_cast<std::uint32_t>(level);
                     break;
@@ -1863,6 +1917,19 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                                      : DiagnosticProvenance::Mesh,
                           .generated_mesh = generated_key};
         }
+        if (mesh->material.alpha_mode == Authoring::LMeshAlphaMode::Blend) {
+            // Forward glass samples the opaque snapshot. Writing its depth here
+            // would both hide the background and reject the later glass draw.
+            m_runtime_glass.push_back({mesh->geometry(),
+                                       mesh->indexCount,
+                                       mesh->material,
+                                       mesh->glass,
+                                       matrices,
+                                       std::string(submission.mesh_path),
+                                       std::move(generated_key),
+                                       submission.lod});
+            return;
+        }
         const auto join = [&](Rhi::ProgramHandle) {
             if (capture)
                 capture->write(*shader, submission);
@@ -1886,7 +1953,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     // Draw nearer canopy bands first so their depth occludes the more
     // distant crowns. Visit only the batches, preserving instance order
     // and the retained streams. The unbound path stays a single pass.
-    const int bands = m_canopy ? 3 : 1;
+    const int bands = m_canopies.empty() ? 1 : 3;
     for (int band = 0; band < bands; ++band) {
         for (const auto& kv : m_visibleGroups) {
             const auto& batch = kv.second;
@@ -1896,46 +1963,58 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     }
     Rhi::finish_instances(cull_was_enabled);
 
-    //  far-field tree impostors: one camera-facing billboard per collected far tree, sampling the
-    // octahedral atlas into the same G-buffer attachments. ONE instanced draw + one shared atlas
-    // for the whole far field (the draw-call/triangle collapse the forest_perf_budget gate
-    // targets).
-    if (impostorsOn && !impostorInstances.empty()) {
-        PassGl::ScopedDebugGroup impostor_group("tree_impostors");
-        Shader* impostor_program = RefusedImpostorProgram(m_tree_impostor_shader.get(), capture);
-        DebugViewPass::unsupported_surface();
-        if (!ValidDrawProgram(impostor_program, stats)) {
-            return;
+    // Retain one instance stream per atlas, in declared part order.
+    for (std::size_t i = 0; i < m_impostorBatches.size(); ++i) {
+        const auto& atlas = m_impostorBatches[i];
+        const auto& impostorInstances = atlas.instances;
+        if (impostorsOn && !impostorInstances.empty()) {
+            PassGl::ScopedDebugGroup impostor_group("tree_impostors");
+            Shader* impostor_program =
+                RefusedImpostorProgram(m_tree_impostor_shader.get(), capture);
+            DebugViewPass::unsupported_surface();
+            if (!ValidDrawProgram(impostor_program, stats)) {
+                return;
+            }
+            if (i > input.tree_variant_images.size()) {
+                refuse();
+                return;
+            }
+            const auto* canopy = m_canopies.empty() ? nullptr : m_canopies[i].get();
+            const auto grid = canopy ? canopy->grid.gridResolution : input.tree_impostor_grid;
+            const auto images = i ? input.tree_variant_images[i - 1] : input.tree_impostor_images;
+            const auto parameters = [&](Rhi::ProgramHandle) {
+                impostor_program->setMat4("u_view", static_view);
+                UploadSurfaceWeather(*impostor_program, ctx.surface_weather, "fibre");
+                impostor_program->setMat4("u_proj", static_proj);
+                impostor_program->setMat4("u_prev_view_proj", ctx.prev_view_proj);
+                impostor_program->setVec2(
+                    "u_jitter_ndc", ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
+                impostor_program->setVec2("u_quadExtent",
+                                          canopy ? canopy->quadExtent : glm::vec2(1));
+                impostor_program->setVec3("u_cameraPos", cameraPos);
+                impostor_program->setFloat("u_radius",
+                                           canopy ? canopy->radius : input.tree_impostor_radius);
+                impostor_program->setVec3("u_center",
+                                          canopy ? canopy->center : input.tree_impostor_center);
+                impostor_program->setFloat("u_grid", static_cast<float>(grid));
+                impostor_program->setFloat("u_materialId",
+                                           static_cast<float>(atlas.material) / 255.0f);
+                impostor_program->setInt("u_albedo", 0);
+                impostor_program->setInt("u_normal", 1);
+            };
+            if (!encoder.draw_impostors({stage,
+                                         impostor_program->handle(),
+                                         capture != nullptr,
+                                         m_instances.handle(),
+                                         images,
+                                         grid,
+                                         impostorInstances,
+                                         Rhi::ParameterWriter(parameters)})) {
+                refuse();
+                return;
+            }
+            Rhi::finish_instances(cull_was_enabled);
         }
-        const auto parameters = [&](Rhi::ProgramHandle) {
-            impostor_program->setMat4("u_view", static_view);
-            UploadSurfaceWeather(*impostor_program, ctx.surface_weather, "fibre");
-            impostor_program->setMat4("u_proj", static_proj);
-            impostor_program->setMat4("u_prev_view_proj", ctx.prev_view_proj);
-            impostor_program->setVec2("u_jitter_ndc",
-                                      ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
-            impostor_program->setVec2("u_quadExtent",
-                                      m_canopy ? m_canopy->quadExtent : glm::vec2(1));
-            impostor_program->setVec3("u_cameraPos", cameraPos);
-            impostor_program->setFloat("u_radius", input.tree_impostor_radius);
-            impostor_program->setVec3("u_center", input.tree_impostor_center);
-            impostor_program->setFloat("u_grid", static_cast<float>(input.tree_impostor_grid));
-            impostor_program->setFloat("u_materialId", static_cast<float>(impostorMatId) / 255.0f);
-            impostor_program->setInt("u_albedo", 0);
-            impostor_program->setInt("u_normal", 1);
-        };
-        if (!encoder.draw_impostors({stage,
-                                     impostor_program->handle(),
-                                     capture != nullptr,
-                                     m_instances.handle(),
-                                     input.tree_impostor_images,
-                                     input.tree_impostor_grid,
-                                     impostorInstances,
-                                     Rhi::ParameterWriter(parameters)})) {
-            refuse();
-            return;
-        }
-        Rhi::finish_instances(cull_was_enabled);
     }
 
     if (!ctx.frozen_replay)

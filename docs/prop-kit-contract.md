@@ -40,11 +40,13 @@ body; that persistence belongs to the prop persistence work.
 ## Asset kit v2 and the prop kind {#prop-kit-v2}
 
 `luminumbra.asset_kit.v2` (`docs/schemas/asset-kit.v2.schema.json`) adds the `prop`
-part kind and an optional `bundle {index, count}`. Version 1 is closed-field and
+part kind, [vegetation species](#prop-kit-variety) and an optional
+`bundle {index, count}`. Version 1 is closed-field and
 stays accepted unchanged, so an old engine refuses a v2 manifest cleanly instead of
 misreading it. The ID regex `^[a-z][a-z0-9_]{0,63}$` is unchanged.
 
-A prop part has keys `id`, `kind`, `lods` and `prop`. It has no `sound_id` (audio
+A prop part requires `id`, `kind`, `lods` and `prop`. Optional `detail_role` and
+`detail_tier` select its [budgets](@ref prop-kit-detail-budgets). It has no `sound_id` (audio
 comes from the material) and is exempt from biome binding. `prop` carries:
 
 - `bench_frame` and `item_origin`. The frame is an origin plus orthonormal
@@ -78,7 +80,7 @@ loader and its refusal messages; a parity test keeps them aligned.
 ## Static prop LODs {#prop-kit-generated-lods}
 
 A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
-admission. Each prop still resolves to four mesh files. This profile covers
+admission. Each prop resolves to five mesh files. This profile covers
 rigid triangle geometry. Keep the existing authored paths for skinned or
 morph pieces, rig sidecars and canopy kits.
 
@@ -94,7 +96,9 @@ only, in order from zero. This example shows the field for a single bake.
 For an authored LOD1 append `{"level": 1, "glb": "parts/cup/lod1.glb"}`.
 Levels must stay contiguous. An entry always wins, including its own UVs,
 materials and atlases. The compiler only fills the remaining suffix, always
-from LOD0. Four entries disable generation. A missing, unpinned or invalid
+from LOD0. Four entries generate just LOD4. Five entries disable generation.
+An authored LOD4 must contain 1 to 600 indexed triangles in the selected
+scene, counting each instance of a mesh. A missing, unpinned or invalid
 authored file fails admission. Never list placeholder files or generated
 rows in the delivery. Remove omitted GLBs from the bundle, `glbs` and member
 pins unless another part uses them. Re-pin the changed manifest and archive.
@@ -107,29 +111,38 @@ pins unless another part uses them. Re-pin the changed manifest and archive.
 | Geometric error and generator version | No generator fields | The engine writes `error_ppm` and `generator_version` |
 
 These measurements in the producer's bake report stay outside the closed
-`luminumbra.asset_kit.v2` input. Its exact LOD row keys remain `level` and
-`glb`. No change to `prop`, sockets, physical material IDs or fracture files.
+`luminumbra.asset_kit.v2` input. Each LOD row requires `level` and `glb` and
+may include [`max_deviation_m`](@ref prop-kit-lod-error). This leaves
+`prop`, sockets, physical material IDs and fracture files unchanged.
 The [finish limits](@ref prop-kit-finish) still apply to the retained bake,
 including the per-image pixel cap. See the [export steps](@ref parts-static-lods).
 
-### Generator version 1
+### Generator version 2
 
-| Generated level | Maximum triangles as a share of LOD0 | Maximum relative object-space error | Protected edges |
+| Generated level | Triangle limit per part | Maximum relative object-space error | Protected edges |
 | --- | --- | --- | --- |
 | 1 | 60% | 5,000 ppm (0.5%) | All borders, UV seams and material boundaries |
 | 2 | 35% | 10,000 ppm (1%) | Same |
 | 3 | 20% | 20,000 ppm (2%) | Same |
+| 4 | 600 triangles | 20,000 ppm (2%) | Same |
 
 Count indexed triangles over the selected scene including repeated instances.
-Round each part cap down with a minimum of one triangle. Simplify each
-primitive independently in baked object space. The error is meshoptimizer
-0.22's geometric quadric error relative to the largest referenced axis
-extent of that primitive. Record the worst primitive value rounded **up**
-to parts per million. This metric estimates geometric error and gives no
+Percentages refer to LOD0. Round down with a minimum of one triangle.
+LOD4 targets the smaller of 20% of LOD0 and 600 triangles. The compiler
+divides the 600 triangles among draws in proportion to their LOD0 counts
+using integer arithmetic. If the combined count exceeds 600, the compiler
+retries a multi-draw tail once from LOD0, reserving the measured counts of
+later draws. It refuses any result still above the cap. For small parts
+the generated LOD3 and LOD4 can have identical bytes.
+
+Simplify each primitive independently in baked object space. The error is
+meshoptimizer 0.22's geometric quadric error relative to the largest
+referenced axis extent of that primitive. Record the worst primitive value
+rounded **up** to parts per million. This metric estimates geometric error and gives no
 screen-space guarantee. Split indexed vertices at UV seams. The compiler
 locks both endpoints of each unpaired edge before simplification and checks
 the directed boundary edges again afterward, separately for every draw. It
-retains original positions, normals and selected UVs. An empty draw, changed
+retains original positions, normals, selected UVs and wind bytes. An empty draw, changed
 boundary, excessive error or excess triangle count refuses the chain. If
 locks or curvature prevent reduction, adjust the topology or supply the
 affected levels as authored GLBs.
@@ -139,20 +152,22 @@ affected levels as authored GLBs.
 `kit.lods.json` is a derived build artifact, separate from the immutable
 source inventory. Its fields are `schema` (`luminumbra.kit_lods.v1`),
 `kit_id`, `asset_kit_sha256` (the reviewed canonical source digest) and
-`parts`, a map from part ID to four ordered rows. Every row contains
+`parts`, a map from part ID to five ordered rows. Every row contains
 `level`, `mesh`, `sha256` of the compiled bytes, `triangles`, `generated`
 (boolean) and `material_glb` (the original GLB key for the level's material
 and atlas). A generated row always references the LOD0 GLB and adds integer
-`generator_version` (1), integer `error_ppm` and ordered `draws`. Each draw
+`generator_version` (2), integer `error_ppm` and ordered `draws`. Each draw
 gives its LOD0 `material` index (−1 for the default) and exclusive cumulative
 `index_end` in the compiled index buffer. No generator fields appear on an
 authored row.
 
-The base file is `<id>.lmesh`. Levels 1 through 3 use `<id>.lodN.lmesh`
-through the existing `LodMeshPath` convention. LOD3 remains geometry for
-the mesh fallback and impostor bake. This adds no runtime generation, extra
-distance band or change to when an impostor replaces a mesh. The rendering
-limits [below](@ref prop-kit-renderer-status) still apply.
+The base file is `<id>.lmesh`. Levels 1 through 4 use `<id>.lodN.lmesh`.
+The static draw pass selects LOD3 at 620 world units and LOD4 at 960. If
+`<id>.lod4.lmesh` is unavailable it tries LOD3 through LOD0 in that order.
+Tree atlas handover keeps its own thresholds. The file-based impostor bake
+uses LOD3 where available and the base mesh for older tree packs. Canopy
+kits keep their three qualified mesh levels and their full-detail atlas bake.
+The rendering limits [below](@ref prop-kit-renderer-status) still apply.
 
 ## GLB profiles {#prop-kit-glb-profiles}
 
@@ -397,7 +412,7 @@ A missing scalar preserves the previous unit multiplier.
 
 ### Kit texture delivery {#prop-kit-textures}
 
-Use an embedded PNG as before, or put `KHR_texture_basisu` on the glTF texture
+Use an embedded PNG, or put `KHR_texture_basisu` on the glTF texture
 and point its `source` to an embedded `image/ktx2` image. List the extension in
 `extensionsUsed` and require it if there is no core PNG source. When both are
 present the Basis image wins, including during finish validation. A broken
@@ -406,9 +421,47 @@ is unchanged. Keep `tools/blender/kit_basis.py` beside the validator. For KTX2
 inputs put `asset_processor` on PATH or set `LUMINUMBRA_ASSET_PROCESSOR` to the
 executable so Python can use the same decoder as native admission.
 
+Producers can supply direct BC blocks with the optional texture extension
+`EXT_luminumbra_texture_bc`. Put it on a bound entry of `textures` and list it
+in `extensionsUsed`. Never list it in `extensionsRequired`. Its `source` is a
+zero-based image index pointing to an embedded `image/ktx2` buffer view.
+Keep an embedded PNG in the core `source` for standard viewers, as in this
+GLB JSON fragment.
+
+```json
+{
+  "extensionsUsed": ["EXT_luminumbra_texture_bc"],
+  "images": [
+    {"bufferView": 3, "mimeType": "image/png"},
+    {"bufferView": 4, "mimeType": "image/ktx2"}
+  ],
+  "textures": [{
+    "source": 0,
+    "extensions": {"EXT_luminumbra_texture_bc": {"source": 1}}
+  }]
+}
+```
+
+A `KHR_texture_basisu` source on the same texture also qualifies as a fallback.
+If the PNG is absent, list `KHR_texture_basisu` in both declaration arrays.
+Each supplied fallback must decode to the same width and height as the BC map.
+For PNG use non-interlaced 8-bit RGB or RGBA. Admission compares mip zero
+against each decoded fallback in byte units using the RMS limits below.
+Treat absent alpha as 255. Check only red for masks and red and green for
+normals. A Basis fallback for a mask uses the linear ORM profile.
+An invalid BC source fails admission even when the fallback is valid.
+
+The processor selects direct BC before Basis and PNG for finish checks and
+output. Both texture modes preserve the complete supplied KTX2 file byte for
+byte. To produce one from a PNG, run
+`asset_processor --encode-ktx2 color albedo.png albedo.ktx2` with the kind
+appropriate to the binding. The parts-library verifier checks the compiled
+image index, size and SHA-256 against the selected GLB image for each binding.
+
 `asset_processor part.glb part.lmesh --kit` emits `part.lmesh.textures.json`
-and numbered `part.lmesh.N.ktx2` files. The default `--texture-mode bc` writes
-direct BC payloads and `--texture-mode basis` writes Basis Universal ones.
+and numbered `part.lmesh.N.ktx2` files. For PNG-only inputs the default
+`--texture-mode bc` writes direct BC payloads and `--texture-mode basis`
+writes Basis Universal ones.
 Ship these together. The index records
 the source material, slot, UV set, sampler, map kind, image index, SHA-256 and
 byte counts. A shared packed image for occlusion and metallic-roughness uses
@@ -423,19 +476,20 @@ has exactly one Vulkan format and data format descriptor. The loader refuses
 any other pairing, a descriptor that differs from the one the processor writes,
 and Zstandard frames whose size does not match the level.
 
-| Map | Kind | Format | Maximum RMS error per channel |
-| --- | --- | --- | ---: |
-| Base colour, emissive | `color`, `emissive` | BC7 sRGB | 10 (alpha 4) |
-| ORM | `orm` | BC7 | 8 (alpha 4) |
-| Tangent normal | `normal` | BC5, red and green | 8 |
-| Image used only for occlusion | `mask` | BC4 | 8 |
-| Linear HDR data | `hdr` | BC6H unsigned float | 5% of the RGB RMS |
+| Map | Kind | Vulkan format | `vkFormat` | Maximum RMS error per channel |
+| --- | --- | --- | ---: | ---: |
+| Base colour, emissive | `color`, `emissive` | BC7 sRGB | 146 | 10 (alpha 4) |
+| ORM | `orm` | BC7 UNORM | 145 | 8 (alpha 4) |
+| Tangent normal | `normal` | BC5 UNORM | 141 | 8 |
+| Image used only for occlusion | `mask` | BC4 UNORM | 139 | 8 |
+| Linear HDR data | `hdr` | BC6H unsigned float | 143 | 5% of the RGB RMS |
 
 BC7 blocks come from the slowest UASTC search transcoded for the lowest BC7
 error. BC4 and BC5 use the Basis BC4 encoder and BC6H uses its fast encoder.
 An image shared between occlusion and metallic-roughness stays ORM. No glTF
-material slot carries HDR. Use `asset_processor --encode-ktx2 hdr in.hdr
-out.ktx2` and `--decode-ktx2 KIND in.ktx2 out` to convert one map of any kind.
+material slot carries HDR, so BC6H remains a standalone map format. Use
+`asset_processor --encode-ktx2 hdr in.hdr out.ktx2` for HDR and
+`asset_processor --decode-ktx2 KIND in.ktx2 out` to decode any map.
 Decoding writes mip zero as RGBA8, or RGBA16F for HDR. `KHR_texture_basisu`
 images must contain Basis payloads, never direct BC.
 
@@ -462,11 +516,10 @@ BC5 is unavailable and RGBA8 when no suitable block format is supported.
 Direct BC levels upload as stored. A backend without the format gets a CPU
 decode to RGBA8, or RGBA16F for BC6H. The index kind must match the binding
 role, and only `occlusionTexture` accepts a mask.
-The software GL gate compares the same triangle rendered from PNG and from
-both KTX2 modes, with desktop formats and with forced RGBA8. Coverage must be
-identical. Over
-covered RGB samples the mean absolute error must be at most 5 and the maximum
-at most 20 in 8-bit output.
+The software GL gate compares the same triangle rendered from PNG, encoded
+Basis, encoded BC and producer-supplied BC, with desktop formats and with
+forced RGBA8. Coverage must be identical. Over covered RGB samples the mean
+absolute error must be at most 5 and the maximum at most 20 in 8-bit output.
 
 `tools/assets/parts_library.py admit` sums actual selected input image bytes once
 per image in each GLB and subtracts the emitted KTX2 payload sizes. VRAM savings
@@ -508,8 +561,8 @@ set `metallicFactor` to 0 and add
 [`KHR_materials_transmission`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_transmission).
 The base alpha now represents coverage in (0, 1], multiplied by texture
 alpha. Use 1 for an unbroken slab. Extension-free glass keeps its original
-shading and coverage rules. Only static `kit` glass admits these three
-extensions (`morph` keeps its ban on transmission).
+shading and coverage rules. Static kits and standalone static meshes admit
+these three extensions. Morph targets still exclude transmission.
 
 | Material input | Kit limits and interpretation |
 | --- | --- |
@@ -561,6 +614,11 @@ content, water and other glass are unavailable, and opaque foreground edges
 can leak into the displaced sample. Shared reverse-Z depth still hides
 occluded glass.
 
+**Known OIT limitation.** Transparent occluders behind glass are missing
+from the opaque snapshot. A second pane may contribute to the weighted
+composite, but the front pane cannot refract or attenuate its image. This
+also applies to [standalone runtime meshes](static-mesh-import.md).
+
 The approximation uses the authored thickness scaled by the distance
 between transformed parallel faces along the normal as the path length
 `d`. It does not trace an exit face. Beer–Lambert transmission per channel is
@@ -608,12 +666,11 @@ refuse morph targets.
 
 ## Detail budgets and LOD rules {#prop-kit-detail-budgets}
 
-These are the owner's budgets for every kit mesh and texture set. Today
-only the rig checker (`tools/blender/prop_rig.py`) enforces a triangle cap,
-the placed default chain, for every rigged prop. Admission,
-the generator and the renderer adopt the remaining rows in later slices;
-until then the rows are targets for producers, not admission rules. Count
-compiled indexed triangles over all visible pieces of each legal state,
+Admission checks each v2 prop and rig against the triangle and texture
+limits for its declared role and tier, including the 600-triangle cap on
+authored and generated LOD4. Renderer policies below are targets for
+display and streaming. Count compiled indexed triangles over all visible
+pieces of each legal state,
 including repeated modules. Counts never decide existence, contact or
 inventory.
 
@@ -630,10 +687,12 @@ triangles (see the [far tail](@ref prop-kit-far-tail)).
 | Placed prop | Default | 12,000 / 7,200 / 4,200 / 2,400 | ≤600 | Same as desktop |
 | Placed prop | Hero, opt-in | 24,000 / 14,400 / 8,400 / 4,800 | ≤600 | One LOD coarser at every distance |
 
-A part opts into the hero tier per part. The planned field is `detail_tier`
-(`default` or `hero`). The closed `luminumbra.asset_kit.v2` schema refuses
-it until admission adopts it, so hero parts wait for that slice. Hero is for
-a few flagship items, not a whole kit.
+On a v2 `prop` part, set `detail_role` to `held` or `placed` and `detail_tier`
+to `default` or `hero`. Both keys are optional and default to `placed` and
+`default` respectively. A held flagship item declares
+`"detail_role": "held", "detail_tier": "hero"`. Surface and scatter parts
+refuse both keys. A [rig sidecar](@ref prop-check-rig) describes one part
+and uses the same keys at its root. A shared GLB must fit every use.
 
 All held items in one view share a budget of **150,000 submitted triangles**,
 including every shadow pass. Held items cast shadows from LOD2. A held item
@@ -665,17 +724,22 @@ representation of worn gear still meets the placed caps.
 | Held item, hero | Up to 4,096 × 4,096 per map | 2,048 px/m or more |
 | Placed prop | Sized by density | 512 px/m |
 
+Admission measures both axes of every embedded map. A 4k set requires
+the hero tier. Placed props still size their maps by density.
+
 A 4k set costs about 64 MiB of video memory against about 16 MiB at 2k. On the
 6 GB tier the engine streams hero held sets one mip down. Under memory
 pressure the engine follows the player's texture pool setting, then lowers
 mips automatically, then biases LOD, and shows the state on an on-screen VRAM
 meter. It never silently drops a mesh LOD first.
 
-Compressed kit textures are KTX2 in one of two admitted forms. The
-first-party default is direct BC payloads with Zstd supercompression: BC7 for
-colour, BC5 for normals, BC4 for single-channel masks and BC6H for HDR data,
-uploaded without transcoding. Basis Universal (`KHR_texture_basisu`) is also
-admitted and is transcoded at load. The asset processor emits either form per
+Compressed kit textures are KTX2 in one of two admitted forms. The default
+uses direct BC payloads with Zstd supercompression. BC7 colour, BC5 normal,
+BC4 mask and standalone BC6H HDR data upload without transcoding.
+Producers can embed material maps using
+[`EXT_luminumbra_texture_bc`](@ref prop-kit-textures) with a standard fallback.
+Basis Universal (`KHR_texture_basisu`) is also admitted and is transcoded at
+load. The asset processor emits either form per
 kit or per texture, and admission checks that the stored format matches the
 declared map kind. Meshes may use `EXT_meshopt_compression` with
 `KHR_mesh_quantization`. Draco is not admitted. PNG and uncompressed GLB
@@ -697,10 +761,10 @@ including aiming down sights and zoom, so a 2× zoom doubles every switch
 distance. Held items stay at LOD0 while aiming down sights.
 
 A part may declare the deviation for each authored LOD as an optional
-`max_deviation_m` on its LOD row (planned, refused by the closed v2 schema
-until admission adopts it). Values are finite, positive and non-decreasing
-by level. A generated level records its own error, which the engine converts
-to metres. A LOD without a known deviation keeps today's distance selection.
+`max_deviation_m` on its v2 LOD row. Values are finite, positive and
+non-decreasing by level, comparing declared values across omitted ones.
+A generated level records its own error, which the engine converts to metres.
+A LOD without a known deviation keeps today's distance selection.
 
 The generator targets about 1 px of error at each switch distance, with the
 allowed error above as the hard cap. It welds vertices first, simplifies each
@@ -754,15 +818,70 @@ transmitted-light weight. On a part that carries `_WIND`, author the response
 mask R as the largest of `_WIND` R, G and B at that vertex, so consumers that
 read only the mask, such as bakes, still see a consistent freedom value. Wood
 that sways with the canopy follows the same rule; only wood with all-zero
-`_WIND` weights keeps the rigid default (0,1,1,0). Today the kit profile checks only its vertex count and the
-processor drops it; format checks and the renderer consumer are planned.
+`_WIND` weights keeps the rigid default (0,1,1,0).
+
+The static kit profile accepts only `_WIND` among underscore-prefixed
+attributes. When present, every primitive must supply one normalized
+unsigned-byte tuple per `POSITION`. Kit admission and manifest compilation
+check all authored levels of each part together. A single-file validation
+checks only that GLB. Skinned meshes and morph targets use separate profiles.
+
+`asset_processor --kit` writes wind-bearing static geometry as `LMS5`.
+The 28-byte header, 32-byte vertices and 32-bit indices use the `LMSH`
+offsets. Immediately after the indices come four unsigned bytes per compiled
+vertex in RGBA order. Welding includes those bytes. Without `_WIND`, an
+RGBA8 normalized `COLOR_0` response mask supplies R alone, with the other
+wind channels zero. An explicit wear bake on a color-only mesh still produces
+`LMS3`. Kits with neither input keep their existing mesh layout.
+
+The instanced and shadow shaders read the normalized stream at location 8.
+The trunk uses a shared gust at the instance origin. Branch sway and faster
+flutter use A as a fraction of a full cycle. Zero RGB anchors the vertex
+even with nonzero A. The motion vector uses the same deformation at the
+previous frame time. Meshes without a stream retain their procedural sway
+and draw strength. Canopy level digests include the wind bytes after each
+role’s indices when present.
 
 ### Variety {#prop-kit-variety}
 
-- Each plant or tree species ships **3 to 5 mesh variants**, each its own
-  part ID. Each variant gets its own impostor by default.
-- Props vary per instance: tint, dirt and edge wear come from the instance
-  seed, deterministically, and never change authority state.
+Each v2 plant or tree species declares **3 to 5 distinct scatter part IDs**
+in the top-level `species_variants` object. A four-part example follows.
+
+```json
+{"species_variants": {"fern": ["fern", "fern_b", "fern_c", "fern_d"]}}
+```
+
+The key is the first part ID. Biome scatter bindings and plant profiles
+reference this key. Each listed ID resolves to a full scatter part with its
+own sound ID and contiguous LOD chain starting at zero. Every scatter part
+belongs to exactly one list in its bundle. The list order is significant.
+Admission checks ownership and references before checking the content pin.
+Prop-only and surface-only manifests need no lists.
+
+The closed v1 format still admits single-part species during producer migration.
+The loader records a warning for each in `WorldContentKit::warnings`. Both
+`tools/assets/asset_kit.py` and the offline checker report these warnings.
+Use `--strict` on either checker or on `parts_library.py admit` to refuse them.
+The C++ equivalent is `KitLoadOptions::strictVariants`. V2 always enforces the limits.
+
+The renderer chooses the zero-based slot with
+`DeterministicRng::mix(seed ^ 0x56415249414E5401) % count`. The choice consumes
+no simulation randomness and adds no entity or save fields. Distance changes
+only the selected part's LOD.
+
+- Pass the kit to `FoliagePass::load_scatter_set`. A matching cover profile
+  supplies one card per variant in list order. The placement hash selects a
+  slot uniformly. Species weights and the shared cover rustle stay unchanged.
+  Legacy profiles retain weighted card selection.
+- `PlantVisuals::bind_variants` takes static mesh payloads by GLB path. Live
+  plants use their persistent simulation ID and clamp to the last available LOD.
+- For the authored tree pack, compile one canopy per part with `Canopy::Compile`
+  and supply the group to `RenderPipeline::set_canopy_variants` before startup.
+  Each canopy owns its mesh levels and a separate impostor bake. All three
+  roles use the same site seed, formed from the float bits of world X in the
+  high word and Z in the low word. Terrain height changes preserve the choice.
+- Props vary tint, dirt and edge wear deterministically from the instance seed
+  without changing authority state.
 - Clump-coherent grass and variance or ecotope maps are approved. Their
   rules belong to the world variety work and add no producer rule yet.
 
@@ -796,7 +915,8 @@ The following integration limits still apply.
   emissive RGB and intensity in material-bearing static `LMS4` `.lmesh` files,
   with an optional `GLS1` trailer for refractive glass (`LMS3` remains the
   per-vertex wear bake format).
-- The world content kit loader has no renderer consumer yet; only its tests call it.
+- Vegetation bindings are opt-in until the producer ships variant groups.
+  The existing authored tree pack binds one species at a time.
 - Morph targets are compiled by `asset_processor` into `.lmorph` and evaluated on
   the CPU, but no kit part is wired to that path yet.
 - Deferred decals and prop stamps (maker marks, glyphs, cracks, repairs, scorch,
@@ -809,8 +929,9 @@ A release of `luminumbra.matlib.v1` owns the tile bytes for many parts and
 LODs. A part owns its UVs. This follows the [prop surface plan](@ref prop-render)
 and the producer's per-material finish declarations. The static importer
 normally flattens materials, so the compiler preserves indexed draw ranges
-beside the mesh. The renderer can keep their order and change the layer number
-within a single [OpenGL array texture](https://wikis.khronos.org/opengl/Array_Texture).
+beside the mesh. The renderer keeps their order and uses the material index
+to select layers in two [OpenGL array textures](https://wikis.khronos.org/opengl/Array_Texture),
+one for sRGB base colour and one for linear data.
 This also works on the software renderer without a bindless extension.
 
 ### Release and map contract

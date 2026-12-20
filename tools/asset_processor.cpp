@@ -49,6 +49,7 @@
 #include "kit/KitMeshCodec.h"
 #include "kit/KitTextures.h"
 #include "kit/MorphImport.h"
+#include "luminumbra_client/rendering/TreeLod.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
@@ -385,12 +386,58 @@ bool StaticMaterialFor(const cgltf_material* source, LMeshMaterial& result, bool
            ImportError("material.factor", "Expected finite material factors in [0,1].");
 }
 
+struct KitWind {
+    bool authored = false;
+    bool response = false;
+};
+
+bool IsWindTuple(const cgltf_accessor& accessor) {
+    return accessor.type == cgltf_type_vec4 &&
+           accessor.component_type == cgltf_component_type_r_8u && accessor.normalized &&
+           !accessor.is_sparse && accessor.buffer_view;
+}
+
+bool ValidateKitWind(const cgltf_data& data, KitWind& wind) {
+    bool missing = false;
+    for (size_t i = 0; i < data.meshes_count; ++i) {
+        const auto& mesh = data.meshes[i];
+        for (size_t j = 0; j < mesh.primitives_count; ++j) {
+            const auto& primitive = mesh.primitives[j];
+            const auto* position =
+                cgltf_find_accessor(&primitive, cgltf_attribute_type_position, 0);
+            bool present = false;
+            for (size_t k = 0; k < primitive.attributes_count; ++k) {
+                const auto& attr = primitive.attributes[k];
+                const std::string_view name(attr.name);
+                if (name == "COLOR_0" && IsWindTuple(*attr.data))
+                    wind.response = true;
+                if (!name.starts_with('_'))
+                    continue;
+                if (name != "_WIND")
+                    return ImportError("attribute.custom",
+                                       "Unknown kit attribute " + std::string(name));
+                if (present || !position || !IsWindTuple(*attr.data) ||
+                    attr.data->count != position->count)
+                    return ImportError("attribute.wind",
+                                       "Supply one normalized UBYTE VEC4 per vertex.");
+                present = true;
+            }
+            missing |= !present;
+            wind.authored |= present;
+        }
+    }
+    if (wind.authored && (missing || data.skins_count))
+        return ImportError("attribute.wind", "Supply _WIND on every primitive of a static part.");
+    return true;
+}
+
 bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            const StaticInstance& instance,
                            size_t primitiveIndex,
                            std::vector<Vertex>& vertices,
                            std::vector<uint32_t>& indices,
-                           int glassUv = -1) {
+                           int glassUv = -1,
+                           KitWind wind = {}) {
     const std::string owner = instance.nodeIndex == SIZE_MAX
                                   ? "mesh library"
                                   : "node " + std::to_string(instance.nodeIndex);
@@ -414,9 +461,15 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
     }
     if (glassUv >= 0)
         wantedUv = glassUv;
+    const cgltf_accessor* weights = nullptr;
     const cgltf_accessor *position = nullptr, *normal = nullptr, *uv = nullptr;
     for (size_t i = 0; i < primitive.attributes_count; ++i) {
         const auto& attr = primitive.attributes[i];
+        if (wind.authored && std::string_view(attr.name) == "_WIND")
+            weights = attr.data;
+        if (!wind.authored && wind.response && std::string_view(attr.name) == "COLOR_0" &&
+            IsWindTuple(*attr.data))
+            weights = attr.data;
         if (attr.type == cgltf_attribute_type_position)
             position = attr.data;
         if (attr.type == cgltf_attribute_type_normal)
@@ -435,7 +488,7 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         return fail("mesh.accessor", "Supply buffer views for all mesh attributes and indices.");
     if (position->type != cgltf_type_vec3 || normal->type != cgltf_type_vec3 ||
         uv->type != cgltf_type_vec2 || position->count == 0 || normal->count != position->count ||
-        uv->count != position->count)
+        uv->count != position->count || (weights && weights->count != position->count))
         return fail("mesh.attributes", "Attribute types and vertex counts must agree.");
     if (index->count == 0 || index->count % 3 != 0)
         return fail("mesh.indices", "Triangle index count must be a nonzero multiple of three.");
@@ -445,6 +498,13 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         return fail("mesh.limit", "Geometry exceeds the 32-bit mesh format.");
     for (size_t i = 0; i < position->count; ++i) {
         Vertex vertex{};
+        if (weights) {
+            const auto* bytes = cgltf_buffer_view_data(weights->buffer_view) + weights->offset +
+                                i * weights->stride;
+            // Rigid props use response R alone. Never interpret wetting, detail
+            // or transmission as branch motion or phase.
+            std::copy_n(bytes, wind.authored ? 4 : 1, vertex.wind.begin());
+        }
         if (!cgltf_accessor_read_float(position, i, vertex.pos, 3) ||
             !cgltf_accessor_read_float(normal, i, vertex.norm, 3) ||
             !cgltf_accessor_read_float(uv, i, vertex.uv, 2))
@@ -1866,7 +1926,12 @@ static bool WriteStaticMeshFile(const std::string& output_path,
                                 std::span<const Vertex> optimized_vertices,
                                 std::span<const uint32_t> optimized_indices,
                                 const LMeshMaterial& material,
-                                const LMeshGlass& glass) {
+                                const LMeshGlass& glass,
+                                bool wrote_texture_index,
+                                bool windStream) {
+    if (!wrote_texture_index && Luminumbra::Kit::HasKitTextureCompanions(output_path))
+        return ImportError("textures.stale",
+                           "Choose an output without old kit texture companions.");
     const size_t unique_vertex_count = optimized_vertices.size();
     float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
     float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
@@ -1897,6 +1962,8 @@ static bool WriteStaticMeshFile(const std::string& output_path,
     }
 
     const bool has_material = material != LMeshMaterial{} || glass.transmission > 0;
+    if (windStream && (g_bake_wear || has_material))
+        return ImportError("mesh.wind", "Wind requires a standalone kit geometry stream.");
     if (g_bake_wear && has_material) {
         return ImportError(
             "mesh.wear",
@@ -1927,7 +1994,8 @@ static bool WriteStaticMeshFile(const std::string& output_path,
     }
 
     LMeshHeader header;
-    header.magic = g_bake_wear    ? luminumbra::authoring::kWearMeshMagic
+    header.magic = windStream     ? Luminumbra::Authoring::kLMeshWindMagic
+                   : g_bake_wear  ? luminumbra::authoring::kWearMeshMagic
                    : has_material ? Luminumbra::Authoring::kLMeshMagic
                                   : Luminumbra::Authoring::kLMeshLegacyMagic;
     header.vertexCount = (uint32_t)unique_vertex_count;
@@ -1935,11 +2003,15 @@ static bool WriteStaticMeshFile(const std::string& output_path,
     memcpy(header.boundingSphere, sphere, sizeof(sphere));
 
     outFile.write(reinterpret_cast<const char*>(&header), sizeof(LMeshHeader));
-    outFile.write(reinterpret_cast<const char*>(optimized_vertices.data()),
-                  static_cast<std::streamsize>(unique_vertex_count * sizeof(Vertex)));
+    static_assert(offsetof(Vertex, wind) == 32);
+    for (const auto& vertex : optimized_vertices)
+        outFile.write(reinterpret_cast<const char*>(&vertex), offsetof(Vertex, wind));
     outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
                   static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
-    if (g_bake_wear) {
+    if (windStream) {
+        for (const auto& vertex : optimized_vertices)
+            outFile.write(reinterpret_cast<const char*>(vertex.wind.data()), sizeof(vertex.wind));
+    } else if (g_bake_wear) {
         outFile.write(reinterpret_cast<const char*>(wear.data()),
                       static_cast<std::streamsize>(wear.size() * sizeof(wear[0])));
     } else if (has_material) {
@@ -1953,6 +2025,88 @@ static bool WriteStaticMeshFile(const std::string& output_path,
 
     return static_cast<bool>(outFile);
 }
+
+namespace {
+// A companion authenticates the exact mesh bytes. Finish all four pairs before
+// replacing any of them, keeping previous files available for rollback.
+class LibraryLodStage {
+    std::filesystem::path directory;
+    std::vector<std::filesystem::path> files;
+
+    std::filesystem::path Previous(const std::filesystem::path& path) const {
+        auto backup = directory / path.filename();
+        backup += ".prev";
+        return backup;
+    }
+
+public:
+    LibraryLodStage() = default;
+    LibraryLodStage(const LibraryLodStage&) = delete;
+    LibraryLodStage& operator=(const LibraryLodStage&) = delete;
+
+    bool Begin(std::string& mesh, const Luminumbra::Kit::LodBuild& build) {
+        namespace fs = std::filesystem;
+        files = {mesh, mesh + ".matlib.json"};
+        for (auto level = build.firstGenerated; level < build.levels.size(); ++level) {
+            const auto path = Luminumbra::Rendering::LodMeshPath(mesh, static_cast<int>(level));
+            files.emplace_back(path);
+            files.emplace_back(path + ".matlib.json");
+        }
+        std::error_code error;
+        for (const auto& path : files) {
+            const auto status = fs::symlink_status(path, error);
+            if (status.type() != fs::file_type::not_found && !fs::is_regular_file(status))
+                return ImportError("mesh.output", "Cannot replace " + path.string());
+        }
+        const fs::path stage = mesh + ".lod-stage";
+        if (!fs::create_directory(stage, error))
+            return ImportError("mesh.output", "Cannot create " + stage.string());
+        directory = stage;
+        mesh = (directory / files.front().filename()).string();
+        return true;
+    }
+
+    bool Publish() {
+        namespace fs = std::filesystem;
+        std::error_code error;
+        for (auto it = files.begin(); it != files.end(); ++it) {
+            const auto staged = directory / it->filename();
+            if (fs::exists(*it, error))
+                fs::rename(*it, Previous(*it), error);
+            if (!error)
+                fs::rename(staged, *it, error);
+            if (!error)
+                continue;
+
+            // The failed rename may already have moved this level's previous file.
+            bool restored = true;
+            for (auto restore = files.begin(); restore <= it; ++restore) {
+                const auto previous = Previous(*restore);
+                if (fs::exists(previous, error))
+                    fs::rename(previous, *restore, error);
+                else if (!error && restore != it)
+                    fs::remove(*restore, error);
+                if (error)
+                    restored = false;
+            }
+            if (!restored) {
+                // Keep the only remaining copies if the filesystem also refuses rollback.
+                const auto recovery = directory.string();
+                directory.clear();
+                return ImportError("mesh.output", "Cannot restore all files. Check " + recovery);
+            }
+            return ImportError("mesh.output", "Cannot publish " + it->string());
+        }
+        return true;
+    }
+
+    ~LibraryLodStage() {
+        std::error_code error;
+        if (!directory.empty())
+            std::filesystem::remove_all(directory, error);
+    }
+};
+} // namespace
 
 static bool ProcessMesh(const std::string& input_path,
                         const std::string& output_path,
@@ -1996,6 +2150,18 @@ static bool ProcessMesh(const std::string& input_path,
         return false;
     }
 
+    KitWind wind;
+    if (kit && !ValidateKitWind(*data, wind)) {
+        cgltf_free(data);
+        return false;
+    }
+    // Explicit wear bakes retain their existing format for color-only inputs.
+    wind.response = wind.response && !data->skins_count && !g_bake_wear;
+    const bool windStream = wind.authored || wind.response;
+    if (lods) {
+        lods->authoredWind = wind.authored;
+        lods->windStream = windStream;
+    }
     if (kit && output_path.ends_with(".finishes.json")) {
         const bool ok = Luminumbra::Kit::CompileKitMaterials(*data, output_path);
         cgltf_free(data);
@@ -2006,18 +2172,34 @@ static bool ProcessMesh(const std::string& input_path,
         cgltf_free(data);
         return false;
     }
+    const bool linked = !bindings.references.empty();
+    if (linked && lods && g_bake_wear) {
+        cgltf_free(data);
+        return ImportError("matlib.wear", "Library LODs require LMSH. Omit --bake-wear.");
+    }
     // Identical geometry can have the same digest across different profiles.
-    // Never leave an earlier library binding alongside a new legacy mesh.
-    if (bindings.references.empty()) {
-        std::error_code error;
-        if (std::filesystem::exists(output_path + ".matlib.json", error) || error) {
+    // Check every mesh we will replace before writing even the texture index.
+    if (!linked) {
+        const auto clean = [](const std::string& path) {
+            std::error_code error;
+            return !std::filesystem::exists(path + ".matlib.json", error) && !error;
+        };
+        bool ready = clean(output_path);
+        if (lods) {
+            for (auto level = lods->firstGenerated; ready && level < lods->levels.size(); ++level)
+                ready =
+                    clean(Luminumbra::Rendering::LodMeshPath(output_path, static_cast<int>(level)));
+        }
+        if (!ready) {
             cgltf_free(data);
             return ImportError("matlib.stale",
                                "Choose an output without an old library companion.");
         }
     }
-    // Library-bound parts sample shared tiles and carry no textures of their own.
-    if (kit && bindings.references.empty() &&
+    // Standalone kits publish an index even for zero maps. Library-bound parts
+    // sample shared tiles and carry no textures of their own.
+    const bool write_texture_index = kit && !linked;
+    if (write_texture_index &&
         !Luminumbra::Kit::WriteKitTextures(*data, output_path, g_texture_mode)) {
         cgltf_free(data);
         return false;
@@ -2075,7 +2257,7 @@ static bool ProcessMesh(const std::string& input_path,
     LMeshMaterial material;
     LMeshGlass glass;
     bool selected_material = false;
-    const bool embed_material = !kit && !emit_lods && bindings.references.empty();
+    const bool embed_material = !kit && !emit_lods && !linked;
     // --primitive keeps identifying a source mesh primitive, independently of
     // node traversal order. Every selected instance of that primitive is baked.
     std::vector<size_t> primitiveOffsets(data->meshes_count, 0);
@@ -2087,11 +2269,6 @@ static bool ProcessMesh(const std::string& input_path,
             const size_t primitiveIndex = primitiveOffsets[meshIndex] + i;
             if (g_only_primitive >= 0 && primitiveIndex != static_cast<size_t>(g_only_primitive))
                 continue;
-            if (!bindings.references.empty()) {
-                const auto& primitive = instance.mesh->primitives[i];
-                bindings.ranges.push_back({cgltf_material_index(data, primitive.material),
-                                           primitive.indices ? primitive.indices->count : 0});
-            }
             LMeshMaterial part;
             const auto* source = instance.mesh->primitives[i].material;
             const auto properties =
@@ -2118,11 +2295,12 @@ static bool ProcessMesh(const std::string& input_path,
                                        primitiveIndex,
                                        master_raw_vertices,
                                        master_indices,
-                                       properties.uv)) {
+                                       properties.uv,
+                                       wind)) {
                 cgltf_free(data);
                 return false;
             }
-            if (lods) {
+            if (lods || linked) {
                 primitives.push_back({master_raw_vertices.size(),
                                       master_indices.size(),
                                       source ? static_cast<int>(source - data->materials) : -1});
@@ -2137,8 +2315,12 @@ static bool ProcessMesh(const std::string& input_path,
     }
 
     cgltf_free(data);
+    LibraryLodStage stage;
+    std::string mesh_path = output_path;
+    if (linked && lods && !stage.Begin(mesh_path, *lods))
+        return false;
     if (lods && !Luminumbra::Kit::GenerateLods(
-                    output_path, master_raw_vertices, master_indices, primitives, *lods))
+                    mesh_path, master_raw_vertices, master_indices, primitives, *lods))
         return false;
 
     // Now, run the optimization pipeline on the combined geometry
@@ -2163,7 +2345,7 @@ static bool ProcessMesh(const std::string& input_path,
 
     // Cache and overdraw passes reorder triangles. Never move a triangle
     // through a library draw boundary. Vertex fetch preserves index order.
-    if (bindings.ranges.size() > 1) {
+    if (linked && primitives.size() > 1) {
         if (g_max_tris && optimized_indices.size() / 3 > g_max_tris) {
             return ImportError("matlib.lod", "Simplify separate material ranges with --primitive.");
         }
@@ -2211,6 +2393,8 @@ static bool ProcessMesh(const std::string& input_path,
                                                          &result_error);
         simplified.resize(simplified_count);
         optimized_indices.swap(simplified);
+        if (linked)
+            primitives.front().indexEnd = optimized_indices.size();
         meshopt_optimizeVertexCache(optimized_indices.data(),
                                     optimized_indices.data(),
                                     optimized_indices.size(),
@@ -2229,12 +2413,27 @@ static bool ProcessMesh(const std::string& input_path,
 
     const LMeshMaterial write_material = embed_material ? material : LMeshMaterial{};
     const LMeshGlass write_glass = embed_material ? glass : LMeshGlass{};
-    if (!WriteStaticMeshFile(
-            output_path, optimized_vertices, optimized_indices, write_material, write_glass))
+    if (!WriteStaticMeshFile(mesh_path,
+                             optimized_vertices,
+                             optimized_indices,
+                             write_material,
+                             write_glass,
+                             write_texture_index,
+                             windStream))
         return false;
-    // Material bindings describe the main mesh only; LOD levels reuse its pin.
-    if (!bindings.Write(output_path, library.pin, optimized_indices.size()))
+    if (!bindings.Write(mesh_path, library.pin, primitives, optimized_indices.size()))
         return ImportError("mesh.output", "Failed to write static mesh or material bindings.");
+    if (linked && lods) {
+        for (auto level = lods->firstGenerated; level < lods->levels.size(); ++level) {
+            const auto path =
+                Luminumbra::Rendering::LodMeshPath(mesh_path, static_cast<int>(level));
+            const auto& measured = lods->levels[level];
+            if (!bindings.Write(path, library.pin, measured.draws, measured.triangles * 3))
+                return ImportError("mesh.output", "Failed to write LOD material bindings.");
+        }
+        if (!stage.Publish())
+            return false;
+    }
     std::cout << "Successfully processed '" << input_path << "' -> '" << output_path << "'"
               << std::endl;
     std::cout << "  - Vertices: " << master_raw_vertices.size() << " -> " << unique_vertex_count
@@ -2246,8 +2445,10 @@ static bool ProcessMesh(const std::string& input_path,
 
 bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
                                       std::span<const LodVertex> optimized_vertices,
-                                      std::span<const uint32_t> optimized_indices) {
-    return WriteStaticMeshFile(output_path, optimized_vertices, optimized_indices, {}, {});
+                                      std::span<const uint32_t> optimized_indices,
+                                      bool windStream) {
+    return WriteStaticMeshFile(
+        output_path, optimized_vertices, optimized_indices, {}, {}, false, windStream);
 }
 
 bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
@@ -2279,10 +2480,11 @@ int main(int argc, char* argv[]) {
                      "<output.lmesh|output.ltex|output.lmorph> "
                      "[target_size] [--preview-png] [--max-tris N]"
                   << std::endl;
-        std::cerr << "  --matlib DIR SHA256 REGISTRY: resolve static kit materials\n";
+        std::cerr << "  --matlib DIR SHA256 REGISTRY: resolve static kit materials and write "
+                     "a .matlib.json companion for each library mesh, including emitted LODs\n";
         std::cerr << "       asset_processor <kit-dir> <output-dir> --kit-manifest <sha256> "
                      "<physical_materials.json>\n";
-        std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD3 from LOD0\n";
+        std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD4 from LOD0\n";
         std::cerr << "  --kit: enforce kit material rules for mesh or morph output, or compile "
                      "material bindings to .finishes.json\n";
         std::cerr << "  --encode-kit or --decode-kit: transcode kit geometry to a GLB\n";
@@ -2466,12 +2668,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     if (kit && emit_lods) {
-        if (max_tris || !output_path.ends_with(".lmesh") || !library.directory.empty()) {
-            std::cerr << "kit.lod: use an unmodified LOD0, a .lmesh output and no --matlib\n";
+        if (max_tris || !output_path.ends_with(".lmesh")) {
+            std::cerr << "kit.lod: use an unmodified LOD0 and a .lmesh output\n";
             return 1;
         }
         Luminumbra::Kit::LodBuild build;
-        return ProcessMesh(argv[1], output_path, true, &build) ? 0 : 1;
+        return ProcessMesh(argv[1], output_path, true, &build, library) ? 0 : 1;
     }
     g_max_tris = max_tris;
     if (!library.directory.empty() && !kit) {

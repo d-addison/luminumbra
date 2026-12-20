@@ -17,7 +17,7 @@ struct GlassOitPassInput {
     const std::vector<GlassPaneItem>* glass_items = nullptr;
     u32 glass_vao = 0;
     std::filesystem::path root_path;
-    Rhi::StaticGlass meshes{};
+    Rhi::GlassMeshes meshes{};
 };
 
 // Weighted blended order-independent-transparency glass pass extracted from
@@ -27,8 +27,8 @@ struct GlassOitPassInput {
 // Converted to the RenderContext seam: accumulation reads the prepared view and
 // projection, camera, output/internal extents, opaque-scene color, and shared
 // lighting depth from ctx; resolve reads the lit-scene FBO, internal extent, and
-// fullscreen quad from ctx. The pane list, pane VAO, and shader root are
-// pass-specific inputs. The adapter owns the lazily created MRT and its
+// fullscreen quad from ctx. The pane list, pane VAO, visible mesh batches and
+// shader root are pass-specific inputs. The adapter owns the lazily created MRT and its
 // storage for the lifetime of the pass targets. The shaders can
 // additionally be built ahead of time by prewarm. Shader lifetime is independent of
 // the targets: a resize rebuilds only the targets (destroy_targets), and a failed or

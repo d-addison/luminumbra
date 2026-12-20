@@ -7,6 +7,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -80,22 +81,29 @@ Json CompilePart(const Payloads& payloads,
     build.firstGenerated = part.lodGlbs.size();
     const auto base = id + ".lmesh";
     Json rows = Json::array();
-    for (std::size_t level = 0; level < build.levels.size(); ++level) {
+    const auto count = std::max(build.levels.size(), build.firstGenerated);
+    for (std::size_t level = 0; level < count; ++level) {
         const auto name = Rendering::LodMeshPath(base, static_cast<int>(level));
         const auto path = destination / name;
         const bool generated = level >= build.firstGenerated;
         const auto& glb = part.lodGlbs[generated ? 0 : level];
+        LodBuild authored;
         if (!generated) {
-            LodBuild authored;
             authored.firstGenerated = authored.levels.size();
             auto& job = level ? authored : build;
             job.source = payloads.at(glb);
             if (!compile(glb, path.string(), true, &job))
                 throw std::invalid_argument("kit.lod.compile: " + glb);
+            if (level && authored.authoredWind != build.authoredWind)
+                throw std::invalid_argument("kit.lod.wind: inconsistent _WIND on " + glb);
             if (level)
                 build.levels[level] = authored.levels[0];
         }
-        const auto& measurement = build.levels[level];
+        const auto& measurement = !generated && level ? authored.levels[0] : build.levels[level];
+        const auto cap = part.TriangleLimit(level);
+        if (measurement.triangles > cap || (level == 4 && measurement.triangles == 0))
+            throw std::invalid_argument("triangle budget exceeded " + id + " LOD" +
+                                        std::to_string(level) + " limit " + std::to_string(cap));
         Json row = {{"level", level},
                     {"mesh", name},
                     {"generated", generated},
@@ -103,7 +111,7 @@ Json CompilePart(const Payloads& payloads,
                     {"triangles", measurement.triangles},
                     {"sha256", Authoring::Detail::Sha256(Read(path))}};
         if (generated) {
-            row["generator_version"] = 1;
+            row["generator_version"] = 2;
             row["error_ppm"] = measurement.errorPpm;
             for (const auto& draw : measurement.draws)
                 row["draws"].push_back({{"index_end", draw.indexEnd}, {"material", draw.material}});

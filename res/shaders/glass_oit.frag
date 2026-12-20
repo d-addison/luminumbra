@@ -5,8 +5,8 @@
 // (blend ZERO/ONE_MINUS_SRC_ALPHA -> reveal = product of (1 - a_i)).
 //
 // All layers sample the lit pre-water snapshot. Extension-free meshes and
-// legacy panes keep their original tint and highlight. Opt-in kit glass
-// projects the slab displacement, filters the snapshot and attenuates it.
+// legacy panes keep their original tint and highlight. Refractive meshes
+// project the slab displacement, filter the snapshot and attenuate it.
 layout (location = 0) out vec4 outAccum;
 layout (location = 1) out vec4 outReveal;
 
@@ -24,6 +24,7 @@ uniform sampler2D u_opaqueScene; // lighting.opaque_color (the pre-water snapsho
 uniform vec2 u_screenSize;
 uniform vec3 u_cameraPos;
 uniform bool u_mesh;
+uniform bool u_runtimeMesh; // Standalone LMS4 records supply factors without bound GLB maps.
 uniform sampler2D u_baseColor;
 uniform sampler2D u_emissive;
 uniform vec4 u_baseFactor;
@@ -73,10 +74,15 @@ vec3 filteredScene(vec2 uv, vec2 offset, float roughness) {
 }
 
 vec3 slabColor(vec2 uv, vec3 N, vec3 V, vec3 stain) {
-    vec3 coords = vec3(vUv, 1.0);
-    float roughness = u_roughnessFactor * texture(u_metallicRoughness, (u_uv[1] * coords).xy).g;
-    float thickness = u_glass.z * vSlabScale * texture(u_thicknessMap, (u_uv[5] * coords).xy).g;
-    float transmission = u_glass.x * texture(u_transmissionMap, (u_uv[6] * coords).xy).r;
+    float roughness = u_roughnessFactor;
+    float thickness = u_glass.z * vSlabScale;
+    float transmission = u_glass.x;
+    if (!u_runtimeMesh) {
+        vec3 coords = vec3(vUv, 1.0);
+        roughness *= texture(u_metallicRoughness, (u_uv[1] * coords).xy).g;
+        thickness *= texture(u_thicknessMap, (u_uv[5] * coords).xy).g;
+        transmission *= texture(u_transmissionMap, (u_uv[6] * coords).xy).r;
+    }
     float ior = u_glass.y;
     vec3 viewNormal = mat3(u_view) * N;
     bool ortho = u_projection[3][3] != 0.0;
@@ -94,8 +100,11 @@ vec3 slabColor(vec2 uv, vec3 N, vec3 V, vec3 stain) {
     float f = (ior - 1.0) / (ior + 1.0);
     float grazing = 1.0 - clamp(-dot(viewNormal, incident), 0.0, 1.0);
     float reflection = mix(f * f, 1.0, pow(grazing, 5.0));
-    return mix(filteredScene(uv, offset, roughness) * stain * absorption * transmission,
-               vec3(0.35), reflection);
+    vec3 refracted = filteredScene(uv, offset, roughness) * stain * absorption;
+    // Standalone meshes return the untransmitted fraction as surface light.
+    // Kit transmission maps retain their existing absorption-mask semantics.
+    vec3 surface = u_runtimeMesh ? vec3(0.35) * stain : vec3(0.0);
+    return mix(mix(surface, refracted, transmission), vec3(0.35), reflection);
 }
 
 void main() {
@@ -107,8 +116,12 @@ void main() {
     vec3 tint;
     vec3 emission = vec3(0.0);
     if (u_mesh) {
-        vec4 base = texture(u_baseColor, (u_uv[0] * vec3(vUv, 1.0)).xy) * u_baseFactor;
-        emission = texture(u_emissive, (u_uv[4] * vec3(vUv, 1.0)).xy).rgb * u_emissiveFactor;
+        vec4 base = u_baseFactor;
+        emission = u_emissiveFactor;
+        if (!u_runtimeMesh) {
+            base *= texture(u_baseColor, (u_uv[0] * vec3(vUv, 1.0)).xy);
+            emission *= texture(u_emissive, (u_uv[4] * vec3(vUv, 1.0)).xy).rgb;
+        }
         alpha = base.a;
         if (alpha <= 0.0) discard;
         tint = base.rgb;
