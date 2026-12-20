@@ -6,10 +6,14 @@
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h"
 #include "rendering/ImpostorBake.h"
+#include "rendering/Mesh.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/GBufferPass.h"
 
+#include "rendering/rhi/gl/Resources.h"
+
+#include <chrono>
 #include <iostream>
 
 namespace CanopyTest {
@@ -306,6 +310,122 @@ TEST_F(CanopyRender, AtlasTransferRollsBackOnlyItsOwnImages) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+void LinkWindProgram(GLuint program, bool shadow) {
+    auto source = Read(root / "res/shaders" / (shadow ? "shadow_map.vert" : "instanced_mesh.vert"));
+    if (shadow)
+        source.insert(source.find('\n') + 1, "#define LUMIN_SHADOW_CASTER 1\n");
+    const auto* text = source.c_str();
+    const auto vertex = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(vertex, 1, &text, nullptr);
+    glCompileShader(vertex);
+    glAttachShader(program, vertex);
+    glDeleteShader(vertex);
+    const char* outputs[] = {"gl_Position", "VS_OUT.PrevWorldPos"};
+    glTransformFeedbackVaryings(program, shadow ? 1 : 2, outputs, GL_INTERLEAVED_ATTRIBS);
+    glLinkProgram(program);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    std::array<char, 512> message{};
+    glGetProgramInfoLog(program, static_cast<GLsizei>(message.size()), nullptr, message.data());
+    ASSERT_EQ(linked, GL_TRUE) << message.data();
+}
+
+TEST_F(CanopyRender, AuthoredWindWeightsAndBranchPhase) {
+    using Wind = std::array<std::uint8_t, 4>;
+    constexpr auto weights = std::to_array<Wind>({{0, 0, 0, 0},
+                                                  {0, 0, 0, 97},
+                                                  {64, 0, 0, 0},
+                                                  {128, 0, 0, 0},
+                                                  {255, 0, 0, 0},
+                                                  {255, 0, 0, 0},
+                                                  {0, 128, 0, 0},
+                                                  {0, 255, 0, 0},
+                                                  {0, 255, 0, 80},
+                                                  {0, 0, 128, 0},
+                                                  {0, 0, 255, 0},
+                                                  {0, 0, 255, 80}});
+    std::array<Vertex, weights.size()> vertices{};
+    for (auto& vertex : vertices) {
+        vertex.pos = {0, 2, 0};
+        vertex.norm = {0, 1, 0};
+    }
+    vertices[5].pos.x = 1;
+    const auto path =
+        fs::temp_directory_path() /
+        ("wind-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+         ".lmesh");
+    {
+        std::ofstream file(path, std::ios::binary);
+        const Luminumbra::Authoring::LMeshHeader header{
+            0x35534d4c, weights.size(), 3, {0, 0, 0, 3}};
+        const std::array<std::uint32_t, 3> indices{0, 1, 2};
+        file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        file.write(reinterpret_cast<const char*>(vertices.data()), sizeof(vertices));
+        file.write(reinterpret_cast<const char*>(indices.data()), sizeof(indices));
+        file.write(reinterpret_cast<const char*>(weights.data()), sizeof(weights));
+    }
+    auto payload = MeshLoader::Read(path.string());
+    fs::remove(path);
+    ASSERT_TRUE(payload);
+    EXPECT_EQ(payload->upload_bytes(), sizeof(vertices) + sizeof(weights) + 12);
+    auto mesh = MeshLoader::Adopt(*payload);
+    ASSERT_TRUE(mesh);
+    glBindVertexArray(Rhi::Gl::Resources::mesh_names(mesh->geometry()).vao);
+    const glm::mat4 identity(1);
+    for (int i = 0; i < 4; ++i)
+        glVertexAttrib4fv(static_cast<GLuint>(3 + i), &identity[i][0]);
+    GLuint buffer = 0;
+    glCreateBuffers(1, &buffer);
+    std::array<float, 7> result{};
+    glNamedBufferData(buffer, sizeof(result), nullptr, GL_STREAM_READ);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+    glEnable(GL_RASTERIZER_DISCARD);
+    std::array<glm::vec3, weights.size()> delta{};
+    for (bool shadow : {false, true}) {
+        const auto program = glCreateProgram();
+        ASSERT_NO_FATAL_FAILURE(LinkWindProgram(program, shadow));
+        glUseProgram(program);
+        for (const char* key : {"projection", "view", "u_lightSpaceMatrix"})
+            glUniformMatrix4fv(glGetUniformLocation(program, key), 1, GL_FALSE, &identity[0][0]);
+        glUniform1i(glGetUniformLocation(program, "u_hasWind"), 1);
+        glUniform1f(glGetUniformLocation(program, "u_windStrength"), 1);
+        glUniform1f(glGetUniformLocation(program, "u_time"), 1);
+        glUniform1f(glGetUniformLocation(program, "u_prevTime"), 1);
+        for (std::size_t i = 0; i < weights.size(); ++i) {
+            const auto sample = [&] {
+                glBeginTransformFeedback(GL_POINTS);
+                glDrawArrays(GL_POINTS, static_cast<GLint>(i), 1);
+                glEndTransformFeedback();
+                glGetNamedBufferSubData(buffer, 0, sizeof(result), result.data());
+                return glm::vec3(result[0], result[1], result[2]);
+            };
+            const auto actual = sample();
+            EXPECT_EQ(actual, sample());
+            if (shadow) {
+                EXPECT_LT(glm::distance(actual - vertices[i].pos, delta[i]), 1e-6f);
+            } else {
+                EXPECT_EQ(actual, glm::vec3(result[4], result[5], result[6]));
+                delta[i] = actual - vertices[i].pos;
+            }
+        }
+        glUseProgram(0);
+        glDeleteProgram(program);
+    }
+    glDisable(GL_RASTERIZER_DISCARD);
+    glDeleteBuffers(1, &buffer);
+    EXPECT_EQ(delta[0], glm::vec3(0));
+    EXPECT_EQ(delta[1], glm::vec3(0));
+    EXPECT_LT(0.f, glm::length(delta[2]));
+    EXPECT_LT(glm::length(delta[2]), glm::length(delta[3]));
+    EXPECT_LT(glm::length(delta[3]), glm::length(delta[4]));
+    EXPECT_LT(glm::distance(delta[4], delta[5]), 1e-6f);
+    for (auto i : {6u, 9u}) {
+        EXPECT_GT(glm::length(delta[i]), 0.f);
+        EXPECT_LT(glm::length(delta[i]), glm::length(delta[i + 1]));
+        EXPECT_GT(glm::distance(delta[i + 1], delta[i + 2]), 1e-5f);
+    }
+}
+
 TEST_F(CanopyRender, RootAndHistoryMatchTheShadowCaster) {
     const auto tree = Load();
     GLuint vao = 0, buffer = 0;
@@ -321,25 +441,8 @@ TEST_F(CanopyRender, RootAndHistoryMatchTheShadowCaster) {
     glEnable(GL_RASTERIZER_DISCARD);
     glm::vec3 tip{};
     for (bool shadow : {false, true}) {
-        auto source =
-            Read(root / "res/shaders" / (shadow ? "shadow_map.vert" : "instanced_mesh.vert"));
-        if (shadow)
-            source.insert(source.find('\n') + 1, "#define LUMIN_SHADOW_CASTER 1\n");
-        const auto* text = source.c_str();
-        const auto vertex = glCreateShader(GL_VERTEX_SHADER);
-        glShaderSource(vertex, 1, &text, nullptr);
-        glCompileShader(vertex);
         const auto program = glCreateProgram();
-        glAttachShader(program, vertex);
-        glDeleteShader(vertex);
-        const char* outputs[] = {"gl_Position", "VS_OUT.PrevWorldPos"};
-        glTransformFeedbackVaryings(program, shadow ? 1 : 2, outputs, GL_INTERLEAVED_ATTRIBS);
-        glLinkProgram(program);
-        GLint linked = GL_FALSE;
-        glGetProgramiv(program, GL_LINK_STATUS, &linked);
-        std::array<char, 512> message{};
-        glGetProgramInfoLog(program, static_cast<GLsizei>(message.size()), nullptr, message.data());
-        ASSERT_EQ(linked, GL_TRUE) << message.data();
+        ASSERT_NO_FATAL_FAILURE(LinkWindProgram(program, shadow));
         glUseProgram(program);
         for (const char* key : {"projection", "view", "u_lightSpaceMatrix"})
             glUniformMatrix4fv(glGetUniformLocation(program, key), 1, GL_FALSE, &identity[0][0]);
