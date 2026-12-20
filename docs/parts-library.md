@@ -459,21 +459,23 @@ world content digest intact. No game library is pinned yet.
 ### Runtime and deterministic qualification
 
 Distribute the compiled `.lmesh` and its `.lmesh.matlib.json` together.
-The companion records the library digest, mesh digest and ordered index
-counts with a material and optional strip per range. Use a fresh output
-directory and publish only a successful conversion. Load one
+The `luminumbra.matlib.draws.v2` companion records the library digest, mesh
+digest and ordered index counts with a material and optional strip per
+range. It requires `base_color_space` to be `"srgb"`. Existing v1 companions
+use the same implicit sRGB convention as the pinned source maps. Use a
+fresh output directory and publish only a successful conversion. Load one
 `Rendering::MaterialLibrary` per pinned generation with `Load(directory,
 manifest_sha256, physical_registry)`. Call `LoadPart(mesh, instance)` to
 obtain identity-placed static draws and retain those draws for reuse.
 Apply placement, bounds and inverse transpose as for any static snapshot.
 `Resolve(id, strip)` exposes the shared material, finish and physical ID.
 No file access takes place during draw submission. The first use uploads
-one linear array and subsequent snapshots reuse it while resident. A
-generation switch can require another binding. Base colour is decoded to
-linear RGBA8 like the other roles, which costs some precision in dark tones;
-issue #2764 tracks a separate sRGB base-colour array. The existing placement
-system remains responsible for submitting the snapshot, and kit placement
-does not route parts through the library yet; issue #2763 tracks that.
+two arrays per generation. Base colour retains its original sRGB bytes in
+`GL_SRGB8_ALPHA8` so sampling decodes RGB to linear light before filtering.
+Normal and ORM occupy consecutive `GL_RGBA8` layers with linear height in
+normal alpha. Subsequent snapshots reuse both arrays while resident.
+The placement system remains responsible for submitting the snapshot.
+Kit placement does not route parts through the library yet.
 
 To reproduce offline with synthetic content, use a clean working directory
 under `build` and the fixture-only pin in the `fixtures` section.
@@ -488,5 +490,6 @@ With testing and `LUMINUMBRA_ENABLE_STATIC_PREVIEW` enabled on Linux, build
 `matlib_render_test` and run `MaterialLibrarySoftwareGL` under CTest.
 The test compiles a generated GLB, counts the driver's array uploads and
 bindings for 16 parts and reads mean linear colour and roughness from the
-production G-buffer under llvmpipe. Repeat the producer and appearance
-checks on real art before promotion.
+production G-buffer under llvmpipe. A dark gradient checks linear sampling
+precision directly from the bound array before G-buffer quantization.
+Repeat the producer and appearance checks on real art before promotion.

@@ -18,8 +18,9 @@ in vec3 worldPosition;
 in vec3 worldNormal;
 in vec3 viewPosition;
 in vec2 rawUv;
-layout(binding = 5) uniform sampler2DArray u_matlib;
-uniform int u_matlibFirst; // One-based. Zero selects the original 2D samplers.
+layout(binding = 5) uniform sampler2DArray u_matlibBase;
+layout(binding = 6) uniform sampler2DArray u_matlibData;
+uniform int u_matlibEntry; // One-based. Zero selects the original 2D samplers.
 uniform vec2 u_matlibStrip;
 uniform sampler2D u_baseColor;
 uniform sampler2D u_metallicRoughness;
@@ -48,13 +49,13 @@ vec2 octahedral(vec3 n) {
     vec2 signNotZero = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
     return n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * signNotZero;
 }
-vec3 libraryMap(int role) {
-    vec3 uv = vec3(rawUv, float(u_matlibFirst - 1 + role));
+vec3 libraryMap(sampler2DArray tiles, int layer) {
+    vec3 uv = vec3(rawUv, float(layer));
     if (u_matlibStrip.y < 1.0) {
         uv.y = u_matlibStrip.x + clamp(uv.y, 0.0, 1.0) * u_matlibStrip.y;
-        return textureLod(u_matlib, uv, 0.0).rgb;
+        return textureLod(tiles, uv, 0.0).rgb;
     }
-    return texture(u_matlib, uv).rgb;
+    return texture(tiles, uv).rgb;
 }
 
 // The two unused static normal bytes plus eight exact integer bits in the
@@ -110,15 +111,19 @@ void writeFinish(vec3 normal) {
 }
 
 void main() {
-    bool sharedTile = u_matlibFirst != 0;
-    vec4 base = (sharedTile ? vec4(libraryMap(0), 1.0) : texture(u_baseColor, sampleUv(0))) * u_baseFactor;
-    vec3 mr = sharedTile ? libraryMap(2) : texture(u_metallicRoughness, sampleUv(1)).rgb;
+    bool sharedTile = u_matlibEntry != 0;
+    int entry = u_matlibEntry - 1;
+    vec4 base = (sharedTile ? vec4(libraryMap(u_matlibBase, entry), 1.0)
+                            : texture(u_baseColor, sampleUv(0))) * u_baseFactor;
+    vec3 mr = sharedTile ? libraryMap(u_matlibData, 2 * entry + 1)
+                         : texture(u_metallicRoughness, sampleUv(1)).rgb;
     vec3 normal = normalize(worldNormal);
     // Derive tangent orientation from the compiler-selected RAW UVs. Texture
     // offset/rotation/scale only controls sampling, never the surface tangent basis.
     float texelLength = 1.0;
     if (u_hasNormal != 0) {
-        vec3 tangentNormal = (sharedTile ? libraryMap(1) : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
+        vec3 tangentNormal = (sharedTile ? libraryMap(u_matlibData, 2 * entry)
+                                         : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
         // BC5 kit normals store XY only, so their rebuilt Z is unit length and
         // only the screen-space term of specular AA widens them.
         if (!sharedTile && u_hasNormal == 2)

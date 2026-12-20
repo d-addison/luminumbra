@@ -122,7 +122,8 @@ bool LibraryImport::Write(const std::string& mesh,
                             {"strip", slot.strip},
                             {"count", ranges.size() == 1 ? indexCount : range.count}});
     }
-    const Json manifest{{"schema", "luminumbra.matlib.draws.v1"},
+    const Json manifest{{"schema", "luminumbra.matlib.draws.v2"},
+                        {"base_color_space", "srgb"},
                         {"sha256", pin},
                         {"mesh_sha256", Authoring::Detail::Sha256(bytes)},
                         {"ranges", bindings}};

@@ -147,7 +147,9 @@ def main():
             expected = {'shader-scenes': SHADER_CASES, 'shaderball': SHADERBALL_CASES}.get(
                 args.profile, EXPECTED_CASES)
             if args.profile == 'matlib':
-                expected = {('MaterialLibraryGL', 'SharedPartsAndLinearTile')}
+                expected = {('MaterialLibrary', 'CompiledBaseColorSpace'),
+                            ('MaterialLibraryGL', 'SharedPartsAndLinearTile'),
+                            ('MaterialLibraryGL', 'DarkGradientRoundTrip')}
             validate_report(root, expected)
             if args.profile == 'shaderball':
                 # The capture only writes planes; the band check is the pass/fail detector.
