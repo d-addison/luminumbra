@@ -1,7 +1,9 @@
 #include "../support/ActiveRegionAcceptanceWorld.h"
+#include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/simulation/RegionObservation.h"
+#include <luminumbra/rendering/PropVariation.h>
 
 #include <gtest/gtest.h>
 
@@ -277,6 +279,46 @@ std::map<std::string, std::string> SaveMembers(const fs::path& save) {
         members.emplace(Luminumbra::Filesystem::GenericPathString(relative), std::move(bytes));
     }
     return members;
+}
+
+TEST(ActiveRegionAcceptance, PropVariationLeavesAuthorityAndSaveBytesUnchanged) {
+    using namespace Luminumbra::Components;
+    using namespace Luminumbra::Rendering;
+    ActiveRegionAcceptanceWorld fixture(1);
+    GameSession control, varied;
+    for (auto* session : {&control, &varied}) {
+        fixture.Configure(*session, false);
+        ActiveRegionAcceptanceWorld::AdoptAuthority(*session);
+        auto& registry = session->GetRegistry();
+        const auto prop = registry.create();
+        registry.emplace<TransformComponent>(prop).position = {2, 8, 3};
+        registry.emplace<StaticMeshComponent>(prop).meshPath = "tin_cup";
+    }
+    auto& registry = varied.GetRegistry();
+    const auto prop = registry.view<StaticMeshComponent>().front();
+    PropVariation previous{};
+    for (const unsigned seed : {3u, 14u}) {
+        const PropVariationRanges ranges{.25f, seed == 3 ? 1.f : .5f, .75f};
+        const auto row = ranges.Sample(seed);
+        ASSERT_NE(row, previous);
+        previous = row;
+        registry.emplace_or_replace<PropVariation>(prop, row);
+        for (auto* session : {&control, &varied})
+            ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+        const auto baseline = control.CaptureAuthorityHashes();
+        const auto actual = varied.CaptureAuthorityHashes();
+        ASSERT_TRUE(baseline.capture);
+        ASSERT_TRUE(actual.capture);
+        ASSERT_FALSE(baseline.capture->composite.empty());
+        EXPECT_EQ(actual.capture->composite, baseline.capture->composite);
+        const auto save = fixture.path() / ("plain-" + std::to_string(seed));
+        const auto other = fixture.path() / ("varied-" + std::to_string(seed));
+        ASSERT_TRUE(control.SaveWorldStateTo(save));
+        ASSERT_TRUE(varied.SaveWorldStateTo(other));
+        const auto members = SaveMembers(save);
+        ASSERT_FALSE(members.empty());
+        EXPECT_EQ(SaveMembers(other), members);
+    }
 }
 
 TEST(ActiveRegionAcceptance, DisabledInputsLeaveHashesAndSaveMembersUnchanged) {
