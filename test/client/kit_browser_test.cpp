@@ -1,4 +1,6 @@
 #include "app/KitBrowser.h"
+#include "app/KitGroundDraws.h"
+#include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/game/KitItemPlacement.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
 #include "world/GroundObjectStore.h"
@@ -138,7 +140,7 @@ TEST(KitBrowser, PreviewCleanupPreservesWorldHashAndSaveUntilExplicitPlacement) 
     unsigned requests = 0;
     KitBrowser browser([&](const Client::App::KitPlacement& request) {
         ++requests;
-        // The engine forwards the pinned identities only; it never derives game item names.
+        // The engine forwards the pinned identities and never derives game item names.
         EXPECT_EQ(request.bundle, "salvage-v1");
         EXPECT_EQ(request.kit, "salvage_props");
         EXPECT_EQ(request.part, "tin_cup");
@@ -325,7 +327,7 @@ void LoadTrim(KitBrowser& browser, const fs::path& cache) {
 TEST(KitBrowser, LibraryLodsSharePixelsAndFinishOverlayIsTemporary) {
     KitBrowser browser;
     LoadTrim(browser, materials / "cache");
-    browser.Select("trim-kit", "trim");
+    browser.Select("trim-kit-v1", "trim");
     const auto rail = browser.Frame(glm::dmat4(1), 30, false);
     ASSERT_EQ(rail.draws->draws.size(), 1u);
     const auto first = rail.draws->draws.front().material;
@@ -347,10 +349,18 @@ TEST(KitBrowser, BrokenLibraryBindingsNeverReachThePlacementHandler) {
     using Json = nlohmann::json;
     const auto pins = Json::parse(std::ifstream(materials / "library/pins.json"));
     const auto sha =
-        pins.at("trim-kit").at("members").at("rail.glb").at("sha256").get<std::string>();
+        pins.at("trim-kit-v1").at("members").at("rail.glb").at("sha256").get<std::string>();
     unsigned requests = 0;
-    for (const auto* mutation :
-         {"missing", "malformed", "pin", "mesh", "id", "strip", "receipt", "map"}) {
+    const std::map<std::string, std::string> cases{{"missing", "matlib.bindings"},
+                                                   {"malformed", "matlib.placement"},
+                                                   {"pin", "matlib.pin"},
+                                                   {"mesh", "matlib.mesh"},
+                                                   {"id", "matlib.id"},
+                                                   {"strip", "matlib.bindings"},
+                                                   {"digest", "matlib.bindings digest mismatch"},
+                                                   {"receipt", "matlib.required"},
+                                                   {"map", "matlib.map"}};
+    for (const auto& [mutation, rule] : cases) {
         SCOPED_TRACE(mutation);
         const auto cache = materials / mutation;
         fs::copy(materials / "cache",
@@ -382,7 +392,18 @@ TEST(KitBrowser, BrokenLibraryBindingsNeverReachThePlacementHandler) {
                 doc.at("ranges").at(0)["id"] = "missing_wood";
             if (change == "strip")
                 doc.at("ranges").at(0)["strip"] = "bead";
-            std::ofstream(path) << doc;
+            const auto bytes = doc.dump() + "\n";
+            std::ofstream(path, std::ios::binary) << bytes;
+            if (change == "id" || change == "strip") {
+                // A self-consistent stale receipt must still match the source slots.
+                const auto digest = Authoring::Detail::Sha256(
+                    {reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
+                fs::copy(path.parent_path(),
+                         path.parent_path().parent_path() / digest,
+                         fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+                entry["bindings"] = digest;
+                std::ofstream(cache / "index.json") << index;
+            }
         }
         KitBrowser browser([&](const auto&) {
             ++requests;
@@ -390,12 +411,12 @@ TEST(KitBrowser, BrokenLibraryBindingsNeverReachThePlacementHandler) {
         });
         try {
             LoadTrim(browser, cache);
-            browser.Select("trim-kit", "trim");
+            browser.Select("trim-kit-v1", "trim");
             browser.Frame(glm::dmat4(1), 0, false);
             (void)browser.Place();
             ADD_FAILURE() << "Accepted stale library data";
         } catch (const std::invalid_argument& error) {
-            EXPECT_NE(std::string_view(error.what()).find("matlib."), std::string_view::npos)
+            EXPECT_NE(std::string_view(error.what()).find(rule), std::string_view::npos)
                 << error.what();
         }
         EXPECT_FALSE(browser.Active());
@@ -405,9 +426,30 @@ TEST(KitBrowser, BrokenLibraryBindingsNeverReachThePlacementHandler) {
 
 TEST(KitBrowserCapture, PlacedLibraryTrimMatchesOrdinaryTwin) {
     using namespace Rendering;
+    world::GroundObjectStore ground;
+    Client::App::KitGroundDraws placed;
     std::vector<Client::App::KitPlacement> accepted;
+    luminumbra::game::PinnedKitParts pins;
+    std::string error;
+    ASSERT_TRUE(
+        luminumbra::game::PinnedKitParts::LoadPartsLibrary(materials / "library", pins, error))
+        << error;
+    const auto items = Items({{"plain", "trim-kit-v1:plain"},
+                              {"trim", "trim-kit-v1:trim"},
+                              {"twin", "trim-kit-v1:twin"}});
+    const auto spawn = luminumbra::game::PlaceKitItems(
+        [&] { return luminumbra::game::KitItemJoin(items, pins); },
+        [&](const auto& item, const glm::dvec3&) {
+            // Settle every item at the same known site.
+            return ground.insert(
+                {.id = 1, .type = item.type, .x_mm = -500, .y_mm = -500, .z_mm = -3000});
+        },
+        [](const std::string& reason) { ADD_FAILURE() << reason; });
     KitBrowser browser([&](const auto& request) {
+        if (!spawn(Part(request)))
+            return false;
         accepted.push_back(request);
+        placed.Track(1, request);
         return true;
     });
     LoadTrim(browser, materials / "cache");
@@ -423,16 +465,24 @@ TEST(KitBrowserCapture, PlacedLibraryTrimMatchesOrdinaryTwin) {
     StaticRenderOptions options;
     options.read_material_planes = true;
     const auto place = [&](const char* part) {
-        browser.Select("trim-kit", part);
-        const auto frame = browser.Frame(glm::dmat4(1), 0, false);
+        browser.Select("trim-kit-v1", part);
+        browser.Frame(glm::dmat4(1), 0, false);
         EXPECT_TRUE(browser.Place());
         EXPECT_FALSE(browser.Active());
-        return renderer.Render(view, frame.draws, options);
+        const auto snapshot = placed.Snapshot(&ground);
+        EXPECT_EQ(snapshot, placed.Snapshot(&ground));
+        EXPECT_TRUE(ground.erase(1));
+        EXPECT_FALSE(placed.Snapshot(&ground));
+        return renderer.Render(view, snapshot, options);
     };
     const auto twin = place("twin");
     const auto linked = place("trim");
     ASSERT_EQ(accepted.size(), 2u);
     EXPECT_EQ(accepted.front().position, accepted.back().position);
+    ASSERT_EQ(accepted.front().draws->draws.size(), 1u);
+    ASSERT_EQ(accepted.back().draws->draws.size(), 1u);
+    EXPECT_FALSE(accepted.front().draws->draws.front().material->library);
+    EXPECT_TRUE(accepted.back().draws->draws.front().material->library);
     ASSERT_GT(std::ranges::count(twin.coverage8, 1), 1900);
     ASSERT_EQ(linked.coverage8, twin.coverage8);
     EXPECT_EQ(twin.uploaded_textures, 0u);
@@ -457,6 +507,14 @@ TEST(KitBrowserCapture, PlacedLibraryTrimMatchesOrdinaryTwin) {
     }
     EXPECT_LE(materialError, 1.01f / 255);
     EXPECT_LE(displayError, 2);
+
+    // The untextured decoy used by the old placement path must fail parity.
+    const auto plain = place("plain");
+    ASSERT_EQ(plain.coverage8, twin.coverage8);
+    constexpr std::size_t sample = 8 * 64 + 8;
+    ASSERT_TRUE(twin.coverage8.at(sample));
+    EXPECT_GT(plain.material.albedo_rgb.at(3 * sample) - twin.material.albedo_rgb.at(3 * sample),
+              .4f);
 }
 
 TEST(KitBrowserCapture, PinnedCardIsVisibleAndCleanupRestoresBackground) {

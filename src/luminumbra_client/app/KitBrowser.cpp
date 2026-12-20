@@ -2,6 +2,7 @@
 
 #include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/materials/PhysicalMaterial.h"
+#include "rendering/static_scene/MaterialLibrary.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <stdexcept>
 
 namespace Luminumbra::Client::App {
@@ -73,10 +75,35 @@ WorldContentKit Admit(const fs::path& directory, const Json& pin, const fs::path
                                pin.at("world_content_sha256").get<std::string>());
 }
 
-BrowserLod Receipt(const Json& index, const std::string& source) {
-    const auto& entry = index.at(source);
+bool Digest(const std::string& text) {
+    return text.size() == 64 && text.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+BrowserLod Receipt(const Json& index, const WorldContentKit& kit, const std::string& name) {
     BrowserLod result;
-    result.source = source;
+    result.source = kit.glbDigests.at(name);
+    const auto slots = kit.librarySlots.find(name);
+    if (slots != kit.librarySlots.end()) {
+        if (!index.contains(result.source))
+            throw std::invalid_argument("matlib.required: missing compiled LOD for " + name);
+        const auto& entry = index.at(result.source);
+        if (!entry.contains("matlib") || !entry.at("matlib").is_string() ||
+            !entry.contains("bindings") || !entry.at("bindings").is_string())
+            throw std::invalid_argument("matlib.required: missing library receipt for " + name);
+        result.libraryPin = entry.at("matlib").get<std::string>();
+        result.bindings = entry.at("bindings").get<std::string>();
+        if (!Digest(result.libraryPin) || !Digest(result.bindings))
+            throw std::invalid_argument("matlib.pin: invalid digest for " + name);
+        for (const auto& slot : slots->second) {
+            if (slot.pin != result.libraryPin)
+                throw std::invalid_argument("matlib.pin: GLB and cache disagree for " + name);
+            result.finishes.emplace(slot.id, slot.finish);
+        }
+        return result;
+    }
+    const auto& entry = index.at(result.source);
+    if (entry.contains("matlib") || entry.contains("bindings"))
+        throw std::invalid_argument("matlib.stale: unexpected library receipt for " + name);
     result.finishes = entry.at("finishes").get<decltype(result.finishes)>();
     result.unsupported = entry.value("unsupported", "");
     if (result.unsupported.empty()) {
@@ -135,8 +162,7 @@ void KitBrowser::Load(const fs::path& library,
         const auto digest = bundles.at(key).at("sha256").get<std::string>();
         if (key.empty() || key.front() == '.' ||
             key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.") != std::string::npos ||
-            digest.size() != 64 ||
-            digest.find_first_not_of("0123456789abcdef") != std::string::npos)
+            !Digest(digest))
             throw std::invalid_argument("Invalid kit key or bundle digest");
         const auto directory = installed / key / digest;
         if (!fs::exists(directory))
@@ -149,32 +175,84 @@ void KitBrowser::Load(const fs::path& library,
         for (const auto& [id, part] : kit.manifest.parts)
             for (const auto& name : part.lodGlbs)
                 if (!kit.lods.contains(name))
-                    kit.lods.emplace(name, Receipt(index, kit.manifest.glbDigests.at(name)));
+                    kit.lods.emplace(name, Receipt(index, kit.manifest, name));
     }
     Clear();
     project = cache;
+    registry = data / "physical_materials.json";
+    libraries.clear();
     kits.swap(next);
+}
+
+std::shared_ptr<const Rendering::StaticDrawSnapshot>
+KitBrowser::LoadLibraryPart(const BrowserLod& lod,
+                            const std::vector<KitLibrarySlot>& slots,
+                            const std::optional<KitProp>& prop) {
+    const auto pack = project / "matlib" / lod.libraryPin;
+    const auto source = project / "parts" / lod.source;
+    const auto directory = source / lod.bindings;
+    if (fs::is_symlink(pack.parent_path()) || fs::is_symlink(pack) ||
+        fs::is_symlink(source.parent_path()) || fs::is_symlink(source) || fs::is_symlink(directory))
+        throw std::invalid_argument("matlib.inventory: unexpected directory link");
+    auto& library = libraries[lod.libraryPin];
+    if (!library)
+        library = std::make_shared<Rendering::MaterialLibrary>(
+            Rendering::MaterialLibrary::Load(pack, lod.libraryPin, registry));
+    if (prop && prop->morph)
+        throw std::invalid_argument("matlib.profile: morph parts cannot use shared materials");
+    std::set<const Rendering::StaticMaterial*> allowed;
+    for (const auto& slot : slots) {
+        const auto& surface = library->Resolve(slot.id, slot.strip);
+        if (surface.finish != slot.finish)
+            throw std::invalid_argument("matlib.finish: " + slot.name);
+        if (prop) {
+            const auto it = prop->materialSlots.find(slot.name);
+            const auto& physical = it == prop->materialSlots.end() ? prop->materialId : it->second;
+            if (physical != surface.physical_id)
+                throw std::invalid_argument("matlib.physical: " + slot.name);
+        }
+        allowed.insert(surface.material.get());
+    }
+    auto snapshot = std::make_shared<Rendering::StaticDrawSnapshot>();
+    snapshot->draws = library->LoadPart(directory / "part.lmesh", "preview", lod.bindings);
+    for (const auto& draw : snapshot->draws)
+        if (!allowed.contains(draw.material.get()))
+            throw std::invalid_argument("matlib.bindings: undeclared material " + draw.material_id);
+    return snapshot;
 }
 
 void KitBrowser::Select(const std::string& key, const std::string& part, std::size_t level) {
     const auto& kit = kits.at(key);
     const auto& entry = kit.manifest.parts.at(part);
-    const auto& lod = kit.lods.at(entry.lodGlbs.at(level));
+    const auto& name = entry.lodGlbs.at(level);
+    const auto& lod = kit.lods.at(name);
     if (!lod.unsupported.empty())
         throw std::invalid_argument(lod.unsupported);
-    const auto path = project.u8string();
-    auto candidate =
-        Rendering::StaticPrefab::Load({path.begin(), path.end()}, lod.generation, lod.digest);
-    const auto manifest =
-        Read(project / ".luminumbra-author/generations" / lod.generation / "manifest.json");
-    const auto inputs = Json::parse(manifest).at("input_hashes");
-    if (Sha256(Bytes(manifest)) != lod.digest || inputs.at("source.glb") != lod.source ||
-        inputs.at("finishes") != Sha256(Bytes(Json(lod.finishes).dump())))
-        throw std::invalid_argument("Preview generation does not match this GLB and its finishes");
+    std::shared_ptr<const Rendering::StaticDrawSnapshot> candidate;
+    if (!lod.libraryPin.empty()) {
+        try {
+            candidate = LoadLibraryPart(lod, kit.manifest.librarySlots.at(name), entry.prop);
+        } catch (const std::exception& error) {
+            throw std::invalid_argument("matlib.placement " + key + "/" + part + " (" + name +
+                                        "): " + error.what());
+        }
+    } else {
+        const auto path = project.u8string();
+        auto prefab =
+            Rendering::StaticPrefab::Load({path.begin(), path.end()}, lod.generation, lod.digest);
+        const auto manifest =
+            Read(project / ".luminumbra-author/generations" / lod.generation / "manifest.json");
+        const auto inputs = Json::parse(manifest).at("input_hashes");
+        if (Sha256(Bytes(manifest)) != lod.digest || inputs.at("source.glb") != lod.source ||
+            inputs.at("finishes") != Sha256(Bytes(Json(lod.finishes).dump())))
+            throw std::invalid_argument(
+                "Preview generation does not match this GLB and its finishes");
 
-    Rendering::StaticScene local;
-    local.Replace("preview", candidate, Rendering::kStaticIdentity, 0);
-    const auto bounds = Bounds(*local.Snapshot());
+        Rendering::StaticScene scene;
+        scene.Replace("preview", std::move(prefab), Rendering::kStaticIdentity, 0);
+        candidate = scene.Snapshot();
+    }
+    const auto bounds = Bounds(*candidate);
     const auto low = glm::make_vec3(bounds.minimum.data());
     const auto high = glm::make_vec3(bounds.maximum.data());
     center = (low + high) * .5;
@@ -190,7 +268,7 @@ void KitBrowser::Select(const std::string& key, const std::string& part, std::si
     selectedKit = key;
     selectedPart = part;
     selectedLevel = level;
-    prefab = std::move(candidate);
+    local = std::move(candidate);
     current = {};
 }
 
@@ -231,7 +309,7 @@ glm::vec3 KitBrowser::FinishColor(std::string_view finish) {
 
 KitPreview KitBrowser::Frame(const glm::dmat4& cameraToWorld, double yawDegrees, bool showFinish) {
     if (!Active())
-        return {scene.Snapshot(), {}, {}};
+        return {std::make_shared<Rendering::StaticDrawSnapshot>(), {}, {}};
     glm::dmat4 matrix{glm::dmat3(cameraToWorld)};
     matrix[3] = glm::dvec4(glm::dvec3(cameraToWorld[3]), 1);
     matrix = glm::translate(matrix, glm::dvec3(0, 0, -distance));
@@ -242,8 +320,7 @@ KitPreview KitBrowser::Frame(const glm::dmat4& cameraToWorld, double yawDegrees,
     if (current.draws && lastPlacement == placement && lastFinish == showFinish)
         return current;
     current = {};
-    scene.Replace("preview", prefab, placement, scene.Snapshot()->revision);
-    auto draws = scene.Snapshot();
+    auto draws = Rendering::PlaceStaticDraws(*local, "preview", placement, ++revision);
     if (showFinish) {
         const auto& kit = kits.at(selectedKit);
         const auto& name = kit.manifest.parts.at(selectedPart).lodGlbs.at(selectedLevel);
@@ -260,16 +337,25 @@ bool KitBrowser::Place() {
     if (!current.draws || !CanPlace())
         return false;
     const auto& kit = kits.at(selectedKit);
-    if (!place({selectedKit, kit.manifest.kitId, selectedPart, kit.pin, current.pivot}))
+    auto placement = Rendering::kStaticIdentity;
+    const auto offset = current.pivot - pivot;
+    placement[12] = offset.x;
+    placement[13] = offset.y;
+    placement[14] = offset.z;
+    auto draws = Rendering::PlaceStaticDraws(*local, "placed", placement, revision);
+    if (!place({selectedKit,
+                kit.manifest.kitId,
+                selectedPart,
+                kit.pin,
+                current.pivot,
+                std::move(draws)}))
         return false;
     Clear();
     return true;
 }
 
 void KitBrowser::Clear() {
-    if (!scene.Snapshot()->draws.empty())
-        scene.Remove("preview", scene.Snapshot()->revision);
-    prefab.reset();
+    local.reset();
     current = {};
     placeable = false;
     selectedKit.clear();

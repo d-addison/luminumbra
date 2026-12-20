@@ -277,14 +277,17 @@ MaterialLibrary MaterialLibrary::Load(const Path& directory,
 const MaterialLibrary::Surface& MaterialLibrary::Resolve(const std::string& id,
                                                          const std::string& strip) const {
     const auto it = surfaces_.lower_bound({id, ""});
-    Require(it != surfaces_.end() && it->first.first == id, "matlib.id");
+    if (it == surfaces_.end() || it->first.first != id)
+        throw std::invalid_argument("matlib.id: unknown entry " + id);
     const auto match = surfaces_.find({id, strip});
-    Require(match != surfaces_.end(), "matlib.strip");
+    if (match == surfaces_.end())
+        throw std::invalid_argument("matlib.strip: invalid strip '" + strip + "' for " + id);
     return match->second;
 }
 
 std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
-                                                  const std::string& instance) const {
+                                                  const std::string& instance,
+                                                  const std::string& bindings_sha256) const {
     auto path = mesh;
     path += ".matlib.json";
     const auto raw = Read(path, 1 << 20, "matlib.bindings");
@@ -300,6 +303,9 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
     Require(doc.at("mesh_sha256") == Sha256(bytes) && bytes.size() >= header &&
                 Text(bytes).starts_with("LMSH"),
             "matlib.mesh");
+    const auto identity = Sha256(raw);
+    Require(bindings_sha256.empty() || identity == bindings_sha256,
+            "matlib.bindings digest mismatch");
     const auto word = [&](std::size_t offset) {
         std::uint32_t result{};
         std::memcpy(&result, bytes.data() + offset, sizeof(result));
@@ -315,7 +321,6 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
     // remain reachable in either draw without copying the entire mesh.
     std::vector<std::pair<std::size_t, std::uint32_t>> remap(vertices);
     std::vector<StaticDraw> draws;
-    const auto identity = Sha256(raw);
     std::size_t cursor = 0;
     for (const auto& range : ranges) {
         Fields(range, {"id", "strip", "count"});

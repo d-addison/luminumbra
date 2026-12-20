@@ -415,6 +415,47 @@ void CheckVersions(const Json& document) {
             "unsupported acoustic version");
 }
 
+std::vector<KitLibrarySlot> LibrarySlots(std::span<const std::uint8_t> bytes) {
+    // Opaque inventory members have no GLB material table. Geometry and scene
+    // validation remain with the kit profile and the native importer.
+    const std::string_view glb(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    if (!glb.starts_with("glTF"))
+        return {};
+    Require(bytes.size() >= 20 && glb.substr(16, 4) == "JSON", "matlib.glb");
+    std::uint32_t length = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        length |= static_cast<std::uint32_t>(bytes[12 + i]) << (8 * i);
+    Require(length <= bytes.size() - 20, "matlib.glb");
+    auto text = glb.substr(20, length);
+    while (text.ends_with('\0'))
+        text.remove_suffix(1);
+    const auto document = Parse(text);
+    if (!document.contains("materials"))
+        return {};
+    const auto& rows = document.at("materials");
+    if (std::none_of(rows.begin(), rows.end(), [](const Json& row) {
+            return row.contains("extras") && row.at("extras").contains("luminumbra_matlib");
+        }))
+        return {};
+    std::vector<KitLibrarySlot> result;
+    for (const auto& row : rows) {
+        Require(row.contains("extras") && row.at("extras").contains("luminumbra_matlib"),
+                "matlib.material");
+        const auto& extras = row.at("extras");
+        const auto& ref = extras.at("luminumbra_matlib");
+        Require(ref.contains("id") && ref.at("id").is_string(), "matlib.id");
+        Require(ref.contains("sha256") && ref.at("sha256").is_string(), "matlib.pin");
+        Require(!ref.contains("strip") || (ref.at("strip").is_string() && ref.at("strip") != ""),
+                "matlib.strip");
+        result.push_back({row.at("name").get<std::string>(),
+                          ref.at("sha256").get<std::string>(),
+                          ref.at("id").get<std::string>(),
+                          ref.value("strip", ""),
+                          extras.at("luminumbra_material_class").get<std::string>()});
+    }
+    return result;
+}
+
 void LoadParts(WorldContentKit& kit,
                const Json& manifest,
                const KitGlbs& glbs,
@@ -455,6 +496,9 @@ void LoadParts(WorldContentKit& kit,
         const auto it = glbs.find(name);
         Require(it != glbs.end() && !it->second.empty() && digest == Sha256(it->second),
                 "GLB digest mismatch " + name);
+        auto slots = LibrarySlots(it->second);
+        if (!slots.empty())
+            kit.librarySlots.emplace(name, std::move(slots));
         fileNames.insert(name);
         kit.glbDigests.emplace(name, digest.get<std::string>());
     }
@@ -633,6 +677,7 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
             const auto [it, inserted] = merged.glbDigests.emplace(name, digest);
             Require(inserted || it->second == digest, "bundle GLB digest conflict " + name);
         }
+        merged.librarySlots.insert(bundle.librarySlots.begin(), bundle.librarySlots.end());
         for (const auto& [id, part] : bundle.parts) {
             Require(merged.parts.emplace(id, part).second, "duplicate part " + id);
             if (!part.soundId.empty())

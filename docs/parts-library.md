@@ -458,22 +458,33 @@ world content digest intact. No game library is pinned yet.
 
 ### Runtime and deterministic qualification
 
-Distribute the compiled `.lmesh` and its `.lmesh.matlib.json` together.
-The companion records the library digest, mesh digest and ordered index
-counts with a material and optional strip per range. Use a fresh output
-directory and publish only a successful conversion. Load one
-`Rendering::MaterialLibrary` per pinned generation with `Load(directory,
-manifest_sha256, physical_registry)`. Call `LoadPart(mesh, instance)` to
-obtain identity-placed static draws and retain those draws for reuse.
-Apply placement, bounds and inverse transpose as for any static snapshot.
-`Resolve(id, strip)` exposes the shared material, finish and physical ID.
-No file access takes place during draw submission. The first use uploads
-one linear array and subsequent snapshots reuse it while resident. A
-generation switch can require another binding. Base colour is decoded to
-linear RGBA8 like the other roles, which costs some precision in dark tones;
-issue #2764 tracks a separate sRGB base-colour array. The existing placement
-system remains responsible for submitting the snapshot, and kit placement
-does not route parts through the library yet; issue #2763 tracks that.
+For installed kits that use shared materials, supply the reviewed directory
+and SHA-256 of its `matlib.json` when preparing the browser cache.
+
+```sh
+python3 -B tools/assets/prepare_kit_browser.py --processor build/release/bin/asset_processor \
+  --matlib "$lib" "$pin"
+```
+
+One preparation run accepts one library generation alongside ordinary LODs.
+The tool validates the physical slots against `data/common/physical_materials.json`
+and stages the pack once under `matlib/<pin>` in the cache. Each linked LOD
+keeps the native compiler's `part.lmesh` and `part.lmesh.matlib.json` together
+under `parts/<GLB digest>/<companion digest>`. The companion binds the mesh
+digest and ordered index ranges to material IDs and optional strips.
+
+The browser reads the expected slots from the installed, pinned GLB. At
+selection it loads the pack once per pin with `MaterialLibrary::Load` and
+resolves the range draws with `LoadPart`. A missing receipt, stale companion,
+unknown entry, invalid strip or physical mismatch refuses selection before
+the host can spawn anything. A `matlib.*` diagnostic identifies the failed
+check. Restore the reviewed inputs, prepare a fresh cache and reload the kits.
+
+Preview and placement share immutable meshes and materials. Draw submission
+does no file I/O. The first draw uploads a linear RGBA8 array with base colour,
+normal and ORM layers. Later draws reuse the resident array. Linear encoding
+costs some precision in dark base colours. A generation switch can require a
+new binding.
 
 To reproduce offline with synthetic content, use a clean working directory
 under `build` and the fixture-only pin in the `fixtures` section.
@@ -488,5 +499,9 @@ With testing and `LUMINUMBRA_ENABLE_STATIC_PREVIEW` enabled on Linux, build
 `matlib_render_test` and run `MaterialLibrarySoftwareGL` under CTest.
 The test compiles a generated GLB, counts the driver's array uploads and
 bindings for 16 parts and reads mean linear colour and roughness from the
-production G-buffer under llvmpipe. Repeat the producer and appearance
-checks on real art before promotion.
+production G-buffer under llvmpipe. With Xvfb available, build
+`kit_browser_test` and run `KitBrowserModel` and `KitBrowserCapture` for the
+placement path. The capture compares a placed trim strip against the same
+geometry with ordinary PBR factors. Coverage must match exactly. Each covered
+pixel allows one 8-bit step for linear albedo and roughness and two steps for
+display RGB. Repeat the checks on real art before promotion.

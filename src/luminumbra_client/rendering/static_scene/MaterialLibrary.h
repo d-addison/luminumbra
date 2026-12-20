@@ -23,7 +23,8 @@ public:
                                 const std::filesystem::path& physical_registry);
     const Surface& Resolve(const std::string& id, const std::string& strip) const;
     std::vector<StaticDraw> LoadPart(const std::filesystem::path& mesh,
-                                     const std::string& instance) const;
+                                     const std::string& instance,
+                                     const std::string& bindings_sha256 = {}) const;
 
 private:
     std::string pin_;

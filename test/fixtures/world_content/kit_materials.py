@@ -1,13 +1,11 @@
 """Stage a pinned library prop beside an independently shaded ordinary twin."""
 from pathlib import Path
 import shutil
-import subprocess
-import tempfile
 
 import make_matlib_seed
 import prepare_kit_browser as browser
 from fixtures.make_fixtures import make_document
-from luminumbra_author.contracts import canonical, digest, file_digest, parse_json
+from luminumbra_author.contracts import canonical, digest, parse_json
 from luminumbra_author.prefab import encode_glb
 
 
@@ -27,6 +25,8 @@ def stage(root, processor):
     linear = [((c / 255 + .055) / 1.055) ** 2.4 for c in (120, 96, 72)]
     files = {"twin.glb": glb(pbrMetallicRoughness=dict(
         baseColorFactor=[*linear, 1], roughnessFactor=192 / 255, metallicFactor=0))}
+    files["plain.glb"] = glb(pbrMetallicRoughness=dict(
+        baseColorFactor=[.6, .6, .6, 1], roughnessFactor=1, metallicFactor=0))
     for strip in ("rail", "bead"):
         files[strip + ".glb"] = glb(extras={
             "luminumbra_material_class": "matte_dielectric",
@@ -36,36 +36,32 @@ def stage(root, processor):
     del prop["prop"]["fracture"]
     manifest["parts"] = [
         dict(prop, id="trim", lods=[dict(level=0, glb="rail.glb"), dict(level=1, glb="bead.glb")]),
+        dict(prop, id="plain", lods=[dict(level=0, glb="plain.glb")]),
         dict(prop, id="twin", lods=[dict(level=0, glb="twin.glb")])]
     manifest["glbs"] = {name: digest(data) for name, data in files.items()}
     files["manifest.json"] = canonical(manifest)
     members = {name: dict(size=len(data), sha256=digest(data)) for name, data in files.items()}
     archive = digest(canonical(members))
-    source = root / "installed" / "trim-kit" / archive
+    source = root / "installed" / "trim-kit-v1" / archive
     source.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
         (source / name).write_bytes(data)
     library = root / "library"
-    library.mkdir(exist_ok=True)
-    (library / "pins.json").write_bytes(canonical({"trim-kit": dict(members=members)}))
-    (library / "bundles.json").write_bytes(canonical({"trim-kit": dict(sha256=archive)}))
+    (library / "manifests").mkdir(parents=True, exist_ok=True)
+    (library / "manifests/trim-kit-v1.json").write_bytes(files["manifest.json"])
+    (library / "pins.json").write_bytes(canonical({"trim-kit-v1": dict(members=members)}))
+    (library / "bundles.json").write_bytes(canonical({"trim-kit-v1": dict(sha256=archive)}))
+
+    browser.prepare(library, root / "installed", cache, processor, (seed, pin))
+    index = parse_json((cache / "index.json").read_bytes())
 
     # Include a valid, visibly different ordinary generation for the same geometry.
     # A browser that ignores the library receipt will successfully place this one.
-    with tempfile.TemporaryDirectory(dir=root) as work:
-        plain = Path(work) / "plain.glb"
-        plain.write_bytes(glb(pbrMetallicRoughness=dict(
-            baseColorFactor=[.6, .6, .6, 1], roughnessFactor=1, metallicFactor=0)))
-        fallback = browser.compile_lod(plain, file_digest(plain), processor,
-                                       file_digest(processor), cache, False)
+    fallback = index[manifest["glbs"]["plain.glb"]]
     generations = cache / ".luminumbra-author" / "generations"
     template = generations / fallback["generation"]
-    shutil.copytree(seed, cache / "matlib" / pin, dirs_exist_ok=True)
-    index = {}
-    for name, sha in manifest["glbs"].items():
-        if name == "twin.glb":
-            index[sha] = browser.compile_lod(source / name, sha, processor,
-                                             file_digest(processor), cache, False)
+    for sha, entry in index.items():
+        if "matlib" not in entry:
             continue
         generation = sha[:32]
         destination = generations / generation
@@ -73,14 +69,10 @@ def stage(root, processor):
         receipt = parse_json((template / "manifest.json").read_bytes())
         receipt["job_id"] = generation
         receipt["input_hashes"]["source.glb"] = sha
+        entry["generation"] = generation
+        # Keep the decoy admissible even to a reader checking finish hashes.
+        receipt["input_hashes"]["finishes"] = digest(canonical(entry["finishes"]))
         data = canonical(receipt)
         (destination / "manifest.json").write_bytes(data)
-        with tempfile.TemporaryDirectory(dir=cache) as work:
-            mesh = Path(work) / "part.lmesh"
-            subprocess.run([processor, source / name, mesh, "--kit", "--matlib", seed, pin,
-                            browser.parts.ROOT / "data/common/physical_materials.json"], check=True)
-            bindings = file_digest(Path(work) / "part.lmesh.matlib.json")
-            shutil.copytree(work, cache / "parts" / sha / bindings, dirs_exist_ok=True)
-        index[sha] = dict(fallback, generation=generation, sha256=digest(data),
-                          matlib=pin, bindings=bindings)
+        entry["sha256"] = digest(data)
     (cache / "index.json").write_bytes(canonical(index))
