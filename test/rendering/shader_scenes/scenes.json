@@ -156,7 +156,7 @@
     "res/shaders/skybox.frag": "634fa3ab88283e42a8b3ba6ae765d99b2e19c5d1d5cffbc443fded4d653a1dd2",
     "res/shaders/specular_aa.glsl": "e0a998885fee0070540721a7709a348d6172b6ceddcef5f16416bfef3d278c4d",
     "res/shaders/ssao.vert": "f5c6db443362910b98714dd5dcfb5bc1c54e4e23e4a87f1cfc043f07ee01777c",
-    "res/shaders/static_asset.frag": "222a5dd492eab20e2880e3f7dce284e237b7376ad71fa32d5fc95051e17f68b1",
+    "res/shaders/static_asset.frag": "21f278ba3ea8a70dd7e3db4354c63f3cbfa8905769c69322cf8e11f9c71116eb",
     "res/shaders/static_asset.vert": "88d32579951c890713c54e13c56aa09d9be0f3964f75bbef9ec01d6052b58ab4",
     "res/shaders/static_wear.glsl": "b326daeee7a9d80402d65aab080c6a94bcdda35be636854355e6c46a43d6df8b",
     "res/shaders/surface_weather.glsl": "f9286ed84efc8c4ee816f0dd117e0b83c1306ab17d886ce2d4d117b2c93bbdbc",

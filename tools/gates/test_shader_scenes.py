@@ -793,7 +793,7 @@ class ShaderScenesTests(unittest.TestCase):
         self.assertIn("const bool cards = leaf || (bush && !distant);", draw)
         self.assertIn("const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);", draw)
         self.assertIn("const bool two_sided = texture ? texture->doubleSided : cards;", draw)
-        self.assertIn("const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);", draw)
+        self.assertIn("const float wind = texture || mesh->hasWind ? batch.windStrength : (cards ? .85f : 0.f);", draw)
         self.assertNotIn("leaf ? .85f", draw)
         self.assertIn(".flat = !texture && (bush || (leaf && distant)),", draw)
         # Closed far hulls keep the leaf reflectance; textured draws never take it.

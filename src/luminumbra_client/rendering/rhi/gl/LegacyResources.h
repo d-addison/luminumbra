@@ -12,6 +12,8 @@ bool operator==(SamplerType type, u32 legacy_type);
 namespace Rhi::Gl {
 u32 program_name(ProgramHandle program);
 u32 query_name(TimestampHandle query);
+float query_max_texture_anisotropy(float cap);
+void set_bound_texture_array_anisotropy(float anisotropy);
 } // namespace Rhi::Gl
 
 struct TextureHandle {

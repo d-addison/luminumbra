@@ -681,7 +681,7 @@ class PathGateTests(unittest.TestCase):
     NATIVE_INERT_PATHS = (
         "README.md", "CONTRIBUTING.md", "docs/development.md", "docs/new.md", "Doxyfile",
         "tools/blender/test_validate_glb.py", "test/tools/check_profiler_contract.py",
-        "tools/assets/asset_kit.py", "tools/perf/far_budget.py", "tools/perf/test_perf.py",
+        "tools/assets/test_asset_kit.py", "tools/perf/far_budget.py", "tools/perf/test_perf.py",
         "tools/persistence/save_receipt.py",
     )
 
@@ -825,7 +825,7 @@ class PathGateTests(unittest.TestCase):
     def test_server_performance_skips_reviewed_python_outside_measurement_tools(self):
         for path, expected in (("tools/blender/test_validate_glb.py", False), ("test/tools/check_profiler_contract.py", False),
                                ("tools/blender/validate_glb.py", True),
-                               ("tools/assets/asset_kit.py", False), ("Doxyfile", False),
+                               ("tools/assets/test_asset_kit.py", False), ("Doxyfile", False),
                                ("tools/perf/far_budget.py", True), ("tools/perf/test_perf.py", True),
                                ("tools/persistence/save_receipt.py", True), ("tools/assets/acquire.py", True),
                                ("tools/new.py", True), ("tools/ci/ci_paths.py", True)):

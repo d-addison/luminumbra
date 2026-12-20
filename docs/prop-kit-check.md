@@ -37,7 +37,7 @@ identifies this version's checks and module digests.
   select its [detail budgets](@ref prop-kit-detail-budgets). Each authored
   LOD row may include `max_deviation_m`. The checker measures supplied levels.
 * The `asset_kit.v2` profile accepts an unsplit surface and scatter kit.
-  The [vegetation contract](prop-kit-contract.md#prop-kit-variety) requires
+  The [vegetation contract](@ref prop-kit-variety) requires
   one ordered group of three to five part IDs per species. World bindings
   use the first ID. Use `tools/assets/asset_kit.py` for props and split kits.
   V1 scatter parts produce report warnings. Supply `--strict` to refuse them.

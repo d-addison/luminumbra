@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "full_tree_inputs": "15a67ab78c32e72e58bc7a3a42ea90474f80899310dfb149980e6406a383c351",
+  "full_tree_inputs": "a95e6dd233832c479ce33f82e88e6e8629b04bc4c9b78212ed4bd04ce0107ed0",
   "reason": "The December 20 integration batch merges twenty verified prop-kit, model-detail, rendering, visual-bug, plant-biomass, persistence-oracle and body-controller fixes (#114, #2250, #2754, #2764, #2771, #2772, #2773, #2775, #2816, #2817, #2819, #2820, #2825, #2826, #2847, #2857, #2875, #2876, #2877, #2878). Together they edit shared renderer, static-asset, kit-manifest, foliage and physics headers plus the test CMake lists, selecting all 1120 GCC and Clang compiler-unit pairs. Every changed file was verified locally with zero strict diagnostics across all 1120 pairs in deferral-check, and the required GCC, Clang, clang-tidy and ASan CI jobs compile and test the merged tree."
 }

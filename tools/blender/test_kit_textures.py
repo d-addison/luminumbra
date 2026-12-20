@@ -125,7 +125,7 @@ def check_recompilation(processor, root):
     output.write_bytes(b"old mesh")
     for companion in (index, orphan):
         companion.write_bytes(b"old companion")
-        result = subprocess.run([processor, plain, output], capture_output=True, text=True)
+        result = subprocess.run([processor, plain, output], capture_output=True, text=True, encoding="utf-8")
         assert result.returncode == 1 and "Error [textures.stale]" in result.stderr, result
         assert output.read_bytes() == b"old mesh"
         assert companion.read_bytes() == b"old companion"

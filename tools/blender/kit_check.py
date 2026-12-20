@@ -331,11 +331,16 @@ def admit(args, tmp, warnings):
             require(isinstance(ids, list) and len(set(map(identifier, ids))) == len(ids), "material.ids")
             materials = set(ids)
     with location(path=entry):
+        if not rig and v2 and isinstance(parsed.get("parts"), list) and all(
+            isinstance(part, dict) and isinstance(part.get("id"), str) and "kind" in part
+            for part in parsed["parts"]
+        ):
+            warnings.extend(variant_warnings(parsed, getattr(args, "strict", False)))
         if args.native:
             doc = native_load(args.native, "rig" if rig else "manifest", raw)
         else:
             doc = parsed if rig or v2 else manifest(parsed)
-        if not rig:
+        if not rig and not v2:
             warnings.extend(variant_warnings(doc, getattr(args, "strict", False)))
         if index:
             require(doc["kit_id"] == index["kit_id"], "set.manifest")

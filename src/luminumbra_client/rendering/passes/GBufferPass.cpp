@@ -634,6 +634,11 @@ void GBufferPass::request_mesh(const std::string& key,
     auto& cache = skinned ? m_skinnedMeshCache : m_meshCache;
     if (cache.contains(key))
         return;
+    if (key.starts_with("procgen://")) {
+        // Procedural meshes live only in memory; never probe the filesystem for missing LODs.
+        cache.emplace(key, nullptr);
+        return;
+    }
     auto& preparation = *m_mesh_preparation;
     preparation.pending.push_back({key, skinned, (root_path / key).string(), {}});
     cache.emplace(key, nullptr);

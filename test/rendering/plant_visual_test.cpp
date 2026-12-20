@@ -501,8 +501,8 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
         return E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(reg));
     };
     const auto before = session.CaptureAuthorityHashes();
-    ASSERT_TRUE(before.capture);
-    ASSERT_FALSE(before.capture->composite.empty());
+    ASSERT_TRUE(before.capture.has_value());
+    ASSERT_FALSE(before.capture.value().composite.empty());
     const auto bytes = save();
     ASSERT_FALSE(bytes.empty());
     WorldContentKit kit;
@@ -516,9 +516,9 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
                          {{1, 0, 0}, {0, 0, 1}, {1, 0}},
                          {{0, static_cast<float>(meshes.size()), 0}, {0, 0, 1}, {0, 1}}};
         mesh.indices = {0, 1, 2};
-        const auto far = std::string(id) + "_far.glb";
-        kit.parts[id].lodGlbs.push_back(far);
-        auto& coarse = meshes[far];
+        const auto distant = std::string(id) + "_far.glb";
+        kit.parts[id].lodGlbs.push_back(distant);
+        auto& coarse = meshes[distant];
         coarse = mesh;
         coarse.vertices.back().pos.y += 10.f;
     }
@@ -551,8 +551,8 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
             EXPECT_GT(pass.index_count(), 3u);
         }
         const auto after = session.CaptureAuthorityHashes();
-        ASSERT_TRUE(after.capture);
-        EXPECT_EQ(after.capture->composite, before.capture->composite);
+        ASSERT_TRUE(after.capture.has_value());
+        EXPECT_EQ(after.capture.value().composite, before.capture.value().composite);
         EXPECT_EQ(save(), bytes);
     }
     EXPECT_NE(signatures.front(), signatures.at(1));
