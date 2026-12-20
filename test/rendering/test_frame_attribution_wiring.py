@@ -4233,7 +4233,8 @@ class CloudRenderingWiring(unittest.TestCase):
         shader = read(ROOT / "res/shaders/taau_resolve.frag")
         main = block(shader, "void main()")
         early = block(main, "if (u_history_valid == 0 || skyDepth <= 0.0)")
-        self.assertIn("FragColor = vec4(curr, 1.0)", early)
+        self.assertIn("float domeMask = texelFetch(u_current, texel, 0).a;", main)
+        self.assertIn("FragColor = vec4(curr, domeMask)", early)
         self.assertIn("return;", early)
         self.assertLess(main.index("texture(u_sceneDepth"), main.index("texture(u_history"))
         self.assertLess(main.index("texture(u_sceneDepth"), main.index("vec3 mean"))
@@ -4265,7 +4266,7 @@ class CloudRenderingWiring(unittest.TestCase):
                          "skyDepth = max(skyDepth, texture(u_sceneDepth, depthUV).r);")
         bypass = re.search(r"if \((u_history_valid == 0 \|\| [^\n]+)\)", main).group(1)
         early = block(main, "if (" + bypass + ")")
-        self.assertEqual(compact(early), "FragColor = vec4(curr, 1.0); return;")
+        self.assertEqual(compact(early), "FragColor = vec4(curr, domeMask); return;")
         self.assertLess(main.index(scan), main.index(early))
         # Evaluate the production bypass after the pinned max-depth reduction.
         # Cover every neighbour (including diagonals), tiny positive depths, and
@@ -5542,8 +5543,11 @@ class ParticleContributorTests(unittest.TestCase):
             end = draw.index(contents, start) + len(contents) + 1
             draw = draw[:start] + draw[end:]
         original = re.sub(r"\s+", "", host + draw)
+        # Only the lighting target uses particle coverage for the display grade.
+        self.assertIn('apply_particle_blend(draw.target == draw.resources.fbo("lighting_fbo"));',
+                      draw)
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "574692483743fcf8e32d03788499efa7fc155f80435f1964c6a437d56f33944f")
+                         "b5881e26c32e5c54671770d3038a366a6df3f0836ccec3c052af63d3a9dacb08")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
@@ -6547,12 +6551,14 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         offsets = [grade.index(term) for term in order]
         self.assertEqual(offsets, sorted(offsets))
         main = block(post, "void main()")
-        # Cleared sky depth gets exposure and the curve only; everything else is graded.
+        # Only uncovered dome at cleared depth bypasses the grade.
         order = ["color *= u_exposure", "2.51 * color", "texelFetch(u_sceneDepth",
                  "if (skyDome) {", "color = gradeForDisplay(color);", "texture(u_lookLut"]
         offsets = [main.index(term) for term in order]
         self.assertEqual(offsets, sorted(offsets))
         self.assertIn(".r == 0.0;", main)
+        self.assertIn("skyDome = clearedDepth && texelFetch(u_scene, depthTexel, 0).a == 1.0;",
+                      main)
         host = read(CLIENT / "rendering/passes/PostPass.h")
         self.assertNotIn("FinalBlitPass{}", host)
         self.assertIn('"u_bloomStage"', host)

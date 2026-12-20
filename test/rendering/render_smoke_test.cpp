@@ -3795,6 +3795,7 @@ TEST(RenderSmokeTest, TaauSkyKeepsCurrentColorWhileDistantGeometryAccumulates) {
         const auto pixels = probe.draw();
         for (std::size_t x = 0; x < pixels.size(); ++x) {
             // Texel 15 is cleared sky beside geometry and must retain edge coverage.
+            EXPECT_FLOAT_EQ(pixels[x].a, current[x].a);
             if (valid == 0 || x < 15) {
                 EXPECT_FLOAT_EQ(pixels[x].r, current[x].r);
                 EXPECT_FLOAT_EQ(pixels[x].g, current[x].g);
@@ -3809,6 +3810,7 @@ TEST(RenderSmokeTest, TaauSkyKeepsCurrentColorWhileDistantGeometryAccumulates) {
     const auto offscreen = probe.draw();
     for (std::size_t x = 0; x < offscreen.size(); ++x) {
         EXPECT_FLOAT_EQ(offscreen[x].r, current[x].r);
+        EXPECT_FLOAT_EQ(offscreen[x].a, current[x].a);
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
@@ -5949,13 +5951,20 @@ TEST(RenderSmokeTest, WaterVisibilityReplayRejectsSubmittedOccludedWaterAndEmpty
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         return water.execute(ctx, empty ? WaterPassInput{} : input, camera, capture);
     };
+    const auto uncovered = [] {
+        glm::vec4 pixel;
+        glReadPixels(32, 32, 1, 1, GL_RGBA, GL_FLOAT, glm::value_ptr(pixel));
+        return pixel.a;
+    };
     for (const bool ladder : {false, true}) {
         ctx.set_gbuffer_depth_contract(ladder, camera.GetProjectionMatrix(64, 64), {});
         const auto visible = draw(0, true, false);
         EXPECT_EQ(visible.water_draws, 1u);
+        EXPECT_NEAR(uncovered(), .03f, .001f) << "deep water covers 97% of the dome";
         ASSERT_TRUE(water.visibility_mask().valid());
         EXPECT_GT(water.visibility_mask().visible_pixels_in_target(), 0u);
         const auto occluded = draw(1, true, false);
+        EXPECT_FLOAT_EQ(uncovered(), 1);
         EXPECT_EQ(occluded.water_draws, 1u);
         EXPECT_EQ(occluded.water_indices, 6u);
         ASSERT_TRUE(water.visibility_mask().valid());
@@ -5963,6 +5972,7 @@ TEST(RenderSmokeTest, WaterVisibilityReplayRejectsSubmittedOccludedWaterAndEmpty
         draw(0, true, true);
         EXPECT_EQ(water.visibility_mask().visible_pixels_in_target(), 0u);
         draw(0, true, false, 1); // shader discard, even though attachment depth permits it
+        EXPECT_FLOAT_EQ(uncovered(), 1);
         EXPECT_EQ(water.visibility_mask().visible_pixels_in_target(), 0u);
         draw(0, false, false);
         EXPECT_FALSE(water.visibility_mask().valid());

@@ -12,7 +12,7 @@ linear contributions, and debug views still replace the presented frame.
 Use the existing final stage for a mandatory post draw, including offscreen
 output. Apply additive bloom, the selected manual or automatic exposure, the
 existing fitted ACES curve, luminance contrast, saturation, split tone, warmth,
-gamma and optional display LUT exactly once. Preserve alpha. The studio also
+gamma and optional display LUT exactly once. Present the world as opaque. The studio also
 needs a post draw because it reads lighting directly today. Use its neutral
 grade and preserve its uncovered background and coverage mask. The dome keeps
 its authored, luminance-preserving tint on the fitted curve. It then writes the
@@ -21,8 +21,12 @@ encodes near 7.2 scene units, so the solar core feeds the bloom. The reduced
 resolution dome keeps that display colour, so its bilinear upsample filters
 stars as the full resolution dome shows them. The composite then writes the
 radiance for the current exposure, which also keeps a reused dome correct.
-Texels whose reversed-Z G-buffer depth is the cleared value zero skip the
-cinematic grade and the display floor. They get exposure, the fitted curve,
+Only uncovered dome texels at cleared reversed-Z depth skip the cinematic
+grade and the display floor. Both dome paths write HDR alpha one. Water reduces
+it by its coverage and surviving particles, including rain and additive sprites,
+set it to zero. Atmospheric overlays preserve alpha. TAAU carries the nearest
+current texel's alpha through the resolve. Post reads it at the depth texel so
+upscaling cannot spread the mark. Uncovered sky gets exposure, the fitted curve,
 gamma and the LUT, so the stars and moon keep their authored look. Sky light does
 not consume surface exposure. The dome and the aerial in-scatter divide out the
 presented exposure, so night stars keep their level and distant terrain still

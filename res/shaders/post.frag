@@ -9,7 +9,7 @@ uniform sampler2D u_bloom;
 uniform sampler3D u_lookLut;
 // Reversed-Z G-buffer depth: the cleared sky dome reads exactly zero.
 uniform sampler2D u_sceneDepth;
-// 1 when u_sceneDepth is bound. Sky-dome texels then skip the grade and floor.
+// 1 when world depth is bound. Only uncovered dome skips the grade and floor.
 uniform int u_skyDomeUngraded = 0;
 
 // 0 presents. 1 extracts and downsamples, 2 downsamples, 3 upsamples and adds
@@ -132,7 +132,12 @@ void main()
     if (u_skyDomeUngraded != 0) {
         ivec2 depthSize = textureSize(u_sceneDepth, 0);
         ivec2 depthTexel = clamp(ivec2(TexCoords * vec2(depthSize)), ivec2(0), depthSize - 1);
-        skyDome = texelFetch(u_sceneDepth, depthTexel, 0).r == 0.0;
+        bool clearedDepth = texelFetch(u_sceneDepth, depthTexel, 0).r == 0.0;
+        // Both dome paths write one. Water reduces alpha and particles clear
+        // it. Fetch the same internal texel as depth so upscaling cannot spread
+        // the grade to an adjacent sky pixel through bilinear filtering.
+        skyDome = clearedDepth && texelFetch(u_scene, depthTexel, 0).a == 1.0;
+        scene.a = 1.0; // The world is opaque at presentation. Studio keeps its own alpha.
     }
     if (skyDome) {
         color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
