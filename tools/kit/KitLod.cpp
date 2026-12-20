@@ -20,11 +20,18 @@ struct Budget {
     std::uint32_t errorPpm;
 };
 
-constexpr auto kBudgets = std::to_array<Budget>({{100, 0}, {60, 5000}, {35, 10000}, {20, 20000}});
-static_assert(kBudgets.size() == Rendering::kTreeLodCount);
+constexpr auto kBudgets =
+    std::to_array<Budget>({{100, 0}, {60, 5000}, {35, 10000}, {20, 20000}, {20, 20000}});
+static_assert(kBudgets.size() == Authoring::kStaticPropLodCount);
 
-std::size_t Limit(std::size_t triangles, Budget budget) {
-    return std::max<std::size_t>(1, triangles * budget.percent / 100);
+std::size_t Target(std::size_t triangles, std::size_t total, std::size_t level) {
+    // Split the part-wide cap proportionally in integer arithmetic. Rounding each
+    // draw down preserves the existing LOD3 bytes when the cap does not bind.
+    const auto count = static_cast<std::uint64_t>(triangles);
+    auto target = count * kBudgets[level].percent / 100;
+    if (level == 4)
+        target = std::min(target, count * Authoring::kLod4MaxTriangles / total);
+    return std::max<std::size_t>(1, static_cast<std::size_t>(target));
 }
 
 // Cancel opposite directed edge uses in index space. Two positions on opposite UV
@@ -57,10 +64,10 @@ bool Append(std::span<const LodVertex> vertices,
             const std::vector<unsigned char>& locks,
             int material,
             std::size_t level,
+            std::size_t target,
             Mesh& mesh,
             LodMeasurement& measurement) {
     const auto budget = kBudgets[level];
-    const std::size_t target = Limit(indices.size() / 3, budget);
     std::vector<std::uint32_t> result(indices.size());
     float error = 0;
     // No attribute penalty: the reported error is geometric. Retained vertices
@@ -109,21 +116,20 @@ bool Append(std::span<const LodVertex> vertices,
     measurement.draws.push_back({mesh.vertices.size(), mesh.indices.size(), material});
     return true;
 }
-} // namespace
 
-bool GenerateLods(const std::string& basePath,
-                  std::span<const LodVertex> vertices,
-                  std::span<const std::uint32_t> indices,
-                  std::span<const LodPrimitive> primitives,
-                  LodBuild& build) {
-    build.levels[0].triangles = indices.size() / 3;
-    if (build.firstGenerated >= kBudgets.size())
-        return true;
+using Variants = std::array<Mesh, kBudgets.size()>;
 
-    std::array<Mesh, kBudgets.size()> meshes;
+bool Simplify(std::span<const LodVertex> vertices,
+              std::span<const std::uint32_t> indices,
+              std::span<const LodPrimitive> primitives,
+              LodBuild& build,
+              Variants& meshes,
+              std::span<const LodPrimitive> previous = {}) {
+    const auto first = previous.empty() ? build.firstGenerated : meshes.size() - 1;
     std::size_t vertexStart = 0;
     std::size_t indexStart = 0;
-    for (const auto& primitive : primitives) {
+    for (std::size_t i = 0; i < primitives.size(); ++i) {
+        const auto& primitive = primitives[i];
         const auto localVertices = vertices.subspan(vertexStart, primitive.vertexEnd - vertexStart);
         const auto source = indices.subspan(indexStart, primitive.indexEnd - indexStart);
         std::vector<std::uint32_t> localIndices(source.begin(), source.end());
@@ -133,13 +139,23 @@ bool GenerateLods(const std::string& basePath,
         std::vector<unsigned char> locks(localVertices.size());
         for (const auto& edge : boundary)
             locks[edge.first.first] = locks[edge.first.second] = 1;
-        for (auto level = build.firstGenerated; level < meshes.size(); ++level) {
+        for (auto level = first; level < meshes.size(); ++level) {
+            auto target = Target(source.size() / 3, build.levels[0].triangles, level);
+            if (!previous.empty()) {
+                // On retry, reserve what the remaining draws actually needed.
+                // Spend any deficit on earlier reducible draws in source order.
+                const auto remaining = (previous.back().indexEnd - previous[i].indexEnd) / 3;
+                const auto reserved = remaining + meshes[level].indices.size() / 3;
+                const auto cap = Authoring::kLod4MaxTriangles;
+                target = std::min(target, cap - std::min(reserved, cap - 1));
+            }
             if (!Append(localVertices,
                         localIndices,
                         boundary,
                         locks,
                         primitive.material,
                         level,
+                        target,
                         meshes[level],
                         build.levels[level]))
                 return false;
@@ -148,12 +164,41 @@ bool GenerateLods(const std::string& basePath,
         indexStart = primitive.indexEnd;
     }
 
+    return true;
+}
+} // namespace
+
+bool GenerateLods(const std::string& basePath,
+                  std::span<const LodVertex> vertices,
+                  std::span<const std::uint32_t> indices,
+                  std::span<const LodPrimitive> primitives,
+                  LodBuild& build) {
+    if (indices.empty() || indices.size() % 3 != 0 || primitives.empty())
+        return false;
+    build.levels[0].triangles = indices.size() / 3;
+    if (build.firstGenerated >= kBudgets.size())
+        return true;
+
+    Variants meshes;
+    if (!Simplify(vertices, indices, primitives, build, meshes))
+        return false;
+    // A small locked island may exceed its proportional share even when another
+    // primitive can absorb the difference. Retry only the tail, once, from LOD0.
+    if (meshes.back().indices.size() / 3 > Authoring::kLod4MaxTriangles && primitives.size() > 1) {
+        const auto previous = std::move(build.levels.back().draws);
+        build.levels.back() = {};
+        meshes.back() = {};
+        if (!Simplify(vertices, indices, primitives, build, meshes, previous))
+            return false;
+    }
+
     // The simplifier may stop early at a lock or error bound. Check the actual
     // combined draw count before writing any variant, including small islands.
     for (auto level = build.firstGenerated; level < meshes.size(); ++level) {
         auto& measurement = build.levels[level];
         measurement.triangles = meshes[level].indices.size() / 3;
-        const auto limit = Limit(build.levels[0].triangles, kBudgets[level]);
+        const auto total = build.levels[0].triangles;
+        const auto limit = level == 4 ? Authoring::kLod4MaxTriangles : Target(total, total, level);
         if (!measurement.triangles || measurement.triangles > limit) {
             std::cerr << "kit.lod.budget: LOD" << level << " needs " << measurement.triangles
                       << " triangles, limit " << limit << " at " << kBudgets[level].errorPpm

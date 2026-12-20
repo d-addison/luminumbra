@@ -96,6 +96,9 @@ Json CompilePart(const Payloads& payloads,
                 build.levels[level] = authored.levels[0];
         }
         const auto& measurement = build.levels[level];
+        if (level == 4 &&
+            (measurement.triangles == 0 || measurement.triangles > Authoring::kLod4MaxTriangles))
+            throw std::invalid_argument("kit.lod.budget: LOD4 triangle budget " + id);
         Json row = {{"level", level},
                     {"mesh", name},
                     {"generated", generated},
@@ -103,7 +106,7 @@ Json CompilePart(const Payloads& payloads,
                     {"triangles", measurement.triangles},
                     {"sha256", Authoring::Detail::Sha256(Read(path))}};
         if (generated) {
-            row["generator_version"] = 1;
+            row["generator_version"] = 2;
             row["error_ppm"] = measurement.errorPpm;
             for (const auto& draw : measurement.draws)
                 row["draws"].push_back({{"index_end", draw.indexEnd}, {"material", draw.material}});

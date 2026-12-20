@@ -1,5 +1,7 @@
 #pragma once
 
+#include "luminumbra_common/authoring/StaticPropLod.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -33,7 +35,7 @@ struct LodBuild {
     // Manifest mode compiles the very bytes checked by LoadAssetKit.
     std::span<const std::uint8_t> source;
     std::size_t firstGenerated = 1;
-    std::array<LodMeasurement, 4> levels{};
+    std::array<LodMeasurement, Authoring::kStaticPropLodCount> levels{};
 };
 
 bool WriteStaticMesh(const std::string& path,

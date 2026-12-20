@@ -10,7 +10,8 @@ from luminumbra_author.formats import mesh_info
 
 # Acceptance limits from prop-kit-contract.md. Never take budgets from the delivery.
 TRIANGLE_PERCENT = (100, 60, 35, 20)
-ERROR_PPM = (0, 5000, 10000, 20000)
+LOD4_MAX_TRIANGLES = 600
+ERROR_PPM = (0, 5000, 10000, 20000, 20000)
 
 
 def check_draws(row, mesh):
@@ -37,7 +38,11 @@ def readback(directory: Path, source: dict, pin: str):
     for part in source["parts"]:
         key, authored = part["id"], part["lods"]
         rows = doc["parts"][key]
-        if not isinstance(rows, list) or len(rows) != 4:
+        if (not isinstance(authored, list) or not 1 <= len(authored) <= len(ERROR_PPM)
+                or any(type(lod["level"]) is not int or lod["level"] != level
+                       for level, lod in enumerate(authored))):
+            raise ValueError(f"{key}: invalid authored LODs")
+        if not isinstance(rows, list) or len(rows) != len(ERROR_PPM):
             raise ValueError(f"{key}: missing LODs")
         for level, row in enumerate(rows):
             generated = level >= len(authored)
@@ -52,14 +57,17 @@ def readback(directory: Path, source: dict, pin: str):
                     or info["triangles"] != row["triangles"]
                     or hashlib.sha256(data).hexdigest() != row["sha256"]):
                 raise ValueError(f"{mesh}: compiled LOD readback mismatch")
+            if level == 4 and not 1 <= info["triangles"] <= LOD4_MAX_TRIANGLES:
+                raise ValueError(f"{mesh}: LOD4 triangle budget")
             if generated:
-                limit = max(1, rows[0]["triangles"] * TRIANGLE_PERCENT[level] // 100)
-                if (type(row["generator_version"]) is not int or row["generator_version"] != 1
+                limit = (LOD4_MAX_TRIANGLES if level == 4 else
+                         max(1, rows[0]["triangles"] * TRIANGLE_PERCENT[level] // 100))
+                if (type(row["generator_version"]) is not int or row["generator_version"] != 2
                         or type(row["error_ppm"]) is not int
                         or not 0 <= row["error_ppm"] <= ERROR_PPM[level]
                         or row["triangles"] > limit):
                     raise ValueError(f"{mesh}: generated LOD budget or version")
                 check_draws(row, mesh)
-            elif "generator_version" in row or "error_ppm" in row:
+            elif {"generator_version", "error_ppm", "draws"}.intersection(row):
                 raise ValueError(f"{mesh}: authored LOD has generated metadata")
     return doc

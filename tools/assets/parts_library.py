@@ -338,6 +338,8 @@ def admit(kit, directory, checker, processor, library_args=None):
         if kit.part_sound is not None:
             command.extend(kit.part_sound)
         subprocess.run(command, check=True)
+    # Mixed morph bundles compile static members individually.
+    tails = {lod["glb"] for part in manifest["parts"] for lod in part["lods"] if lod["level"] == 4}
     totals = dict.fromkeys(TEXTURE_BYTES, 0)
     for name, (profile, finishes) in profiles.items():
         # A fresh directory prevents both stale output and collisions between
@@ -356,6 +358,8 @@ def admit(kit, directory, checker, processor, library_args=None):
                     print(f"{name}: LMOR")
                     continue
                 info = mesh_info(output.read_bytes())
+                if name in tails and not 1 <= info["triangles"] <= asset_kit.LOD4_MAX_TRIANGLES:
+                    raise ValueError(f"{name}: LOD4 triangle budget")
                 # Library-bound parts sample shared tiles and write no texture index.
                 if library is None or Path(f"{output}.textures.json").exists():
                     for key, count in texture_counts(output).items():

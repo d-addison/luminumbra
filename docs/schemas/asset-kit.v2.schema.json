@@ -106,7 +106,7 @@
     "lods": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 4,
+      "maxItems": 5,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -118,11 +118,20 @@
           "level": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 3
+            "maximum": 4
           },
           "glb": {
             "$ref": "#/$defs/glb"
           }
+        }
+      }
+    },
+    "shortLods": {
+      "$ref": "#/$defs/lods",
+      "maxItems": 4,
+      "items": {
+        "properties": {
+          "level": { "maximum": 3 }
         }
       }
     },
@@ -149,12 +158,23 @@
           "$ref": "#/$defs/id"
         },
         "lods": {
-          "$ref": "#/$defs/lods"
+          "$ref": "#/$defs/shortLods"
         }
       }
     },
     "propPart": {
       "type": "object",
+      "if": {
+        "properties": {
+          "prop": {
+            "required": ["morph"],
+            "properties": { "morph": { "const": true } }
+          }
+        }
+      },
+      "then": {
+        "properties": { "lods": { "$ref": "#/$defs/shortLods" } }
+      },
       "additionalProperties": false,
       "required": [
         "id",

@@ -35,10 +35,12 @@ network access.
 ## Export a static prop once {#parts-static-lods}
 
 1. Keep the Blender LOD0 pass, material extras, split UV islands and atlas
-   bake. Disable the LOD1–3 decimation, unwrap, bake and GLB export passes.
+   bake. Disable the LOD1–4 decimation, unwrap, bake and GLB export passes.
    Keep only the authored rows and measurements described in the
    [static prop contract](@ref prop-kit-generated-lods). To retain a custom
    level, export through that level and list each file in order from LOD0.
+   An authored LOD4 must have 1 to 600 triangles across all draws and
+   instances in the selected scene.
 2. Validate each exported GLB and preview the generated meshes. Use an
    output directory outside the delivery. Run these commands from the
    engine root with the processor on the path and an existing `build/preview`
@@ -70,8 +72,11 @@ network access.
      "$world_content_sha256" data/common/physical_materials.json
    ```
 
-   Only use a successful build with its `kit.lods.json`. Keep it and all
-   compiled meshes out of the producer ZIP.
+   Check that `kit.lods.json` has five ordered rows per part and that
+   `<id>.lod4.lmesh` contains at most 600 triangles. Generated rows carry
+   `generator_version` 2, `error_ppm` and material draws. Authored rows
+   carry `generated: false` and omit those fields. Keep the compiled meshes
+   and manifest out of the producer ZIP.
 
 ## Part sounds
 

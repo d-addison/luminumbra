@@ -1,6 +1,7 @@
 #include "WorldContentKit.h"
 
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/authoring/StaticPropLod.h"
 #include "luminumbra_common/core/JsonCompare.h"
 
 #include <algorithm>
@@ -415,6 +416,91 @@ void CheckVersions(const Json& document) {
             "unsupported acoustic version");
 }
 
+// Count the same mesh instances as CollectStaticInstances. Admission only needs
+// the GLB JSON chunk. The compiler validates the buffer contents and rechecks the
+// final index count independently.
+void CheckLod4(std::span<const std::uint8_t> bytes, const std::string& name) {
+    const auto invalid = "invalid LOD4 GLB " + name;
+    const auto budget = "LOD4 triangle budget " + name;
+    const auto word = [&](std::size_t offset) {
+        return std::uint32_t{bytes[offset]} | (std::uint32_t{bytes[offset + 1]} << 8) |
+               (std::uint32_t{bytes[offset + 2]} << 16) | (std::uint32_t{bytes[offset + 3]} << 24);
+    };
+    Require(bytes.size() >= 20 && word(0) == 0x46546c67u && word(4) == 2 &&
+                word(8) == bytes.size() && word(16) == 0x4e4f534au &&
+                word(12) <= bytes.size() - 20 && word(12) % 4 == 0,
+            invalid);
+    const auto doc = Parse({reinterpret_cast<const char*>(bytes.data() + 20), word(12)});
+    const auto& meshes = doc.at("meshes");
+    const auto& accessors = doc.at("accessors");
+    Require(meshes.is_array() && accessors.is_array(), invalid);
+    const auto index = [&](const Json& value, const Json& array) {
+        Require(value.is_number_unsigned() && value.get<std::uint64_t>() < array.size(), invalid);
+        return value.get<std::size_t>();
+    };
+    std::size_t remaining = Authoring::kLod4MaxTriangles;
+    const auto countMesh = [&](const Json& mesh) {
+        const auto& primitives = mesh.at("primitives");
+        Require(primitives.is_array() && !primitives.empty(), invalid);
+        for (const auto& primitive : primitives) {
+            Require(!primitive.contains("mode") || primitive.at("mode") == 4, invalid);
+            const auto& accessor = accessors.at(index(primitive.at("indices"), accessors));
+            const auto& count = accessor.at("count");
+            Require(count.is_number_unsigned(), invalid);
+            const auto indices = count.get<std::uint64_t>();
+            Require(indices > 0 && indices % 3 == 0, invalid);
+            Require(indices / 3 <= remaining, budget);
+            remaining -= static_cast<std::size_t>(indices / 3);
+        }
+    };
+
+    const auto empty = Json::array();
+    const auto& nodes = doc.contains("nodes") ? doc.at("nodes") : empty;
+    const auto& scenes = doc.contains("scenes") ? doc.at("scenes") : empty;
+    Require(nodes.is_array() && scenes.is_array(), invalid);
+    std::vector<std::size_t> pending;
+    if (!scenes.empty() || doc.contains("scene")) {
+        Require(doc.contains("scene") || scenes.size() == 1, invalid);
+        const auto& scene = scenes.at(doc.contains("scene") ? index(doc.at("scene"), scenes) : 0);
+        const auto& roots = scene.at("nodes");
+        Require(roots.is_array(), invalid);
+        for (const auto& root : roots)
+            pending.push_back(index(root, nodes));
+    } else if (!nodes.empty()) {
+        std::vector<bool> child(nodes.size());
+        for (const auto& node : nodes) {
+            if (node.contains("children")) {
+                for (const auto& id : node.at("children"))
+                    child[index(id, nodes)] = true;
+            }
+        }
+        for (std::size_t i = 0; i < nodes.size(); ++i)
+            if (!child[i])
+                pending.push_back(i);
+    } else {
+        for (const auto& mesh : meshes)
+            countMesh(mesh);
+    }
+
+    std::vector<bool> seen(nodes.size());
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        Require(!seen[id], invalid);
+        seen[id] = true;
+        const auto& node = nodes.at(id);
+        Require(node.is_object(), invalid);
+        if (node.contains("mesh"))
+            countMesh(meshes.at(index(node.at("mesh"), meshes)));
+        if (node.contains("children")) {
+            Require(node.at("children").is_array(), invalid);
+            for (const auto& child : node.at("children"))
+                pending.push_back(index(child, nodes));
+        }
+    }
+    Require(remaining < Authoring::kLod4MaxTriangles, budget);
+}
+
 void LoadParts(WorldContentKit& kit,
                const Json& manifest,
                const KitGlbs& glbs,
@@ -461,7 +547,7 @@ void LoadParts(WorldContentKit& kit,
 
     const auto& parts = manifest.at("parts");
     Require(parts.is_array() && !parts.empty(), "expected kit parts");
-    Names sounds, usedFiles, lodFiles, fractureFiles;
+    Names sounds, usedFiles, lodFiles, fractureFiles, checkedTails;
     for (const auto& part : parts) {
         const bool prop =
             v2 && part.is_object() && part.contains("kind") && part.at("kind") == "prop";
@@ -476,7 +562,9 @@ void LoadParts(WorldContentKit& kit,
         if (!prop)
             Require(sounds.insert(entry.soundId).second, "duplicate sound_id " + entry.soundId);
         const auto& lods = part.at("lods");
-        Require(lods.is_array() && !lods.empty() && lods.size() <= 4, "invalid LOD count " + id);
+        const std::size_t maxLevels = prop ? Authoring::kStaticPropLodCount : 4;
+        Require(lods.is_array() && !lods.empty() && lods.size() <= maxLevels,
+                "invalid LOD count " + id);
         for (const auto& lod : lods) {
             Require(!lod.contains("sound_id"), "per-LOD sound change " + id);
             Fields(lod, {"level", "glb"});
@@ -494,6 +582,12 @@ void LoadParts(WorldContentKit& kit,
         }
         if (prop) {
             entry.prop = LoadProp(part.at("prop"), options, fileNames);
+            if (entry.lodGlbs.size() == Authoring::kStaticPropLodCount) {
+                Require(!entry.prop->morph, "invalid LOD count " + id);
+                const auto& tail = entry.lodGlbs.back();
+                if (checkedTails.insert(tail).second)
+                    CheckLod4(glbs.at(tail), tail);
+            }
             if (!entry.prop->fractureGlb.empty()) {
                 // A fragment GLB belongs to exactly one prop and is never a render LOD.
                 Require(fractureFiles.insert(entry.prop->fractureGlb).second,

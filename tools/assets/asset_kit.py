@@ -39,6 +39,7 @@ MIN_FOOTPRINT_AREA = 1e-6
 MIN_HULL_VOLUME = 1e-9
 POINT_EPSILON = 1e-9
 MAX_BUNDLES = 16
+LOD4_MAX_TRIANGLES = 600
 MAX_FOOTPRINT_VERTICES = 32
 MAX_PROXIES = 8
 MAX_HULL_POINTS = 32
@@ -296,8 +297,44 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def check_lod4(doc, name):
+    """Count the selected scene's primitive instances, including repeated meshes."""
+    from kit_contract import Refusal
+    from kit_geometry import scene
+
+    invalid = f"invalid LOD4 GLB {name}"
+    budget = f"LOD4 triangle budget {name}"
+    try:
+        meshes = doc["meshes"]
+        accessors = doc["accessors"]
+        require(isinstance(meshes, list) and isinstance(accessors, list), invalid)
+        if doc.get("nodes") or doc.get("scenes") or "scene" in doc:
+            _, world = scene(doc)
+            nodes = doc["nodes"]
+            instances = (nodes[i]["mesh"] for i in world if "mesh" in nodes[i])
+        else:
+            instances = range(len(meshes))
+        total = 0
+        for index in instances:
+            require(is_unsigned(index) and index < len(meshes), invalid)
+            draws = meshes[index]["primitives"]
+            require(isinstance(draws, list) and draws, invalid)
+            for draw in draws:
+                accessor = draw["indices"]
+                require(draw.get("mode", 4) == 4 and is_unsigned(accessor)
+                        and accessor < len(accessors), invalid)
+                count = accessors[accessor]["count"]
+                require(is_unsigned(count) and count > 0 and count % 3 == 0, invalid)
+                total += count // 3
+                require(total <= LOD4_MAX_TRIANGLES, budget)
+        require(total > 0, budget)
+    except (AttributeError, IndexError, KeyError, TypeError, OverflowError, Refusal) as exc:
+        raise KitError(invalid) from exc
+
+
 def check_library_parts(parts, glbs, library):
     """Join each library slot to the owning prop, once per LOD, after inventory checks."""
+    tails = {lod["glb"] for part in parts for lod in part["lods"] if lod["level"] == 4}
     cache = {}
     for part in parts:
         for lod in part["lods"]:
@@ -307,10 +344,13 @@ def check_library_parts(parts, glbs, library):
                 cache[name] = []
                 # Keep the byte-only inventory API for legacy opaque test members.
                 if not data.startswith(b"glTF"):
+                    require(name not in tails, f"invalid LOD4 GLB {name}")
                     continue
                 import matlib
                 from validate_glb import Validator, parse_glb_bytes
                 doc, binary = parse_glb_bytes(data)
+                if name in tails:
+                    check_lod4(doc, name)
                 rows = doc.get("materials", [])
                 if not matlib.references(rows):
                     continue
@@ -394,7 +434,9 @@ def load_manifest(
             require(sound not in sounds, f"duplicate sound_id {sound}")
             sounds.add(sound)
         lods = part["lods"]
-        require(isinstance(lods, list) and 1 <= len(lods) <= 4, f"invalid LOD count {part_id}")
+        max_levels = 5 if is_prop else 4
+        require(isinstance(lods, list) and 1 <= len(lods) <= max_levels,
+                f"invalid LOD count {part_id}")
         seen: list[str] = []
         for lod in lods:
             fields(lod, ("level", "glb"))
@@ -408,6 +450,7 @@ def load_manifest(
             lod_files.add(name)
         if is_prop:
             fracture = check_prop(part["prop"], materials, file_names)
+            require(len(lods) < 5 or not part["prop"].get("morph"), f"invalid LOD count {part_id}")
             if fracture:
                 require(fracture not in fracture_files, f"fracture GLB shared by two parts {fracture}")
                 fracture_files.add(fracture)
