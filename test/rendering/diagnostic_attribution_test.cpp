@@ -261,7 +261,9 @@ TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturin
     const auto batch = Body(draw, "void GBufferPass::geometry_pass_static_meshes(");
     Contains(batch, "const bool cards = leaf || (bush && !distant);");
     Contains(batch, "const bool two_sided = texture ? texture->doubleSided : cards;");
-    Contains(batch, "const float wind = texture ? batch.windStrength : (cards ? .85f : 0.f);");
+    Contains(
+        batch,
+        "const float wind = texture || mesh->hasWind ? batch.windStrength : (cards ? .85f : 0.f);");
     Contains(batch, "const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);");
     Contains(batch, ".wind = wind,");
     Contains(batch, ".alpha_test = alpha,");
@@ -273,6 +275,7 @@ TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturin
                               "bool Gl::draw_instances(");
     Contains(adapter, "glUniform1i(loc.alpha, draw.alpha_test);");
     Contains(adapter, "glUniform1f(loc.wind, draw.wind);");
+    Contains(adapter, "glUniform1i(loc.has_wind, mesh.wind != 0);");
     Contains(adapter, "glUniform1i(loc.flat, draw.flat);");
     Contains(adapter, "glUniform1i(loc.leaf, draw.leaf_surface);");
     Contains(adapter, "set_cull(draw.cull);");
@@ -362,7 +365,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Foliage separates diffuse sky attenuation from direct cloud shadows at low sun.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x1cb794c663e0bbbaull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0x2015d83e71d7d11full);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");

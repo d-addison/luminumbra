@@ -2,6 +2,7 @@
 
 #include "GraphicsDevice.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -27,7 +28,9 @@ public:
         : handle_(std::exchange(other.handle_, {})) {}
     SceneGeometry& operator=(SceneGeometry&& other) noexcept;
 
-    static SceneGeometry upload(std::span<const Vertex>, std::span<const u32> indices = {});
+    static SceneGeometry upload(std::span<const Vertex>,
+                                std::span<const u32> indices = {},
+                                std::span<const std::array<std::uint8_t, 4>> wind = {});
     static SceneGeometry
     upload(std::span<const SkinnedVertex>, u32 joint_count, std::span<const u32> indices = {});
     static SceneGeometry generated(u32 vertices);

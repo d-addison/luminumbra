@@ -8131,6 +8131,9 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertNotIn("aOrigin", caster)
         self.assertIn("layout (location = 3) in mat4 aInstanceMatrix", caster)
         self.assertIn("windSway(undisplaced, u_time)", caster)
+        for stage in (visible, caster):
+            self.assertIn("layout (location = 8) in vec4 aWind", stage)
+            self.assertIn("uniform bool u_hasWind", stage)
         fragment = read(ROOT / "res/shaders/shadow_map.frag")
         leaf = compact(block(fragment, "if (u_alphaTest == 2)"))
         visible_leaf = compact(block(read(ROOT / "res/shaders/g_buffer.frag"),

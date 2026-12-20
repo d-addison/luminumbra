@@ -94,6 +94,22 @@ class PartAdmission(unittest.TestCase):
                     self.assertIn(detail, report["findings"][0]["message"])
             return report
 
+    def test_kit_wind_requires_a_complete_normalized_stream(self):
+        doc, binary = part()
+        index, binary = add_accessor(doc, binary, [0, 127, 255, 23] * 3, "VEC4", 5121, 3, "B")
+        primitives = doc["meshes"][0]["primitives"]
+        attrs = primitives[0]["attributes"]
+        attrs["_WIND"] = index
+        self.check((doc, binary), "attribute.wind_normalized", native_rule="attribute.wind")
+        doc["accessors"][index]["normalized"] = True
+        self.check((doc, binary))
+        attrs["_GUST"] = index
+        self.check((doc, binary), "attribute.custom")
+        del attrs["_GUST"]
+        primitives.append(dict(primitives[0], attributes=dict(attrs)))
+        del primitives[1]["attributes"]["_WIND"]
+        self.check((doc, binary), "attribute.wind_missing", native_rule="attribute.wind")
+
     def test_static_animation(self):
         doc, binary = part()
         times, binary = add_accessor(doc, binary, [0, 1], "SCALAR", 5126, 2)

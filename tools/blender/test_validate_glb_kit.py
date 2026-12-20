@@ -86,6 +86,32 @@ GLASS = {
 }
 
 
+class WindTests(unittest.TestCase):
+    def test_wind_accessor(self):
+        for shape, component, fmt, normalized, count, error in (
+            ("VEC4", 5121, "B", True, 3, None),
+            ("VEC3", 5121, "B", True, 3, "accessor.format"),
+            ("VEC4", 5123, "H", True, 3, "accessor.format"),
+            ("VEC4", 5121, "B", False, 3, "attribute.wind_normalized"),
+            ("VEC4", 5121, "B", True, 2, "attribute.count"),
+        ):
+            with self.subTest(shape=shape, component=component, normalized=normalized, count=count):
+                doc, data = base_document()
+                index, data = add_accessor(doc, data, [0, 73, 255, 128] * count,
+                                           shape, component, count, fmt)
+                doc["accessors"][index]["normalized"] = normalized
+                doc["buffers"][0]["byteLength"] = len(data)
+                doc["meshes"][0]["primitives"][0]["attributes"]["_WIND"] = index
+                self.assertEqual(rules(doc, data, "kit"), {error} if error else set())
+
+    def test_unknown_custom_attribute_is_refused_only_in_kit(self):
+        doc, data = base_document()
+        attrs = doc["meshes"][0]["primitives"][0]["attributes"]
+        attrs["_GUST"] = attrs["POSITION"]
+        self.assertEqual(rules(doc, data, "ordinary"), set())
+        self.assertEqual(rules(doc, data, "kit"), {"attribute.custom"})
+
+
 class GlassTests(unittest.TestCase):
     def check(self, material: dict[str, Any], expected: set[str], profile: str = "kit") -> None:
         self.assertEqual(rules(*with_material(material), profile), expected, material)

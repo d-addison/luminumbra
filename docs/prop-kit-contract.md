@@ -132,7 +132,7 @@ to parts per million. This metric estimates geometric error and gives no
 screen-space guarantee. Split indexed vertices at UV seams. The compiler
 locks both endpoints of each unpaired edge before simplification and checks
 the directed boundary edges again afterward, separately for every draw. It
-retains original positions, normals and selected UVs. An empty draw, changed
+retains original positions, normals, selected UVs and wind bytes. An empty draw, changed
 boundary, excessive error or excess triangle count refuses the chain. If
 locks or curvature prevent reduction, adjust the topology or supply the
 affected levels as authored GLBs.
@@ -806,8 +806,29 @@ transmitted-light weight. On a part that carries `_WIND`, author the response
 mask R as the largest of `_WIND` R, G and B at that vertex, so consumers that
 read only the mask, such as bakes, still see a consistent freedom value. Wood
 that sways with the canopy follows the same rule; only wood with all-zero
-`_WIND` weights keeps the rigid default (0,1,1,0). Today the kit profile checks only its vertex count and the
-processor drops it; format checks and the renderer consumer are planned.
+`_WIND` weights keeps the rigid default (0,1,1,0).
+
+The static kit profile accepts only `_WIND` among underscore-prefixed
+attributes. When present, every primitive must supply one normalized
+unsigned-byte tuple per `POSITION`. Kit admission and manifest compilation
+check all authored levels of each part together. A single-file validation
+checks only that GLB. Skinned meshes and morph targets use separate profiles.
+
+`asset_processor --kit` writes wind-bearing static geometry as `LMS5`.
+The 28-byte header, 32-byte vertices and 32-bit indices use the `LMSH`
+offsets. Immediately after the indices come four unsigned bytes per compiled
+vertex in RGBA order. Welding includes those bytes. Without `_WIND`, an
+RGBA8 normalized `COLOR_0` response mask supplies R alone, with the other
+wind channels zero. An explicit wear bake on a color-only mesh still produces
+`LMS3`. Kits with neither input keep their existing mesh layout.
+
+The instanced and shadow shaders read the normalized stream at location 8.
+The trunk uses a shared gust at the instance origin. Branch sway and faster
+flutter use A as a fraction of a full cycle. Zero RGB anchors the vertex
+even with nonzero A. The motion vector uses the same deformation at the
+previous frame time. Meshes without a stream retain their procedural sway
+and draw strength. Canopy level digests include the wind bytes after each
+role’s indices when present.
 
 ### Variety {#prop-kit-variety}
 

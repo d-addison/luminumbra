@@ -26,9 +26,10 @@ ERRORS = (0, 5000, 10000, 20000)
 PANEL_MESHES = ("panel.lmesh", "panel.lod1.lmesh", "panel.lod2.lmesh", "panel.lod3.lmesh")
 
 
-def panel(path, n=16, *, pin=None):
+def panel(path, n=16, *, pin=None, wind=False, response=False):
     """Three curved patches. Split UVs at x=1 and materials at x=2 (same UV on both sides)."""
     builder = GlbBuilder()
+    expected = set()
     primitives = []
     for patches in ((0, 1), (2,)):
         positions, normals, uvs, indices = [], [], [], []
@@ -48,6 +49,21 @@ def panel(path, n=16, *, pin=None):
         attrs = {"POSITION": builder.accessor("f", positions, "VEC3", 5126, count=count),
                  "NORMAL": builder.accessor("f", normals, "VEC3", 5126, count=count),
                  "TEXCOORD_0": builder.accessor("f", uvs, "VEC2", 5126, count=count)}
+        if response:
+            mask = [lane for i in range(count) for lane in (i % 256, 251, 252, 253)]
+            attrs["COLOR_0"] = builder.accessor("B", mask, "VEC4", 5121, count=count, normalized=True)
+        if wind:
+            packed = []
+            for k in range(count):
+                # Coincident vertices on the material seam differ only in phase.
+                row = k // (n + 1) % (n + 1)
+                lanes = (row * 15, (31 * row) % 256, 255 - row, 17 + len(primitives))
+                expected.add((*positions[3*k:3*k+3], *normals[3*k:3*k+3], *uvs[2*k:2*k+2], *lanes))
+                packed.extend((0, 0, 0, 0, *lanes))
+            ref = builder.accessor("B", packed, "VEC4", 5121, count=count, normalized=True)
+            builder.accessors[ref]["byteOffset"] = 4
+            builder.views[-1]["byteStride"] = 8
+            attrs["_WIND"] = ref
         index = builder.accessor("I", indices, "SCALAR", 5125, count=len(indices))
         primitives.append(dict(attributes=attrs, indices=index, material=len(primitives)))
     glass = dict(surface("glass"), name="glass_panel", alphaMode="BLEND")
@@ -63,6 +79,7 @@ def panel(path, n=16, *, pin=None):
         write_glb(path, doc, bytes(builder.binary))
     else:
         write_glb(path, *texture((doc, bytes(builder.binary)), "baseColorTexture", [(150, 150, 150)]))
+    return expected
 
 
 def mesh(path):
@@ -110,6 +127,49 @@ class KitLods(unittest.TestCase):
     def emit(self, *options):
         return subprocess.run([PROCESSOR, self.base, self.root / "panel.lmesh", "--kit",
                                "--emit-lods", *options], capture_output=True, text=True)
+
+    def test_wind_stream_survives_welding_and_all_generated_levels(self):
+        expected = panel(self.base, wind=True, response=True)
+        kit, tree = self.bundle()
+        result = self.compile(tree, "wind", kit.world_content_sha256)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        directory = self.root / "wind"
+        source = json.loads((tree / "manifest.json").read_bytes())
+        rows = parts.kit_lods.readback(directory, source, kit.world_content_sha256)["parts"]["panel"]
+        for level, row in enumerate(rows):
+            data = (directory / row["mesh"]).read_bytes()
+            magic, count, indices = struct.unpack_from("<4sII", data)
+            self.assertEqual(magic, b"LMS5")
+            end = 28 + 32 * count
+            vertices = struct.iter_unpack("<8f", data[28:end])
+            weights = struct.iter_unpack("<4B", data[end + 4 * indices:])
+            actual = {v + w for v, w in zip(vertices, weights, strict=True)}
+            self.assertEqual(len(actual), count)
+            if level == 0:
+                self.assertEqual(actual, expected)
+            else:
+                self.assertTrue(actual and actual < expected)
+
+    def test_rigid_response_only_contributes_red(self):
+        panel(self.base, response=True)
+        result = self.emit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = (self.root / "panel.lmesh").read_bytes()
+        magic, count, indices = struct.unpack_from("<4sII", data)
+        self.assertEqual(magic, b"LMS5")
+        tail = data[28 + count * 32 + indices * 4:]
+        self.assertEqual(len(tail), 4 * count)
+        self.assertEqual(set(tail[::4]), set(range(256)))
+        self.assertTrue(all(g == b == a == 0 for _, g, b, a in struct.iter_unpack("<4B", tail)))
+
+    def test_wind_must_be_present_on_every_authored_level(self):
+        panel(self.base, wind=True)
+        with self.assertRaisesRegex(ValueError, "kit.lod.wind"):
+            self.bundle(2)
+        pin = parts.file_digest(self.source / "manifest.json")
+        result = self.compile(self.source, "missing-wind", pin)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("kit.lod.wind", result.stderr)
 
     def test_missing_levels_and_seams(self):
         result = self.emit()

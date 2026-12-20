@@ -313,6 +313,7 @@ def check_library_parts(parts, glbs, library, v2):
 
     cache = {}
     measurements = {}
+    wind_glbs = set()
     for part in parts:
         for lod in part["lods"]:
             name = lod["glb"]
@@ -326,12 +327,20 @@ def check_library_parts(parts, glbs, library, v2):
                 from validate_glb import Validator, parse_glb_bytes
                 doc, binary = parse_glb_bytes(data)
                 rows = doc.get("materials", [])
-                if matlib.references(rows):
+                bound = matlib.references(rows)
+                has_custom_attr = any(
+                    key.startswith("_") for mesh in doc.get("meshes", [])
+                    for row in mesh.get("primitives", []) for key in row.get("attributes", {})
+                )
+                if bound or has_custom_attr:
                     validator = Validator(Path(name), doc, binary, "kit", library)
                     validator.validate()
                     if validator.findings:
                         raise KitError(f"{name}: {validator.findings[0]['rule_id']}")
-                    cache[name] = rows
+                    if validator.has_wind:
+                        wind_glbs.add(name)
+                    if bound:
+                        cache[name] = rows
                 if v2:
                     try:
                         measurements[name] = indexed_triangles(doc), texture_edge(doc, binary)
@@ -347,6 +356,13 @@ def check_library_parts(parts, glbs, library, v2):
                     target = prop.get("material_slots", {}).get(row["name"], prop["material_id"])
                     require(library[1][ref["id"]]["physical_material_id"] == target,
                             f"matlib.physical {name} {row['name']}")
+
+    if wind_glbs:
+        from validate_glb import validate_wind_lods
+        try:
+            validate_wind_lods(parts, wind_glbs)
+        except ValueError as error:
+            raise KitError(str(error)) from error
 
 
 def load_manifest(

@@ -511,8 +511,8 @@ void finish_skinned() {
 
 namespace {
 struct BatchLocations {
-    GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind, flat,
-        leaf;
+    GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind,
+        has_wind, flat, leaf;
 };
 
 struct InstanceStorage {
@@ -559,7 +559,7 @@ bool Gl::valid_static_mesh(MeshNames mesh, u32 indices) {
         indices > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
         buffer_size(mesh.ebo) != static_cast<GLint64>(indices) * 4)
         return false;
-    // Only LMSH owns free attribute slots 3..7. Never reconfigure an LMS2 palette.
+    // Static geometry reserves attribute slots 3..7. Never reconfigure an LMS2 palette.
     GLint elements = 0, stride = 0, source = 0;
     glGetVertexArrayiv(mesh.vao, GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
     glGetVertexArrayIndexediv(mesh.vao, 0, GL_VERTEX_BINDING_STRIDE, &stride);
@@ -736,6 +736,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
                               get("u_staticDoubleSided"),
                               get("u_staticMetallicFactor"),
                               get("u_windStrength"),
+                              get("u_hasWind"),
                               get("u_forceFlat"),
                               get("u_leafSurface")};
     });
@@ -751,6 +752,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     if (texture)
         glUniform1f(loc.metallic, texture->metallicFactor);
     glUniform1f(loc.wind, draw.wind);
+    glUniform1i(loc.has_wind, mesh.wind != 0);
     glUniform1i(loc.flat, draw.flat);
     glUniform1i(loc.leaf, draw.leaf_surface);
     set_cull(draw.cull);
@@ -816,6 +818,7 @@ bool Gl::draw_casters(const CasterDraw& draw) {
     set_uniform(draw.program, "u_alphaTest", draw.alpha_test);
     set_uniform(draw.program, "u_albedoLayer", draw.albedo_layer);
     set_uniform(draw.program, "u_windStrength", draw.wind);
+    set_uniform(draw.program, "u_hasWind", mesh.wind ? 1 : 0);
     set_cull(!draw.two_sided);
     glCullFace(GL_FRONT);
     glBindVertexArray(mesh.vao);

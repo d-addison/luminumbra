@@ -15,6 +15,10 @@ namespace Luminumbra::Authoring {
 // with an optional GLS1 refractive glass trailer for BLEND records.
 inline constexpr std::uint32_t kLMeshLegacyMagic = 0x48534d4c; // LMSH
 inline constexpr std::uint32_t kLMeshMagic = 0x34534d4c;       // LMS4
+// LMS5 keeps the LMSH vertex and index offsets, then stores one normalized
+// RGBA8 wind tuple per compiled vertex, including fully anchored vertices.
+inline constexpr std::uint32_t kLMeshWindMagic = 0x35534d4c; // LMS5
+using WindWeights = std::array<std::uint8_t, 4>;
 struct LMeshHeader {
     std::uint32_t magic;
     std::uint32_t vertexCount;
@@ -50,7 +54,7 @@ static_assert(sizeof(LMeshMaterial) == 40);
 
 inline bool ReadLMeshMaterial(std::istream& input, std::uint32_t magic, LMeshMaterial& material) {
     material = {};
-    if (magic == kLMeshLegacyMagic)
+    if (magic == kLMeshLegacyMagic || magic == kLMeshWindMagic)
         return true;
     return magic == kLMeshMagic &&
            input.read(reinterpret_cast<char*>(&material), sizeof(material)) && material.valid();

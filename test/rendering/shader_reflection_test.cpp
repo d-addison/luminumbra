@@ -424,6 +424,10 @@ TEST_P(PassLayoutValidation, RealShaderMatchesRegisteredLayoutNonVacuously) {
     ASSERT_NE(prog, 0u) << entry->layout_name << " (" << entry->frag
                         << ") failed to build: " << linkerr;
 
+    if (GetParam() == "gbuffer_static") {
+        EXPECT_EQ(glGetAttribLocation(prog, "aWind"), 8);
+        EXPECT_GE(glGetUniformLocation(prog, "u_hasWind"), 0);
+    }
     const ReflectedLayout reflected = Rhi::Gl::ReflectProgramLayout(prog);
     const ValidationResult vr = ValidateReflectedLayout(reflected, entry->expected);
 
