@@ -501,8 +501,11 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
         return E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(reg));
     };
     const auto before = session.CaptureAuthorityHashes();
-    ASSERT_TRUE(before.capture.has_value());
-    ASSERT_FALSE(before.capture.value().composite.empty());
+    if (!before.capture.has_value()) {
+        FAIL() << "missing initial authority hash capture";
+    }
+    const auto beforeComposite = before.capture->composite;
+    ASSERT_FALSE(beforeComposite.empty());
     const auto bytes = save();
     ASSERT_FALSE(bytes.empty());
     WorldContentKit kit;
@@ -551,8 +554,10 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
             EXPECT_GT(pass.index_count(), 3u);
         }
         const auto after = session.CaptureAuthorityHashes();
-        ASSERT_TRUE(after.capture.has_value());
-        EXPECT_EQ(after.capture.value().composite, before.capture.value().composite);
+        if (!after.capture.has_value()) {
+            FAIL() << "missing post-rebake authority hash capture";
+        }
+        EXPECT_EQ(after.capture->composite, beforeComposite);
         EXPECT_EQ(save(), bytes);
     }
     EXPECT_NE(signatures.front(), signatures.at(1));
