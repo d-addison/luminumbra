@@ -765,24 +765,45 @@ class V03AcceptanceReceiptContract(unittest.TestCase):
 
 
 class FarBudgetReceiptContract(unittest.TestCase):
-    def setUp(self):
-        self.storage = tempfile.TemporaryDirectory()
-        self.addCleanup(self.storage.cleanup)
-        self.root = Path(self.storage.name)
-        self.budget = tool._budget_tools()
+    @classmethod
+    def setUpClass(cls):
+        cls._storage = tempfile.TemporaryDirectory()
+        cls._root = Path(cls._storage.name)
+        cls._budget = tool._budget_tools()
         from test_far_budget import receipt_evidence, synthetic_receipt_measurements
-        matrix, self.approval, section, self.index, checked = receipt_evidence(self.root)
-        self.measurements = synthetic_receipt_measurements(matrix, checked)
-        self.measurements.__enter__()
-        self.addCleanup(self.measurements.__exit__, None, None, None)
-        self.receipt = valid_receipt()
-        self.receipt.update(schema=tool.INPUT_SCHEMA_V032, release="v0.3.2", revision="1" * 40)
-        self.receipt["sections"]["far_budget"] = section
-        for name, item in self.receipt["sections"].items():
+        matrix, cls._approval, cls._section, cls._index, checked = receipt_evidence(cls._root)
+        cls._measurements = synthetic_receipt_measurements(matrix, checked)
+        cls._measurements.__enter__()
+        cls._receipt = valid_receipt()
+        cls._receipt.update(schema=tool.INPUT_SCHEMA_V032, release="v0.3.2", revision="1" * 40)
+        cls._receipt["sections"]["far_budget"] = cls._section
+        for name, item in cls._receipt["sections"].items():
             if name != "far_budget":
-                path = self.root / item["evidence"]
+                path = cls._root / item["evidence"]
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("{}\n", encoding="utf-8")
+        cls._index_bytes = (cls._root / "index.json").read_bytes()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._measurements.__exit__(None, None, None)
+        cls._storage.cleanup()
+
+    def setUp(self):
+        self.root = self._root
+        self.budget = self._budget
+        self.approval = copy.deepcopy(self._approval)
+        self.index = copy.deepcopy(self._index)
+        self.receipt = copy.deepcopy(self._receipt)
+
+    def tearDown(self):
+        index_path = self.root / "index.json"
+        if index_path.read_bytes() != self._index_bytes:
+            index_path.write_bytes(self._index_bytes)
+        for name in ("receipt.json", "approval.json"):
+            path = self.root / name
+            if path.exists():
+                path.unlink()
 
     def evaluate(self, **options):
         return tool.evaluate(self.receipt, self.root, budget_approval=self.approval,
@@ -883,36 +904,44 @@ class FarBudgetReceiptContract(unittest.TestCase):
 class ExpandedReceiptContract(unittest.TestCase):
     revision = "1" * 40
 
-    def setUp(self):
-        storage = tempfile.TemporaryDirectory()
-        self.addCleanup(storage.cleanup)
-        self.root = Path(storage.name)
-        self.budget = tool._budget_tools()
+    @classmethod
+    def setUpClass(cls):
+        cls._cleanups = []
+        cls._storage = tempfile.TemporaryDirectory()
+        cls._cleanups.append(cls._storage.cleanup)
+        cls._root = Path(cls._storage.name)
+        cls._budget = tool._budget_tools()
         gates = str(Path(tool.__file__).resolve().parents[1] / "gates")
-        path = mock.patch.object(sys, "path", [gates, *sys.path])
-        path.start()
-        self.addCleanup(path.stop)
+        path_patch = mock.patch.object(sys, "path", [gates, *sys.path])
+        path_patch.start()
+        cls._cleanups.append(path_patch.stop)
         from test_far_budget import receipt_evidence, synthetic_receipt_measurements
         from test_run_qualification import (
             MATRIX_PATH, confirmed_matrix, matrix_lib, passing_results, placeholder_bindings, rq,
         )
+        import resolved_fixture
 
+        repo_root = Path(tool.__file__).resolve().parents[2]
+        fixture_digest = resolved_fixture.resolved_fixture_hash(repo_root)
         render_matrix = confirmed_matrix(matrix_lib.load_matrix(MATRIX_PATH))
-        for context in (placeholder_bindings(),
-                        mock.patch.object(matrix_lib, "load_matrix", return_value=render_matrix)):
+        for context in (
+            placeholder_bindings(),
+            mock.patch.object(matrix_lib, "load_matrix", return_value=render_matrix),
+            mock.patch.object(resolved_fixture, "resolved_fixture_hash", return_value=fixture_digest),
+        ):
             context.__enter__()
-            self.addCleanup(context.__exit__, None, None, None)
-        matrix, self.approval, section, _, checked = receipt_evidence(self.root)
+            cls._cleanups.append(lambda c=context: c.__exit__(None, None, None))
+        matrix, cls._approval, section, _, checked = receipt_evidence(cls._root)
         measurements = synthetic_receipt_measurements(matrix, checked)
         measurements.__enter__()
-        self.addCleanup(measurements.__exit__, None, None, None)
-        self.legacy = valid_receipt()
-        for item in self.legacy["sections"].values():
-            self.write(item["evidence"], {})
-        self.receipt = copy.deepcopy(self.legacy)
-        self.receipt.update(schema="luminumbra.v03_acceptance.v3", release="v0.3.4",
-                            revision=self.revision)
-        self.receipt["sections"].update(
+        cls._cleanups.append(lambda c=measurements: c.__exit__(None, None, None))
+        cls._legacy = valid_receipt()
+        for item in cls._legacy["sections"].values():
+            cls._write_file(cls._root, cls._budget, item["evidence"], {})
+        cls._receipt = copy.deepcopy(cls._legacy)
+        cls._receipt.update(schema="luminumbra.v03_acceptance.v3", release="v0.3.4",
+                            revision=cls.revision)
+        cls._receipt["sections"].update(
             far_budget=section,
             far_coverage={"status": "pass", "evidence": "coverage.json"},
             simulation_budget={"status": "pass", "evidence": "sim-check.json",
@@ -922,29 +951,116 @@ class ExpandedReceiptContract(unittest.TestCase):
         for record in results:
             record["verdict"]["floor"].update(limit_ms=rq.render_budget.FLOOR_MS, p99_ms=12.0)
             record["distribution"] = {"frame_wall_ms": {"p99": 12.0}}
-            record["client"].update(build_revision=self.revision,
-                                    build_manifest_sha256=self.approval["build_manifest_sha256"],
-                                    systems_config_sha256=self.approval["systems_config_sha256"])
-        self.render = rq.aggregate(render_matrix, results, partial=False,
+            record["client"].update(build_revision=cls.revision,
+                                    build_manifest_sha256=cls._approval["build_manifest_sha256"],
+                                    systems_config_sha256=cls._approval["systems_config_sha256"])
+        cls._render = rq.aggregate(render_matrix, results, partial=False,
                                    declared_refresh={"3440x1440": 60})
-        self.assertTrue(self.render["render_floor_qualified"])
-        self.write_render()
-        self.coverage = {
-            "schema": "luminumbra.far_ladder_coverage.v1", "revision": self.revision,
-            **{key: self.approval[key] for key in
+        assert cls._render["render_floor_qualified"]
+        cls._write_file(
+            cls._root, cls._budget,
+            cls._receipt["sections"]["render_qualification"]["evidence"], cls._render,
+        )
+        cls._coverage = {
+            "schema": "luminumbra.far_ladder_coverage.v1", "revision": cls.revision,
+            **{key: cls._approval[key] for key in
                ("client_sha256", "build_manifest_sha256", "systems_config_sha256")},
             "worlds": {},
         }
+        from test_far_ladder_oracle import required_station_fixture, SessionValidatorTests
+        base_ladder = required_station_fixture("ladder")
+        snapshot = SessionValidatorTests.session()["stations"][0]["snapshot"]
+        for row in base_ladder["stations"]:
+            row["snapshot"] = dict(snapshot,
+                                   camera=list(row["snapshot"]["camera"]),
+                                   frame_id=row["snapshot"]["frame_id"])
         for preset in ("default", "mountains", "archipelago", "cave_dense"):
-            self.write_coverage(preset)
-        self.write_simulation()
+            base_ladder["world_preset"] = preset
+            cls._coverage["worlds"][preset] = cls._write_file(
+                cls._root, cls._budget, f"horizon/{preset}.json", base_ladder,
+            )
+        cls._write_file(cls._root, cls._budget, "coverage.json", cls._coverage)
+
+        import check_sim_budgets as checker
+        import sim_budget_io
+        from test_sim_budget_gate import artifact_for
+
+        baseline = checker.load_budgets(repo_root / "tools/perf/baselines/sim-budgets.json")
+        ticks = baseline["identity"]["ticks"]
+        cls._sim_manifest = {
+            "schema": "luminumbra.sim_budget_capture.v1", "revision": cls.revision,
+            "source_dirty": False, "binary_sha256": "e" * 64,
+            "fixture_hash": fixture_digest, "seed": "1337", "ticks": ticks,
+            "surface_radius": 1, "collision_radius": 1, "runs": [],
+        }
+        for preset, budget in baseline["presets"].items():
+            data = artifact_for(preset, ticks, 0)
+            for stage in data["sim_budget"]["stages"]:
+                name = stage["name"]
+                if budget["stages"][name]["expect_inactive"]:
+                    stage.update(samples=0, work_total=0, work_trace=[], duration_ms=None)
+                elif name in ("wind_weather", "creatures", "plants", "scent"):
+                    stage.update(samples=ticks, work_total=ticks,
+                                 work_trace=[{"tick": tick, "work": 1}
+                                             for tick in range(1, ticks + 1)],
+                                 duration_ms={"p50": 0, "p95": 0, "p99": 0, "maximum": 0})
+            cls._write_file(cls._root, cls._budget, f"simulation/{preset}.json", data)
+            cls._sim_manifest["runs"].append({"preset": preset, "artifact": f"{preset}.json"})
+        cls._write_file(cls._root, cls._budget, "simulation/capture.json", cls._sim_manifest)
+        capture = sim_budget_io.load_capture(cls._root / "simulation")
+        report, code = checker.build_report(capture, baseline, require_complete=True)
+        assert code == 0, report
+        cls._write_file(cls._root, cls._budget, "sim-check.json", report)
+
+        cls._limits_rel = cls._receipt["sections"]["far_budget"]["limits"]
+        cls._snapshots = {
+            rel: (cls._root / rel).read_bytes()
+            for rel in (
+                cls._receipt["sections"]["render_qualification"]["evidence"],
+                cls._limits_rel,
+                "coverage.json",
+                "horizon/default.json",
+                "simulation/capture.json",
+                "simulation/default.json",
+            )
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        for cleanup in reversed(cls._cleanups):
+            cleanup()
+
+    @staticmethod
+    def _write_file(root, budget, name, document):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = budget.canonical(document)
+        path.write_bytes(payload)
+        return {"path": name, "sha256": budget.digest(payload)}
+
+    def setUp(self):
+        self.root = self._root
+        self.budget = self._budget
+        self.approval = copy.deepcopy(self._approval)
+        self.legacy = copy.deepcopy(self._legacy)
+        self.receipt = copy.deepcopy(self._receipt)
+        self.render = copy.deepcopy(self._render)
+        self.coverage = copy.deepcopy(self._coverage)
+        self.sim_manifest = copy.deepcopy(self._sim_manifest)
+        self._touched = set()
+
+    def tearDown(self):
+        for rel in self._touched | {self._limits_rel}:
+            path = self.root / rel
+            if rel in self._snapshots:
+                if not path.exists() or path.read_bytes() != self._snapshots[rel]:
+                    path.write_bytes(self._snapshots[rel])
+            elif path.exists():
+                path.unlink()
 
     def write(self, name, document):
-        path = self.root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = self.budget.canonical(document)
-        path.write_bytes(payload)
-        return {"path": name, "sha256": self.budget.digest(payload)}
+        self._touched.add(name)
+        return self._write_file(self.root, self.budget, name, document)
 
     def write_render(self):
         self.write(self.receipt["sections"]["render_qualification"]["evidence"], self.render)
@@ -961,40 +1077,6 @@ class ExpandedReceiptContract(unittest.TestCase):
         artifact["world_preset"] = preset
         self.coverage["worlds"][preset] = self.write(f"horizon/{preset}.json", artifact)
         self.write("coverage.json", self.coverage)
-
-    def write_simulation(self):
-        import check_sim_budgets as checker
-        import sim_budget_io
-        from resolved_fixture import resolved_fixture_hash
-        from test_sim_budget_gate import artifact_for
-
-        root = Path(tool.__file__).resolve().parents[2]
-        baseline = checker.load_budgets(root / "tools/perf/baselines/sim-budgets.json")
-        ticks = baseline["identity"]["ticks"]
-        self.sim_manifest = {
-            "schema": "luminumbra.sim_budget_capture.v1", "revision": self.revision,
-            "source_dirty": False, "binary_sha256": "e" * 64,
-            "fixture_hash": resolved_fixture_hash(root), "seed": "1337", "ticks": ticks,
-            "surface_radius": 1, "collision_radius": 1, "runs": [],
-        }
-        for preset, budget in baseline["presets"].items():
-            data = artifact_for(preset, ticks, 0)
-            for stage in data["sim_budget"]["stages"]:
-                name = stage["name"]
-                if budget["stages"][name]["expect_inactive"]:
-                    stage.update(samples=0, work_total=0, work_trace=[], duration_ms=None)
-                elif name in ("wind_weather", "creatures", "plants", "scent"):
-                    stage.update(samples=ticks, work_total=ticks,
-                                 work_trace=[{"tick": tick, "work": 1}
-                                             for tick in range(1, ticks + 1)],
-                                 duration_ms={"p50": 0, "p95": 0, "p99": 0, "maximum": 0})
-            self.write(f"simulation/{preset}.json", data)
-            self.sim_manifest["runs"].append({"preset": preset, "artifact": f"{preset}.json"})
-        self.write("simulation/capture.json", self.sim_manifest)
-        capture = sim_budget_io.load_capture(self.root / "simulation")
-        report, code = checker.build_report(capture, baseline, require_complete=True)
-        self.assertEqual(code, 0, report)
-        self.write("sim-check.json", report)
 
     def evaluate(self):
         return tool.evaluate(self.receipt, self.root, budget_approval=self.approval,

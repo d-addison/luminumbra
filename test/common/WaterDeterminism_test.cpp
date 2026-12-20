@@ -1776,11 +1776,11 @@ constexpr std::size_t kLegacyBootWaterChunks = 354;
 // cascades, and again when the render-only shoreline rounding moved wet-edge corner
 // vertices: each time the mesh moved, while the water and chunk authority hashes below (the
 // simulated state) are unchanged.
-constexpr std::uint64_t kLegacyBootSnapshotFnv1a64 = 17568994343562848933ULL;
-constexpr const char* kLegacyBootWaterHash = "d24fa819f050211d|waterSimCursor:v1:aef6cab640fe21d6";
-constexpr const char* kLegacyBootChunkHash = "2fea7ed022600e64";
+constexpr std::uint64_t kLegacyBootSnapshotFnv1a64 = 3563512627280331572ULL;
+constexpr const char* kLegacyBootWaterHash = "dd29a803c5bb7e55|waterSimCursor:v1:aef6cab640fe21d6";
+constexpr const char* kLegacyBootChunkHash = "9a79a5f4741baa35";
 constexpr const char* kLegacyBootDiagnosticsJson =
-    R"({"bookkeeping":[0,0,181,0,0,0,0,0,1,8,1],"budget":[4,32,0,0,0,8192,354,354,354,202,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,false,false],"index":[8744,466,13706,467,334,738,709],"telemetry":[354,354,3264,788,1,0,0,0,0,false,0,233],"water":[0,0,222,14208,14208,354,55608,48453,true,416,54,0,0,0,0],"work":[5623,10860,0,0,0,6071,0,0,0,0,0,1]})";
+    R"({"bookkeeping":[0,42,16,0,0,0,0,0,1,8,1],"budget":[4,32,0,0,0,8192,354,354,354,202,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,false,false],"index":[8862,466,13882,467,334,738,709],"telemetry":[342,335,3647,445,1,0,0,0,0,false,0,233],"water":[0,0,221,14144,14144,354,55608,48448,true,416,54,0,0,0,0],"work":[5479,8569,0,0,0,6071,0,0,0,0,0,1]})";
 
 TEST(WaterDeterminism, BootDrySlopeRefreshesSurfaceAndRespondsToNewWater) {
     BootSettleWorld fixture(1337);
@@ -1958,12 +1958,12 @@ void ExpectLegacyBootGoldensAndContinuation(
             }
         }
     }
-    EXPECT_EQ(wet_sources, 2186u);
+    EXPECT_EQ(wet_sources, 2182u);
     EXPECT_EQ(volume_change, net_input);
     // Includes the derived water mesh too; re-pinned with kLegacyBootSnapshotFnv1a64.
     const auto previous = Persistence::SerializeWorldStreamingStateSnapshotJson(early_state, true);
     EXPECT_EQ(Core::Fnv1a64(previous.data(), previous.size(), Core::kFnv1a64StandardBasis),
-              16822257510029192081ULL);
+              12463581517375609172ULL);
 }
 
 } // namespace
@@ -2540,12 +2540,13 @@ TEST(WaterDeterminism, LegacyUpdateAndCheckedInteriorHaveIdenticalDepthFluxAndHa
 
 namespace {
 
-TEST(WaterDeterminism, DisabledRegionsKeepHistoricalInitAndResizeOrder) {
+TEST(WaterDeterminism, DisabledRegionsUseCanonicalInitOrderAndHistoricalResizeCursor) {
     SHIELD_WorldSystem world(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
     Luminumbra::Systems::WaterSystem water_system(nullptr, &world);
     auto* water = &water_system;
     entt::registry registry;
     std::unordered_map<Luminumbra::ChunkID, std::shared_ptr<Luminumbra::Chunk>> chunks;
+    chunks.reserve(128);
     std::vector<Luminumbra::ChunkID> resize_ids;
     water->SetSimResolution(8);
     for (int index = 0; index < 4; ++index) {
@@ -2555,22 +2556,21 @@ TEST(WaterDeterminism, DisabledRegionsKeepHistoricalInitAndResizeOrder) {
         chunks.emplace(chunk->get_id(), std::move(chunk));
     }
     water->SetSimResolution(16);
-    for (int index = 4; index < 18; ++index) {
+    std::vector<Luminumbra::ChunkID> canonical_init_order;
+    for (int index = 17; index >= 4; --index) {
         auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(index, 0, 0));
+        canonical_init_order.push_back(chunk->get_id());
         chunks.emplace(chunk->get_id(), std::move(chunk));
     }
     std::sort(resize_ids.begin(), resize_ids.end());
-    std::vector<Luminumbra::ChunkID> historical_init_order;
-    for (const auto& [id, chunk] : chunks) {
-        if (!chunk->has_water_sim.load())
-            historical_init_order.push_back(id);
-    }
-    // Historical selection: first six pending entries in map order; one resize
-    // from the id-sorted pending list, with a rotating cursor over that list.
+    std::sort(canonical_init_order.begin(), canonical_init_order.end());
+    // Canonical cross-STL selection: six lowest pending ChunkIDs regardless of map
+    // insertion or bucket order; one resize from the id-sorted pending list via the
+    // rotating cursor.
     for (std::size_t tick = 0; tick < 3; ++tick) {
         water->update(registry, chunks);
-        for (std::size_t index = 0; index < historical_init_order.size(); ++index) {
-            EXPECT_EQ(chunks.at(historical_init_order[index])->has_water_sim.load(),
+        for (std::size_t index = 0; index < canonical_init_order.size(); ++index) {
+            EXPECT_EQ(chunks.at(canonical_init_order[index])->has_water_sim.load(),
                       index < (tick + 1) * 6);
         }
         if (tick == 0) {

@@ -2060,21 +2060,25 @@ TEST(RenderSmokeTest, ShaderProgramManifestFixturesMatchRuntimeBytes) {
                     continue;
                 }
                 const nlohmann::json& entry = manifest.at("variants").at(variant);
-                const std::string_view ending =
-                    source.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+                std::string normalized;
+                normalized.reserve(source.size());
+                for (std::size_t idx = 0; idx < source.size(); ++idx) {
+                    if (source[idx] == '\r' && idx + 1 < source.size() && source[idx + 1] == '\n') {
+                        continue;
+                    }
+                    normalized.push_back(source[idx]);
+                }
                 std::string expected;
                 for (const nlohmann::json& define : entry.at("defines")) {
-                    expected += "#define " + define.get<std::string>();
-                    expected += ending;
+                    expected += "#define " + define.get<std::string>() + "\n";
                 }
                 if (ManifestStage(manifest, file.get<std::string>()) == "frag" &&
                     entry.contains("fragment_defines")) {
                     for (const nlohmann::json& define : entry.at("fragment_defines")) {
-                        expected += "#define " + define.get<std::string>();
-                        expected += ending;
+                        expected += "#define " + define.get<std::string>() + "\n";
                     }
                 }
-                EXPECT_NE(source.find(expected), std::string::npos) << expected;
+                EXPECT_NE(normalized.find(expected), std::string::npos) << expected;
             }
         }
     }

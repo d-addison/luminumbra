@@ -61,21 +61,55 @@ class QualificationTests(unittest.TestCase):
                     (directory / "export.log").write_text("INFO: export finished\n", encoding="utf-8")
         (template_root / "STATUS.md").write_text(PRODUCER_STATUS, encoding="utf-8")
         (template_root / "COVER.md").write_text("Delivery notes.\n", encoding="utf-8")
-        cls._template_root = template_root
+        cls._work_temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._work_temp.cleanup)
+        cls._work_root = Path(cls._work_temp.name).resolve() / "delivery"
+        shutil.copytree(template_root, cls._work_root)
+        cls._baseline_files = {
+            path.relative_to(template_root): path.read_bytes()
+            for path in sorted(template_root.rglob("*"))
+            if path.is_file()
+        }
+        cls._baseline_dirs = sorted(
+            {path.relative_to(template_root) for path in template_root.rglob("*") if path.is_dir()}
+        )
         cls._template_manifest = None
 
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve() / "delivery"
-        shutil.copytree(self._template_root, self.root)
+        self.root = self._work_root
         self.run = self.root / CANDIDATE / "run2"
         self.manifest = self.root / "MANIFEST.json"
         if type(self)._template_manifest is None:
             self.sync_manifest()
             type(self)._template_manifest = self.manifest.read_bytes()
+            type(self)._baseline_files[Path("MANIFEST.json")] = type(self)._template_manifest
         else:
-            self.manifest.write_bytes(type(self)._template_manifest)
+            if not self.manifest.exists() or self.manifest.read_bytes() != type(self)._template_manifest:
+                self.manifest.write_bytes(type(self)._template_manifest)
+
+    def tearDown(self):
+        baseline_files = type(self)._baseline_files
+        baseline_dirs = set(type(self)._baseline_dirs)
+        if not self.root.exists() or self.root.is_symlink():
+            if self.root.is_symlink() or self.root.is_file():
+                self.root.unlink()
+            self.root.mkdir(parents=True, exist_ok=True)
+        for path in sorted(self.root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+            rel = path.relative_to(self.root)
+            if path.is_symlink():
+                path.unlink()
+            elif path.is_dir():
+                if rel not in baseline_dirs:
+                    shutil.rmtree(path)
+            elif rel not in baseline_files:
+                path.unlink()
+        for rel_dir in type(self)._baseline_dirs:
+            (self.root / rel_dir).mkdir(parents=True, exist_ok=True)
+        for rel_file, data in baseline_files.items():
+            target = self.root / rel_file
+            if not target.exists() or target.stat().st_size != len(data) or target.read_bytes() != data:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
 
     def change(self, directory, **fields):
         path = directory / "receipt.json"

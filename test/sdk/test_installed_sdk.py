@@ -453,10 +453,11 @@ constexpr int readlink(const char* name, char* buffer, std::size_t) {{
                               f'static_assert(check{index}() == {str(expected).lower()}, "case {index}");\n')
             probe = root / "scan.cpp"
             probe.write_text(header + "\n" + "\n".join(checks), encoding="utf-8")
-            if sys.platform == "win32":
+            if sys.platform == "win32" and shutil.which("cl"):
                 command = ("cl", "/nologo", "/std:c++20", "/Zs", str(probe))
             else:
-                command = ("c++", "-std=c++20", "-fsyntax-only", str(probe))
+                compiler = shutil.which("c++") or shutil.which("g++") or "c++"
+                command = (compiler, "-std=c++20", "-fsyntax-only", str(probe))
             run(*command, cwd=root)
 
     def configure_version(self, source, build, *, without_git=False):
