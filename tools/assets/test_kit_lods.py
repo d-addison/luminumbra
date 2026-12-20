@@ -23,7 +23,7 @@ CAPS = (100, 60, 35, 20)
 ERRORS = (0, 5000, 10000, 20000)
 
 
-def panel(path, n=16, *, wind=False):
+def panel(path, n=16, *, wind=False, response=False):
     """Three curved patches. Split UVs at x=1 and glass at x=2 (same UV on both sides)."""
     builder = GlbBuilder()
     expected = set()
@@ -46,6 +46,9 @@ def panel(path, n=16, *, wind=False):
         attrs = {"POSITION": builder.accessor("f", positions, "VEC3", 5126, count=count),
                  "NORMAL": builder.accessor("f", normals, "VEC3", 5126, count=count),
                  "TEXCOORD_0": builder.accessor("f", uvs, "VEC2", 5126, count=count)}
+        if response:
+            mask = [lane for i in range(count) for lane in (i % 256, 251, 252, 253)]
+            attrs["COLOR_0"] = builder.accessor("B", mask, "VEC4", 5121, count=count, normalized=True)
         if wind:
             packed = []
             for k in range(count):
@@ -117,7 +120,7 @@ class KitLods(unittest.TestCase):
                                "--emit-lods", *options], capture_output=True, text=True)
 
     def test_wind_stream_survives_welding_and_all_generated_levels(self):
-        expected = panel(self.base, wind=True)
+        expected = panel(self.base, wind=True, response=True)
         kit, tree = self.bundle()
         result = self.compile(tree, "wind", kit.world_content_sha256)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -137,6 +140,18 @@ class KitLods(unittest.TestCase):
                 self.assertEqual(actual, expected)
             else:
                 self.assertTrue(actual and actual < expected)
+
+    def test_rigid_response_only_contributes_red(self):
+        panel(self.base, response=True)
+        result = self.emit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = (self.root / "panel.lmesh").read_bytes()
+        magic, count, indices = struct.unpack_from("<4sII", data)
+        self.assertEqual(magic, b"LMS5")
+        tail = data[28 + count * 32 + indices * 4:]
+        self.assertEqual(len(tail), 4 * count)
+        self.assertEqual(set(tail[::4]), set(range(256)))
+        self.assertTrue(all(g == b == a == 0 for _, g, b, a in struct.iter_unpack("<4B", tail)))
 
     def test_wind_must_be_present_on_every_authored_level(self):
         panel(self.base, wind=True)

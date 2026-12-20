@@ -299,6 +299,7 @@ def sha256_hex(data: bytes) -> str:
 def check_library_parts(parts, glbs, library):
     """Join each library slot to the owning prop, once per LOD, after inventory checks."""
     cache = {}
+    wind_glbs = set()
     for part in parts:
         for lod in part["lods"]:
             name = lod["glb"]
@@ -312,13 +313,20 @@ def check_library_parts(parts, glbs, library):
                 from validate_glb import Validator, parse_glb_bytes
                 doc, binary = parse_glb_bytes(data)
                 rows = doc.get("materials", [])
-                if not matlib.references(rows):
+                bound = matlib.references(rows)
+                if not bound and not any(
+                    key.startswith("_") for mesh in doc.get("meshes", [])
+                    for row in mesh.get("primitives", []) for key in row.get("attributes", {})
+                ):
                     continue
                 validator = Validator(Path(name), doc, binary, "kit", library)
                 validator.validate()
                 if validator.findings:
                     raise KitError(f"{name}: {validator.findings[0]['rule_id']}")
-                cache[name] = rows
+                if validator.has_wind:
+                    wind_glbs.add(name)
+                if bound:
+                    cache[name] = rows
             if part["kind"] == "prop":
                 prop = part["prop"]
                 for row in cache[name]:
@@ -327,6 +335,13 @@ def check_library_parts(parts, glbs, library):
                     target = prop.get("material_slots", {}).get(row["name"], prop["material_id"])
                     require(library[1][ref["id"]]["physical_material_id"] == target,
                             f"matlib.physical {name} {row['name']}")
+
+    if wind_glbs:
+        from validate_glb import validate_wind_lods
+        try:
+            validate_wind_lods(parts, wind_glbs)
+        except ValueError as error:
+            raise KitError(str(error)) from error
 
 
 def load_manifest(

@@ -13,6 +13,8 @@ struct LodVertex {
     float pos[3];
     float norm[3];
     float uv[2];
+    // Include the bytes in the weld key and every fetch remap.
+    std::array<std::uint8_t, 4> wind;
 };
 
 // Appending a primitive gives it its own indices, including along material boundaries.
@@ -32,13 +34,16 @@ struct LodMeasurement {
 struct LodBuild {
     // Manifest mode compiles the very bytes checked by LoadAssetKit.
     std::span<const std::uint8_t> source;
+    bool authoredWind = false;
+    bool windStream = false;
     std::size_t firstGenerated = 1;
     std::array<LodMeasurement, 4> levels{};
 };
 
 bool WriteStaticMesh(const std::string& path,
                      std::span<const LodVertex> vertices,
-                     std::span<const std::uint32_t> indices);
+                     std::span<const std::uint32_t> indices,
+                     bool windStream);
 
 bool GenerateLods(const std::string& basePath,
                   std::span<const LodVertex> vertices,

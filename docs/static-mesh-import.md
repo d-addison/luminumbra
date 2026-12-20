@@ -23,6 +23,12 @@ optional per-vertex baked wear channel described [below](@ref static-mesh-wear).
 MASK, BLEND and emissive materials use LMS4 (`--bake-wear` cannot be combined
 with an LMS4 material/glass trailer).
 
+Static `--kit` geometry with [wind weights](@ref prop-kit-wind) uses LMS5.
+The index buffer is followed by four normalized bytes per vertex for trunk,
+branch, flutter and phase. The exact length is `28 + 36 * vertices + 4 * indices`.
+The wind and baked wear formats have distinct magic values and cannot be
+combined in a single mesh.
+
 LMS4 retains the 28-byte header and LMSH geometry offsets. A 40-byte record
 after the indices holds a 32-bit alpha mode (0 OPAQUE, 1 MASK, 2 BLEND) and
 nine floats for base RGBA, cutoff, linear emissive RGB and intensity in [0, 8]

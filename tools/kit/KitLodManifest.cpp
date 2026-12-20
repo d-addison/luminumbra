@@ -92,6 +92,8 @@ Json CompilePart(const Payloads& payloads,
             job.source = payloads.at(glb);
             if (!compile(glb, path.string(), true, &job))
                 throw std::invalid_argument("kit.lod.compile: " + glb);
+            if (level && authored.authoredWind != build.authoredWind)
+                throw std::invalid_argument("kit.lod.wind: inconsistent _WIND on " + glb);
             if (level)
                 build.levels[level] = authored.levels[0];
         }

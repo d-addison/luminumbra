@@ -13,7 +13,7 @@
 namespace Luminumbra::Kit {
 namespace {
 static_assert(MESHOPTIMIZER_VERSION == 220, "Review the kit LOD version and byte vector");
-static_assert(sizeof(LodVertex) == 32);
+static_assert(sizeof(LodVertex) == 36);
 
 struct Budget {
     std::size_t percent;
@@ -163,7 +163,7 @@ bool GenerateLods(const std::string& basePath,
     }
     for (auto level = build.firstGenerated; level < meshes.size(); ++level) {
         const auto path = Rendering::LodMeshPath(basePath, static_cast<int>(level));
-        if (!WriteStaticMesh(path, meshes[level].vertices, meshes[level].indices))
+        if (!WriteStaticMesh(path, meshes[level].vertices, meshes[level].indices, build.windStream))
             return false;
         std::cout << "LOD" << level << ": " << build.levels[level].triangles << " triangles, error "
                   << build.levels[level].errorPpm << " ppm\n";

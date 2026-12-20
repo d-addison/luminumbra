@@ -26,7 +26,7 @@ import kit_lods
 import asset_kit
 from luminumbra_author.contracts import file_digest, parse_json
 from luminumbra_author.formats import clip_info, mesh_info
-from validate_glb import Validator, parse_glb_bytes, report_for_path
+from validate_glb import Validator, parse_glb_bytes, report_for_path, validate_wind_lods
 
 LIBRARY = ROOT / "parts-library"
 # Production kits are game content and ship as luminumbra-game releases. Only
@@ -289,6 +289,7 @@ def texture_counts(output):
 
 def validate_parts(kit, directory, processor, library=None):
     profiles = {}
+    wind_glbs = set()
     for name in kit.members:
         if name == MANIFEST:
             continue
@@ -296,10 +297,14 @@ def validate_parts(kit, directory, processor, library=None):
         report, status = report_for_path(directory / name, profile=profile, matlib=library, processor=processor)
         if status:
             raise ValueError(f"{name}: {report['findings']}")
+        if report.get("wind"):
+            wind_glbs.add(name)
         if name in kit.morphs:
             profiles[name] = "morph", None
         else:
             profiles[name] = report["profile"], report.get("finishes")
+    if wind_glbs:
+        validate_wind_lods(parse_json((directory / MANIFEST).read_bytes())["parts"], wind_glbs)
     return profiles
 
 
@@ -360,7 +365,7 @@ def admit(kit, directory, checker, processor, library_args=None):
                 if library is None or Path(f"{output}.textures.json").exists():
                     for key, count in texture_counts(output).items():
                         totals[key] += count
-                if info["format"] not in {"static": ("LMSH", "LMS3", "LMS4"), "skinned": ("LMS2",)}[profile]:
+                if info["format"] not in {"static": ("LMSH", "LMS3", "LMS4", "LMS5"), "skinned": ("LMS2",)}[profile]:
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
                     clip_info(clip.read_bytes(), info["joint_ids"])

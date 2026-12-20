@@ -39,6 +39,7 @@ def readback(directory: Path, source: dict, pin: str):
         rows = doc["parts"][key]
         if not isinstance(rows, list) or len(rows) != 4:
             raise ValueError(f"{key}: missing LODs")
+        base_format = None
         for level, row in enumerate(rows):
             generated = level >= len(authored)
             glb = authored[0 if generated else level]["glb"]
@@ -48,7 +49,11 @@ def readback(directory: Path, source: dict, pin: str):
                 raise ValueError(f"{mesh}: LOD provenance mismatch")
             data = (directory / mesh).read_bytes()
             info = mesh_info(data)
-            if (info["format"] != "LMSH" or type(row["triangles"]) is not int
+            if level == 0:
+                base_format = info["format"]
+            if (info["format"] not in ("LMSH", "LMS5")
+                    or (generated and info["format"] != base_format)
+                    or type(row["triangles"]) is not int
                     or info["triangles"] != row["triangles"]
                     or hashlib.sha256(data).hexdigest() != row["sha256"]):
                 raise ValueError(f"{mesh}: compiled LOD readback mismatch")

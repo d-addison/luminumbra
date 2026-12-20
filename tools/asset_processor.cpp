@@ -385,12 +385,58 @@ bool StaticMaterialFor(const cgltf_material* source, LMeshMaterial& result, bool
            ImportError("material.factor", "Expected finite material factors in [0,1].");
 }
 
+struct KitWind {
+    bool authored = false;
+    bool response = false;
+};
+
+bool IsWindTuple(const cgltf_accessor& accessor) {
+    return accessor.type == cgltf_type_vec4 &&
+           accessor.component_type == cgltf_component_type_r_8u && accessor.normalized &&
+           !accessor.is_sparse && accessor.buffer_view;
+}
+
+bool ValidateKitWind(const cgltf_data& data, KitWind& wind) {
+    bool missing = false;
+    for (size_t i = 0; i < data.meshes_count; ++i) {
+        const auto& mesh = data.meshes[i];
+        for (size_t j = 0; j < mesh.primitives_count; ++j) {
+            const auto& primitive = mesh.primitives[j];
+            const auto* position =
+                cgltf_find_accessor(&primitive, cgltf_attribute_type_position, 0);
+            bool present = false;
+            for (size_t k = 0; k < primitive.attributes_count; ++k) {
+                const auto& attr = primitive.attributes[k];
+                const std::string_view name(attr.name);
+                if (name == "COLOR_0" && IsWindTuple(*attr.data))
+                    wind.response = true;
+                if (!name.starts_with('_'))
+                    continue;
+                if (name != "_WIND")
+                    return ImportError("attribute.custom",
+                                       "Unknown kit attribute " + std::string(name));
+                if (present || !position || !IsWindTuple(*attr.data) ||
+                    attr.data->count != position->count)
+                    return ImportError("attribute.wind",
+                                       "Supply one normalized UBYTE VEC4 per vertex.");
+                present = true;
+            }
+            missing |= !present;
+            wind.authored |= present;
+        }
+    }
+    if (wind.authored && (missing || data.skins_count))
+        return ImportError("attribute.wind", "Supply _WIND on every primitive of a static part.");
+    return true;
+}
+
 bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            const StaticInstance& instance,
                            size_t primitiveIndex,
                            std::vector<Vertex>& vertices,
                            std::vector<uint32_t>& indices,
-                           int glassUv = -1) {
+                           int glassUv = -1,
+                           KitWind wind = {}) {
     const std::string owner = instance.nodeIndex == SIZE_MAX
                                   ? "mesh library"
                                   : "node " + std::to_string(instance.nodeIndex);
@@ -414,9 +460,15 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
     }
     if (glassUv >= 0)
         wantedUv = glassUv;
+    const cgltf_accessor* weights = nullptr;
     const cgltf_accessor *position = nullptr, *normal = nullptr, *uv = nullptr;
     for (size_t i = 0; i < primitive.attributes_count; ++i) {
         const auto& attr = primitive.attributes[i];
+        if (wind.authored && std::string_view(attr.name) == "_WIND")
+            weights = attr.data;
+        if (!wind.authored && wind.response && std::string_view(attr.name) == "COLOR_0" &&
+            IsWindTuple(*attr.data))
+            weights = attr.data;
         if (attr.type == cgltf_attribute_type_position)
             position = attr.data;
         if (attr.type == cgltf_attribute_type_normal)
@@ -435,7 +487,7 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         return fail("mesh.accessor", "Supply buffer views for all mesh attributes and indices.");
     if (position->type != cgltf_type_vec3 || normal->type != cgltf_type_vec3 ||
         uv->type != cgltf_type_vec2 || position->count == 0 || normal->count != position->count ||
-        uv->count != position->count)
+        uv->count != position->count || (weights && weights->count != position->count))
         return fail("mesh.attributes", "Attribute types and vertex counts must agree.");
     if (index->count == 0 || index->count % 3 != 0)
         return fail("mesh.indices", "Triangle index count must be a nonzero multiple of three.");
@@ -445,6 +497,13 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         return fail("mesh.limit", "Geometry exceeds the 32-bit mesh format.");
     for (size_t i = 0; i < position->count; ++i) {
         Vertex vertex{};
+        if (weights) {
+            const auto* bytes = cgltf_buffer_view_data(weights->buffer_view) + weights->offset +
+                                i * weights->stride;
+            // Rigid props use response R alone. Never interpret wetting, detail
+            // or transmission as branch motion or phase.
+            std::copy_n(bytes, wind.authored ? 4 : 1, vertex.wind.begin());
+        }
         if (!cgltf_accessor_read_float(position, i, vertex.pos, 3) ||
             !cgltf_accessor_read_float(normal, i, vertex.norm, 3) ||
             !cgltf_accessor_read_float(uv, i, vertex.uv, 2))
@@ -1866,7 +1925,8 @@ static bool WriteStaticMeshFile(const std::string& output_path,
                                 std::span<const Vertex> optimized_vertices,
                                 std::span<const uint32_t> optimized_indices,
                                 const LMeshMaterial& material,
-                                const LMeshGlass& glass) {
+                                const LMeshGlass& glass,
+                                bool windStream) {
     const size_t unique_vertex_count = optimized_vertices.size();
     float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
     float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
@@ -1897,6 +1957,8 @@ static bool WriteStaticMeshFile(const std::string& output_path,
     }
 
     const bool has_material = material != LMeshMaterial{} || glass.transmission > 0;
+    if (windStream && (g_bake_wear || has_material))
+        return ImportError("mesh.wind", "Wind requires a standalone kit geometry stream.");
     if (g_bake_wear && has_material) {
         return ImportError(
             "mesh.wear",
@@ -1927,7 +1989,8 @@ static bool WriteStaticMeshFile(const std::string& output_path,
     }
 
     LMeshHeader header;
-    header.magic = g_bake_wear    ? luminumbra::authoring::kWearMeshMagic
+    header.magic = windStream     ? Luminumbra::Authoring::kLMeshWindMagic
+                   : g_bake_wear  ? luminumbra::authoring::kWearMeshMagic
                    : has_material ? Luminumbra::Authoring::kLMeshMagic
                                   : Luminumbra::Authoring::kLMeshLegacyMagic;
     header.vertexCount = (uint32_t)unique_vertex_count;
@@ -1935,11 +1998,15 @@ static bool WriteStaticMeshFile(const std::string& output_path,
     memcpy(header.boundingSphere, sphere, sizeof(sphere));
 
     outFile.write(reinterpret_cast<const char*>(&header), sizeof(LMeshHeader));
-    outFile.write(reinterpret_cast<const char*>(optimized_vertices.data()),
-                  static_cast<std::streamsize>(unique_vertex_count * sizeof(Vertex)));
+    static_assert(offsetof(Vertex, wind) == 32);
+    for (const auto& vertex : optimized_vertices)
+        outFile.write(reinterpret_cast<const char*>(&vertex), offsetof(Vertex, wind));
     outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
                   static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
-    if (g_bake_wear) {
+    if (windStream) {
+        for (const auto& vertex : optimized_vertices)
+            outFile.write(reinterpret_cast<const char*>(vertex.wind.data()), sizeof(vertex.wind));
+    } else if (g_bake_wear) {
         outFile.write(reinterpret_cast<const char*>(wear.data()),
                       static_cast<std::streamsize>(wear.size() * sizeof(wear[0])));
     } else if (has_material) {
@@ -1996,6 +2063,18 @@ static bool ProcessMesh(const std::string& input_path,
         return false;
     }
 
+    KitWind wind;
+    if (kit && !ValidateKitWind(*data, wind)) {
+        cgltf_free(data);
+        return false;
+    }
+    // Explicit wear bakes retain their existing format for color-only inputs.
+    wind.response = wind.response && !data->skins_count && !g_bake_wear;
+    const bool windStream = wind.authored || wind.response;
+    if (lods) {
+        lods->authoredWind = wind.authored;
+        lods->windStream = windStream;
+    }
     if (kit && output_path.ends_with(".finishes.json")) {
         const bool ok = Luminumbra::Kit::CompileKitMaterials(*data, output_path);
         cgltf_free(data);
@@ -2118,7 +2197,8 @@ static bool ProcessMesh(const std::string& input_path,
                                        primitiveIndex,
                                        master_raw_vertices,
                                        master_indices,
-                                       properties.uv)) {
+                                       properties.uv,
+                                       wind)) {
                 cgltf_free(data);
                 return false;
             }
@@ -2229,8 +2309,12 @@ static bool ProcessMesh(const std::string& input_path,
 
     const LMeshMaterial write_material = embed_material ? material : LMeshMaterial{};
     const LMeshGlass write_glass = embed_material ? glass : LMeshGlass{};
-    if (!WriteStaticMeshFile(
-            output_path, optimized_vertices, optimized_indices, write_material, write_glass))
+    if (!WriteStaticMeshFile(output_path,
+                             optimized_vertices,
+                             optimized_indices,
+                             write_material,
+                             write_glass,
+                             windStream))
         return false;
     // Material bindings describe the main mesh only; LOD levels reuse its pin.
     if (!bindings.Write(output_path, library.pin, optimized_indices.size()))
@@ -2246,8 +2330,10 @@ static bool ProcessMesh(const std::string& input_path,
 
 bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
                                       std::span<const LodVertex> optimized_vertices,
-                                      std::span<const uint32_t> optimized_indices) {
-    return WriteStaticMeshFile(output_path, optimized_vertices, optimized_indices, {}, {});
+                                      std::span<const uint32_t> optimized_indices,
+                                      bool windStream) {
+    return WriteStaticMeshFile(
+        output_path, optimized_vertices, optimized_indices, {}, {}, windStream);
 }
 
 bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
