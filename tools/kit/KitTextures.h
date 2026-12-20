@@ -13,6 +13,8 @@ enum class TextureMode {
     Basis
 };
 std::span<const std::uint8_t> EmbeddedBasis(const cgltf_image* image);
+// Fail closed if the output's siblings cannot be inspected.
+bool HasKitTextureCompanions(const std::string& output);
 bool WriteKitTextures(const cgltf_data& data,
                       const std::string& output,
                       TextureMode mode = TextureMode::Bc);

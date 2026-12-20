@@ -14,6 +14,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -379,6 +380,31 @@ Bytes Compress(View png, MapKind kind, TextureMode mode) {
     return encoded;
 }
 
+// Match only suffixes the writer generates. The old index can be missing or
+// damaged, and its contents must never determine which paths we remove.
+std::set<std::string> ExistingMapSuffixes(const std::filesystem::path& output) {
+    namespace fs = std::filesystem;
+    const auto dir = output.has_parent_path() ? output.parent_path() : fs::path(".");
+    const auto prefix = output.filename().string() + ".";
+    constexpr std::string_view extension = ".ktx2";
+    std::set<std::string> suffixes;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        const auto name = entry.path().filename().string();
+        if (!name.starts_with(prefix) || !name.ends_with(extension) ||
+            name.size() <= prefix.size() + extension.size())
+            continue;
+        auto number = std::string_view(name);
+        number.remove_prefix(prefix.size());
+        number.remove_suffix(extension.size());
+        if ((number.size() > 1 && number.front() == '0') ||
+            number.find_first_not_of("0123456789") != std::string_view::npos)
+            continue;
+        Check(fs::is_regular_file(entry.symlink_status()), "Invalid kit texture companion");
+        suffixes.insert(name.substr(prefix.size() - 1));
+    }
+    return suffixes;
+}
+
 void Save(const std::string& path, View data) {
     std::ofstream stream(path, std::ios::binary);
     stream.write(reinterpret_cast<const char*>(data.data()),
@@ -426,8 +452,23 @@ std::span<const std::uint8_t> EmbeddedBasis(const cgltf_image* image) {
     return bytes;
 }
 
+bool HasKitTextureCompanions(const std::string& output) {
+    namespace fs = std::filesystem;
+    try {
+        return fs::exists(fs::symlink_status(output + ".textures.json")) ||
+               !ExistingMapSuffixes(output).empty();
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
 bool WriteKitTextures(const cgltf_data& data, const std::string& output, TextureMode mode) {
     try {
+        const auto indexPath = output + ".textures.json";
+        const auto status = std::filesystem::symlink_status(indexPath);
+        Check(!std::filesystem::exists(status) || std::filesystem::is_regular_file(status),
+              "Invalid kit texture index");
+        auto obsolete = ExistingMapSuffixes(output);
         // Direct output gives an image used only for occlusion a BC4 mask.
         const auto occlusionOnly = [&](const cgltf_image* image) {
             for (std::size_t i = 0; i < data.materials_count; ++i) {
@@ -488,6 +529,7 @@ bool WriteKitTextures(const cgltf_data& data, const std::string& output, Texture
                                 {"desktop_bytes", Size(desktop)},
                                 {"levels", desktop.mips.size()}});
                 Save(output + suffix, encoded);
+                obsolete.erase(suffix);
             };
             bind(pbr.base_color_texture, "baseColorTexture", MapKind::Color);
             bind(pbr.metallic_roughness_texture, "metallicRoughnessTexture", MapKind::Orm);
@@ -503,8 +545,9 @@ bool WriteKitTextures(const cgltf_data& data, const std::string& output, Texture
         const Json index{
             {"schema", "luminumbra.kit_textures.v1"}, {"maps", maps}, {"bindings", bindings}};
         const auto text = index.dump(2) + "\n";
-        Save(output + ".textures.json",
-             {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
+        Save(indexPath, {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
+        for (const auto& suffix : obsolete)
+            std::filesystem::remove(output + suffix);
         return true;
     } catch (const std::exception& error) {
         std::cerr << "Kit texture: " << error.what() << '\n';

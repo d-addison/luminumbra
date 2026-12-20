@@ -1867,7 +1867,12 @@ static bool WriteStaticMeshFile(const std::string& output_path,
                                 std::span<const Vertex> optimized_vertices,
                                 std::span<const uint32_t> optimized_indices,
                                 const LMeshMaterial& material,
-                                const LMeshGlass& glass) {
+                                const LMeshGlass& glass,
+                                bool wrote_texture_index) {
+    if (!wrote_texture_index && Luminumbra::Kit::HasKitTextureCompanions(output_path))
+        return ImportError("textures.stale",
+                           "Choose an output without old kit texture companions.");
+
     const size_t unique_vertex_count = optimized_vertices.size();
     float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
     float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
@@ -2113,8 +2118,11 @@ static bool ProcessMesh(const std::string& input_path,
                                "Choose an output without an old library companion.");
         }
     }
-    // Library-bound parts sample shared tiles and carry no textures of their own.
-    if (kit && !linked && !Luminumbra::Kit::WriteKitTextures(*data, output_path, g_texture_mode)) {
+    // Standalone kits publish an index even for zero maps. Library-bound parts
+    // sample shared tiles and carry no textures of their own.
+    const bool write_texture_index = kit && !linked;
+    if (write_texture_index &&
+        !Luminumbra::Kit::WriteKitTextures(*data, output_path, g_texture_mode)) {
         cgltf_free(data);
         return false;
     }
@@ -2326,8 +2334,12 @@ static bool ProcessMesh(const std::string& input_path,
 
     const LMeshMaterial write_material = embed_material ? material : LMeshMaterial{};
     const LMeshGlass write_glass = embed_material ? glass : LMeshGlass{};
-    if (!WriteStaticMeshFile(
-            mesh_path, optimized_vertices, optimized_indices, write_material, write_glass))
+    if (!WriteStaticMeshFile(mesh_path,
+                             optimized_vertices,
+                             optimized_indices,
+                             write_material,
+                             write_glass,
+                             write_texture_index))
         return false;
     if (!bindings.Write(mesh_path, library.pin, primitives, optimized_indices.size()))
         return ImportError("mesh.output", "Failed to write static mesh or material bindings.");
@@ -2354,7 +2366,7 @@ static bool ProcessMesh(const std::string& input_path,
 bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
                                       std::span<const LodVertex> optimized_vertices,
                                       std::span<const uint32_t> optimized_indices) {
-    return WriteStaticMeshFile(output_path, optimized_vertices, optimized_indices, {}, {});
+    return WriteStaticMeshFile(output_path, optimized_vertices, optimized_indices, {}, {}, false);
 }
 
 bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
