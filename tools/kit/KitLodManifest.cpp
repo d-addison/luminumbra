@@ -101,7 +101,7 @@ Json CompilePart(const Payloads& payloads,
         }
         const auto& measurement = !generated && level ? authored.levels[0] : build.levels[level];
         const auto cap = part.TriangleLimit(level);
-        if (measurement.triangles > cap)
+        if (measurement.triangles > cap || (level == 4 && measurement.triangles == 0))
             throw std::invalid_argument("triangle budget exceeded " + id + " LOD" +
                                         std::to_string(level) + " limit " + std::to_string(cap));
         Json row = {{"level", level},
@@ -111,7 +111,7 @@ Json CompilePart(const Payloads& payloads,
                     {"triangles", measurement.triangles},
                     {"sha256", Authoring::Detail::Sha256(Read(path))}};
         if (generated) {
-            row["generator_version"] = 1;
+            row["generator_version"] = 2;
             row["error_ppm"] = measurement.errorPpm;
             for (const auto& draw : measurement.draws)
                 row["draws"].push_back({{"index_end", draw.indexEnd}, {"material", draw.material}});

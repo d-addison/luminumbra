@@ -1,6 +1,7 @@
 #include "WorldContentKit.h"
 
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/authoring/StaticPropLod.h"
 #include "luminumbra_common/core/JsonCompare.h"
 
 #include <algorithm>
@@ -550,7 +551,7 @@ void CheckDetails(const Json& parts, const WorldContentKit& kit, const KitGlbs& 
             const auto where = id + " LOD" + std::to_string(level) + " limit ";
             if (part.prop || level == 4) {
                 const auto cap = part.TriangleLimit(level);
-                Require(measurement.triangles <= cap,
+                Require(measurement.triangles <= cap && (level != 4 || measurement.triangles > 0),
                         "triangle budget exceeded " + where + std::to_string(cap));
             }
             if (part.held || !part.hero) {
@@ -710,6 +711,8 @@ void LoadParts(WorldContentKit& kit,
         }
         if (prop) {
             entry.prop = LoadProp(part.at("prop"), options, fileNames);
+            if (entry.lodGlbs.size() == Authoring::kStaticPropLodCount)
+                Require(!entry.prop->morph, "invalid LOD count " + id);
             if (!entry.prop->fractureGlb.empty()) {
                 // A fragment GLB belongs to exactly one prop and is never a render LOD.
                 Require(fractureFiles.insert(entry.prop->fractureGlb).second,

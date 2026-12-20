@@ -502,7 +502,7 @@ TEST(DiagnosticAttribution, StaticInstancesSubmitOnceEachWithTheResolvedLod) {
     Contains(pass, "batch.basePath.size() > 1024 || batch.drawPath.size() > 1024");
     Contains(pass, "static_mesh_identity_path_limit");
     // An unrecordable identity path still draws; only the index-count refusal skips.
-    Contains(pass, "!identity_path_unrecordable && level < kTreeLodCount");
+    Contains(pass, "!identity_path_unrecordable && level < kStaticPropLodCount");
     EXPECT_EQ(pass.find("capture->unsupported(\"static_mesh_identity_path_limit\")"),
               std::string::npos);
     const auto adapter = Read(kGBufferAdapter);

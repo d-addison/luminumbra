@@ -80,7 +80,7 @@ loader and its refusal messages; a parity test keeps them aligned.
 ## Static prop LODs {#prop-kit-generated-lods}
 
 A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
-admission. Each prop resolves to at least four mesh files. This profile covers
+admission. Each prop resolves to five mesh files. This profile covers
 rigid triangle geometry. Keep the existing authored paths for skinned or
 morph pieces, rig sidecars and canopy kits.
 
@@ -96,8 +96,9 @@ only, in order from zero. This example shows the field for a single bake.
 For an authored LOD1 append `{"level": 1, "glb": "parts/cup/lod1.glb"}`.
 Levels must stay contiguous. An entry always wins, including its own UVs,
 materials and atlases. The compiler only fills the remaining suffix, always
-from LOD0. Four entries disable generation. A fifth entry may supply a static
-LOD4 of at most 600 triangles. A missing, unpinned or invalid
+from LOD0. Four entries generate just LOD4. Five entries disable generation.
+An authored LOD4 must contain 1 to 600 indexed triangles in the selected
+scene, counting each instance of a mesh. A missing, unpinned or invalid
 authored file fails admission. Never list placeholder files or generated
 rows in the delivery. Remove omitted GLBs from the bundle, `glbs` and member
 pins unless another part uses them. Re-pin the changed manifest and archive.
@@ -116,20 +117,28 @@ may include [`max_deviation_m`](@ref prop-kit-lod-error). This leaves
 The [finish limits](@ref prop-kit-finish) still apply to the retained bake,
 including the per-image pixel cap. See the [export steps](@ref parts-static-lods).
 
-### Generator version 1
+### Generator version 2
 
-| Generated level | Maximum triangles as a share of LOD0 | Maximum relative object-space error | Protected edges |
+| Generated level | Triangle limit per part | Maximum relative object-space error | Protected edges |
 | --- | --- | --- | --- |
 | 1 | 60% | 5,000 ppm (0.5%) | All borders, UV seams and material boundaries |
 | 2 | 35% | 10,000 ppm (1%) | Same |
 | 3 | 20% | 20,000 ppm (2%) | Same |
+| 4 | 600 triangles | 20,000 ppm (2%) | Same |
 
 Count indexed triangles over the selected scene including repeated instances.
-Round each part cap down with a minimum of one triangle. Simplify each
-primitive independently in baked object space. The error is meshoptimizer
-0.22's geometric quadric error relative to the largest referenced axis
-extent of that primitive. Record the worst primitive value rounded **up**
-to parts per million. This metric estimates geometric error and gives no
+Percentages refer to LOD0. Round down with a minimum of one triangle.
+LOD4 targets the smaller of 20% of LOD0 and 600 triangles. The compiler
+divides the 600 triangles among draws in proportion to their LOD0 counts
+using integer arithmetic. If the combined count exceeds 600, the compiler
+retries a multi-draw tail once from LOD0, reserving the measured counts of
+later draws. It refuses any result still above the cap. For small parts
+the generated LOD3 and LOD4 can have identical bytes.
+
+Simplify each primitive independently in baked object space. The error is
+meshoptimizer 0.22's geometric quadric error relative to the largest
+referenced axis extent of that primitive. Record the worst primitive value
+rounded **up** to parts per million. This metric estimates geometric error and gives no
 screen-space guarantee. Split indexed vertices at UV seams. The compiler
 locks both endpoints of each unpaired edge before simplification and checks
 the directed boundary edges again afterward, separately for every draw. It
@@ -143,20 +152,22 @@ affected levels as authored GLBs.
 `kit.lods.json` is a derived build artifact, separate from the immutable
 source inventory. Its fields are `schema` (`luminumbra.kit_lods.v1`),
 `kit_id`, `asset_kit_sha256` (the reviewed canonical source digest) and
-`parts`, a map from part ID to four or five ordered rows. Every row contains
+`parts`, a map from part ID to five ordered rows. Every row contains
 `level`, `mesh`, `sha256` of the compiled bytes, `triangles`, `generated`
 (boolean) and `material_glb` (the original GLB key for the level's material
 and atlas). A generated row always references the LOD0 GLB and adds integer
-`generator_version` (1), integer `error_ppm` and ordered `draws`. Each draw
+`generator_version` (2), integer `error_ppm` and ordered `draws`. Each draw
 gives its LOD0 `material` index (−1 for the default) and exclusive cumulative
 `index_end` in the compiled index buffer. No generator fields appear on an
 authored row.
 
-The base file is `<id>.lmesh`. Levels 1 through 4 use `<id>.lodN.lmesh`
-through the existing `LodMeshPath` convention. LOD3 remains geometry for
-the mesh fallback and impostor bake. This adds no runtime generation, extra
-distance band or change to when an impostor replaces a mesh. The rendering
-limits [below](@ref prop-kit-renderer-status) still apply.
+The base file is `<id>.lmesh`. Levels 1 through 4 use `<id>.lodN.lmesh`.
+The static draw pass selects LOD3 at 620 world units and LOD4 at 960. If
+`<id>.lod4.lmesh` is unavailable it tries LOD3 through LOD0 in that order.
+Tree atlas handover keeps its own thresholds. The file-based impostor bake
+uses LOD3 where available and the base mesh for older tree packs. Canopy
+kits keep their three qualified mesh levels and their full-detail atlas bake.
+The rendering limits [below](@ref prop-kit-renderer-status) still apply.
 
 ## GLB profiles {#prop-kit-glb-profiles}
 
@@ -656,10 +667,10 @@ refuse morph targets.
 ## Detail budgets and LOD rules {#prop-kit-detail-budgets}
 
 Admission checks each v2 prop and rig against the triangle and texture
-limits for its declared role and tier. Static LOD4 is checked when supplied.
-Generation still fills only LOD1 through LOD3. Renderer policies below are
-targets for display and streaming. Count compiled indexed triangles over
-all visible pieces of each legal state,
+limits for its declared role and tier, including the 600-triangle cap on
+authored and generated LOD4. Renderer policies below are targets for
+display and streaming. Count compiled indexed triangles over all visible
+pieces of each legal state,
 including repeated modules. Counts never decide existence, contact or
 inventory.
 

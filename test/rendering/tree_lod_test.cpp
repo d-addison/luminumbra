@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -62,6 +63,28 @@ TEST(TreeLod, VeryFarPicksLod3Billboard) {
     const auto cfg = MakeConfig();
     EXPECT_EQ(SelectTreeLod(cfg.lod3Distance, cfg), 3);
     EXPECT_EQ(SelectTreeLod(5000.0f, cfg), 3);
+}
+
+TEST(TreeLod, StaticTailDoesNotMoveTreeHandoverOrBakeSource) {
+    using namespace Luminumbra::Rendering;
+    const auto cfg = MakeConfig();
+    ASSERT_GT(kStaticPropLod4Distance, cfg.lod3Distance);
+    std::array<int, kStaticPropLodCount> counts{};
+    for (float distance : {cfg.lod3Distance,
+                           kStaticPropLod4Distance - 1.f,
+                           kStaticPropLod4Distance,
+                           1500.f,
+                           5000.f}) {
+        const auto level = SelectStaticPropLod(distance);
+        ASSERT_GE(level, 0);
+        ASSERT_LT(level, kStaticPropLodCount);
+        ++counts[static_cast<std::size_t>(level)];
+        EXPECT_EQ(SelectTreeLod(distance, AuthoredTreeLodConfig(true)), 3);
+        EXPECT_EQ(SelectTreeLod(distance, AuthoredTreeLodConfig(false)), 2);
+    }
+    EXPECT_EQ(counts, (std::array<int, 5>{0, 0, 0, 2, 3}));
+    EXPECT_EQ(LodMeshPath("panel.lmesh", 4), "panel.lod4.lmesh");
+    EXPECT_EQ(ImpostorBakeMeshPath("tree.lmesh"), "tree.lod3.lmesh");
 }
 
 TEST(TreeLod, SelectionIsMonotonicInDistance) {

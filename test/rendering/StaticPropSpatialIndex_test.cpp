@@ -14,7 +14,7 @@ using Planes = std::array<std::array<float, 4>, 6>;
 
 struct Instance {
     std::array<float, 3> position{};
-    std::array<std::array<float, 4>, 4> spheres{};
+    std::array<std::array<float, 4>, kStaticPropLodCount> spheres{};
     std::array<float, 4> atlas{};
     std::array<float, 16> matrix{};
     std::array<float, 3> tint{};
@@ -22,7 +22,7 @@ struct Instance {
     bool tree = false;
     bool leaf = false;
     bool removed = false;
-    unsigned available = 15;
+    unsigned available = 31;
 };
 struct Draw {
     std::size_t id = 0;
@@ -54,9 +54,9 @@ std::vector<Draw> DrawList(const std::vector<Instance>& instances,
         const float x = instance.position[0] - camera[0];
         const float y = instance.position[1] - camera[1];
         const float z = instance.position[2] - camera[2];
-        int lod =
-            SelectTreeLod(std::sqrt(x * x + y * y + z * z),
-                          instance.authored ? AuthoredTreeLodConfig(atlasOn) : TreeLodConfig{});
+        const float distance = std::sqrt(x * x + y * y + z * z);
+        int lod = instance.authored ? SelectTreeLod(distance, AuthoredTreeLodConfig(atlasOn))
+                                    : SelectStaticPropLod(distance);
         if (instance.tree && !instance.authored)
             lod = std::min(lod, 2);
         const bool impostor = atlasOn && instance.authored && instance.tree && lod == 3;
@@ -68,7 +68,7 @@ std::vector<Draw> DrawList(const std::vector<Instance>& instances,
         if (impostor)
             lod = 2;
         if ((instance.available & (1u << lod)) == 0) {
-            if (instance.authored) {
+            if (instance.authored || lod == 4) {
                 while (lod > 0 && (instance.available & (1u << lod)) == 0)
                     --lod;
             } else {
@@ -87,10 +87,10 @@ std::vector<StaticPropSpatialIndex::Item> Bounds(const std::vector<Instance>& in
     for (const auto& instance : instances) {
         StaticPropSpatialIndex::Item item;
         item.position = instance.position;
-        for (int requested = 0; requested < kTreeLodCount; ++requested) {
+        for (int requested = 0; requested < kStaticPropLodCount; ++requested) {
             int resolved = requested;
             if ((instance.available & (1u << resolved)) == 0) {
-                if (instance.authored) {
+                if (instance.authored || resolved == 4) {
                     while (resolved > 0 && (instance.available & (1u << resolved)) == 0)
                         --resolved;
                 } else {
@@ -154,7 +154,7 @@ TEST(StaticPropSpatialIndex, SeededDrawListMatchesFullScanAcrossAtlasAndCoverage
             instance.tree = random() > 0.25f;
             instance.leaf = random() > 0.5f;
             instance.removed = random() > 0.8f;
-            instance.available = static_cast<unsigned>(random() * 16.0f);
+            instance.available = static_cast<unsigned>(random() * 32.0f);
             for (auto& sphere : instance.spheres) {
                 for (std::size_t axis = 0; axis < 3; ++axis)
                     sphere[axis] = instance.position[axis] + (random() - 0.5f) * 80.0f;
@@ -209,6 +209,20 @@ TEST(StaticPropSpatialIndex, DistanceRejectsInvisibleLodsWithoutCullingSelectedS
     EXPECT_TRUE(index.Query({0, 0, 0}, BoxPlanes({0, 0, 0}, 10), true).empty());
     EXPECT_EQ(index.work().instances, 0u);
     EXPECT_EQ(index.Query({1000, 0, 0}, BoxPlanes({0, 0, 0}, 10), true).size(), 1u);
+}
+
+TEST(StaticPropSpatialIndex, FarCellRetainsOnlyVisibleTailWithOrWithoutAtlas) {
+    StaticPropSpatialIndex::Item item;
+    item.position = {1500, 0, 0};
+    item.lodBounds.at(4).Include(item.position, 1);
+    StaticPropSpatialIndex index;
+    index.Build({item});
+    const auto planes = BoxPlanes(item.position, 10);
+    for (bool atlas : {false, true}) {
+        EXPECT_EQ(index.Query({0, 0, 0}, planes, atlas).size(), 1u);
+        EXPECT_TRUE(index.Query({800, 0, 0}, planes, atlas).empty());
+        EXPECT_EQ(index.Query({NAN, 0, 0}, planes, atlas).size(), 1u);
+    }
 }
 
 TEST(StaticPropSpatialIndex, BoundarySpheresUnknownBoundsAndRebuildsRemainConservative) {

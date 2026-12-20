@@ -50,6 +50,7 @@
 #include <mutex>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <unordered_set>
@@ -499,6 +500,14 @@ FarWorldSelection GBufferPass::SelectFarWorldRenderer(FarWorldSelection selectio
 }
 
 namespace {
+// Match the tree pack and procedural tree keys without treating a static kit
+// name such as street_lamp.lmesh as a tree. Use the same bands for prefetch and draw.
+bool IsTreeMesh(std::string_view path) {
+    return path.starts_with("game-assets/tree-small-02/") ||
+           path.find("models/trees/") != std::string_view::npos ||
+           (path.starts_with("procgen://") && path.find("tree") != std::string_view::npos);
+}
+
 bool ValidDrawProgram(const Shader* shader, GBufferDrawStats& stats) {
     if (!shader || !shader->IsValid()) {
         stats.refusal = FarWorldRefusal::ShaderProgramUnavailable;
@@ -566,8 +575,9 @@ void GBufferPass::bind_canopies(std::vector<std::shared_ptr<const Canopy>> trees
 int GBufferPass::tree_level(const CachedStaticProp& prop, float distance, bool atlas) const {
     if (prop.canopy)
         return prop.canopy->select(distance, prop.maxScale, atlas);
-    return SelectTreeLod(distance,
-                         prop.authoredTree ? AuthoredTreeLodConfig(atlas) : TreeLodConfig{});
+    if (prop.authoredTree)
+        return SelectTreeLod(distance, AuthoredTreeLodConfig(atlas));
+    return SelectStaticPropLod(distance);
 }
 
 CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) const {
@@ -681,7 +691,8 @@ GBufferPass::prepare_meshes(entt::registry& registry,
         if (!registry.valid(entity))
             continue;
         if (const auto* mesh = registry.try_get<Components::StaticMeshComponent>(entity)) {
-            for (int lod = 0; lod < kTreeLodCount; ++lod)
+            const int levels = IsTreeMesh(mesh->meshPath) ? kTreeLodCount : kStaticPropLodCount;
+            for (int lod = 0; lod < levels; ++lod)
                 request_mesh(LodMeshPath(mesh->meshPath, lod), false, root_path);
         }
         if (const auto* mesh = registry.try_get<Components::SkinnedMeshComponent>(entity))
@@ -1260,7 +1271,8 @@ StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
     for (const auto& cp : props) {
         StaticPropSpatialIndex::Item item;
         item.position = {cp.position.x, cp.position.y, cp.position.z};
-        for (int lod = 0; lod < kTreeLodCount; ++lod) {
+        const int levels = cp.impostorTree ? kTreeLodCount : kStaticPropLodCount;
+        for (int lod = 0; lod < levels; ++lod) {
             Mesh* mesh = resolveLod(cp, lod);
             if (mesh) {
                 const glm::vec3 center =
@@ -1411,7 +1423,7 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         //  impostor classification (once here; the per-frame loop must not string-search the far
         //  field).
         cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");
-        cp.impostorTree = bp.find("tree") != std::string::npos;
+        cp.impostorTree = IsTreeMesh(bp);
         cp.impostorLeaf = cp.impostorTree && (bp.find("leaf") != std::string::npos ||
                                               bp.find("leaves") != std::string::npos);
         cp.materialPathIndex = intern(bp);
@@ -1525,9 +1537,9 @@ GBufferPass::ResolvedStaticProps::iterator GBufferPass::resolve_static_prop_lod(
         const std::string& basePath = m_propMeshPaths[cp.pathIndex];
         const std::string candidatePath = LodMeshPath(basePath, lod);
         auto resolved = resolve_mesh(candidatePath, candidatePath);
-        // At most kTreeLodCount probes for authored trees, only on a memo miss.
-        // Cache failed loads too; steady frames do no new probing or allocation.
-        if (cp.authoredTree) {
+        // A missing far mesh should fall back to LOD3 before trying finer levels.
+        // Cache failed loads too so steady frames do no new probing or allocation.
+        if (cp.authoredTree || lod == 4) {
             for (int mesh_lod = lod - 1; !resolved.first && mesh_lod >= 0; --mesh_lod) {
                 const std::string fallbackPath = LodMeshPath(basePath, mesh_lod);
                 resolved = resolve_mesh(fallbackPath, fallbackPath);
@@ -1690,8 +1702,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     // instance picks a LOD bucket from its camera distance (SelectTreeLod) and the
     // group is keyed by the RESOLVED LOD mesh path so distant trees draw a coarser
     // variant; texture/material lookup uses the BASE path so LOD never loses the
-    // bark/leaf textures. Authored trees try lower mesh LODs in descending order;
-    // other props retain the LOD0 fallback when their selected variant is missing.
+    // bark/leaf textures. Authored trees and the far static band try successively
+    // finer levels when their selected mesh is unavailable.
     const glm::vec3 cameraPos = camera.Position;
     const bool impostorsOn = input.tree_impostor_enabled;
     const auto& candidates = static_prop_candidates(ctx, input, cameraPos, frustum_planes);
@@ -1873,7 +1885,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         std::string generated_key;
         if (capture) {
             std::uint32_t resolved_lod = static_cast<std::uint32_t>(batch.canopyLevel);
-            for (int level = 1; !identity_path_unrecordable && level < kTreeLodCount; ++level) {
+            for (int level = 1; !identity_path_unrecordable && level < kStaticPropLodCount;
+                 ++level) {
                 if (batch.drawPath == LodMeshPath(batch.basePath, level)) {
                     resolved_lod = static_cast<std::uint32_t>(level);
                     break;

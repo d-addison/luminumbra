@@ -2484,7 +2484,7 @@ int main(int argc, char* argv[]) {
                      "a .matlib.json companion for each library mesh, including emitted LODs\n";
         std::cerr << "       asset_processor <kit-dir> <output-dir> --kit-manifest <sha256> "
                      "<physical_materials.json>\n";
-        std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD3 from LOD0\n";
+        std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD4 from LOD0\n";
         std::cerr << "  --kit: enforce kit material rules for mesh or morph output, or compile "
                      "material bindings to .finishes.json\n";
         std::cerr << "  --encode-kit or --decode-kit: transcode kit geometry to a GLB\n";

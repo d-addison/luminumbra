@@ -151,6 +151,15 @@
         }
       }
     },
+    "shortLods": {
+      "$ref": "#/$defs/lods",
+      "maxItems": 4,
+      "items": {
+        "properties": {
+          "level": { "maximum": 3 }
+        }
+      }
+    },
     "biomePart": {
       "type": "object",
       "additionalProperties": false,
@@ -174,12 +183,23 @@
           "$ref": "#/$defs/id"
         },
         "lods": {
-          "$ref": "#/$defs/lods"
+          "$ref": "#/$defs/shortLods"
         }
       }
     },
     "propPart": {
       "type": "object",
+      "if": {
+        "properties": {
+          "prop": {
+            "required": ["morph"],
+            "properties": { "morph": { "const": true } }
+          }
+        }
+      },
+      "then": {
+        "properties": { "lods": { "$ref": "#/$defs/shortLods" } }
+      },
       "additionalProperties": false,
       "required": [
         "id",

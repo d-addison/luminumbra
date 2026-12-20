@@ -5714,6 +5714,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
     def test_both_bake_consumers_validate_before_publishing(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")
         render = block(source, "RenderAtlas(const std::string&")
+        self.assertIn("MeshLoader::Read(ImpostorBakeMeshPath(full), true)", render)
         adapter = read(CLIENT / "rendering/rhi/gl/AtlasBake.cpp")
         bake = block(adapter, "BakedAtlas Gl::bake_atlas(")
         self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", bake)), 1)

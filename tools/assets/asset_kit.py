@@ -45,6 +45,7 @@ MIN_FOOTPRINT_AREA = 1e-6
 MIN_HULL_VOLUME = 1e-9
 POINT_EPSILON = 1e-9
 MAX_BUNDLES = 16
+LOD4_MAX_TRIANGLES = 600
 MAX_FOOTPRINT_VERTICES = 32
 MAX_PROXIES = 8
 MAX_HULL_POINTS = 32
@@ -306,7 +307,8 @@ def check_detail(part, level, triangles, edge):
     caps, limit = detail_budget(part)
     where = f"{part['id']} LOD{level}"
     if part["kind"] == "prop" or level == 4:
-        require(triangles <= caps[level], f"triangle budget exceeded {where} limit {caps[level]}")
+        require(triangles <= caps[level] and (level != 4 or triangles > 0),
+                f"triangle budget exceeded {where} limit {caps[level]}")
     if limit is not None:
         require(edge <= limit, f"texture budget exceeded {where} limit {limit}")
 
@@ -460,6 +462,7 @@ def load_manifest(
             lod_files.add(name)
         if is_prop:
             fracture = check_prop(part["prop"], materials, file_names)
+            require(len(lods) < 5 or not part["prop"].get("morph"), f"invalid LOD count {part_id}")
             if fracture:
                 require(fracture not in fracture_files, f"fracture GLB shared by two parts {fracture}")
                 fracture_files.add(fracture)
