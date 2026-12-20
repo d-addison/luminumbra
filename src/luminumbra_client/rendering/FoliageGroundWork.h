@@ -158,11 +158,12 @@ struct FoliagePlacement {
             }
             pick -= key.weight;
         }
-        auto index = chosen->first;
-        if (chosen->count > 1) {
+        const auto& cards = chosen->variants(hash);
+        auto index = cards.first;
+        if (cards.count > 1) {
             float variant = foliage_hash_unit(foliage_splitmix64(hash ^ 0x56415249414E5401ull)) *
-                            chosen->variant_weight;
-            while (index + 1 < chosen->first + chosen->count &&
+                            cards.variant_weight;
+            while (index + 1 < cards.first + cards.count &&
                    variant >= cover->cards[index].density_weight) {
                 variant -= cover->cards[index++].density_weight;
             }

@@ -41,7 +41,8 @@ CoverCard Card(const Json& node, const std::string& key) {
 GroundCover GroundCover::Compile(const Json& document,
                                  const World::BiomeTable* biomes,
                                  int world_seed,
-                                 std::optional<glm::vec2> route) {
+                                 std::optional<glm::vec2> route,
+                                 const Client::App::WorldContentKit* kit) {
     GroundCover table;
     // Standalone previews without a biome table retain their explicit palette.
     if (!biomes) {
@@ -69,7 +70,8 @@ GroundCover GroundCover::Compile(const Json& document,
     table.seed = (1ull << 32) | static_cast<std::uint32_t>(world_seed);
     table.spawn = route;
     std::map<std::string, CoverKey> groups;
-    std::set<std::string> parts, sounds;
+    std::map<std::string, std::string> profilesByPart;
+    std::set<std::string> sounds;
     const auto& profiles = cover.at("profiles");
     Require(profiles.is_object() && !profiles.empty(), "missing cover profiles");
     for (const auto& [key, profile] : profiles.items()) {
@@ -77,7 +79,7 @@ GroundCover GroundCover::Compile(const Json& document,
         const auto sound = profile.at("sound_id").get<std::string>();
         const auto event = profile.at("rustle").get<std::string>();
         const auto levels = profile.at("lod_count").get<std::size_t>();
-        Require(!part.empty() && parts.insert(part).second && !sound.empty() &&
+        Require(!part.empty() && profilesByPart.emplace(part, key).second && !sound.empty() &&
                     sounds.insert(sound).second && !event.empty() && levels >= 1 && levels <= 4,
                 "invalid cover binding " + key);
         const auto& variants = profile.at("variants");
@@ -119,6 +121,24 @@ GroundCover GroundCover::Compile(const Json& document,
         Require(std::isfinite(group.variant_weight), "variant weight overflow " + key);
         groups.emplace(key, group);
     }
+    if (kit) {
+        // Resolve the part layer once. Each selected part keeps its own cards and rustle.
+        for (const auto& [key, pool] : kit->variations.cover) {
+            Require(groups.contains(key), "unknown cover profile " + key);
+            auto& group = groups.at(key);
+            group.variation = pool;
+            for (const auto& entry : pool->pool) {
+                Require(profilesByPart.contains(entry.part), "missing cover part " + entry.part);
+                const auto& member = groups.at(profilesByPart.at(entry.part));
+                const auto& card = table.cards.at(member.first);
+                const auto& part = kit->parts.at(entry.part);
+                Require(part.kind == "scatter" && part.soundId == card.sound.soundId &&
+                            part.lodGlbs.size() == card.sound.lodCount,
+                        "invalid cover part " + entry.part);
+                group.members.push_back(member);
+            }
+        }
+    }
     for (const auto& biome : biomes->biomes()) {
         auto& row = table.rows[biome.id];
         const auto& approved = cover.at("biomes").at(biome.name);
@@ -129,6 +149,11 @@ GroundCover GroundCover::Compile(const Json& document,
             const auto& group = groups.at(name);
             Require(approved.at(row.keys.size()) == table.cards[group.first].part,
                     "wrong-biome plant " + name + " in " + biome.name);
+            for (const auto& member : group.members) {
+                const auto& part = table.cards.at(member.first).part;
+                Require(std::find(approved.begin(), approved.end(), part) != approved.end(),
+                        "wrong-biome plant " + part + " in " + biome.name);
+            }
             row.keys.push_back(group);
             row.total += group.weight;
         }

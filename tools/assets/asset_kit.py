@@ -7,7 +7,7 @@ here passes the engine loader's manifest checks. Biome binding needs the atlas a
 the engine. Standard library only.
 
 Usage:
-    asset_kit.py MANIFEST.json [--glb-dir DIR] [--materials physical_materials.json]
+    asset_kit.py MANIFEST.json [--glb-dir DIR] [--materials FILE] [--variations FILE]
     asset_kit.py --merge BUNDLE1.json BUNDLE2.json ... [--materials ...]
 """
 
@@ -451,6 +451,125 @@ def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     return merged
 
 
+VARIATION_GROUPS = ("cover", "canopy", "vignette_slots", "loot", "soundscape")
+
+
+def _variation_json(text: str) -> Any:
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, f"duplicate JSON key {key}")
+            result[key] = value
+        return result
+
+    def finite(token):
+        value = float(token)
+        require(math.isfinite(value), "invalid variation JSON")
+        return value
+
+    def check_tree(value, depth=0):
+        require(depth <= 32, "kit JSON nesting exceeds limit")
+        if isinstance(value, dict):
+            for key, child in value.items():
+                key.encode("utf-8")
+                check_tree(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value:
+                check_tree(child, depth + 1)
+        elif isinstance(value, str):
+            value.encode("utf-8")
+
+    require("\x00" not in text, "embedded zero byte in kit JSON")
+    try:
+        data = json.loads(text.removeprefix("\ufeff"), object_pairs_hook=unique,
+                          parse_int=finite, parse_float=finite, parse_constant=finite)
+        check_tree(data)
+        return data
+    except RecursionError as error:
+        raise KitError("kit JSON nesting exceeds limit") from error
+    except (json.JSONDecodeError, UnicodeError) as error:
+        raise KitError("invalid variation JSON") from error
+
+
+def _check_variation(row: dict, parts: dict) -> None:
+    pool = row["pool"]
+    require(isinstance(pool, list) and pool, "expected variation pool")
+    seen = set()
+    total = 0.0
+    for entry in pool:
+        fields(entry, ("part", "weight"))
+        part = ident(entry, "part")
+        require(part in parts, f"unknown variation part {part}")
+        require(part not in seen, f"duplicate variation part {part}")
+        seen.add(part)
+        total += number(entry["weight"], 0, sys.float_info.max, "variation weight")
+        require(math.isfinite(total), "variation weight overflow")
+    require(total > 0, "zero variation weight total")
+    tint = row["tint_ramp"]
+    require(isinstance(tint, list) and len(tint) == 2, "tint_ramp needs 2 colors")
+    for color in tint:
+        vec3(color, 0, 1, "tint_ramp")
+    for key, lo, hi in (("wear_range", 0, 1), ("scale_range", 0.01, 10)):
+        bounds = row[key]
+        require(isinstance(bounds, list) and len(bounds) == 2, f"{key} needs 2 numbers")
+        low, high = (number(v, lo, hi, key) for v in bounds)
+        require(low <= high, f"{key} is reversed")
+    season = row["season_ramp"]
+    require(isinstance(season, list) and len(season) == 4, "season_ramp needs 4 numbers")
+    for sample in season:
+        number(sample, 0, 1, "season_ramp")
+
+
+def load_variation_sets(kit: dict, text: str) -> dict[str, dict]:
+    """Resolve a sidecar against a load_manifest or merge_bundles summary."""
+    require(kit["bundle"]["count"] == 1, "merge bundles before variation binding")
+    data = _variation_json(text)
+    fields(data, ("schema", "kit_id", "sets", "bindings"))
+    require(data["schema"] == "luminumbra.variation_set.v1", "unsupported variation schema")
+    require(data["kit_id"] == kit["kit_id"], "variation kit_id mismatch")
+    rows = data["sets"]
+    require(isinstance(rows, list) and rows, "expected variation sets")
+    sets = {}
+    for row in rows:
+        fields(row, ("id", "pool", "tint_ramp", "wear_range", "scale_range", "season_ramp"))
+        name = ident(row, "id")
+        require(name not in sets, f"duplicate variation set {name}")
+        _check_variation(row, kit["parts"])
+        sets[name] = row
+
+    bindings = data["bindings"]
+    fields(bindings, (), VARIATION_GROUPS)
+    result = {"sets": sets}
+    for group in VARIATION_GROUPS:
+        refs = bindings.get(group, {})
+        require(isinstance(refs, dict), "expected variation bindings")
+        result[group] = {}
+        for key, name in sorted(refs.items()):
+            require(identifier(key), "invalid variation binding")
+            require(identifier(name), "invalid variation set reference")
+            require(name in sets, f"unknown variation set {name}")
+            result[group][key] = sets[name]
+    return result
+
+
+def select_variation(row: dict, seed: int) -> str:
+    """Mirror VariationSet::selectIndex, including ordered binary64 addition."""
+    mask = (1 << 64) - 1
+    bits = (seed + 0x9E3779B97F4A7C15) & mask
+    bits = ((bits ^ (bits >> 30)) * 0xBF58476D1CE4E5B9) & mask
+    bits = ((bits ^ (bits >> 27)) * 0x94D049BB133111EB) & mask
+    draw = ((bits ^ (bits >> 31)) >> 11) / (1 << 53)
+    total = 0.0
+    for entry in row["pool"]:
+        total += entry["weight"]
+    cumulative = 0.0
+    for entry in row["pool"]:
+        cumulative += entry["weight"]
+        if draw < cumulative / total:
+            return entry["part"]
+    raise KitError("invalid variation weight total")
+
+
 def read_manifest(path: Path) -> Any:
     return physical_materials.strict_loads(Path(path).read_text(encoding="utf-8"))
 
@@ -475,6 +594,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--glb-dir", type=Path, help="directory holding the kit GLBs, checked against the digests")
     parser.add_argument("--materials", type=Path, help="physical_materials.json; required for prop parts")
     parser.add_argument("--matlib", nargs=2, metavar=("DIR", "SHA256"))
+    parser.add_argument("--variations", type=Path, help="variation_set.v1 sidecar for the complete kit")
     parser.add_argument("--merge", action="store_true", help="treat the manifests as every bundle of one split kit")
     args = parser.parse_args(argv)
     try:
@@ -491,9 +611,12 @@ def main(argv: list[str] | None = None) -> int:
             glbs = read_glbs(manifest, args.glb_dir) if args.glb_dir else None
             summaries.append(load_manifest(manifest, glbs, materials, library))
         if args.merge:
-            merge_bundles(summaries)
-        elif len(summaries) != 1:
-            raise KitError("pass --merge to validate several bundles together")
+            kit = merge_bundles(summaries)
+        else:
+            require(len(summaries) == 1, "pass --merge to validate several bundles together")
+            kit = summaries[0]
+        if args.variations:
+            load_variation_sets(kit, args.variations.read_text(encoding="utf-8"))
     except (ValueError, OSError, RecursionError) as error:
         print(f"asset kit: {error}", file=sys.stderr)
         return 1
