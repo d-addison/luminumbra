@@ -103,6 +103,51 @@ def scene(doc, *, single=False):
     return parent, world
 
 
+def texture_edge(doc, binary):
+    """Read embedded map dimensions without inflating the pixels."""
+    edge = 0
+    for image in doc.get("images", []):
+        index = image.get("bufferView")
+        require("uri" not in image and integer(index, 0, len(doc["bufferViews"]) - 1), "image.external")
+        view = doc["bufferViews"][index]
+        start, length = view.get("byteOffset", 0), view["byteLength"]
+        require(integer(start) and integer(length, 24) and start + length <= len(binary), "image.header")
+        header = binary[start : start + min(length, 28)]
+        if header[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR":
+            width, height = struct.unpack_from(">II", header, 16)
+        else:
+            require(len(header) >= 28 and header[:12] == b"\xabKTX 20\xbb\r\n\x1a\n", "image.header")
+            width, height = struct.unpack_from("<II", header, 20)
+        require(width and height, "image.header")
+        edge = max(edge, width, height)
+    return edge
+
+
+def indexed_triangles(doc):
+    """Count the same indexed draws as the compiler, including instanced meshes."""
+    counts = []
+    for mesh in doc["meshes"]:
+        triangles = 0
+        for primitive in mesh["primitives"]:
+            index = primitive["indices"]
+            require(integer(index, 0, len(doc["accessors"]) - 1), "primitive.indexed")
+            n = doc["accessors"][index]["count"]
+            require(integer(n, 3) and n % 3 == 0 and primitive.get("mode", 4) == 4, "index.count")
+            triangles += n // 3
+        counts.append(triangles)
+    if not doc.get("nodes") and not doc.get("scenes"):
+        return sum(counts)
+    _, world = scene(doc)
+    total = 0
+    for i in world:
+        node = doc["nodes"][i]
+        if "mesh" in node:
+            require(integer(node["mesh"], 0, len(counts) - 1), "node.mesh")
+            total += counts[node["mesh"]]
+    require(total > 0, "node.scene")
+    return total
+
+
 def preflight(data):
     """Bound all decoded lanes before the SDK validator populates its cache."""
     require(len(data) <= 256 * MIB, "file.limit")

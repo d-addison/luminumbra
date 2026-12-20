@@ -270,7 +270,7 @@ class KitLods(unittest.TestCase):
         part["lods"] = [{"level": 0, "glb": "panel.glb"}]
         for level in range(1, levels):
             name = f"custom{level}.glb"
-            panel(self.source / name, (0, 11, 8, 6)[level])
+            panel(self.source / name, (0, 11, 8, 6, 4)[level])
             part["lods"].append({"level": level, "glb": name})
         doc["glbs"] = {p.name: parts.file_digest(p) for p in self.source.glob("*.glb")}
         raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
@@ -370,6 +370,13 @@ class KitLods(unittest.TestCase):
         self.assertEqual(rows[1]["material_glb"], "custom1.glb")
         self.assertNotIn("generator_version", rows[1])
         self.assertEqual(rows[2]["material_glb"], "panel.glb")
+
+    def test_authored_tail_is_compiled_and_measured(self):
+        kit, tree = self.bundle(5)
+        rows = parts.admit(kit, tree, None, PROCESSOR)["parts"]["panel"]
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[4]["triangles"], 96)
+        self.assertFalse(rows[4]["generated"])
 
     def test_fully_authored(self):
         kit, tree = self.bundle(4)

@@ -42,7 +42,7 @@ def part(*materials, morph=False):
     return doc, binary
 
 
-def texture(fixture, slot, pixels, *, coord=0, width=None):
+def texture(fixture, slot, pixels, *, coord=0, width=None, repeats=1):
     doc, binary = fixture
     width = width or len(pixels)
 
@@ -51,9 +51,9 @@ def texture(fixture, slot, pixels, *, coord=0, width=None):
 
     rows = b"".join(b"\0" + b"".join(bytes(pixel) for pixel in pixels[i:i + width])
                     for i in range(0, len(pixels), width))
-    header = struct.pack(">IIBBBBB", width, len(pixels) // width, 8, 6 if len(pixels[0]) == 4 else 2, 0, 0, 0)
+    header = struct.pack(">IIBBBBB", width, len(pixels) // width * repeats, 8, 6 if len(pixels[0]) == 4 else 2, 0, 0, 0)
     png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
-           + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+           + chunk(b"IDAT", zlib.compress(rows * repeats)) + chunk(b"IEND", b""))
     binary += b"\0" * (-len(binary) % 4)
     doc["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(png)})
     doc.setdefault("images", []).append({"mimeType": "image/png", "bufferView": len(doc["bufferViews"]) - 1})

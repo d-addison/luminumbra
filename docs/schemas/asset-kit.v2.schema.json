@@ -106,7 +106,7 @@
     "lods": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 4,
+      "maxItems": 5,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -118,10 +118,15 @@
           "level": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 3
+            "maximum": 4
           },
           "glb": {
             "$ref": "#/$defs/glb"
+          },
+          "max_deviation_m": {
+            "description": "Maximum deviation from LOD0 in metres. Declared values must be finite and non-decreasing by level.",
+            "type": "number",
+            "exclusiveMinimum": 0
           }
         }
       }
@@ -172,6 +177,14 @@
         },
         "lods": {
           "$ref": "#/$defs/lods"
+        },
+        "detail_role": {
+          "enum": ["placed", "held"],
+          "default": "placed"
+        },
+        "detail_tier": {
+          "enum": ["default", "hero"],
+          "default": "default"
         },
         "prop": {
           "$ref": "#/$defs/prop"

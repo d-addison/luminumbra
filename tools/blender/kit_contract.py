@@ -6,11 +6,34 @@ import hashlib
 import json
 import math
 import re
+import sys
 
 MIB = 1 << 20
 ID = re.compile(r"[a-z][a-z0-9_]{0,63}")
 GLB = re.compile(r"(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\.glb")
 SHA = re.compile(r"[a-f0-9]{64}")
+
+
+TRIANGLES = {
+    ("placed", "default"): (12000, 7200, 4200, 2400, 600),
+    ("placed", "hero"): (24000, 14400, 8400, 4800, 600),
+    ("held", "default"): (30000, 18000, 10500, 6000, 600),
+    ("held", "hero"): (60000, 36000, 21000, 12000, 600),
+}
+
+
+def detail_budget(part):
+    role, tier = part.get("detail_role", "placed"), part.get("detail_tier", "default")
+    # Placed sets are sized by density. A 4k set requires hero opt-in.
+    if role == "held":
+        edge = 4096 if tier == "hero" else 2048
+    else:
+        edge = None if tier == "hero" else 4096 - 1
+    return TRIANGLES[role, tier], edge
+
+
+def valid_deviation(value, previous):
+    return type(value) in (int, float) and 0 < value <= sys.float_info.max and value >= previous
 
 
 class Refusal(ValueError):
@@ -58,8 +81,9 @@ def parse(data, rule="json.invalid"):
         raise Refusal(rule) from None
 
 
-def fields(row, keys, rule="rig.fields"):
-    require(isinstance(row, dict) and row.keys() == set(keys.split()), rule)
+def fields(row, keys, rule="rig.fields", optional=()):
+    required = set(keys.split())
+    require(isinstance(row, dict) and required <= row.keys() <= required.union(optional), rule)
 
 
 def identifier(value, rule="rig.id"):

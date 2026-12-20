@@ -18,7 +18,8 @@ import zipfile
 import zlib
 
 if __package__ in (None, "") and not hasattr(globals().get("__loader__"), "archive"):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    here = Path(__file__).resolve().parent
+    sys.path[:0] = [str(here), str(here.parent / "assets")]
 
 from kit_contract import (
     MIB,
@@ -34,12 +35,15 @@ from kit_contract import (
     parse,
     require,
 )
-from kit_geometry import preflight, readback, sdk_piece
+from kit_geometry import preflight, readback, sdk_piece, texture_edge
+import asset_kit
 import prop_rig
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MODULES = ("kit_check.py", "kit_contract.py", "kit_geometry.py", "prop_rig.py", "validate_glb.py")
-PROFILES = ("auto", "asset_kit.v1", "prop_rig.v1", "ordinary", "rigid", "skinned", "static_morph")
+ASSET_MODULES = ("asset_kit.py", "physical_materials.py")
+MANIFESTS = ("asset_kit.v1", "asset_kit.v2", "prop_rig.v1")
+PROFILES = ("auto", *MANIFESTS, "ordinary", "rigid", "skinned", "static_morph")
 CHECKS = (
     "asset_kit.v1.fields_ids_sounds_lods",
     "biome_content.v1.ordered_join",
@@ -51,7 +55,9 @@ CHECKS = (
     "glb.skin_lanes_ancestors_animation_targets",
     "piece.node_local_draws_bounds",
     "static_morph.lmor_v1_defaults_endpoints",
-    "prop_rig.v1.four_placed_lods",
+    "asset_kit.v2.prop_fields_lods",
+    "prop.detail_role_tier_triangles_textures",
+    "prop_rig.v1.four_lods",
     "rig.pivots_sockets_basis",
     "rig.mass_shares_proxy_caps",
     "rig.joints_couplings_line_records",
@@ -67,8 +73,12 @@ def sources():
     archive = getattr(globals().get("__loader__"), "archive", None)
     if archive:
         with zipfile.ZipFile(archive) as bundle:
-            return {name: bundle.read("__main__.py" if name == MODULES[0] else name) for name in MODULES}
-    return {name: Path(__file__).with_name(name).read_bytes() for name in MODULES}
+            return {name: bundle.read("__main__.py" if name == MODULES[0] else name)
+                    for name in MODULES + ASSET_MODULES}
+    files = {name: Path(__file__).with_name(name).read_bytes() for name in MODULES}
+    assets = Path(__file__).resolve().parents[1] / "assets"
+    files.update({name: (assets / name).read_bytes() for name in ASSET_MODULES})
+    return files
 
 
 def package(files):
@@ -190,14 +200,17 @@ def native_load(executable, kind, data):
         raise OSError("invalid engine response") from error
 
 
-def piece(data, profile, native):
+def piece(data, profile, native, *, detail=False):
     doc, binary = preflight(data)
     morph = profile == "static_morph"
     if native:
         record = native_load(native, "static_morph" if morph else "ordinary", data)
     else:
         record = sdk_piece(doc, binary, morph)
-    return readback(record, profile)
+    result = readback(record, profile)
+    if detail and doc.get("images"):
+        result["texture_edge"] = texture_edge(doc, binary)
+    return result
 
 
 def review(files, entry, hashes, index_hash, pins_path):
@@ -264,7 +277,7 @@ def admit(args, tmp):
         require(
             args.mode == "candidate"
             and not args.world
-            and args.profile not in ("asset_kit.v1", "prop_rig.v1"),
+            and args.profile not in MANIFESTS,
             "input.profile",
         )
         with location(path=source.name):
@@ -304,17 +317,37 @@ def admit(args, tmp):
         parsed = parse(raw)
         schema = parsed.get("schema")
         rig = schema == "luminumbra.prop_rig.v1"
-        require(schema in ("luminumbra.asset_kit.v1", "luminumbra.prop_rig.v1"), "kit.schema")
+        v2 = schema == asset_kit.SCHEMA_V2
+        require(v2 or rig or schema == asset_kit.SCHEMA_V1, "kit.schema")
         require(args.profile in ("auto", schema.removeprefix("luminumbra.")), "input.profile")
+    materials = None
+    if (rig or v2) and "materials.json" in files:
+        with location(path="materials.json"):
+            material_bytes = load_file(files["materials.json"], MIB)
+            hashes["materials.json"] = digest(material_bytes)
+            ids = parse(material_bytes)
+            require(isinstance(ids, list) and len(set(map(identifier, ids))) == len(ids), "material.ids")
+            materials = set(ids)
+    with location(path=entry):
         if args.native:
             doc = native_load(args.native, "rig" if rig else "manifest", raw)
         else:
-            doc = parsed if rig else manifest(parsed)
+            doc = parsed if rig or v2 else manifest(parsed)
         if index:
             require(doc["kit_id"] == index["kit_id"], "set.manifest")
+        if v2:
+            try:
+                asset_kit.load_manifest(doc, materials=materials)
+            except asset_kit.KitError as error:
+                raise Refusal(str(error)) from None
         jobs = prop_rig.profiles(doc) if rig else dict.fromkeys(doc["glbs"], "ordinary")
+        props = [part for part in doc["parts"] if part["kind"] == "prop"] if v2 else []
+        for part in props:
+            if part["prop"].get("morph"):
+                for lod in part["lods"]:
+                    jobs[lod["glb"]] = "static_morph"
         expected = {entry, *jobs}
-        if rig:
+        if rig or props:
             expected.add("materials.json")
         if "receipt.json" in files:
             expected.add("receipt.json")
@@ -322,13 +355,6 @@ def admit(args, tmp):
         if missing:
             raise Refusal("file.missing", path=missing[0])
         require(expected == files.keys(), "file.unclaimed")
-    if rig:
-        with location(path="materials.json"):
-            raw = load_file(files["materials.json"], MIB)
-            hashes["materials.json"] = digest(raw)
-            ids = parse(raw)
-            require(isinstance(ids, list) and len(set(map(identifier, ids))) == len(ids), "material.ids")
-            materials = frozenset(ids)
     hashes.update(doc["glbs"])
     require(args.mode != "release" or args.pins is not None, "release.pins")
     if args.mode == "release" or "receipt.json" in files:
@@ -344,12 +370,20 @@ def admit(args, tmp):
             total += len(data)
             require(total <= 4096 * MIB, "set.limit")
             require(digest(data) == hashes[path], "file.digest")
-            assets[path] = piece(data, profile, args.native)
+            assets[path] = piece(data, profile, args.native, detail=rig or v2)
+    if v2:
+        for part in doc["parts"]:
+            for lod in part["lods"]:
+                asset = assets[lod["glb"]]
+                try:
+                    asset_kit.check_detail(part, lod["level"], asset["triangles"], asset.get("texture_edge", 0))
+                except asset_kit.KitError as error:
+                    raise Refusal(str(error), path=lod["glb"]) from None
     result = {"manifest": doc, "assets": assets}
     if args.world:
         atlas, bindings, expected = args.world
         with location(path=entry):
-            require(not rig, "input.profile")
+            require(not rig and not v2, "input.profile")
             result["world"] = biome_join(
                 doc, parse(load_file(Path(atlas), MIB)), parse(load_file(Path(bindings), MIB)), expected
             )
