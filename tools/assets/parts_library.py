@@ -397,7 +397,7 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
             command.extend(kit.part_sound)
         subprocess.run(command, check=True)
     # Mixed morph bundles compile static members individually.
-    tails = {lod["glb"] for part in manifest["parts"] for lod in part["lods"] if lod["level"] == 4}
+    tails = {lod["glb"] for part in manifest.get("parts", ()) for lod in part["lods"] if lod["level"] == 4}
     for name, (profile, finishes, direct) in profiles.items():
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.

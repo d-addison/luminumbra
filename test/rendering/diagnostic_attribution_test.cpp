@@ -3080,8 +3080,8 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Before(submit, "batch.write_identity(draw)", "glDrawElements,");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
-    // Re-pinned for the specular AA roughness widening of mapped normals.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x044bf6acd7907c14ull);
+    // Re-pinned for the specular AA roughness widening and finish glow bloom threshold updates.
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x0dd5966783d161eaull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");
@@ -3597,7 +3597,7 @@ TEST(DiagnosticAttribution, PlantBatchWritesItsUploadedIdentityAtTheOriginalSubm
     Contains(draw, ".generated_mesh = mesh_key");
     EXPECT_LT(draw.find("capture->write("), draw.find("draw_scene(*draw)"));
     EXPECT_EQ(Count(draw, "draw_scene(*draw)"), 1u);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xe3221074e12d5be0ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x64a031196ac79a17ull);
     const auto fragment = Read("res/shaders/plant_procgen.frag");
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x359792e6b6b2b51bull);
     Contains(fragment, "layout (location = 6) out uvec4 gDiagnosticIds;");
@@ -4151,7 +4151,7 @@ TEST(DiagnosticAttribution, ParticleBatchAttributesAllEmitterKindsAtTheOriginalD
     EXPECT_EQ(Count(shader, "discard;"), 2u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_LT(shader.find("FragColor = finalColor;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0xd0d92988a596ae16ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0x419397c1f0e8a360ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xd605807f6f03e791ull);
 }
 

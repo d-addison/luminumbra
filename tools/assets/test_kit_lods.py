@@ -300,7 +300,7 @@ class KitLods(unittest.TestCase):
         result = self.emit("--matlib", library, pin, REGISTRY)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / "panel.lmesh.textures.json").is_file())
-        self.assertEqual(len(list(self.root.glob("*.lmesh"))), 4)
+        self.assertEqual(len(list(self.root.glob("*.lmesh"))), len(PANEL_MESHES))
         self.assertFalse(list(self.root.glob("*.matlib.json")))
 
     def test_library_refusals_leave_no_outputs(self):
