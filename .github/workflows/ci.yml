@@ -921,6 +921,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     outputs:
+      comparison_base: ${{ steps.compare-base.outputs.sha }}
       sharded: ${{ steps.strict.outputs.sharded }}
       matrix: ${{ steps.strict.outputs.matrix }}
       scenes: ${{ steps.shader-scenes.outputs.needs_shader_scenes }}
@@ -1119,6 +1120,9 @@ jobs:
     name: Strict diagnostics / ${{ matrix.compiler }} shard ${{ matrix.index }}
     needs: fast-compile
     if: needs.fast-compile.outputs.sharded == 'true'
+    permissions:
+      contents: read
+      issues: read
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
@@ -1132,8 +1136,26 @@ jobs:
       - name: Record the job start
         shell: bash
         run: echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Find the nightly tracking issue
+        id: tracker
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The summary can still link the label when the issue does not exist yet.
+          endpoint="repos/$GITHUB_REPOSITORY/issues?state=all&labels=strict-sweep&direction=asc"
+          query='[.[] | select(.pull_request == null and .user.login == "github-actions[bot]"
+            and .title == "Nightly strict diagnostics on devel")][0].number'
+          if number=$(timeout 15s gh api "$endpoint" --jq "$query") &&
+             [[ "$number" =~ ^[1-9][0-9]*$ ]]; then
+            echo "number=$number" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Select pinned Linux toolchain
         shell: bash
         run: python3 -I -B tools/ci/image/runner.py select
@@ -1150,26 +1172,15 @@ jobs:
         env:
           COMPILER: ${{ matrix.compiler }}
           SCENES: ${{ needs.fast-compile.outputs.scenes }}
-        run: |
-          case "$COMPILER" in
-            gcc) cc=gcc; cxx=g++ ;;
-            clang) cc=clang-18; cxx=clang++-18 ;;
-            *) exit 1 ;;
-          esac
-          python3 -I -B tools/ci/rmlui_source.py init --root build/strict
-          cmake -C scratch/offline-init.cmake -S . -B build/strict -G Ninja "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON \
-            -DLUMINUMBRA_SHADER_SCENES="$SCENES" \
-            -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DLUMINUMBRA_BUILD_TOOLS=ON \
-            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_RECOVERY_LAB=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
-            -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cxx"
-          cmake --build build/strict --target glad --parallel 1
+        run: bash tools/ci/configure_strict.sh "$COMPILER" build/strict "$SCENES"
       - name: Analyze every pair in the shard
         env:
           COMPILER: ${{ matrix.compiler }}
           SHARD: ${{ toJSON(matrix) }}
+          CI_BASE_SHA: ${{ needs.fast-compile.outputs.comparison_base }}
+          CI_STRICT_ISSUE: ${{ steps.tracker.outputs.number }}
         run: |
-          python3 -I -B tools/ci/strict_ratchet.py --shard "$SHARD" \
+          python3 -I -B tools/ci/strict_ratchet.py --shard "$SHARD" --base-ref "$CI_BASE_SHA" \
             "--$COMPILER-build-dir" build/strict --jobs 2 --time-budget-seconds 600 \
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
 

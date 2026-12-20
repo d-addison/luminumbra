@@ -30,7 +30,8 @@ A header selection that the configure provenance cannot prove falls back, in
 changed_tus.select, to every unit. The ratchet does not follow that fallback: it
 analyzes the units whose dependency scan includes a changed input, which is what
 it documents. In CI --shard-output emits an Actions matrix for oversized
-selections. Each --shard worker analyzes its entire list in one compiler's
+selections. With --all it always emits the complete GCC and Clang matrix.
+Each --shard worker analyzes its entire list in one compiler's
 database. No deferral record excuses pairs in this mode. Without a matrix,
 above --max-pairs the local ratchet samples up to --max-pairs in path
 then compiler order, sized to the time left after selection. A clean sample
@@ -361,6 +362,32 @@ def compare(observed: Counter, allowed: Counter, analyzed: set[tuple[str, str]],
                 errors.append(f"stale baseline: {tu} [{compiler}] {path} -W{option} (x{left}, {why}); "
                               f"run tools/ci/strict_ratchet.py --shrink-only")
     return errors
+
+
+def shard_summary(root: Path, base_ref: str, new: Counter) -> str:
+    """Annotate excess counts by diagnostic file without changing the verdict."""
+    changed = None
+    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and base_ref:
+        try:
+            changed = CT.changed_paths(root, base_ref, False, False)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"strict ratchet: cannot determine PR paths: {error}", file=sys.stderr)
+
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    repository = os.environ.get("GITHUB_REPOSITORY", "d-addison/luminumbra")
+    number = os.environ.get("CI_STRICT_ISSUE", "")
+    # Before the first nightly failure the label link will find the issue once created.
+    url = f"{server}/{repository}/issues"
+    url += f"/{number}" if re.fullmatch(r"[1-9][0-9]*", number) else "?q=is%3Aissue+label%3Astrict-sweep"
+    rows = []
+    for (unit, compiler, path, option), count in sorted(new.items()):
+        detail = f"{path} -W{option} (x{count}) in {unit} [{compiler}]"
+        safe = json.dumps(detail)[1:-1].replace("`", r"\u0060")
+        row = f"- `{safe}`"
+        if changed is not None and root / path not in changed:
+            row += f" — inherited from devel ([tracking issue]({url}))"
+        rows.append(row)
+    return "\n" + "\n".join(rows) + "\n"
 
 
 def shrink(allowed: Counter, observed: Counter, analyzed: set[tuple[str, str]], root: Path) -> Counter:
@@ -915,6 +942,7 @@ def run(args, root: Path) -> int:
     budget = Budget(budget_total, started)
     CT._ACTIVE_BUDGET = budget
     summary = {"status": "failed"}
+    details = ""
     try:
         if used is not None:
             budget.log(f"{used:.0f}s of the job already used; time budget {budget_total:g}s")
@@ -951,9 +979,12 @@ def run(args, root: Path) -> int:
                 raise RatchetError(f"--refresh-deferral {args.refresh_deferral}: only schema 1 records pin a "
                                    "fingerprint; extend a schema 2 review with --write-reviewed-override")
         ordinary_diff = not (args.all or args.tu or args.seed or args.shrink_only or writing or refreshing)
+        sweep = args.all and args.shard_output is not None
         if args.shard is not None or args.shard_output is not None:
-            if not ordinary_diff or args.max_pairs > DEFAULT_MAX_PAIRS:
-                raise RatchetError("sharding requires a diff and cannot increase the pair limit")
+            if sweep and (args.seed or args.shrink_only or writing):
+                raise RatchetError("a full matrix cannot write a baseline or review")
+            if not (ordinary_diff or sweep) or args.max_pairs > DEFAULT_MAX_PAIRS:
+                raise RatchetError("invalid sharding mode or increased pair limit")
             if args.shard is not None:
                 ordinary_diff = False
         promotion = promotion_base(root) if args.committed_only and ordinary_diff else None
@@ -1001,7 +1032,9 @@ def run(args, root: Path) -> int:
         selected = len(units)
         if args.shard is not None and selected != expected_commands:
             raise RatchetError("shard compile command count changed since selection")
-        if args.shard_output is not None and selected > args.max_pairs:
+        if sweep and {label for label, _ in units} != set(COMPILERS):
+            raise RatchetError("a full matrix needs in-scope units for both GCC and Clang")
+        if args.shard_output is not None and (sweep or selected > args.max_pairs):
             count = write_matrix(args.shard_output, root, units, args.max_pairs)
             summary.update(status="sharded", selected_pairs=selected, shards=count)
             print(f"strict ratchet: assigned all {selected} compiler-unit pairs to {count} shards")
@@ -1101,6 +1134,10 @@ def run(args, root: Path) -> int:
         errors = compare(observed, allowed, analyzed, root)
         if errors:
             print("\n".join(errors), file=sys.stderr)
+            if args.shard is not None and args.summary_file is not None:
+                excess = observed - allowed
+                if excess:
+                    details = shard_summary(root, args.base_ref, excess)
             print(f"strict ratchet: {len(errors)} violation(s) over {len(analyzed)} compiler-unit pairs"
                   + (f" (selection of {selected} pairs deferred past them)" if deferred else ""),
                   file=sys.stderr)
@@ -1174,7 +1211,7 @@ def run(args, root: Path) -> int:
                 with args.summary_file.open("a", encoding="utf-8") as stream:
                     stream.write(f"### Strict diagnostics ratchet\n\nstatus: {summary['status']}; "
                                  + "; ".join(f"{k} {v}" for k, v in sorted(summary.items()) if k != "status")
-                                 + "\n")
+                                 + "\n" + details)
             except OSError as error:
                 print(f"strict ratchet: summary not written: {error}", file=sys.stderr)
 
@@ -1220,7 +1257,8 @@ def main(argv=None) -> int:
     parser.add_argument("--scan-file", type=Path, help="same-job dependency scans from changed_tus.py ci")
     parser.add_argument("--scan-sha256", help="digest from the fast-checks step output (committed-only)")
     sharding = parser.add_mutually_exclusive_group()
-    sharding.add_argument("--shard-output", type=Path, help="emit an Actions matrix instead of sampling a wide diff")
+    sharding.add_argument("--shard-output", type=Path,
+                          help="emit an Actions matrix for a wide diff or the entire scope with --all")
     sharding.add_argument("--shard", help="analyze one JSON matrix entry with its matching compile database")
     parser.add_argument("--max-pairs", type=positive_count, default=DEFAULT_MAX_PAIRS,
                         help="cap diff analysis at this many compiler-unit pairs, excluding reviewed "

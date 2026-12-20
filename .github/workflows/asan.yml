@@ -213,6 +213,9 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Use the restored compiler cache on the host and in the image
+        shell: bash
+        run: echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
       - name: Select pinned Linux toolchain
         shell: bash
         run: python3 -I -B tools/ci/image/runner.py select
@@ -263,7 +266,7 @@ jobs:
         continue-on-error: true
         run: |
           ccache -s || true
-          python3 -I -B tools/ci/ccache_report.py cleanups --label "Linux / GCC ASan shard ${{ matrix.shard }}/3" || true
+          python3 -I -B tools/ci/ccache_report.py cleanups --label "Linux / GCC ASan shard ${{ matrix.shard }}/5" || true
       - name: Clean compiler cache before saving
         if: ${{ matrix.shard == 1 && always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
