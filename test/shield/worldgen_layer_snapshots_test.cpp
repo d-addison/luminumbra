@@ -824,9 +824,7 @@ TEST(WorldGenLayerSnapshotTest, SpawnCollisionBootstrapPreparesWalkingStart) {
     }
 
     const glm::vec3 final_position = physics.get_player_position();
-    // Compare feet with the collider below their current position. The old
-    // centered capsule was embedded at spawn; a safely placed capsule follows
-    // this same downhill path, whose surface is below the original hill height.
+    // Check clearance against the collider directly below the settled feet.
     const auto support =
         physics.audio_raycast({final_position.x, terrain_height + 10.0f, final_position.z},
                               {final_position.x, terrain_height - 10.0f, final_position.z});
@@ -839,7 +837,7 @@ TEST(WorldGenLayerSnapshotTest, SpawnCollisionBootstrapPreparesWalkingStart) {
 
 TEST(WorldGenLayerSnapshotTest, DefaultWalkingSpawnRemainsSupportedAtClampedFrameStep) {
     const auto params = LoadPresetParams(SourceRoot() / "worlds/atlas/presets/default.json");
-    for (float dt : {1.0f / 60.0f, 0.05f}) {
+    for (float dt : {1.0f / 120.0f, 1.0f / 60.0f, 1.0f / 30.0f, 0.05f}) {
         SCOPED_TRACE(dt);
         SHIELD_WorldSystem world(nullptr, nullptr, params, kSeed);
         WaterSystem water(nullptr, &world);
@@ -854,16 +852,22 @@ TEST(WorldGenLayerSnapshotTest, DefaultWalkingSpawnRemainsSupportedAtClampedFram
         ASSERT_TRUE(surface.hit) << "walking start requires a real collider, not a creation count";
         ASSERT_NEAR(surface.hit_point.y, terrain_height, 0.02f);
         // Production camera spawn minus the local controller's 1.71 m eye height.
-        physics.create_player_controller({8.0f, terrain_height + 0.24f, 8.0f});
+        ASSERT_TRUE(physics.create_player_controller({8.0f, terrain_height + 0.24f, 8.0f}));
         float lowest_clearance = 1.0f;
         float highest_clearance = -1.0f;
+        Vec3 anchor{};
         for (int frame = 0; frame < 600; ++frame) {
             physics.update_player(glm::vec3(0.0f), false, 0.0f, dt);
             physics.update(dt);
             const auto feet = physics.get_player_position();
             ASSERT_TRUE(std::isfinite(feet.x) && std::isfinite(feet.y) && std::isfinite(feet.z));
-            // The current controller can slide downhill while idle. Compare its
-            // feet to the real collider at its current X/Z, not the original height.
+            // Allow the initial drop and contact recovery before measuring peak drift.
+            if (frame == 60)
+                anchor = feet;
+            if (frame >= 60) {
+                ASSERT_TRUE(physics.is_player_grounded()) << frame;
+                ASSERT_LE(glm::distance(feet, anchor), 0.001f) << frame;
+            }
             const auto support = physics.audio_raycast({feet.x, terrain_height + 10.0f, feet.z},
                                                        {feet.x, terrain_height - 100.0f, feet.z});
             ASSERT_TRUE(support.hit) << "frame " << frame;
