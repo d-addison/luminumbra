@@ -2662,7 +2662,7 @@ if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
         ../src/luminumbra_common/animation/MorphMesh.cpp
         ../src/luminumbra_common/core/FilesystemPath.cpp
         ../src/luminumbra_common/authoring/PrefabDigest.cpp)
-    target_include_directories(kit_loader PRIVATE ../src)
+    target_include_directories(kit_loader PRIVATE ../src ../include)
     target_include_directories(kit_loader SYSTEM PRIVATE ../vendor/cgltf)
     target_link_libraries(kit_loader PRIVATE nlohmann_json kit_mesh_codec)
     luminumbra_configure_first_party_target(kit_loader)
