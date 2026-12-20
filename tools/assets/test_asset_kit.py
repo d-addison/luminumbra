@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -200,6 +201,53 @@ class ShippedFixtureTests(unittest.TestCase):
         ak.load_manifest(manifest, materials=self.materials)
         prop["morph"] = True
         ak.load_manifest(manifest, materials=self.materials)
+
+
+class SpeciesVariantTests(unittest.TestCase):
+    @staticmethod
+    def kit(count):
+        manifest = ak.read_manifest(ATLAS_KIT)
+        manifest["schema"] = ak.SCHEMA_V2
+        names = ["oak"] + [f"oak_{i}" for i in range(1, count)]
+        manifest["species_variants"] = {"oak": names}
+        manifest["parts"] = [
+            {"id": name, "kind": "scatter", "sound_id": f"sound_{name}",
+             "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]}
+            for name in names
+        ]
+        return manifest
+
+    def test_species_count_and_inclusive_limits(self):
+        for count in (1, 2, 6):
+            with self.subTest(count=count), self.assertRaisesRegex(ak.KitError, "oak.*3 to 5"):
+                ak.load_manifest(self.kit(count))
+        for count in (3, 4, 5):
+            with self.subTest(count=count), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                kit = self.kit(count)
+                self.assertEqual(ak.load_manifest(kit)["species_variants"], kit["species_variants"])
+
+    def test_legacy_warns_until_strict_admission(self):
+        kit = ak.read_manifest(ATLAS_KIT)
+        with self.assertWarnsRegex(UserWarning, "fern.*3 to 5"):
+            self.assertEqual(ak.load_manifest(kit)["schema"], 1)
+        with self.assertRaisesRegex(ak.KitError, "3 to 5"):
+            ak.load_manifest(kit, strict=True)
+        kit["schema"] = ak.SCHEMA_V2
+        with self.assertRaisesRegex(ak.KitError, "3 to 5"):
+            ak.load_manifest(kit)
+
+    def test_unique_scatter_ownership(self):
+        for replacement in ("oak", "missing", "stone", 3):
+            kit = self.kit(4)
+            kit["parts"].append(ak.read_manifest(ATLAS_KIT)["parts"][0])
+            kit["species_variants"]["oak"][1] = replacement
+            with self.subTest(replacement=replacement), self.assertRaises(ak.KitError):
+                ak.load_manifest(kit)
+        kit = self.kit(4)
+        kit["species_variants"]["oak"].pop()
+        with self.assertRaisesRegex(ak.KitError, "oak_3"):
+            ak.load_manifest(kit)
 
 
 class SchemaTests(unittest.TestCase):

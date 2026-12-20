@@ -1,5 +1,6 @@
 #include "../support/ActiveRegionAcceptanceWorld.h"
 #include "app/ProcgenPalettes.h"
+#include "app/WorldContentKit.h"
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_common/ai/WildlifeFoliageSystem.h"
 #include "luminumbra_common/components/IrrigationComponents.h"
@@ -9,12 +10,15 @@
 #include "luminumbra_common/persistence/PlantPersistence.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
+#include "luminumbra_common/systems/PlantGrowthSystem.h"
+#include "rendering/Mesh.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -263,6 +267,63 @@ TEST_F(PlantVisualTest, FirstFrameAdmitsAtMost256PlantsAcrossRepeatedBakes) {
         EXPECT_EQ(pass.index_count(), remaining * perPlant);
         EXPECT_EQ(pass.enabled(), remaining > 0);
     }
+}
+
+TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSaveBytes) {
+    using namespace Luminumbra::Client::App;
+    Luminumbra::TestSupport::ActiveRegionAcceptanceWorld world(1);
+    Luminumbra::world::GameSession session;
+    world.Configure(session);
+    world.AdoptAuthority(session);
+    auto& reg = session.GetRegistry();
+    const auto plant = Plant(reg);
+    reg.get<C::TransformComponent>(plant).position = {256, 0, 256};
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+    const auto save = [&] {
+        return E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(reg));
+    };
+    const auto before = session.CaptureAuthorityHashes();
+    ASSERT_TRUE(before.capture);
+    ASSERT_FALSE(before.capture->composite.empty());
+    const auto bytes = save();
+    ASSERT_FALSE(bytes.empty());
+    WorldContentKit kit;
+    std::map<std::string, Luminumbra::Rendering::MeshPayload> meshes;
+    for (const auto* id : {"tuft", "tuft_b", "tuft_c", "tuft_d"}) {
+        kit.speciesVariants["tuft"].push_back(id);
+        const std::string glb = std::string(id) + ".glb";
+        kit.parts[id].lodGlbs.push_back(glb);
+        auto& mesh = meshes[glb];
+        mesh.vertices = {{{0, 0, 0}, {0, 0, 1}, {0, 0}},
+                         {{1, 0, 0}, {0, 0, 1}, {1, 0}},
+                         {{0, static_cast<float>(meshes.size()), 0}, {0, 0, 1}, {0, 1}}};
+        mesh.indices = {0, 1, 2};
+    }
+    std::vector<std::uint64_t> signatures;
+    for (const bool variants : {false, true, false}) {
+        state.live.bind_variants(variants ? kit : WorldContentKit{}, meshes);
+        pass.begin_plant_frame();
+        ASSERT_EQ(RebakeAllPlants(state, &pass, reg, state.sunDir, state.season), 1u);
+        signatures.push_back(pass.signature());
+        if (variants) {
+            const auto& id = kit.scatterPart("tuft", F::PlantSimulationId(reg, plant));
+            const auto& src = meshes.at(kit.parts.at(id).lodGlbs.front());
+            const auto vertices = Vertices();
+            ASSERT_EQ(vertices.size(), 3u);
+            EXPECT_NEAR(Height(),
+                        src.vertices.back().pos.y *
+                            glm::length(vertices.at(1).pos - vertices.front().pos),
+                        .001f);
+        } else {
+            EXPECT_GT(Vertices().size(), 3u);
+        }
+        const auto after = session.CaptureAuthorityHashes();
+        ASSERT_TRUE(after.capture);
+        EXPECT_EQ(after.capture->composite, before.capture->composite);
+        EXPECT_EQ(save(), bytes);
+    }
+    EXPECT_NE(signatures.front(), signatures.at(1));
+    EXPECT_EQ(signatures.front(), signatures.back());
 }
 
 TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
