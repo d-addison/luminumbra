@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <span>
 #include <stdexcept>
 
 namespace Luminumbra::Client::App {
@@ -59,6 +60,7 @@ namespace {
 namespace C = Luminumbra::Components;
 namespace F = luminumbra::foliage;
 using Rendering::PlantProcgenPass;
+using Rendering::Rhi::PlantScale;
 
 // Only the quantized appearance crosses the tick boundary. No ECS references,
 // field grids, pending bite events or elapsed render time enter the mesh cache.
@@ -75,7 +77,7 @@ struct PlantSnapshot {
     glm::vec3 sun;
     float season;
 
-    std::uint64_t signature() const {
+    std::uint64_t shape() const {
         auto hash = Core::kFnv1a64HistoricalBasis;
         auto mix = [&](std::uint64_t word) {
             hash = (hash ^ word) * 1099511628211ull;
@@ -84,16 +86,19 @@ struct PlantSnapshot {
         mix(species);
         mix(useProfile);
         mix(stage);
-        mix(static_cast<std::uint8_t>(band));
         for (const auto value : {position, tint, sun}) {
             for (int i = 0; i < 3; ++i)
                 mix(std::bit_cast<std::uint32_t>(value[i]));
         }
         for (const auto gene : genome.genes)
             mix(std::bit_cast<std::uint32_t>(gene));
-        mix(std::bit_cast<std::uint32_t>(scale));
         mix(std::bit_cast<std::uint32_t>(season));
         return hash;
+    }
+
+    std::uint64_t signature(std::uint64_t shapeKey) const {
+        const auto key = (shapeKey ^ static_cast<std::uint8_t>(band)) * 1099511628211ull;
+        return (key ^ std::bit_cast<std::uint32_t>(scale)) * 1099511628211ull;
     }
 };
 
@@ -189,15 +194,18 @@ void AppendPlant(PlantVisuals::Mesh& mesh,
         mesh.indices.push_back(base + index);
 }
 
-PlantVisuals::Mesh Bake(const PlantSnapshot& plant, std::uint64_t signature) {
+PlantVisuals::LiveMesh Bake(const PlantSnapshot& plant, std::uint64_t shape) {
     const auto seed =
         static_cast<std::uint32_t>(plant.id ^ ((plant.id & ~F::kLegacyPlantIdTag) >> 32));
     const float yaw = (static_cast<float>((seed * 2654435761u) >> 8) / 16777216.0f) * 6.2831853f;
-    const float scale = (0.6f + 1.8f * plant.genome.gene(C::PlantGene::MaxScale)) * plant.scale;
-    PlantVisuals::Mesh result;
-    result.signature = signature;
+    const float scale = 0.6f + 1.8f * plant.genome.gene(C::PlantGene::MaxScale);
+    PlantVisuals::LiveMesh result;
+    result.shape = shape;
+    result.signature = plant.signature(shape);
+    result.scale = plant.scale;
+    result.root = plant.position;
     AppendPlant(result,
-                {plant.position, glm::angleAxis(yaw, glm::vec3(0, 1, 0)), scale, plant.genome},
+                {glm::vec3(0), glm::angleAxis(yaw, glm::vec3(0, 1, 0)), scale, plant.genome},
                 static_cast<float>(plant.stage),
                 plant.sun,
                 plant.season,
@@ -205,54 +213,71 @@ PlantVisuals::Mesh Bake(const PlantSnapshot& plant, std::uint64_t signature) {
     return result;
 }
 
-// Merge in stable plant order. Recompute the difference from the latest tick
-// on every call, so deferred work cannot resurrect a harvest or a stale band.
+struct Changes {
+    std::array<PlantScale, PlantProcgenPass::kMaxChangesPerFrame> scales;
+    std::size_t count = 0;
+    bool rebuild = false;
+};
+
+// Merge in stable order, resuming at the first deferred ID. Reconcile against
+// this tick even when resuming so a harvested plant or stale band cannot return.
 void ApplyChanges(PlantVisuals& visuals,
                   PlantProcgenPass& pass,
-                  const std::vector<PlantSnapshot>& snapshot) {
-    struct Change {
-        std::uint64_t id;
-        const PlantSnapshot* plant;
-        std::uint64_t signature;
+                  std::span<const PlantSnapshot> snapshot,
+                  Changes& changes) {
+    auto& applied = visuals.applied;
+    const auto resume = visuals.nextId;
+    const auto split = std::ranges::lower_bound(snapshot, resume, {}, &PlantSnapshot::id);
+    auto merge = [&](auto plant, auto last, auto current, auto end) {
+        while (plant != last || current != end) {
+            if (plant == last || (current != end && current->first < plant->id)) {
+                if (!pass.admit_plant_change()) {
+                    visuals.nextId = current->first;
+                    return false;
+                }
+                current = applied.erase(current);
+                changes.rebuild = true;
+                continue;
+            }
+            const auto shape = plant->shape();
+            const auto signature = plant->signature(shape);
+            const bool exists = current != end && current->first == plant->id;
+            if (!exists || current->second.signature != signature) {
+                if (!pass.admit_plant_change()) {
+                    visuals.nextId = plant->id;
+                    return false;
+                }
+                if (exists && current->second.shape == shape) {
+                    auto& mesh = current->second;
+                    mesh.signature = signature;
+                    mesh.scale = plant->scale;
+                    changes.scales[changes.count++] = {
+                        mesh.first,
+                        static_cast<std::uint32_t>(mesh.vertices.size()),
+                        mesh.root,
+                        mesh.scale};
+                } else {
+                    applied.insert_or_assign(current, plant->id, Bake(*plant, shape));
+                    changes.rebuild = true;
+                }
+            }
+            if (exists)
+                ++current;
+            ++plant;
+        }
+        return true;
     };
-    std::vector<Change> dirty;
-    auto current = visuals.applied.begin();
-    for (const auto& plant : snapshot) {
-        while (current != visuals.applied.end() && current->first < plant.id) {
-            dirty.push_back({current->first, nullptr, 0});
-            ++current;
-        }
-        const auto sig = plant.signature();
-        if (current == visuals.applied.end() || current->first != plant.id) {
-            dirty.push_back({plant.id, &plant, sig});
-        } else {
-            if (current->second.signature != sig)
-                dirty.push_back({plant.id, &plant, sig});
-            ++current;
-        }
-    }
-    for (; current != visuals.applied.end(); ++current)
-        dirty.push_back({current->first, nullptr, 0});
 
-    // Rotate after saturation so frequently changing low IDs cannot starve the tail.
-    auto change = std::lower_bound(dirty.begin(),
-                                   dirty.end(),
-                                   visuals.nextId,
-                                   [](const Change& c, std::uint64_t id) { return c.id < id; });
-    for (std::size_t i = 0; i < dirty.size(); ++i) {
-        if (change == dirty.end())
-            change = dirty.begin();
-        if (!pass.admit_plant_change()) {
-            visuals.nextId = change->id;
-            return;
-        }
-        if (change->plant)
-            visuals.applied.insert_or_assign(change->id, Bake(*change->plant, change->signature));
-        else
-            visuals.applied.erase(change->id);
-        ++change;
-    }
-    visuals.nextId = 0;
+    if (!merge(split, snapshot.end(), applied.lower_bound(resume), applied.end()))
+        return;
+    const auto tail = changes.count;
+    if (merge(snapshot.begin(), split, applied.begin(), applied.lower_bound(resume)))
+        visuals.nextId = 0;
+    // Restore increasing vertex ranges after admission wrapped around the roster.
+    if (tail && tail < changes.count)
+        std::rotate(changes.scales.begin(),
+                    changes.scales.begin() + tail,
+                    changes.scales.begin() + changes.count);
 }
 } // namespace
 
@@ -311,14 +336,25 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
     if (!pp)
         return 0;
     const auto snapshot = Snapshot(reg, state.live, sunDir, season);
-    ApplyChanges(state.live, *pp, snapshot);
-
-    // Only admitted changes enter the batch key. Reuse the existing decoration
-    // geometry and the last admitted mesh of each plant in a single upload.
+    Changes changes;
+    ApplyChanges(state.live, *pp, snapshot, changes);
     const auto sig = CombinedPlantSignature(state);
-    if (sig == state.lastCombinedPlantSig)
+    // Restore a cleared plant store, but leave an active creature or fire
+    // capture in the shared pass until the plant batch itself changes.
+    const bool empty = state.live.applied.empty() && state.scatter.indices.empty();
+    if (sig == state.lastCombinedPlantSig && (empty || pp->index_count()))
         return snapshot.size();
+    const bool sameBatch = pp->signature() == state.lastCombinedPlantSig &&
+                           state.scatter.signature == state.live.uploadedScatter;
+    if (sameBatch && !changes.rebuild && changes.count &&
+        pp->scale_plants(std::span(changes.scales).first(changes.count), sig)) {
+        state.lastCombinedPlantSig = sig;
+        return snapshot.size();
+    }
+
+    // Structural edits, decoration changes and lost uploads need a fresh batch.
     state.lastCombinedPlantSig = sig;
+    state.live.uploadedScatter = state.scatter.signature;
     if (state.live.applied.empty()) {
         pp->set_plants(state.scatter.vertices, state.scatter.indices, sig);
         pp->set_enabled(!state.scatter.vertices.empty());
@@ -336,13 +372,20 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
     indices.reserve(indexCount);
     vertices = state.scatter.vertices;
     indices = state.scatter.indices;
-    for (const auto& [id, mesh] : state.live.applied) {
+    std::vector<glm::vec3> offsets;
+    offsets.reserve(vertexCount - vertices.size());
+    for (auto& [id, mesh] : state.live.applied) {
         const auto base = static_cast<std::uint32_t>(vertices.size());
-        vertices.insert(vertices.end(), mesh.vertices.begin(), mesh.vertices.end());
+        mesh.first = static_cast<std::uint32_t>(offsets.size());
+        for (const auto& vertex : mesh.vertices) {
+            offsets.push_back(vertex.pos);
+            vertices.push_back(vertex);
+            vertices.back().pos = vertex.pos * mesh.scale + mesh.root;
+        }
         for (const auto index : mesh.indices)
             indices.push_back(base + index);
     }
-    pp->set_plants(vertices, indices, sig);
+    pp->set_plants(vertices, indices, sig, offsets);
     pp->set_enabled(!vertices.empty());
     return snapshot.size();
 }
