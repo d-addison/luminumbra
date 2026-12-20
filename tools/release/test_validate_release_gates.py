@@ -3836,6 +3836,8 @@ class GitTests(_GitFixture, unittest.TestCase):
                 with self.assertRaises(gate.GateError):
                     gate.main_first_parent_history(self.root)
 
+
+class GitHistoryTests(_GitFixture, unittest.TestCase):
     def test_absent_record_even_with_worktree_file_refuses(self):
         self.promote(self.base)
         path = self.root / RECORD_PATH
@@ -4444,7 +4446,9 @@ class WiringTests(unittest.TestCase):
         expected = {
             "ReleaseGatesScriptContract": "RecordTests ApiTests StatusTests GitCommandTests WiringTests SmokeRecordTests",
             "ReleaseGatesGitContract": "GitTests",
-            "ReleaseGatesCliContract": "CliTests ProvenanceTests",
+            "ReleaseGatesGitHistoryContract": "GitHistoryTests",
+            "ReleaseGatesCliContract": "CliTests",
+            "ReleaseGatesProvenanceContract": "ProvenanceTests",
             "ReleaseGatesProtectionContract": "ProtectionTests",
         }
         self.assertEqual(len(registrations), len(expected))

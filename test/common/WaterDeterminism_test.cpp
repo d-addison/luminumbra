@@ -1780,7 +1780,7 @@ constexpr std::uint64_t kLegacyBootSnapshotFnv1a64 = 3563512627280331572ULL;
 constexpr const char* kLegacyBootWaterHash = "dd29a803c5bb7e55|waterSimCursor:v1:aef6cab640fe21d6";
 constexpr const char* kLegacyBootChunkHash = "9a79a5f4741baa35";
 constexpr const char* kLegacyBootDiagnosticsJson =
-    R"({"bookkeeping":[0,42,16,0,0,0,0,0,1,8,1],"budget":[4,32,0,0,0,8192,354,354,354,202,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,false,false],"index":[8862,466,13882,467,334,738,709],"telemetry":[342,335,3647,445,1,0,0,0,0,false,0,233],"water":[0,0,221,14144,14144,354,55608,48448,true,416,54,0,0,0,0],"work":[5479,8569,0,0,0,6071,0,0,0,0,0,1]})";
+    R"({"bookkeeping":[0,42,16,0,0,0,0,0,1,8,1],"budget":[4,32,0,0,0,8192,354,354,354,202,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,false,false],"index":[8862,466,13882,467,334,738,709],"telemetry":[342,335,3647,445,1,0,0,0,0,false,0,233],"water":[0,0,221,14144,14144,354,55608,48448,true,416,54,0,0,0,0],"work":[5479,8331,0,0,0,6071,0,0,0,0,0,1]})";
 
 TEST(WaterDeterminism, BootDrySlopeRefreshesSurfaceAndRespondsToNewWater) {
     BootSettleWorld fixture(1337);

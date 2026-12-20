@@ -460,31 +460,41 @@ class IdentityTest(unittest.TestCase):
         self.assertIn('is not the qualified renderer', report['pixel_identity']['reason'])
 
     def test_every_adapter_requires_nonempty_string_identity_fields(self):
+        self.build()
+        valid_benchmark = json.dumps(benchmark())
         bad_adapters = [None, [], 'unknown', {}, True]
         for field in ADAPTER:
             for value in (None, '', ' \t\r\n', 7, [], {}):
                 bad_adapters.append(dict(ADAPTER, **{field: value}))
             bad_adapters.append({key: value for key, value in ADAPTER.items() if key != field})
         for adapter in bad_adapters:
+            bad_benchmark = json.dumps(benchmark(adapter=adapter))
             for selected in (checker.RUNS, ('cold',), ('warm',), ('corrupt',)):
                 with self.subTest(adapter=adapter, runs=selected):
-                    self.build(benchmarks={name: benchmark(adapter=adapter) for name in selected})
+                    for name in checker.RUNS:
+                        (self.root / name / 'benchmark.json').write_text(
+                            bad_benchmark if name in selected else valid_benchmark,
+                            encoding='utf-8')
                     code, report = self.cli('--qualified-renderer', 'Test Renderer')
                     self.assertEqual(code, 1, report)
                     self.assertIn('adapter', report['pixel_identity']['reason'])
                     self.assertFalse(report['pixel_identity']['workload']['qualified'])
         missing = benchmark()
         del missing['adapter']
-        self.build(benchmarks={name: missing for name in checker.RUNS})
+        missing_benchmark = json.dumps(missing)
+        for name in checker.RUNS:
+            (self.root / name / 'benchmark.json').write_text(missing_benchmark, encoding='utf-8')
         self.assertEqual(self.cli()[0], 1)
 
     def test_non_native_exact_matches_never_qualify_as_native(self):
+        self.build()
         for renderer in ('Mesa LLVMPIPE', 'softpipe', 'Google SwiftShader',
                          'Microsoft Basic Render Driver', 'Vulkan lavapipe',
                          'D3D12 (NVIDIA GeForce RTX 5070 Ti)', 'GDI Generic', 'gDi GeNeRiC'):
             with self.subTest(renderer=renderer):
-                self.build(benchmarks={name: benchmark(adapter=dict(ADAPTER, renderer=renderer))
-                                       for name in checker.RUNS})
+                payload = json.dumps(benchmark(adapter=dict(ADAPTER, renderer=renderer)))
+                for name in checker.RUNS:
+                    (self.root / name / 'benchmark.json').write_text(payload, encoding='utf-8')
                 code, report = self.cli('--qualified-renderer', renderer)
                 self.assertEqual(code, 0, report)
                 self.assertFalse(report['pixel_identity']['workload']['qualified'])

@@ -348,8 +348,14 @@ if(BUILD_TESTING)
     set_tests_properties(ResidencyCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
     add_test(
         NAME SoakDriftCheckerPython
-        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py")
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py"
+                SoakDriftTest)
     set_tests_properties(SoakDriftCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
+    add_test(
+        NAME SoakDriftFullPolicyPython
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py"
+                FullSoakDriftTest)
+    set_tests_properties(SoakDriftFullPolicyPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
     add_test(
         NAME QualificationPlanPython
         COMMAND "${Python3_EXECUTABLE}"
@@ -2089,8 +2095,16 @@ if(BUILD_TESTING)
     add_test(
         NAME V03AcceptanceReceiptContract
         COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py")
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                V03AcceptanceReceiptContract FarBudgetReceiptContract)
     set_tests_properties(V03AcceptanceReceiptContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME V03ExpandedReceiptContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptContract)
+    set_tests_properties(V03ExpandedReceiptContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
         NAME DocumentationLinkValidatorContract
@@ -2155,6 +2169,16 @@ if(BUILD_TESTING)
         NAME CTestShardContractPart8
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_shards.py" --partition 8)
     set_tests_properties(CTestShardContractPart8
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME CTestShardContractPart9
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_shards.py" --partition 9)
+    set_tests_properties(CTestShardContractPart9
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME CTestShardContractPart10
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_shards.py" --partition 10)
+    set_tests_properties(CTestShardContractPart10
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
         NAME SelfHostedAdmissionContract
@@ -2410,8 +2434,17 @@ if(BUILD_TESTING)
     add_test(
         NAME ReleaseVerifyScriptContract
         COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_verify_release.py")
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_verify_release.py"
+                VerifyReleaseTests)
     set_tests_properties(ReleaseVerifyScriptContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME ReleaseVerifyHelpersContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_verify_release.py"
+                BinarySbomValidatorTests ResolveReleaseTargetTests
+                WindowsPortabilityTests RunnerDecodingTests)
+    set_tests_properties(ReleaseVerifyHelpersContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
         NAME BinaryIdentityScriptContract
@@ -2439,10 +2472,22 @@ if(BUILD_TESTING)
     set_tests_properties(ReleaseGatesGitContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME ReleaseGatesGitHistoryContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" GitHistoryTests)
+    set_tests_properties(ReleaseGatesGitHistoryContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
         NAME ReleaseGatesCliContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliTests ProvenanceTests)
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliTests)
     set_tests_properties(ReleaseGatesCliContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME ReleaseGatesProvenanceContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" ProvenanceTests)
+    set_tests_properties(ReleaseGatesProvenanceContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
         NAME ReleaseGatesProtectionContract

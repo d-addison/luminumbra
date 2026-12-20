@@ -854,7 +854,11 @@ if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)
         LABELS "rendering;software-gl" RESOURCE_LOCK luminumbra_gl_context)
 endif()
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>")
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    QualificationTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPython COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    TwoVersionTests)
 
 # Discover kits from the reviewed catalog at test time. Keep acquisition out
 # of configure, the default build and the game startup path.
@@ -3677,8 +3681,13 @@ set_tests_properties(StationDiscoveryContract StationDiscoveryCliSmoke
 add_test(NAME ActiveRegionTourCaptureContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_active_region_tour.py")
 add_test(NAME ActiveRegionTourEvidenceContract
-    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_tour.py")
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_tour.py"
+        PacketTests)
+add_test(NAME ActiveRegionTourBundleContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_tour.py"
+        BundleTests)
 set_tests_properties(ActiveRegionTourCaptureContract ActiveRegionTourEvidenceContract
+    ActiveRegionTourBundleContract
     PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
 
 # Each independent capture case keeps the same deadline with Windows headroom.
@@ -4132,6 +4141,10 @@ if(TARGET luminumbra_active_regions_bench)
             --binary "$<TARGET_FILE:luminumbra_active_regions_bench>" --records 8)
     set_tests_properties(ActiveRegionScaleProducerContract_records_8 PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
     set_tests_properties(ActiveRegionScaleProducerContract PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(ActiveRegionScaleProducerContract ActiveRegionScaleProducerContract_records_8
+            PROPERTIES PROCESSORS 4)
+    endif()
 endif()
 add_test(NAME DeferredStackEvidenceContract_selected_directory_aliases_preserve_artifact_checks
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_deferred_stack.py"
@@ -5029,6 +5042,9 @@ endforeach()
 add_test(NAME ShaderReferenceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_shader_refs.py)
 set_tests_properties(ShaderReferenceContract PROPERTIES TIMEOUT 60)
+if(WIN32)
+    set_tests_properties(ShaderReferenceContract PROPERTIES PROCESSORS 4)
+endif()
 add_test(NAME CcacheReportContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_ccache_report.py)
 set_tests_properties(CcacheReportContract PROPERTIES TIMEOUT 60)

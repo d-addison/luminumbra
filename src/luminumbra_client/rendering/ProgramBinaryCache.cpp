@@ -14,6 +14,7 @@
 #include <memory>
 #include <random>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #if defined(_WIN32)
@@ -299,12 +300,27 @@ public:
         std::memcpy(information->file_name, name.data(), name_bytes);
         information->file_name[name.size()] = L'\0';
         // FILE_INFO_BY_HANDLE_CLASS FileRenameInfoEx (22).
-        bool published = Detail::CacheRenameOperation()(m_handle,
-                                                        static_cast<FILE_INFO_BY_HANDLE_CLASS>(22),
-                                                        information,
-                                                        static_cast<DWORD>(buffer_bytes)) != 0;
+        // Concurrent writers replacing the same NTFS directory entry can observe
+        // transient sharing/lock contention; bound retries without retrying access errors.
+        constexpr int kMaxSharingRetries = 16;
+        bool published = false;
+        DWORD error = ERROR_SUCCESS;
+        for (int attempt = 0; attempt <= kMaxSharingRetries; ++attempt) {
+            published = Detail::CacheRenameOperation()(m_handle,
+                                                       static_cast<FILE_INFO_BY_HANDLE_CLASS>(22),
+                                                       information,
+                                                       static_cast<DWORD>(buffer_bytes)) != 0;
+            if (published) {
+                break;
+            }
+            error = GetLastError();
+            if ((error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
+                attempt == kMaxSharingRetries) {
+                break;
+            }
+            std::this_thread::yield();
+        }
         if (!published) {
-            const auto error = GetLastError();
             if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
                 error == ERROR_INVALID_FUNCTION) {
                 // Legacy rename retains replace-existing semantics and uses the
@@ -315,9 +331,22 @@ public:
                 legacy->FileNameLength = static_cast<DWORD>(name_bytes);
                 std::memcpy(legacy->FileName, name.data(), name_bytes);
                 legacy->FileName[name.size()] = L'\0';
-                published =
-                    Detail::CacheRenameOperation()(
-                        m_handle, FileRenameInfo, legacy, static_cast<DWORD>(buffer_bytes)) != 0;
+                for (int attempt = 0; attempt <= kMaxSharingRetries; ++attempt) {
+                    published =
+                        Detail::CacheRenameOperation()(
+                            m_handle, FileRenameInfo, legacy, static_cast<DWORD>(buffer_bytes)) !=
+                        0;
+                    if (published) {
+                        break;
+                    }
+                    const auto legacy_error = GetLastError();
+                    if ((legacy_error != ERROR_SHARING_VIOLATION &&
+                         legacy_error != ERROR_LOCK_VIOLATION) ||
+                        attempt == kMaxSharingRetries) {
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
             }
         }
 #else

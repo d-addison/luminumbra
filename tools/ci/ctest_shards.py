@@ -151,9 +151,11 @@ def relationship_groups(all_tests, eligible, profile):
             if kind == "RESOURCE_LOCK" and name in excluded_manual:
                 continue
             for value in prop["value"]:
-                # Each ASan runner has its own Xvfb server. Keep the CTest
-                # lock in the inventory, but do not use it for placement.
-                if profile == "asan" and kind == "RESOURCE_LOCK" and value == "luminumbra_gl_context":
+                # Each ASan and Windows shard runs in its own job with an isolated
+                # software-GL context. Keep the CTest lock in the inventory so tests
+                # stay serialized inside each shard, without forcing all GL tests
+                # onto one shard.
+                if profile in ("asan", "msvc", "ucrt64") and kind == "RESOURCE_LOCK" and value == "luminumbra_gl_context":
                     isolated_gl.add(name)
                     continue
                 if kind == "DEPENDS":

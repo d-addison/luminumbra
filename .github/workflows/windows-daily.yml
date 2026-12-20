@@ -40,14 +40,14 @@ jobs:
       expected_sha: ${{ inputs.expected_sha || '' }}
 
   hosted-msvc-shard:
-    name: Windows / Hosted MSVC compile shard ${{ matrix.shard }}/2
+    name: Windows / Hosted MSVC compile shard ${{ matrix.shard }}/3
     if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (github.event.action != 'labeled' || github.event.label.name == 'windows-proof') }}
     runs-on: windows-2025
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     env:
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 1G
@@ -139,7 +139,7 @@ jobs:
           Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           Set-Alias -Name python -Value $env:CI_PYTHON_EXECUTABLE
           $compiler = Get-Item (Get-Command cl.exe).Source
-          "Hosted MSVC shard $env:HOSTED_SHARD/2: $env:VCToolsVersion; compiler $($compiler.VersionInfo.FileVersion); commit $sha" >> $env:GITHUB_STEP_SUMMARY
+          "Hosted MSVC shard $env:HOSTED_SHARD/3: $env:VCToolsVersion; compiler $($compiler.VersionInfo.FileVersion); commit $sha" >> $env:GITHUB_STEP_SUMMARY
           ccache -z
           python -I -B tools/ci/rmlui_source.py init --root build/release
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
@@ -156,6 +156,7 @@ jobs:
           import subprocess
 
           shard = int(os.environ["HOSTED_SHARD"])
+          shard_count = 3
           graph = subprocess.check_output(["ninja", "-C", "build/release", "-t", "graph", "all"], text=True)
           labels = {}
           deps = defaultdict(set)
@@ -185,7 +186,7 @@ jobs:
                       q.append(dep)
                   elif lbl:
                       leaves.append(dep)
-          if len(leaves) < 2:
+          if len(leaves) < shard_count:
               raise SystemExit(f"Unexpected leaf target count: {len(leaves)}")
           cache = {}
           def trans_objs(node):
@@ -208,44 +209,30 @@ jobs:
                   stk.extend(deps[u])
               cache[node] = (frozenset(objs), has_client)
               return cache[node]
-          s1, s2 = [], []
-          for leaf in sorted(leaves, key=lambda n: labels[n]):
-              _, is_client = trans_objs(leaf)
-              (s1 if is_client else s2).append(leaf)
-          def union_objs(group):
-              out = set()
-              for n in group:
-                  out |= trans_objs(n)[0]
-              return out
-          u1, u2 = union_objs(s1), union_objs(s2)
-          while True:
-              cur_max = max(len(u1), len(u2))
-              src, dst, u_src, u_dst = (s2, s1, u2, u1) if len(u2) > len(u1) else (s1, s2, u1, u2)
-              rc = defaultdict(int)
-              for x in src:
-                  for o in trans_objs(x)[0]:
-                      rc[o] += 1
-              best = None
-              for n in src:
-                  objs_n = trans_objs(n)[0]
-                  if not objs_n:
-                      continue
-                  unique_to_n = sum(1 for o in objs_n if rc[o] == 1)
-                  if unique_to_n == 0:
-                      continue
-                  cand_max = max(len(u_dst | objs_n), len(u_src) - unique_to_n)
-                  if cand_max < cur_max and (best is None or (cand_max, labels[n]) < (best[0], labels[best[1]])):
-                      best = (cand_max, n)
-              if best is None:
-                  break
-              _, pick = best
-              src.remove(pick)
-              dst.append(pick)
-              u1, u2 = union_objs(s1), union_objs(s2)
-          chosen = sorted(labels[n] for n in (s1 if shard == 1 else s2))
-          chosen_objs = len(u1 if shard == 1 else u2)
+          # Weight each linked leaf target (LTCG link cost ~8 compile objects) and
+          # keep client/RmlUi targets grouped first so their object files stay warm
+          # on shard 1 while heavy non-client test links spread across shards 2 and 3.
+          link_weight = 8
+          buckets = [[] for _ in range(shard_count)]
+          unions = [set() for _ in range(shard_count)]
+          def cost(idx, extra_objs=frozenset(), extra_links=0):
+              return len(unions[idx] | extra_objs) + link_weight * (len(buckets[idx]) + extra_links)
+          ordered_leaves = sorted(
+              leaves,
+              key=lambda n: (0 if trans_objs(n)[1] else 1, -len(trans_objs(n)[0]), labels[n]),
+          )
+          for leaf in ordered_leaves:
+              objs, is_client = trans_objs(leaf)
+              if is_client:
+                  pick = 0
+              else:
+                  pick = min(range(shard_count), key=lambda i: (cost(i, objs, 1), i))
+              buckets[pick].append(leaf)
+              unions[pick] |= objs
+          chosen = sorted(labels[n] for n in buckets[shard - 1])
+          chosen_objs = len(unions[shard - 1])
           pathlib.Path("hosted-shard-targets.txt").write_text("\n".join(chosen) + "\n", encoding="utf-8")
-          print(f"Hosted MSVC shard {shard}/2 building {len(chosen)} of {len(leaves)} leaf targets ({chosen_objs} unique compile objects)")
+          print(f"Hosted MSVC shard {shard}/{shard_count} building {len(chosen)} of {len(leaves)} leaf targets ({chosen_objs} unique compile objects)")
           '@
           $summaryLine = $partitionScript | & $env:CI_PYTHON_EXECUTABLE -I -B -
           if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC target partition failed' }
@@ -316,13 +303,18 @@ jobs:
         with:
           name: hosted-msvc-shard-2-${{ steps.compile.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: hosted-shard-2
+      - name: Download shard 3 identity
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: hosted-msvc-shard-3-${{ steps.compile.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: hosted-shard-3
       - name: Verify hosted shards and write compile identity
         shell: pwsh
         env:
           HEAD_SHA: ${{ steps.compile.outputs.head_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($s in 1, 2) {
+          foreach ($s in 1, 2, 3) {
             $got = (Get-Content -Raw "hosted-shard-$s\hosted-msvc-shard.txt").Trim()
             if ($got -ne $env:HEAD_SHA) {
               throw "Hosted MSVC shard $s revision mismatch: expected $env:HEAD_SHA, got $got"

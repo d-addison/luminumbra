@@ -332,6 +332,53 @@ TEST_F(ProgramBinaryCacheFiles, UnsupportedExtendedRenameRetriesSameHandleAndRep
         }
     }
 }
+
+TEST_F(ProgramBinaryCacheFiles, SharingViolationRetriesExtendedRenameOnSameHandle) {
+    const auto key = Cache::Sha256("sharing retry");
+    const auto old_bytes = Cache::EncodeEntry(key, 7, kPayload);
+    const auto new_bytes = Cache::EncodeEntry(key, 9, kPayload);
+    ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, old_bytes));
+    struct RetryProbeState {
+        unsigned calls = 0;
+        unsigned transient_failures = 2;
+        HANDLE retained_handle = INVALID_HANDLE_VALUE;
+    };
+    static RetryProbeState probe_state;
+    probe_state = {};
+    struct RestoreRename {
+        Cache::Detail::RenameOperation previous = Cache::Detail::CacheRenameOperation();
+        ~RestoreRename() {
+            Cache::Detail::CacheRenameOperation() = previous;
+        }
+    };
+    const auto probe =
+        +[](HANDLE handle, FILE_INFO_BY_HANDLE_CLASS kind, LPVOID data, DWORD size) -> BOOL {
+        EXPECT_EQ(kind, static_cast<FILE_INFO_BY_HANDLE_CLASS>(22));
+        if (probe_state.retained_handle == INVALID_HANDLE_VALUE) {
+            probe_state.retained_handle = handle;
+        } else {
+            EXPECT_EQ(handle, probe_state.retained_handle);
+        }
+        ++probe_state.calls;
+        if (probe_state.calls <= probe_state.transient_failures) {
+            SetLastError(ERROR_SHARING_VIOLATION);
+            return FALSE;
+        }
+        return SetFileInformationByHandle(handle, kind, data, size);
+    };
+    bool published = false;
+    {
+        const RestoreRename restore;
+        Cache::Detail::CacheRenameOperation() = probe;
+        published = Cache::WriteEntryAtomically(directory, key, new_bytes);
+    }
+    EXPECT_TRUE(published);
+    EXPECT_EQ(probe_state.calls, 3U);
+    std::vector<std::uint8_t> actual;
+    ASSERT_EQ(Cache::ReadEntryFile(Cache::EntryPath(directory, key), actual),
+              Cache::ReadStatus::Ok);
+    EXPECT_EQ(actual, new_bytes);
+}
 #endif
 
 TEST_F(ProgramBinaryCacheFiles, AtomicWriteCreatesOverwritesAndLeavesNoTemporaryFiles) {

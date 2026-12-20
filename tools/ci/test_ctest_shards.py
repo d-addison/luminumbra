@@ -1148,7 +1148,7 @@ class CTestShardTests(unittest.TestCase):
                     shards.validate_union(names, parts)
                     self.assertEqual(len(sum(parts, [])), len(names))
                     self.assertEqual(set(sum(parts, [])), set(names))
-                    if profile != "asan":
+                    if profile == "gcc":
                         self.assertEqual(sum(bool(locked & set(part)) for part in parts), 1)
                     self.assertEqual(sum(bool({"OtherRender.First", "OtherRender.Second"} & set(part))
                                          for part in parts), 1)
@@ -1214,7 +1214,7 @@ class CTestShardTests(unittest.TestCase):
                     manifest = self.write_plan(directory, shard, selected, tests, profile)
                     parts = manifest["partitions"]
                     shards.validate_union(names, parts)
-                    if profile != "asan":
+                    if profile == "gcc":
                         self.assertEqual(sum(bool(locked & set(part)) for part in parts), 1)
                     self.assertEqual(manifest["inventory_digest"],
                                      shards.evidence_for(selected, parts, profile,
@@ -1252,7 +1252,7 @@ class CTestShardTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 manifest = shards.read_json(self.root / "ctest.partition.json")
                 shards.validate_union([row["name"] for row in selected], manifest["partitions"])
-                if profile != "asan":
+                if profile == "gcc":
                     self.assertEqual(sum(bool(locked & set(part)) for part in manifest["partitions"]), 1)
 
     def test_manual_fixture_and_dependency_edges_still_refuse_before_writing_every_plan(self):
@@ -1294,7 +1294,7 @@ class CTestShardTests(unittest.TestCase):
             names = [row["name"] for row in tests]
             parts = shards.partition(tests, names, profile)
             all_locked = locked | {"ShieldRtBasicGpu", "ShieldRtSpikeGpu"}
-            if profile != "asan":
+            if profile == "gcc":
                 self.assertEqual(sum(bool(all_locked & set(part)) for part in parts), 1)
             self.assertEqual(set(sum(parts, [])), set(names))
             names.remove("RenderTraversalIntegrated")
@@ -2828,7 +2828,7 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
                 if kind == "RESOURCE_LOCK" and name in excluded_manual:
                     continue
                 for value in prop["value"]:
-                    if profile == "asan" and kind == "RESOURCE_LOCK" and value == "luminumbra_gl_context":
+                    if profile in ("asan", "msvc", "ucrt64") and kind == "RESOURCE_LOCK" and value == "luminumbra_gl_context":
                         isolated_gl.add(name)
                         continue
                     if kind == "DEPENDS":
@@ -3676,6 +3676,14 @@ CTEST_SHARD_CASE_PARTITIONS = {
     "CTestShardTests.test_plan_validates_two_owned_graphs_and_keeps_fresh_refusals": "8",
     "CTestShardTests.test_light_coverage_refuses_missing_extra_skipped_or_mismatched_selection_without_mutation": "8",
     "CTestShardTests.test_every_lane_rechecks_same_context_and_preserves_limits_and_exit_status": "8",
+    "CTestShardTests.test_cli_publishes_only_the_selected_real_plan": "9",
+    "CTestShardTests.test_cost_hints_preserve_selections_partitions_and_indices_in_every_profile": "9",
+    "CTestShardTests.test_asan_workflow_timings_reach_cli_plans_and_evidence": "9",
+    "CTestShardTests.test_windows_contract_reservations_cover_both_projects_and_preserve_shards": "10",
+    "CTestShardTests.test_asan_plan_cli_prints_the_predicted_wall_time_of_every_shard": "10",
+    "CTestShardTests.test_added_registration_is_reserved_and_inventory_drift_is_detected": "10",
+    "CTestShardTests.test_merge_publication_failure_restores_report_and_receipt": "10",
+    "CTestShardTests.test_result_metadata_refuses_on_every_native_route_without_overwriting": "10",
 }
 
 
