@@ -397,7 +397,7 @@ A missing scalar preserves the previous unit multiplier.
 
 ### Kit texture delivery {#prop-kit-textures}
 
-Use an embedded PNG as before, or put `KHR_texture_basisu` on the glTF texture
+Use an embedded PNG, or put `KHR_texture_basisu` on the glTF texture
 and point its `source` to an embedded `image/ktx2` image. List the extension in
 `extensionsUsed` and require it if there is no core PNG source. When both are
 present the Basis image wins, including during finish validation. A broken
@@ -406,9 +406,47 @@ is unchanged. Keep `tools/blender/kit_basis.py` beside the validator. For KTX2
 inputs put `asset_processor` on PATH or set `LUMINUMBRA_ASSET_PROCESSOR` to the
 executable so Python can use the same decoder as native admission.
 
+Producers can supply direct BC blocks with the optional texture extension
+`EXT_luminumbra_texture_bc`. Put it on a bound entry of `textures` and list it
+in `extensionsUsed`. Never list it in `extensionsRequired`. Its `source` is a
+zero-based image index pointing to an embedded `image/ktx2` buffer view.
+Keep an embedded PNG in the core `source` for standard viewers, as in this
+GLB JSON fragment.
+
+```json
+{
+  "extensionsUsed": ["EXT_luminumbra_texture_bc"],
+  "images": [
+    {"bufferView": 3, "mimeType": "image/png"},
+    {"bufferView": 4, "mimeType": "image/ktx2"}
+  ],
+  "textures": [{
+    "source": 0,
+    "extensions": {"EXT_luminumbra_texture_bc": {"source": 1}}
+  }]
+}
+```
+
+A `KHR_texture_basisu` source on the same texture also qualifies as a fallback.
+If the PNG is absent, list `KHR_texture_basisu` in both declaration arrays.
+Each supplied fallback must decode to the same width and height as the BC map.
+For PNG use non-interlaced 8-bit RGB or RGBA. Admission compares mip zero
+against each decoded fallback in byte units using the RMS limits below.
+Treat absent alpha as 255. Check only red for masks and red and green for
+normals. A Basis fallback for a mask uses the linear ORM profile.
+An invalid BC source fails admission even when the fallback is valid.
+
+The processor selects direct BC before Basis and PNG for finish checks and
+output. Both texture modes preserve the complete supplied KTX2 file byte for
+byte. To produce one from a PNG, run
+`asset_processor --encode-ktx2 color albedo.png albedo.ktx2` with the kind
+appropriate to the binding. The parts-library verifier checks the compiled
+image index, size and SHA-256 against the selected GLB image for each binding.
+
 `asset_processor part.glb part.lmesh --kit` emits `part.lmesh.textures.json`
-and numbered `part.lmesh.N.ktx2` files. The default `--texture-mode bc` writes
-direct BC payloads and `--texture-mode basis` writes Basis Universal ones.
+and numbered `part.lmesh.N.ktx2` files. For PNG-only inputs the default
+`--texture-mode bc` writes direct BC payloads and `--texture-mode basis`
+writes Basis Universal ones.
 Ship these together. The index records
 the source material, slot, UV set, sampler, map kind, image index, SHA-256 and
 byte counts. A shared packed image for occlusion and metallic-roughness uses
@@ -423,19 +461,20 @@ has exactly one Vulkan format and data format descriptor. The loader refuses
 any other pairing, a descriptor that differs from the one the processor writes,
 and Zstandard frames whose size does not match the level.
 
-| Map | Kind | Format | Maximum RMS error per channel |
-| --- | --- | --- | ---: |
-| Base colour, emissive | `color`, `emissive` | BC7 sRGB | 10 (alpha 4) |
-| ORM | `orm` | BC7 | 8 (alpha 4) |
-| Tangent normal | `normal` | BC5, red and green | 8 |
-| Image used only for occlusion | `mask` | BC4 | 8 |
-| Linear HDR data | `hdr` | BC6H unsigned float | 5% of the RGB RMS |
+| Map | Kind | Vulkan format | `vkFormat` | Maximum RMS error per channel |
+| --- | --- | --- | ---: | ---: |
+| Base colour, emissive | `color`, `emissive` | BC7 sRGB | 146 | 10 (alpha 4) |
+| ORM | `orm` | BC7 UNORM | 145 | 8 (alpha 4) |
+| Tangent normal | `normal` | BC5 UNORM | 141 | 8 |
+| Image used only for occlusion | `mask` | BC4 UNORM | 139 | 8 |
+| Linear HDR data | `hdr` | BC6H unsigned float | 143 | 5% of the RGB RMS |
 
 BC7 blocks come from the slowest UASTC search transcoded for the lowest BC7
 error. BC4 and BC5 use the Basis BC4 encoder and BC6H uses its fast encoder.
 An image shared between occlusion and metallic-roughness stays ORM. No glTF
-material slot carries HDR. Use `asset_processor --encode-ktx2 hdr in.hdr
-out.ktx2` and `--decode-ktx2 KIND in.ktx2 out` to convert one map of any kind.
+material slot carries HDR, so BC6H remains a standalone map format. Use
+`asset_processor --encode-ktx2 hdr in.hdr out.ktx2` for HDR and
+`asset_processor --decode-ktx2 KIND in.ktx2 out` to decode any map.
 Decoding writes mip zero as RGBA8, or RGBA16F for HDR. `KHR_texture_basisu`
 images must contain Basis payloads, never direct BC.
 
@@ -462,11 +501,10 @@ BC5 is unavailable and RGBA8 when no suitable block format is supported.
 Direct BC levels upload as stored. A backend without the format gets a CPU
 decode to RGBA8, or RGBA16F for BC6H. The index kind must match the binding
 role, and only `occlusionTexture` accepts a mask.
-The software GL gate compares the same triangle rendered from PNG and from
-both KTX2 modes, with desktop formats and with forced RGBA8. Coverage must be
-identical. Over
-covered RGB samples the mean absolute error must be at most 5 and the maximum
-at most 20 in 8-bit output.
+The software GL gate compares the same triangle rendered from PNG, encoded
+Basis, encoded BC and producer-supplied BC, with desktop formats and with
+forced RGBA8. Coverage must be identical. Over covered RGB samples the mean
+absolute error must be at most 5 and the maximum at most 20 in 8-bit output.
 
 `tools/assets/parts_library.py admit` sums actual selected input image bytes once
 per image in each GLB and subtracts the emitted KTX2 payload sizes. VRAM savings
@@ -676,11 +714,13 @@ pressure the engine follows the player's texture pool setting, then lowers
 mips automatically, then biases LOD, and shows the state on an on-screen VRAM
 meter. It never silently drops a mesh LOD first.
 
-Compressed kit textures are KTX2 in one of two admitted forms. The
-first-party default is direct BC payloads with Zstd supercompression: BC7 for
-colour, BC5 for normals, BC4 for single-channel masks and BC6H for HDR data,
-uploaded without transcoding. Basis Universal (`KHR_texture_basisu`) is also
-admitted and is transcoded at load. The asset processor emits either form per
+Compressed kit textures are KTX2 in one of two admitted forms. The default
+uses direct BC payloads with Zstd supercompression. BC7 colour, BC5 normal,
+BC4 mask and standalone BC6H HDR data upload without transcoding.
+Producers can embed material maps using
+[`EXT_luminumbra_texture_bc`](@ref prop-kit-textures) with a standard fallback.
+Basis Universal (`KHR_texture_basisu`) is also admitted and is transcoded at
+load. The asset processor emits either form per
 kit or per texture, and admission checks that the stored format matches the
 declared map kind. Meshes may use `EXT_meshopt_compression` with
 `KHR_mesh_quantization`. Draco is not admitted. PNG and uncompressed GLB

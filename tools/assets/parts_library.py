@@ -265,7 +265,31 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
 TEXTURE_BYTES = ("source_bytes", "ktx2_bytes", "rgba8_bytes", "desktop_bytes")
 
 
-def texture_counts(output):
+def check_direct_textures(index, expected):
+    # The sidecar and its index can agree even if a processor re-encoded the PNG.
+    # Compare each material slot to the image hashed during GLB admission.
+    bindings = index.get("bindings")
+    if not isinstance(bindings, list):
+        raise ValueError("missing direct BC bindings")
+    selected = {}
+    for binding in bindings:
+        if (not isinstance(binding, dict) or type(binding.get("material")) is not int
+                or not isinstance(binding.get("role"), str) or type(binding.get("map")) is not int
+                or not 0 <= binding["map"] < len(index["maps"])):
+            raise ValueError("invalid direct BC binding")
+        key = binding["material"], binding["role"]
+        if key in selected:
+            raise ValueError("duplicate direct BC binding")
+        selected[key] = index["maps"][binding["map"]]
+    fields = ("image", "kind", "source_bytes", "sha256")
+    for source in expected:
+        row = selected.get((source["material"], source["role"]))
+        if (not row or row["ktx2_bytes"] != source["source_bytes"]
+                or any(row.get(field) != source[field] for field in fields)):
+            raise ValueError("compiled direct BC texture differs from embedded source")
+
+
+def texture_counts(output, direct=()):
     index = parse_json(Path(f"{output}.textures.json").read_bytes())
     if (not isinstance(index, dict) or index.get("schema") != "luminumbra.kit_textures.v1"
             or not isinstance(index.get("maps"), list)):
@@ -284,6 +308,8 @@ def texture_counts(output):
             if key != "source_bytes" or row["image"] not in sources:
                 totals[key] += row[key]
         sources.add(row["image"])
+    if direct:
+        check_direct_textures(index, direct)
     return totals
 
 
@@ -296,10 +322,8 @@ def validate_parts(kit, directory, processor, library=None):
         report, status = report_for_path(directory / name, profile=profile, matlib=library, processor=processor)
         if status:
             raise ValueError(f"{name}: {report['findings']}")
-        if name in kit.morphs:
-            profiles[name] = "morph", None
-        else:
-            profiles[name] = report["profile"], report.get("finishes")
+        detected = "morph" if name in kit.morphs else report["profile"]
+        profiles[name] = detected, report.get("finishes"), report.get("direct_textures")
     return profiles
 
 
@@ -315,6 +339,12 @@ def admit(kit, directory, checker, processor, library_args=None):
 
     manifest = parse_json((directory / MANIFEST).read_bytes())
     compiled = None
+    totals = dict.fromkeys(TEXTURE_BYTES, 0)
+
+    def count_maps(output, direct):
+        for key, count in texture_counts(output, direct).items():
+            totals[key] += count
+
     if manifest["schema"] == "luminumbra.asset_kit.v2":
         # Standalone prop bundles use LoadAssetKit and its canonical manifest
         # pin. The processor compiles all render levels in one clean directory.
@@ -327,6 +357,12 @@ def admit(kit, directory, checker, processor, library_args=None):
                 subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
                                 ROOT / "data/common/physical_materials.json"], check=True)
                 compiled = kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
+                for levels in compiled["parts"].values():
+                    for level in levels:
+                        if not level["generated"]:
+                            _, _, direct = profiles[level["material_glb"]]
+                            if direct:
+                                count_maps(Path(work) / level["mesh"], direct)
             # Fracture GLBs still go through individual compilation and readback.
             for part in manifest["parts"]:
                 for lod in part["lods"]:
@@ -338,8 +374,7 @@ def admit(kit, directory, checker, processor, library_args=None):
         if kit.part_sound is not None:
             command.extend(kit.part_sound)
         subprocess.run(command, check=True)
-    totals = dict.fromkeys(TEXTURE_BYTES, 0)
-    for name, (profile, finishes) in profiles.items():
+    for name, (profile, finishes, direct) in profiles.items():
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.
         with tempfile.TemporaryDirectory(dir=directory.parent) as work:
@@ -353,13 +388,14 @@ def admit(kit, directory, checker, processor, library_args=None):
                     expected, _ = lmor(Validator(source, *decoded, "morph"))
                     if file_digest(output) != expected:
                         raise ValueError("compiled morph digest mismatch")
+                    if direct:
+                        count_maps(output, direct)
                     print(f"{name}: LMOR")
                     continue
                 info = mesh_info(output.read_bytes())
                 # Library-bound parts sample shared tiles and write no texture index.
-                if library is None or Path(f"{output}.textures.json").exists():
-                    for key, count in texture_counts(output).items():
-                        totals[key] += count
+                if direct or library is None or Path(f"{output}.textures.json").exists():
+                    count_maps(output, direct)
                 if info["format"] not in {"static": ("LMSH", "LMS3", "LMS4"), "skinned": ("LMS2",)}[profile]:
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
