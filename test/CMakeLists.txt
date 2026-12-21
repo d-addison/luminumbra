@@ -1920,6 +1920,18 @@ add_executable(ui_layout_test
 target_include_directories(ui_layout_test PRIVATE ../src/luminumbra_client)
 target_link_libraries(ui_layout_test PRIVATE gtest_main nlohmann_json::nlohmann_json)
 
+# Pure CPU localization and accessibility policy tests (no GL or RmlUi linkage).
+add_executable(accessibility_localization_test
+    ui/accessibility_localization_test.cpp
+)
+target_compile_definitions(accessibility_localization_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(accessibility_localization_test PRIVATE ../src/luminumbra_client)
+target_link_libraries(accessibility_localization_test PRIVATE gtest_main nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(accessibility_localization_test)
+gtest_discover_tests(accessibility_localization_test PROPERTIES LABELS "ui;tools" TIMEOUT 30)
+
 add_executable(ui_smoke_test
     ui/ui_smoke_test.cpp
     ui/graphics_preset_startup_test.cpp
