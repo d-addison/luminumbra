@@ -368,6 +368,10 @@ add_test(NAME PopulatedContinuationContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
             "$<TARGET_FILE:luminumbra_server_app>")
 
+add_test(NAME EditedTerrainContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_edited_terrain.py"
+            "$<TARGET_FILE:luminumbra_server_app>" -v)
+
 add_test(NAME MovingResidencyContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_moving_residency.py"
             "$<TARGET_FILE:luminumbra_server_app>" -v)
@@ -2486,6 +2490,7 @@ add_executable(world_open_refusal_test
     persistence/host_scheduler_fault_test.cpp
     persistence/verified_snapshot_region_test.cpp
     ../src/luminumbra_server/ServerWorldRunner.cpp
+    ../src/luminumbra_server/TerrainEditRoster.cpp
     ../src/luminumbra_server/modes/ModeHelpers.cpp
     ../src/luminumbra_server/modes/Replay.cpp
     ../src/luminumbra_server/modes/Heavy.cpp
