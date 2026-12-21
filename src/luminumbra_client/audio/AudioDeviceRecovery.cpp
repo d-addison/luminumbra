@@ -304,7 +304,7 @@ nlohmann::json AudioDeviceRecoveryController::headless_settings_snapshot() const
     };
 }
 
-void AudioDeviceRecoveryController::enter_inactive_state(std::string refusal_reason) {
+void AudioDeviceRecoveryController::enter_inactive_state(const std::string& refusal_reason) {
     m_state.output_active = false;
     m_state.controls_enabled = false;
     m_state.effective_master = 0.0f;

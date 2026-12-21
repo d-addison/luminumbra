@@ -115,7 +115,7 @@ public:
     [[nodiscard]] nlohmann::json headless_settings_snapshot() const;
 
 private:
-    void enter_inactive_state(std::string refusal_reason);
+    void enter_inactive_state(const std::string& refusal_reason);
     void enter_active_state(std::string device_id, std::uint32_t sample_rate);
     [[nodiscard]] static std::string fallback_reason(const std::string& candidate,
                                                      std::string_view default_reason);
