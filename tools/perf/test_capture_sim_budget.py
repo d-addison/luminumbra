@@ -576,18 +576,6 @@ class SimBudgetNeutralityTests(unittest.TestCase):
                 git.assert_called_once_with("status", "--porcelain", "--untracked-files=all", "-z")
         with self.assertRaises(subprocess.CalledProcessError):
             source_dirty(mock.Mock(side_effect=subprocess.CalledProcessError(1, ["git", "status"])))
-        import capture_identity
-        with tempfile.TemporaryDirectory() as temp:
-            git_exe = Path(temp) / "Git" / "cmd" / "git.exe"
-            git_exe.parent.mkdir(parents=True)
-            git_exe.write_bytes(b"")
-            with mock.patch.object(capture_identity.os, "name", "nt"), \
-                    mock.patch.dict(capture_identity.os.environ,
-                                    {"MSYSTEM": "UCRT64", "ProgramFiles": temp}, clear=True):
-                self.assertEqual(capture_identity.git_executable(), str(git_exe))
-            with mock.patch.object(capture_identity.os, "name", "nt"), \
-                    mock.patch.dict(capture_identity.os.environ, {"ProgramFiles": temp}, clear=True):
-                self.assertEqual(capture_identity.git_executable(), "git")
 
     def test_all_capture_identities_include_untracked_sources_with_two_git_processes(self):
         import active_region_scale as scale

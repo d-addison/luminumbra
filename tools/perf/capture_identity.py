@@ -1,7 +1,5 @@
 """Shared source-state identity for capture producers."""
 
-import os
-
 # Untracked captures and build products outside these source paths are outputs,
 # not measurement inputs. Tracked changes anywhere still mark the source dirty.
 SOURCE_DIRECTORIES = frozenset((
@@ -12,18 +10,6 @@ SOURCE_FILES = frozenset((
     ".clang-format", ".clang-tidy", ".editorconfig", ".gitattributes", ".gitignore",
     "CMakeLists.txt", "CMakePresets.json", "Doxyfile", "VERSION",
 ))
-
-
-def git_executable() -> str:
-    """Prefer native Git for Windows over MSYS2 POSIX-emulated git when MSYSTEM is set."""
-    if os.name == "nt" and os.environ.get("MSYSTEM"):
-        for root_var in ("ProgramFiles", "ProgramFiles(x86)"):
-            base = os.environ.get(root_var)
-            if base:
-                candidate = os.path.join(base, "Git", "cmd", "git.exe")
-                if os.path.isfile(candidate):
-                    return candidate
-    return "git"
 
 
 def source_dirty(git):

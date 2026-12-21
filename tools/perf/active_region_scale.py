@@ -15,7 +15,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from capture_identity import git_executable, source_dirty
+from capture_identity import source_dirty
 from fixture_paths import open_regular
 from resolved_fixture import resolved_fixture_hash
 
@@ -173,13 +173,14 @@ def unique_object(pairs):
 def measurement_identity(root, binary):
     # Generated reports from concurrent tests are not measurement inputs. Bind
     # source state, executable bytes and resolved runtime content instead.
-    git_bin = git_executable()
-    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"} if git_bin != "git" else None
+    # Use the environment's git (matching any pre-CTest index refresh under MSYS2)
+    # with GIT_OPTIONAL_LOCKS=0 so concurrent tests never contend on index.lock.
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     return {"revision": subprocess.check_output(
-                [git_bin, "rev-parse", "HEAD"], cwd=root, text=True, env=git_env).strip(),
+                ["git", "rev-parse", "HEAD"], cwd=root, text=True, env=git_env).strip(),
             "source_dirty": source_dirty(
                 lambda *options: subprocess.check_output(
-                    [git_bin, *options], cwd=root, text=True, env=git_env)),
+                    ["git", *options], cwd=root, text=True, env=git_env)),
             "binary_sha256": file_digest(binary),
             "fixture_hash": resolved_fixture_hash(root), "recipe": RECIPE}
 
