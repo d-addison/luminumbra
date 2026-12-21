@@ -10,6 +10,7 @@
 
 #include "FarWorldSelection.h"
 #include "GBufferInstanceData.h"
+#include "HeldItemBudget.h"
 #include "StaticModelTex.h"        // namespace-scope StaticModelTex (the lookup return)
 #include "TerrainSubmit.h"         // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "luminumbra/core/Types.h" // u32
@@ -28,6 +29,7 @@
 namespace Luminumbra::Rendering {
 
 struct StaticDrawSnapshot;
+class GBufferPass;
 class RenderView;
 class FarLodSystem; // far-LOD region meshes drawn with the GBuffer pass's own shader
 class SubmittedLiveTerrain;
@@ -99,6 +101,7 @@ struct GBufferDrawStats {
     std::uint64_t far_water_indices = 0;    // actual combined G-buffer submission
     std::size_t authored_draws = 0;
     std::size_t authored_indices = 0;
+    HeldItemStats held_items{};
 };
 
 // ----------------------------------------------------------------------------
@@ -171,6 +174,10 @@ struct ShadowPassInput {
     bool force_full_refresh = false;
     // Callers without a complete caster revision cannot opt into reuse.
     std::optional<std::uint64_t> terrain_revision;
+    // Prepared for this camera, shared with the following G-buffer submission.
+    GBufferPass* held_items = nullptr;
+    u32 static_model_texture_array = 0;
+    decltype(GBufferPassInput::static_model_tex) static_model_tex;
 };
 
 } // namespace Luminumbra::Rendering

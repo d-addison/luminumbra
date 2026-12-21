@@ -20,6 +20,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/KitBrowser.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/KitBrowserPanel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/EcotopePreviewPanel.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusterLod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusterProxy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/static_scene/StaticScene.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../luminumbra_common/authoring/PrefabScene.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputService.cpp

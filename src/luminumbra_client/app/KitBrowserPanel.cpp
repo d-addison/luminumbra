@@ -177,19 +177,23 @@ void KitBrowserPanel::Restore(Rendering::RenderPipeline& renderer) {
     attached = false;
 }
 
-void KitBrowserPanel::BeginFrame(Rendering::RenderPipeline& renderer,
-                                 bool visible,
-                                 bool sceneCapture,
-                                 std::shared_ptr<const Rendering::StaticDrawSnapshot> placed) {
-    ground = std::move(placed);
+void KitBrowserPanel::BeginFrame(
+    Rendering::RenderPipeline& renderer,
+    bool visible,
+    bool sceneCapture,
+    const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed) {
+    if (!placed) {
+        ground.Import({});
+    }
     if (capture && !sceneCapture) {
         Stop();
         capture = false;
     }
     if (!visible && !capture && browser.Active())
         Stop();
-    if (!browser.Active() && !ground)
+    if (!browser.Active() && !placed) {
         Restore(renderer);
+    }
     if (sceneCapture && !capture) {
         if (const auto setting = Core::ReadEnvironment("LUMIN_KIT_PREVIEW")) {
             Load();
@@ -201,9 +205,14 @@ void KitBrowserPanel::BeginFrame(Rendering::RenderPipeline& renderer,
     }
 }
 
-void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer, const Rendering::Camera& camera) {
-    if (!browser.Active() && !ground)
+void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
+                             const Rendering::Camera& camera,
+                             std::shared_ptr<const Rendering::StaticDrawSnapshot> current) {
+    ground.Import(std::move(current));
+    if (!browser.Active() && !ground.HasParts()) {
+        Restore(renderer);
         return;
+    }
     try {
         const auto width = renderer.screen_width();
         const auto height = renderer.screen_height();
@@ -212,9 +221,10 @@ void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer, const Renderin
         const glm::dmat4 view = camera.GetViewMatrix();
         const auto frame =
             browser.Active() ? browser.Frame(glm::inverse(view), yaw, finish) : KitPreview{};
-        auto draws = ground ? ground : frame.draws;
-        if (ground && frame.draws) {
-            auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*ground);
+        const auto placed = ground.Select(renderer.lod_view(camera), camera.Position);
+        auto draws = placed ? placed : frame.draws;
+        if (placed && frame.draws) {
+            auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*placed);
             combined->draws.insert(
                 combined->draws.end(), frame.draws->draws.begin(), frame.draws->draws.end());
             draws = std::move(combined);

@@ -50,9 +50,57 @@ geometry and CPU weight evaluation. Skinned morphs, animated weights and rendere
 integration remain outside that profile and are still required for a complete
 character baseline.
 
+## Skinned body LODs
+
+Declare one `asset.extras.body_role` per character or creature GLB and set
+`meshes[].extras.body_lod` to an integer on every mesh. See the
+glTF schema supplement (`docs/schemas/skinned-body-lods.schema.json`).
+Instance all levels with the same skin in the selected scene. Multiple meshes,
+primitives and instances at one level share that level's triangle allowance.
+Use `python3 tools/blender/validate_glb.py source.glb` followed by
+`asset_processor source.glb character.lmesh`. Supply authored geometry for each
+level and omit the static `--emit-lods` option. Untagged legacy skins retain
+their single-mesh LMS2 version 1 layout.
+
+| Role | LOD0 | LOD1 | LOD2 | LOD3 | Final target |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `player`, `npc` | 50,000 | 30,000 | 17,500 | 10,000 | 5,000–8,000 |
+| `large_creature`, `hero_creature` | 50,000 | 30,000 | 17,500 | 10,000 | 5,000–8,000 |
+| `creature`, `mob` | 35,000 | 21,000 | 12,250 | 7,000 | ≤5,600 |
+
+LOD0 through LOD3 are mandatory. Counts must stay positive and never increase.
+The percentages apply to the role cap even for smaller assets. The upper end
+of the final target is a hard ceiling. Smaller tails such as a large creature
+with 40,000 / 20,000 / 10,000 / 4,000 triangles are valid. Supply LOD4 exactly
+when LOD3 exceeds the final ceiling. LOD4 must meet that ceiling.
+
+| Budget | LOD0 | LOD1 | LOD2 | LOD3 | LOD4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Expanded or retained bones | 128 | 96 | 64 | 32 | 24 |
+| Positive influences per vertex | 4 | 4 | 2 | 1 | 1 |
+
+The importer counts positive source weights across all sets before quantization.
+For coarse meshes it collapses optional finger, facial and twist leaves first,
+then removes optional leaves in reverse expanded order until the palette fits.
+Every removed joint maps to its nearest retained ancestor. Equal slots merge
+and weights are normalized to 255 with deterministic remainder assignment.
+Declare gameplay frames and sockets through the sibling `.body_rig_source.json`.
+Every bound role and its ancestors must fit every palette, including the bound
+parents of virtual roles. An impossible palette fails import. Rig readback
+checks all bindings against the stored slots.
+
+LMS2 version 2 keeps the base geometry and full skeleton, then appends the role
+index in schema order and total level count as two little-endian `u32` values.
+Each successive level stores three `u32` counts for slots, vertices and indices,
+followed by ascending full joint indices (`u32`), 40-byte vertices referencing
+compact slots, then triangle indices (`u32`). The rig manifest covers the entire
+file. The sphere includes every level in the bind pose. At 10, 25, 50 and 100 m
+the renderer switches to the next available mesh and gathers its matrices from
+the full pose. Local first-person geometry retains its LOD0 interior mask.
+
 ## Clip versions
 
-LMS2's version and layout remain unchanged. LANM has a 16-byte file header:
+LANM has a 16-byte file header:
 magic, version and track count as `u32`, followed by duration as `f32`.
 Records use little-endian scalar fields on the supported platforms.
 

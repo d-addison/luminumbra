@@ -160,6 +160,7 @@ private:
     std::array<bool, ShadowMap::CASCADE_COUNT> m_tint_layer_dirty{};
     ShadowCascadeSchedule m_schedule;
     bool m_had_body = false;
+    bool m_had_held = false;
     bool m_has_trees = true;
     struct Layer {
         std::uint64_t terrain, resize, shader;

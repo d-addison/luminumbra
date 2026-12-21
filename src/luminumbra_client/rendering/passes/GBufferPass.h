@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -81,9 +82,20 @@ public:
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
     void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
+    // Reserve main-view detail before the shadow schedule commits any draws.
+    bool prepare_held_items(const RenderContext& ctx, entt::registry& registry);
+    bool has_held_items() const {
+        return !m_heldMain.empty();
+    }
+    void plan_held_shadows(std::span<const bool> active, std::span<const glm::mat4> matrices);
+    void draw_held_casters(Shader& caster, const ShadowCasterView& view);
+    std::uint64_t held_glass_triangles() const {
+        return m_heldGlassTriangles;
+    }
     // Explicit per-frame selection. Empty by default, including all live hosts.
     void
     select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
+    bool aiming_down_sights() const;
     bool has_body_caster() const {
         return m_bodyCaster != nullptr;
     }
@@ -283,6 +295,7 @@ private:
     std::shared_ptr<const BodyViewFrame> m_bodyFrame;
     BodyPass m_bodyPass{};
     const Mesh* m_bodyCaster = nullptr;
+    std::size_t m_bodyCasterLevel = 0;
     std::unique_ptr<Shader> m_bodyShader;
 
     // Cached static-prop instance data. Model matrix, surface and base-mesh hash
@@ -310,6 +323,7 @@ private:
         const Canopy* canopy = nullptr; // Owned by m_canopies for the lifetime of the cache.
         const std::optional<MeshLodChain>* lodChain = nullptr;
         mutable int previousLod = -1;
+        std::size_t heldSlot = SIZE_MAX;
         bool authoredTree = false;
         bool impostorTree = false;
         bool impostorLeaf = false;
@@ -326,6 +340,15 @@ private:
     LodChoice
     prop_level(const CachedStaticProp& prop, float distance, bool atlas, const LodView& view) const;
     std::vector<CachedStaticProp> m_staticPropCache;
+    std::vector<HeldItemDraw> m_heldMain;
+    std::vector<HeldItemDraw> m_heldShadows;
+    HeldItemStats m_heldStats;
+    std::uint64_t m_heldGlassTriangles = 0;
+    bool m_heldDirty = true;
+    bool m_heldPlanned = false;
+    bool m_heldAiming = false;
+    const Mesh* held_mesh(const CachedStaticProp& prop, int level) const;
+    bool held_visible(const HeldItemDraw& draw, const glm::vec4* planes) const;
     StaticPropSpatialIndex m_staticPropIndex;
     std::vector<std::size_t> m_staticPropAllCandidates;
     StaticPropSpatialIndex::Work m_staticPropWork{};
@@ -350,8 +373,8 @@ private:
     };
     std::vector<AnchorChunkSlot> m_anchorChunks;
     std::vector<std::uint32_t> m_resolvedAnchorSlots; // capacity reserved at cache build
-    // Four resident-cache lookup paths per distinct base path, prepared only on cache rebuild.
-    std::vector<std::array<std::string, kTreeLodCount>> m_propLodPaths;
+    // Resident-cache lookup paths per distinct base path, prepared only on cache rebuild.
+    std::vector<std::array<std::string, kStaticPropLodCount>> m_propLodPaths;
     std::vector<std::string> m_propMeshPaths;           // interned unique mesh paths
     std::size_t m_staticPropCachePopulation = SIZE_MAX; // invalidation signal
     void build_static_prop_cache(entt::registry& registry);
@@ -370,6 +393,7 @@ private:
         bool active = false;    // appeared this frame
         float windStrength = 1; // authored material lane, shared with shadows
         int canopyLevel = 0;
+        bool held = false;
     };
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;
     struct ShadowCasterMaterial {

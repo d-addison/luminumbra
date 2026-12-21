@@ -253,6 +253,7 @@ add_library(asset_import_test_support STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/MorphMesh.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/BodyPalette.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/RigCompanion.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
 target_include_directories(asset_import_test_support PRIVATE ../src)
@@ -272,8 +273,7 @@ luminumbra_pin_fp_determinism(morph_asset_test)
 add_executable(client_body_kit_test
     authoring/BodyRootPath_test.cpp
     rendering/BodyPalette_test.cpp
-    ../src/luminumbra_client/app/BodyKit.cpp
-    ../src/luminumbra_common/animation/BodyPalette.cpp)
+    ../src/luminumbra_client/app/BodyKit.cpp)
 target_include_directories(client_body_kit_test PRIVATE ../src)
 target_link_libraries(client_body_kit_test PRIVATE gtest_main nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(client_body_kit_test)
@@ -768,6 +768,7 @@ add_test(NAME SurfaceWeather COMMAND surface_weather_test)
 # Use the same static geometry and lighting passes as the live developer panel.
 set(_browser_fixture "${CMAKE_CURRENT_BINARY_DIR}/kit-browser")
 add_executable(kit_browser_test client/kit_browser_test.cpp
+    rendering/cluster_lod_test.cpp
     ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
 target_include_directories(kit_browser_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(kit_browser_test PRIVATE
@@ -780,6 +781,7 @@ add_test(NAME KitBrowserFixture COMMAND "${Python3_EXECUTABLE}" -I -B
     "${_browser_fixture}" "$<TARGET_FILE:asset_processor>")
 set_tests_properties(KitBrowserFixture PROPERTIES FIXTURES_SETUP kit_browser)
 add_test(NAME KitBrowserModel COMMAND kit_browser_test --gtest_filter=KitBrowser.*)
+add_test(NAME ClusterLod COMMAND kit_browser_test --gtest_filter=ClusterLod.*)
 set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser)
 if(UNIX AND NOT APPLE)
     find_program(KIT_BROWSER_XVFB_RUN xvfb-run)
@@ -877,14 +879,24 @@ add_test(NAME WorldContentKitMeshoptAdmission
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_meshopt_bundle.py"
             --processor "$<TARGET_FILE:asset_processor>" --checker "$<TARGET_FILE:world_content_kit_test>"
             MeshoptBundle.test_pinned_bundle MeshoptBundle.test_prop_bundle)
+set(kit_visual_options)
+if(TARGET kit_turntable)
+    set(kit_visual_options --renderer "$<TARGET_FILE:kit_turntable>"
+        --lod-reports "${CMAKE_BINARY_DIR}/test-artifacts/kit-lod-visual")
+endif()
 add_test(NAME WorldContentKitAdmission
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/parts_library.py" admit
             --root "${CMAKE_BINARY_DIR}/parts-library"
             --checker "$<TARGET_FILE:world_content_kit_test>"
-            --processor "$<TARGET_FILE:asset_processor>")
+            --processor "$<TARGET_FILE:asset_processor>" ${kit_visual_options})
 
 if(TARGET kit_turntable)
     add_dependencies(world_content_kit_test kit_turntable)
+    add_test(NAME WorldContentKitLodVisual
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_lod_visual.py"
+                --processor "$<TARGET_FILE:asset_processor>" --renderer "$<TARGET_FILE:kit_turntable>")
+    set_tests_properties(WorldContentKitLodVisual PROPERTIES
+        LABELS "rendering;software-gl" RESOURCE_LOCK luminumbra_gl_context)
     add_test(NAME WorldContentKitTurntableControls
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_turntable.py"
                 --processor "$<TARGET_FILE:asset_processor>" --renderer "$<TARGET_FILE:kit_turntable>")

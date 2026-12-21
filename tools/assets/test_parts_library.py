@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,25 @@ from fixtures.make_fixtures import make_document, write_glb
 
 def identity(path):
     return {"size": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+class SkinReadbackTest(unittest.TestCase):
+    def test_compact_skin_palettes(self):
+        # Independent wire fixture with one joint, three vertices per level.
+        header = struct.pack("<4s4I4f", b"LMS2", 2, 3, 3, 1, 0, 0, 0, 1)
+        vertex = struct.pack("<8f8B", *([0] * 12), 255, 0, 0, 0)
+        geometry = vertex * 3 + struct.pack("<3I", 0, 1, 2)
+        identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        joint = struct.pack("<Ii26f", 1, -1, *identity, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1)
+        base = header + geometry + joint + struct.pack("<2I", 0, 4)
+        level = struct.pack("<4I", 1, 3, 3, 0) + geometry
+        data = base + level * 3
+        self.assertEqual(parts.mesh_info(data)["body"], {"role": "player", "triangles": [1] * 4})
+        for damaged in (data[:-1], data + b"x", base + level * 2,
+                        base + level * 2 + struct.pack("<4I", 1, 3, 3, 1) + geometry,
+                        data[:-16] + bytes([128, 127, 0, 0]) + data[-12:]):
+            with self.assertRaises(ValueError):
+                parts.mesh_info(damaged)
 
 
 class AtlasCoverTest(unittest.TestCase):

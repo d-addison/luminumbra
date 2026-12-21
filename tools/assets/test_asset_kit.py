@@ -238,6 +238,16 @@ class DetailTests(unittest.TestCase):
         self.doc["glbs"] = {}
         self.glbs = {}
 
+    def test_body_tags_require_a_complete_chain_without_library_bindings(self):
+        doc, data = make_document(skinned=True)
+        doc["asset"]["extras"] = {"body_role": "player"}
+        doc["meshes"][0]["extras"] = {"body_lod": 0}
+        path = self.root / "body.glb"
+        write_glb(path, doc, data)
+        self.part["lods"].append({"level": 0, "glb": path.name})
+        with self.assertRaisesRegex(ak.KitError, "skin.lod.chain"):
+            ak.check_library_parts([self.part], {path.name: path.read_bytes()}, None, False)
+
     def level(self, level, triangles, edge=None, instances=1):
         doc, data = make_document(skinned=False)
         data = data[:-6] + data[-6:] * triangles

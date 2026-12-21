@@ -391,7 +391,12 @@ def check_library_parts(parts, glbs, library, v2):
                     key.startswith("_") for mesh in doc.get("meshes", [])
                     for row in mesh.get("primitives", []) for key in row.get("attributes", {})
                 )
-                if bound or (level is not None and has_custom_attr):
+                extras = doc["asset"].get("extras")
+                body = (isinstance(extras, dict) and "body_role" in extras) or any(
+                    isinstance(mesh.get("extras"), dict) and "body_lod" in mesh["extras"]
+                    for mesh in doc.get("meshes", [])
+                )
+                if bound or (level is not None and has_custom_attr) or body:
                     validator = Validator(Path(name), doc, binary, "kit", library)
                     validator.validate()
                     if validator.findings:

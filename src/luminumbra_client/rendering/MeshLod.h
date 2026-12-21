@@ -15,13 +15,16 @@ namespace Luminumbra::Rendering {
 struct LodPolicy {
     float bias = 1.f;
     bool coarsePlacedHeroes = false;
+    bool coarseHeldHeroes = false;
 
     static constexpr LodPolicy ForPreset(luminumbra::core::GraphicsPreset preset) {
         using luminumbra::core::GraphicsPreset;
-        if (preset == GraphicsPreset::Low)
-            return {1.3f, true};
-        if (preset == GraphicsPreset::Ultra)
-            return {0.8f, false};
+        if (preset == GraphicsPreset::Low) {
+            return {1.3f, true, true};
+        }
+        if (preset == GraphicsPreset::Ultra) {
+            return {0.8f, false, false};
+        }
         return {};
     }
 
@@ -33,11 +36,13 @@ struct LodPolicy {
 struct LodView {
     float focalPixels = 0;
     LodPolicy policy{};
+    bool aimingDownSights = false;
 
     // The live perspective matrix already contains cot(fov_y / 2), including
     // optical zoom. Use output pixels even when the G-buffer is downscaled.
-    static LodView FromProjection(float height, float projectionY, LodPolicy policy = {}) {
-        return {height * 0.5f * projectionY, policy};
+    static LodView
+    FromProjection(float height, float projectionY, LodPolicy policy = {}, bool aiming = false) {
+        return {height * 0.5f * projectionY, policy, aiming};
     }
 
     float switch_distance(float deviation, float allowedPixels) const {
@@ -50,6 +55,10 @@ struct MeshLodChain {
     bool held = false;
     bool hero = false;
 };
+
+inline constexpr int LodPixelLimit(bool held, bool hero) {
+    return held || hero ? 1 : 2;
+}
 
 struct LodChoice {
     int level;
@@ -68,8 +77,20 @@ inline LodChoice SelectMeshLod(const LodView& view,
                                bool held = false,
                                bool hero = false,
                                float band = 0.1f) {
-    if (!(view.focalPixels > 0) || !std::isfinite(view.focalPixels) || deviation.size() < 2)
-        return {legacy, -1};
+    // ADS and tier substitution affect the draw only. Keep the measured band
+    // intact so lowering the sight resumes ordinary zoom and hysteresis.
+    const auto draw = [&](int level, int history) -> LodChoice {
+        if (held && view.aimingDownSights) {
+            return {0, history};
+        }
+        if (held && hero && view.policy.coarseHeldHeroes && level == 0 && deviation.size() > 1) {
+            return {1, history};
+        }
+        return {level, history};
+    };
+    if (!(view.focalPixels > 0) || !std::isfinite(view.focalPixels) || deviation.size() < 2) {
+        return draw(legacy, -1);
+    }
 
     const int last = static_cast<int>(deviation.size()) - 1;
     int selected = 0;
@@ -77,12 +98,14 @@ inline LodChoice SelectMeshLod(const LodView& view,
     for (int level = last; level > 0; --level) {
         const float error = deviation[static_cast<std::size_t>(level)];
         if (!(error > 0) || !std::isfinite(error)) {
-            if (legacy >= level)
+            if (legacy >= level) {
                 selected = std::max(selected, level);
+            }
             continue;
         }
         measured = true;
-        const float d = view.switch_distance(error * scale, held || hero ? 1.f : 2.f);
+        const auto limit = static_cast<float>(LodPixelLimit(held, hero));
+        const float d = view.switch_distance(error * scale, limit);
         const bool eligible = previous < 0       ? distance >= d
                               : previous < level ? distance > (1.f + band) * d
                                                  : distance >= (1.f - band) * d;
@@ -91,10 +114,11 @@ inline LodChoice SelectMeshLod(const LodView& view,
             break;
         }
     }
-    if (!measured)
-        return {legacy, -1};
+    if (!measured) {
+        return draw(legacy, -1);
+    }
     const bool shift = view.policy.coarsePlacedHeroes && hero && !held;
-    return {std::min(selected + static_cast<int>(shift), last), selected};
+    return draw(std::min(selected + static_cast<int>(shift), last), selected);
 }
 
 } // namespace Luminumbra::Rendering

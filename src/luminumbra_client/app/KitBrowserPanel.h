@@ -3,6 +3,7 @@
 #include "app/EcotopePreviewPanel.h"
 #include "app/KitBrowser.h"
 #include "app/RegisterDeveloperWidgets.h"
+#include "rendering/ClusterLod.h"
 
 namespace Luminumbra::Rendering {
 class Camera;
@@ -18,8 +19,10 @@ public:
     void BeginFrame(Rendering::RenderPipeline& renderer,
                     bool visible,
                     bool sceneCapture,
-                    std::shared_ptr<const Rendering::StaticDrawSnapshot> placed);
-    void Submit(Rendering::RenderPipeline& renderer, const Rendering::Camera& camera);
+                    const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed);
+    void Submit(Rendering::RenderPipeline& renderer,
+                const Rendering::Camera& camera,
+                std::shared_ptr<const Rendering::StaticDrawSnapshot> current);
 
 private:
     void Load();
@@ -31,7 +34,7 @@ private:
     KitBrowser browser;
     EcotopePreviewPanel region;
     bool worldPreview = false;
-    std::shared_ptr<const Rendering::StaticDrawSnapshot> ground;
+    Rendering::ClusterLod ground;
     std::string kit, part, message;
     std::size_t level = 0;
     float yaw = 0;

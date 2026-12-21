@@ -425,3 +425,238 @@ TEST(BodyRootPathAndLod, KitPinsRootPathsAndRefusesLegacyManifest) {
     std::ofstream(manifest, std::ios::binary) << doc.dump();
     EXPECT_TRUE(RefusalOf(manifest, Sha256Hex(doc.dump())).starts_with("kit.generation:"));
 }
+
+namespace {
+
+namespace anim = luminumbra::animation;
+
+// Add a weighted finger to a bound hand and enough unbound leaves to exercise
+// every palette limit. Shared position data keeps even the boundary cases small.
+void WriteSkinChain(const fs::path& dir,
+                    const std::string& role,
+                    const std::vector<uint32_t>& triangles,
+                    size_t invalidLevel = 5,
+                    size_t leafCount = 90) {
+    Luminumbra::BodyKitFixture::WriteBipedSources(dir, {"idle"});
+    const auto path = dir / "rig.gltf";
+    auto doc = nlohmann::json::parse(ReadText(path));
+    doc["asset"]["extras"]["body_role"] = role;
+    auto& nodes = doc["nodes"];
+    auto& joints = doc["skins"][0]["joints"];
+    const auto finger = static_cast<uint8_t>(joints.size());
+    size_t hand = 0;
+    while (hand < joints.size() && nodes.at(joints.at(hand).get<size_t>()).at("name") != "hand_l") {
+        ++hand;
+    }
+    ASSERT_LT(hand, joints.size());
+    const auto handNode = joints.at(hand).get<size_t>();
+    for (size_t j = 0; j < leafCount; ++j) {
+        nodes.at(handNode)["children"].push_back(nodes.size());
+        joints.push_back(nodes.size());
+        nodes.push_back({{"name", j ? "helper_" + std::to_string(j) : "finger_l"}});
+    }
+
+    std::ofstream binary(dir / "levels.bin", std::ios::binary);
+    size_t offset = 0;
+    const auto append = [&](const auto& values, const char* type, size_t count, int component) {
+        while (offset % 4) {
+            binary.put(0);
+            ++offset;
+        }
+        const auto size = values.size() * sizeof(*values.data());
+        binary.write(reinterpret_cast<const char*>(values.data()),
+                     static_cast<std::streamsize>(size));
+        doc["bufferViews"].push_back({{"buffer", 1}, {"byteOffset", offset}, {"byteLength", size}});
+        offset += size;
+        doc["accessors"].push_back({{"bufferView", doc["bufferViews"].size() - 1},
+                                    {"componentType", component},
+                                    {"type", type},
+                                    {"count", count}});
+        return doc["accessors"].size() - 1;
+    };
+    std::vector<float> bind(joints.size() * 16);
+    for (size_t j = 0; j < joints.size(); ++j) {
+        for (size_t axis = 0; axis < 4; ++axis) {
+            bind[j * 16 + axis * 5] = 1.0f;
+        }
+    }
+    doc["skins"][0]["inverseBindMatrices"] = append(bind, "MAT4", joints.size(), 5126);
+    const auto base = doc["meshes"][0];
+    for (size_t level = 0; level < triangles.size(); ++level) {
+        auto mesh = base;
+        mesh["extras"]["body_lod"] = level;
+        auto& primitive = mesh["primitives"][0];
+        std::vector<uint16_t> indices(triangles[level] * 3);
+        for (size_t i = 0; i < indices.size(); ++i) {
+            indices[i] = static_cast<uint16_t>(i % 3);
+        }
+        primitive["indices"] = append(indices, "SCALAR", indices.size(), 5123);
+        std::vector<uint8_t> ids;
+        std::vector<float> weights;
+        for (size_t v = 0; v < 3; ++v) {
+            ids.insert(ids.end(), {finger, static_cast<uint8_t>(hand), 0, 0});
+            if (level == invalidLevel && level == 2) {
+                weights.insert(weights.end(), {0.5f, 0.49999f, 0.00001f, 0});
+            } else if (level < 3 || level == invalidLevel) {
+                weights.insert(weights.end(), {0.5f, 0.5f, 0, 0});
+            } else {
+                weights.insert(weights.end(), {1, 0, 0, 0});
+            }
+        }
+        primitive["attributes"]["JOINTS_0"] = append(ids, "VEC4", 3, 5121);
+        primitive["attributes"]["WEIGHTS_0"] = append(weights, "VEC4", 3, 5126);
+        doc["meshes"][level] = mesh;
+        if (level) {
+            doc["scenes"][0]["nodes"].push_back(nodes.size());
+            nodes.push_back({{"mesh", level}, {"skin", 0}});
+        }
+    }
+    doc["buffers"].push_back({{"uri", "levels.bin"}, {"byteLength", offset}});
+    std::ofstream(path, std::ios::binary) << doc.dump();
+}
+
+bool ImportSkin(const fs::path& dir) {
+    return process_gltf_checked((dir / "rig.gltf").string(), (dir / "rig.lmesh").string());
+}
+
+} // namespace
+
+TEST(SkinLod, RejectsOverBudgetBeforePublishing) {
+    const TempDir temp;
+    const auto& dir = temp.path();
+    WriteSkinChain(dir, "player", {50001, 20000, 10000, 4000});
+    EXPECT_FALSE(ImportSkin(dir));
+    WriteSkinChain(dir, "mob", {35001, 20000, 10000, 4000});
+    EXPECT_FALSE(ImportSkin(dir));
+    EXPECT_FALSE(fs::exists(dir / "rig.lmesh"));
+    WriteSkinChain(dir, "large_creature", {50000, 20000, 10000, 4000});
+    ASSERT_TRUE(ImportSkin(dir));
+    SkinnedMeshAsset mesh;
+    ASSERT_TRUE(anim::LoadSkinnedMeshAsset((dir / "rig.lmesh").string(), mesh));
+    EXPECT_EQ(mesh.header.indexCount, 150000u);
+    EXPECT_EQ(mesh.role, 2u);
+    ASSERT_EQ(mesh.lods.size(), 3u);
+    EXPECT_EQ(mesh.lods.back().indices.size(), 12000u);
+}
+
+TEST(SkinLod, RolePercentagesAndConditionalLastLevel) {
+    const auto valid = [](uint32_t role, const std::vector<uint32_t>& counts) {
+        return anim::ValidSkinChain(role, counts);
+    };
+    EXPECT_TRUE(valid(1, {50000, 30000, 17500, 8000}));
+    EXPECT_TRUE(valid(3, {40000, 20000, 10000, 4000}));
+    EXPECT_TRUE(valid(4, {35000, 21000, 12250, 7000, 5600}));
+    EXPECT_TRUE(valid(5, {35000, 21000, 12250, 5600}));
+    EXPECT_FALSE(valid(0, {50000, 30001, 17500, 8000}));
+    EXPECT_FALSE(valid(1, {50000, 30000, 17501, 8000}));
+    EXPECT_FALSE(valid(2, {50000, 30000, 17500, 10001, 8000}));
+    EXPECT_FALSE(valid(3, {50000, 30000, 17500, 8001}));
+    EXPECT_FALSE(valid(3, {50000, 30000, 17500, 8000, 4000}));
+    EXPECT_FALSE(valid(4, {35000, 21000, 12250, 7000, 5601}));
+    EXPECT_FALSE(valid(5, {35000, 21000, 5600}));
+    EXPECT_FALSE(valid(5, {35000, 4000, 5000, 3000}));
+    EXPECT_FALSE(valid(6, {35000, 20000, 10000, 5000}));
+}
+
+TEST(SkinLod, RefusesExcessInfluencesBeforeMergingOrRounding) {
+    const TempDir temp;
+    for (size_t level = 2; level <= 4; ++level) {
+        SCOPED_TRACE(level);
+        WriteSkinChain(temp.path(), "player", {12000, 11000, 10000, 9000, 8000}, level);
+        testing::internal::CaptureStderr();
+        EXPECT_FALSE(ImportSkin(temp.path()));
+        EXPECT_NE(testing::internal::GetCapturedStderr().find("skin.lod.influences"),
+                  std::string::npos);
+    }
+}
+
+TEST(SkinLod, CountsHelperAncestorsAgainstBaseBoneCap) {
+    const TempDir temp;
+    // The biped has 17 skin joints and two non-joint ancestors.
+    WriteSkinChain(temp.path(), "npc", {4, 3, 2, 1}, 5, 110);
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE(ImportSkin(temp.path()));
+    EXPECT_NE(testing::internal::GetCapturedStderr().find("skin.lod.bones"), std::string::npos);
+    WriteSkinChain(temp.path(), "npc", {4, 3, 2, 1}, 5, 109);
+    EXPECT_TRUE(ImportSkin(temp.path()));
+}
+
+TEST(SkinLod, DeterministicReadbackProtectsFramesAndMergesFingerIntoHand) {
+    const TempDir temp;
+    const auto& dir = temp.path();
+    const auto manifest = dir / "rig.body_rig.manifest.json";
+    const auto path = dir / "rig.lmesh";
+    WriteSkinChain(dir, "player", {12000, 11000, 10000, 9000, 8000});
+    ASSERT_TRUE(ImportSkin(dir));
+    const auto bytes = ReadText(path);
+    const auto published = ReadText(manifest);
+    ASSERT_TRUE(ImportSkin(dir));
+    EXPECT_EQ(ReadText(path), bytes);
+    EXPECT_EQ(ReadText(manifest), published);
+    const auto kit = LoadBodyKit(manifest, Sha256Hex(published));
+    ASSERT_TRUE(kit.mesh && kit.companion && kit.companion->geometry);
+    const auto& mesh = *kit.mesh;
+    const auto& rig = *kit.companion;
+    ASSERT_EQ(mesh.lods.size(), 4u);
+    const auto hand = RoleJoint(rig, "hand_l");
+    const auto anchors = ProtectedPaletteAnchors(rig);
+    ASSERT_FALSE(rig.geometry->sockets.empty());
+    for (const auto& socket : rig.geometry->sockets) {
+        EXPECT_TRUE(std::ranges::any_of(
+            anchors, [&](const auto& anchor) { return anchor.id == "socket:" + socket.id; }));
+    }
+    std::vector<float> full(mesh.joints.size() * 16);
+    for (size_t i = 0; i < full.size(); ++i) {
+        full[i] = static_cast<float>(i);
+    }
+    constexpr auto distances = std::to_array<float>({0, 10, 25, 50, 100});
+    constexpr auto expectedBones = std::to_array<size_t>({109, 96, 64, 32, 24});
+    for (size_t level = 0; level < distances.size(); ++level) {
+        SCOPED_TRACE(level);
+        ASSERT_EQ(anim::SelectSkinLod(distances[level], mesh.lods.size()), level);
+        std::vector<uint32_t> slots;
+        for (size_t j = 0; j < mesh.joints.size(); ++j) {
+            slots.push_back(static_cast<uint32_t>(j));
+        }
+        if (level) {
+            slots = mesh.lods[level - 1].slots;
+        }
+        EXPECT_EQ(slots.size(), expectedBones[level]);
+        std::vector<float> palette;
+        ASSERT_TRUE(anim::GatherSkinPalette(full, slots, palette));
+        EXPECT_EQ(palette.size(), slots.size() * 16);
+        for (const auto& anchor : anchors) {
+            const auto found = std::ranges::find(slots, anchor.joint);
+            ASSERT_NE(found, slots.end()) << anchor.id;
+            const auto slot = static_cast<size_t>(found - slots.begin());
+            EXPECT_EQ(palette[slot * 16 + 12], full[anchor.joint * 16 + 12]);
+        }
+        const auto& vertices = level ? mesh.lods[level - 1].vertices : mesh.vertices;
+        ASSERT_FALSE(vertices.empty());
+        for (const auto& v : vertices) {
+            const unsigned sum =
+                static_cast<unsigned>(v.weights[0]) + v.weights[1] + v.weights[2] + v.weights[3];
+            EXPECT_NEAR(static_cast<double>(sum) / 255.0, 1.0, 1e-6);
+            if (level) {
+                ASSERT_LT(v.joints[0], slots.size());
+                EXPECT_EQ(slots[v.joints[0]], hand);
+                EXPECT_EQ(v.weights[0], 255);
+            } else {
+                EXPECT_NE(v.weights[1], 0);
+            }
+        }
+    }
+    auto damaged = mesh;
+    std::erase(damaged.lods.back().slots, hand);
+    RigError error;
+    EXPECT_FALSE(VerifyRigProjection(rig, damaged, error));
+    EXPECT_EQ(error.rule, "lod.binding");
+    auto split = bytes;
+    const auto lastWeights = split.size() - mesh.lods.back().indices.size() * sizeof(uint32_t) - 4;
+    split[lastWeights] = static_cast<char>(128);
+    split[lastWeights + 1] = 127;
+    std::ofstream(path, std::ios::binary) << split;
+    EXPECT_FALSE(anim::LoadSkinnedMeshAsset(path.string(), damaged));
+    std::ofstream(path, std::ios::binary) << bytes.substr(0, bytes.size() - 1);
+    EXPECT_FALSE(anim::LoadSkinnedMeshAsset(path.string(), damaged));
+}
