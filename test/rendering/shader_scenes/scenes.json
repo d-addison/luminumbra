@@ -143,7 +143,7 @@
     "res/shaders/far_world_position.glsl": "23354aa38ddde84232b8249fc61c40a3783a0b463d58f3b635d5d96ddee13902",
     "res/shaders/foliage.frag": "ef56b1cd7582cb41b05baefaeefe554d353bf27310444e2f715edb9521693a1b",
     "res/shaders/foliage.vert": "98ad6f80c47a4a6d4e88b6cc3b3155ad46068d8f510a4fed801f0353ee22463e",
-    "res/shaders/g_buffer.frag": "8b604c1675ceba8a09a8b1b9acfbc17873ea58dad1d7fbe686f83543084e280b",
+    "res/shaders/g_buffer.frag": "f540bd435d0975c0bb008e6d4c9eef054df03c50291bc1dcfc245ac9bb8e084e",
     "res/shaders/g_buffer.vert": "cb2cc3a6ba2920f59902d72fcbcba5bd8a6bca14783fd7cbe5b830f04f9fe344",
     "res/shaders/gbuffer_finish.glsl": "41d7ba2986452160e8294aa4136b42f2f4a7000a5b169ebb323d5caf46d32607",
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",

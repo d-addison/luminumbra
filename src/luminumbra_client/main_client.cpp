@@ -2841,9 +2841,9 @@ int main(int argc, char* argv[]) {
 
     render_pipeline_owner = std::make_unique<Luminumbra::Rendering::RenderPipeline>();
     auto& renderPipeline = *render_pipeline_owner;
+    renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);
     renderPipeline.set_texture_memory(inputs.dedicatedVideoMemoryBytes.value_or(0),
                                       g_app.hardwareInfo.value().nvxMemoryInfoAdvertised);
-    renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);
     // Arm before any world render can advance the far renderer, including loading.
     std::unique_ptr<Measurement::FarBudgetMeasurement> budget_measurement;
     if (!g_app.capture.render_benchmark_path.empty())
