@@ -2008,11 +2008,13 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
     input.static_model_tex = [&](const std::string&) -> const StaticModelTex* {
         return useAuthored ? &authored : nullptr;
     };
+    ModelDetailStats casterDetail;
     GBufferPass::ShadowCasterView view{.camera_position = glm::vec3(0),
                                        .time_seconds = 42.25f,
                                        .cascade = 0,
                                        .static_model_texture_array = 0,
-                                       .static_model_tex = input.static_model_tex};
+                                       .static_model_tex = input.static_model_tex,
+                                       .detail = &casterDetail};
     const auto populate = [&](const char* key, std::size_t count, const glm::vec3& position) {
         entities.clear();
         for (std::size_t i = 0; i < count; ++i) {
@@ -2028,6 +2030,7 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
         pass.prepare_shadow_casters(ctx, entities, input.tree_impostor_enabled);
     };
     const auto countCasters = [&] {
+        casterDetail = {};
         caster.use();
         caster.setMat4("u_lightSpaceMatrix", glm::mat4(1));
         glEnable(GL_RASTERIZER_DISCARD);
@@ -2038,6 +2041,8 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
         GLuint primitives = 0;
         glGetQueryObjectuiv(query, GL_QUERY_RESULT, &primitives);
         EXPECT_EQ(primitives, pass.shadow_caster_work().submitted_instances);
+        EXPECT_EQ(primitives, casterDetail.visible_instances());
+        EXPECT_EQ(primitives, casterDetail.submitted_triangles);
         EXPECT_LE(pass.shadow_caster_work().submitted_instances,
                   GBufferPass::kTreeCasterInstanceBudget / kTreeCasterCascades);
         EXPECT_LE(pass.shadow_caster_work().candidate_visits,
@@ -2097,12 +2102,13 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
     // Re-executing with the same volume produces no camera-group draw primitives.
     glEnable(GL_RASTERIZER_DISCARD);
     glBeginQuery(GL_PRIMITIVES_GENERATED, query);
-    pass.execute_external(ctx, entities, input);
+    const auto culled = pass.execute_external(ctx, entities, input);
     glEndQuery(GL_PRIMITIVES_GENERATED);
     glDisable(GL_RASTERIZER_DISCARD);
     GLuint cameraPrimitives = 1;
     glGetQueryObjectuiv(query, GL_QUERY_RESULT, &cameraPrimitives);
     EXPECT_EQ(cameraPrimitives, 0u);
+    EXPECT_EQ(culled.model_detail.visible_instances(), 0u);
     EXPECT_EQ(pass.static_prop_work().instances, 0u);
     EXPECT_EQ(countCasters(), 1u);
     expectCoverage(true);
@@ -5294,6 +5300,9 @@ TEST(PassContext, RuntimeMeshGlassFiltersAndAttenuatesTheOpaqueSnapshot) {
         scene.input.meshes = geometry.static_glass();
         const auto pixels = scene.frame(glass);
         EXPECT_TRUE(glass.accumulated());
+        EXPECT_EQ(stats.model_detail.visible_instances(), 0u);
+        EXPECT_EQ(geometry.glass_detail().lod_histogram.front(), 1u);
+        EXPECT_EQ(geometry.glass_detail().submitted_triangles, 2u);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         return pixels;
     };
@@ -5355,6 +5364,7 @@ TEST(PassContext, RuntimeMeshGlassFiltersAndAttenuatesTheOpaqueSnapshot) {
     isolation.layer_mask = 0;
     geometry.execute_external(ctx, entities, input);
     EXPECT_FALSE(geometry.static_glass());
+    EXPECT_EQ(geometry.glass_detail().visible_instances(), 0u);
     glass.destroy();
     geometry.destroy_instanced_static_mesh();
     geometry.destroy_gbuffer(resources);
