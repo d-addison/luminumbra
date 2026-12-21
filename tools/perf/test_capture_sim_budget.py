@@ -576,8 +576,6 @@ class SimBudgetNeutralityTests(unittest.TestCase):
                 git.assert_called_once_with("status", "--porcelain", "--untracked-files=all", "-z")
         with self.assertRaises(subprocess.CalledProcessError):
             source_dirty(mock.Mock(side_effect=subprocess.CalledProcessError(1, ["git", "status"])))
-
-    def test_git_executable_prefers_native_git_under_msys2(self):
         import capture_identity
         with tempfile.TemporaryDirectory() as temp:
             git_exe = Path(temp) / "Git" / "cmd" / "git.exe"
