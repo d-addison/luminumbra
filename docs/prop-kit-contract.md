@@ -247,6 +247,29 @@ is separated by 9 cells on one axis and 13 on the other, over 500 m.
 This spacing applies to the declared pools at a fixed candidate ordinal.
 Ordinary weighted draws have no minimum repeat distance.
 
+### Linked storylines along attract splines
+
+Vignettes can opt into an ordered narrative chain by adding a closed
+`storyline` block to `luminumbra.vignette.v1` with `story_seed`, contiguous
+zero-based `order` (`0..63`), optional explicit `previous` and `next` vignette
+IDs, outgoing `trace_stamps`, and optional shared `story` / `story_jitter`
+channels. Pass the loaded vignettes to `Props::Storyline::Link`, which refuses
+mismatched `kit_id` or `story_seed`, gaps or duplicates in `order`, self-links,
+unknown or out-of-order `previous`/`next` targets, trailing `next` or
+`trace_stamps` on the terminal vignette, and conflicting shared story channel
+values.
+
+`Storyline::plan`, `cosmetics`, `traceStamps`, `place`, and `authority` take an
+ordered attract spline of world XZ points in metres (such as the output of
+`Rendering::LandmarkVolumes::attract`). Linked vignettes are placed at strictly
+increasing arc lengths along the spline, with outgoing `trace_stamps` sampled
+between consecutive vignettes and forwarded to `Client::TraceEvents::apply_storyline_stamps`
+on the client. Shared story channels are sampled once per storyline site so
+every vignette and trace stamp in the chain carries consistent story state
+(for example, a burnt camp links to a burnt wreck). Authority slots remain
+server-placed via transactional prop deltas (`Props::Apply`, `Compact`,
+`Resolve`) while cosmetic slots and trace stamps stay client-local.
+
 ## Static prop LODs {#prop-kit-generated-lods}
 
 A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
