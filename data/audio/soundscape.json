@@ -1,0 +1,58 @@
+{
+  "variations": {
+    "schema": "luminumbra.variation_set.v1",
+    "kit_id": "sfx_main",
+    "sets": [
+      {
+        "id": "canopy_calls",
+        "pool": [
+          {"part": "creature_glimmer_finch_call", "weight": 4},
+          {"part": "creature_ashen_corvid_call", "weight": 2},
+          {"part": "creature_grovestrider_call", "weight": 1},
+          {"part": "creature_lumen_moth_call", "weight": 2}
+        ],
+        "tint_ramp": [[1, 1, 1], [1, 1, 1]],
+        "wear_range": [0, 0],
+        "scale_range": [1, 1],
+        "season_ramp": [1, 1, 1, 1]
+      },
+      {
+        "id": "marsh_calls",
+        "pool": [
+          {"part": "creature_dusk_heron_call", "weight": 3},
+          {"part": "creature_tide_grazer_call", "weight": 2},
+          {"part": "creature_mire_lurker_call", "weight": 1}
+        ],
+        "tint_ramp": [[1, 1, 1], [1, 1, 1]],
+        "wear_range": [0, 0],
+        "scale_range": [1, 1],
+        "season_ramp": [1, 1, 1, 1]
+      },
+      {
+        "id": "ridge_calls",
+        "pool": [
+          {"part": "creature_ember_skink_call", "weight": 3},
+          {"part": "creature_ridgeback_stalker_call", "weight": 1},
+          {"part": "creature_gloomstalker_call", "weight": 1}
+        ],
+        "tint_ramp": [[1, 1, 1], [1, 1, 1]],
+        "wear_range": [0, 0],
+        "scale_range": [1, 1],
+        "season_ramp": [1, 1, 1, 1]
+      }
+    ],
+    "bindings": {
+      "soundscape": {"forest": "canopy_calls", "water": "marsh_calls", "rock": "ridge_calls"}
+    }
+  },
+  "no_repeat": {"forest": 2, "water": 1, "rock": 1},
+  "biomes": {
+    "woodland":  {"pool": "forest", "channel": 0, "day": 0.42, "night": 0.27},
+    "plains":    {"pool": "forest", "channel": 0, "day": 0.60, "night": 0.30},
+    "wetland":   {"pool": "water",  "channel": 1, "day": 0.32, "night": 0.46},
+    "strand":    {"pool": "water",  "channel": 1, "day": 0.35, "night": 0.25},
+    "alpine":    {"pool": "rock",   "channel": 2, "day": 0.06, "night": 0.12},
+    "highlands": {"pool": "rock",   "channel": 2, "day": 0.10, "night": 0.16},
+    "tundra":    {"pool": "rock",   "channel": 2, "day": 0.06, "night": 0.14}
+  }
+}

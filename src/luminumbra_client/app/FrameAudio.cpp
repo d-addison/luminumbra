@@ -114,6 +114,8 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
         audio.traversalCue = std::max(0.f, audio.traversalCue - deltaTime);
         audio.AdvanceTimers(deltaTime);
         const glm::vec3 pc = camera->Position;
+        if (const auto* world = gameSession->GetWorldSystem())
+            envAudio->UpdateSoundscape(audio.soundscape, *world, pc, deltaTime);
         // The nearest live baked sheet drives the roar, using the last
         // prepared frame's water/support factors without another survey.
         {

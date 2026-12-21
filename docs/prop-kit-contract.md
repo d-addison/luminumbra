@@ -146,6 +146,28 @@ moss. The offline mirror exposes `load_variation_sets` and `select_variation`.
 Validate a sidecar with
 `python3 -B tools/assets/asset_kit.py MANIFEST.json --variations SETS.json`.
 
+### Ambient one-shots
+
+The client reads `data/audio/soundscape.json` after loading the audio banks.
+Its `variations` object uses the variation set format above. For the
+`sfx_main` inventory each part names a spatial one-shot event. A kit host
+can instead pass a resolver from part ID to `PartSounds` event to
+`Soundscape::Load`.
+
+Each `soundscape` binding has a `no_repeat` count. The scheduler excludes
+that many recent events from the binding and renormalizes the remaining
+weights in file order. Aliases of one event share the exclusion. The count
+must be smaller than the number of distinct positive-weight events.
+Zero permits repeats. Silent intervals leave the history intact.
+
+Every four seconds of live play the client samples a nearby 2 m square.
+The biome at that site selects a `pool` binding and an ecotope `channel`.
+The client blends the biome's `day` and `night` probabilities with the bed
+crossfade, then multiplies by the channel byte divided by 255. Channel 0
+tracks vegetation away from rivers, 1 takes the greater of vegetation and
+river influence, and 2 tracks exposed ground away from rivers. Unlisted
+biomes stay silent. World replacement clears the timer and histories.
+
 ## Ecotope placement {#prop-kit-ecotopes}
 
 A host opts in by passing JSON rule paths to `EcotopeRules::Load`. The files

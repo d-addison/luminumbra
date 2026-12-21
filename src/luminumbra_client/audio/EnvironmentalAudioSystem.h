@@ -1,10 +1,16 @@
 #pragma once
 #include "MiniaudioManager.h"
+#include "Soundscape.h"
 #include "glm/glm.hpp"
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_map>
+
+namespace Luminumbra::Systems {
+class SHIELD_WorldSystem;
+}
 
 namespace Luminumbra::Client {
 
@@ -98,6 +104,11 @@ public:
     // PlayAmbientLoop them. Unconfigured, the system leaves ambient beds alone
     // (legacy behavior: whatever the client starts plays 24/7).
     void ConfigureDayNightBeds(const AudioEventID& dayBed, const AudioEventID& nightBed);
+    void LoadSoundscape(const std::filesystem::path& path);
+    void UpdateSoundscape(AudioModel::SoundscapeState& state,
+                          const Systems::SHIELD_WorldSystem& world,
+                          const glm::vec3& listener,
+                          float dt);
 
     // Sun-elevation INPUT seam: sinSunElevation = sin(sun elevation angle) in
     // [-1, 1] — the vertical component of the normalized TOWARD-sun direction.
@@ -224,6 +235,7 @@ private:
 
     // day/night bed crossfade state + the two configured bed events.
     DayNightState m_dayNight;
+    AudioModel::Soundscape m_soundscape;
     AudioEventID m_dayBedEvent;
     AudioEventID m_nightBedEvent;
 };
