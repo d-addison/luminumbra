@@ -26,6 +26,7 @@ uniform sampler2D u_authoredSurface;
 uniform int u_authoredEnabled = 0;
 uniform float u_authoredModulation = 0.0;
 uniform int u_staticStudio = 0;
+uniform int u_studioReflections = 0;
 uniform vec3 u_studioBackground = vec3(0.02, 0.025, 0.03);
 
 // Material lookup (256 x 4 rows; row 2 holds emissive_intensity/scale)
@@ -308,6 +309,19 @@ vec3 environmentBrdf(float NdotV, vec3 F0, float roughness) {
     vec2 AB = texture(u_environmentBrdf, (coordinate * 63.0 + 0.5) / 64.0).rg;
     return clamp(F0 * AB.x + AB.y, vec3(0.0), vec3(1.0));
 }
+
+// World-fixed neutral sweep and two softboxes, in incident radiance units.
+// Broaden the spherical Gaussians with the GGX slope and reduce their peaks
+// in proportion to solid angle. No cube map or stochastic sampling is needed.
+float studioRadiance(vec3 ray, float roughness) {
+    float alpha = roughness * roughness;
+    float spread = .055 + alpha * alpha;
+    float key = dot(ray, normalize(vec3(-1.0, .6, .3)));
+    float rim = dot(ray, normalize(vec3(.8, .4, -.9)));
+    float boxes = 2.5 * exp((key - 1.0) / spread) + 1.5 * exp((rim - 1.0) / spread);
+    float sweep = mix(.16, .60, smoothstep(-.3 - alpha, .3 + alpha, ray.y));
+    return sweep + boxes * (.055 / spread);
+}
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
 // Written only by the actual production selector/projection below. Bypassed receivers
 // (studio/far surfaces) retain -2: never pretend they sampled a cascade.
@@ -507,12 +521,21 @@ float sheenCoverage(float nv) {
     return max(tint.r,max(tint.g,tint.b)) * (.08 + .72 * edge);
 }
 
-// The squared denominator preserves the cosine integral across both
-// hemispheres. The back lobe loses light along the baked optical path.
+// Average the clamped cosine over a symmetric interval. This joins zero
+// and the linear ramp with matching slopes. The smoothing adds width^2/6
+// to the cosine integral, so include twice that in the normalizer.
+float scatterCosine(float cosine, float offset) {
+    const float width = .45;
+    float x = cosine + offset;
+    float shoulder = max(width - abs(x), 0.0);
+    float filtered = max(x, 0.0) + shoulder * shoulder / (4.0 * width);
+    return filtered / ((1.0 + offset) * (1.0 + offset) + width * width / 3.0);
+}
+
 vec3 subsurfaceDiffuse(float nl, float nv, vec3 F0, vec3 albedo) {
-    const float wrap = .45;
-    float front = max(nl + wrap, 0.0) / ((1.0 + wrap) * (1.0 + wrap));
-    vec3 back = finish.layer.rgb * max(-nl, 0.0);
+    // The hard back cosine used to cut a crease at N.L = 0 through the wrap.
+    float front = scatterCosine(nl, .45);
+    vec3 back = finish.layer.rgb * scatterCosine(-nl, 0.0);
     return (1.0 - fresnelSchlick(nv, F0)) * albedo * mix(vec3(front), back, finish.layer.a) / PI;
 }
 
@@ -1093,20 +1116,26 @@ void main() {
     // Recover incident radiance from the PI-scaled sky irradiance and apply the
     // integrated rough-surface response. Pointwise Fresnel overstates grazing
     // reflections and previously turned brown soil purple under the cool sky.
-    vec3 ambientSpecular = environmentBrdf(NdotV_amb, F0, Roughness) * (hemiAmbient / PI);
+    vec3 incident = hemiAmbient / PI;
+    vec3 sky = hemiAmbient;
+    float width = Roughness;
+    vec3 reflection = reflect(-V, Normal);
     if (finish.kind != 0) {
         // Reflect the two hemispheres for smooth surfaces. Spread the
         // direction back toward the normal as the lobe broadens.
-        float reflected = clamp(.5 + .5 * reflect(-V,Normal).y, 0.0, 1.0);
-        float width = Roughness;
+        float reflected = clamp(.5 + .5 * reflection.y, 0.0, 1.0);
         if (finish.kind == BRUSHED) {
             float tangentAlpha = mix(a, 1.0, finish.layer.w * finish.layer.w);
             width = sqrt((a + tangentAlpha) * .5);
         }
-        vec3 sky = mix(groundBounce, u_skyAmbientColor, reflected);
-        vec3 incident = mix(sky, hemiAmbient, width * width) / PI;
-        vec3 baseF0 = finish.kind == PEARL ? filmReflectance(F0,NdotV_amb) : F0;
-        ambientSpecular = environmentBrdf(NdotV_amb,baseF0,width) * incident;
+        sky = mix(groundBounce, u_skyAmbientColor, reflected);
+        incident = mix(sky, hemiAmbient, width * width) / PI;
+    }
+    if (u_studioReflections != 0)
+        incident += Metallic * studioRadiance(reflection, width);
+    vec3 baseF0 = finish.kind == PEARL ? filmReflectance(F0,NdotV_amb) : F0;
+    vec3 ambientSpecular = environmentBrdf(NdotV_amb,baseF0,width) * incident;
+    if (finish.kind != 0) {
         if (finish.kind == COAT) {
             float rough = max(finish.layer.y,.05);
             float weight = finish.layer.x * environmentBrdf(NdotV_amb,vec3(.04),rough).r;

@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -562,6 +563,71 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
     }
     EXPECT_NE(signatures.front(), signatures.at(1));
     EXPECT_EQ(signatures.front(), signatures.back());
+}
+
+TEST_F(PlantVisualTest, SpeciesVariantsRespectErrorDrivenLodProjectionAndPreset) {
+    using namespace Luminumbra::Client::App;
+    using namespace Luminumbra::Rendering;
+    using luminumbra::core::GraphicsPreset;
+    Luminumbra::TestSupport::ActiveRegionAcceptanceWorld world(1);
+    Luminumbra::world::GameSession session;
+    world.Configure(session);
+    world.AdoptAuthority(session);
+    auto& reg = session.GetRegistry();
+    const auto plant = Plant(reg);
+    reg.get<C::TransformComponent>(plant).position = {256, 0, 256};
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+    WorldContentKit kit;
+    std::map<std::string, MeshPayload> meshes;
+    for (const auto* id : {"tuft", "tuft_b", "tuft_c", "tuft_d"}) {
+        kit.speciesVariants["tuft"].push_back(id);
+        const std::string glb = std::string(id) + ".glb";
+        kit.parts[id].lodGlbs.push_back(glb);
+        auto& mesh = meshes[glb];
+        mesh.vertices = {{{0, 0, 0}, {0, 0, 1}, {0, 0}},
+                         {{1, 0, 0}, {0, 0, 1}, {1, 0}},
+                         {{0, static_cast<float>(meshes.size()), 0}, {0, 0, 1}, {0, 1}}};
+        mesh.indices = {0, 1, 2};
+        const auto distant = std::string(id) + "_far.glb";
+        kit.parts[id].lodGlbs.push_back(distant);
+        auto& coarse = meshes[distant];
+        coarse = mesh;
+        coarse.vertices.back().pos.y += 10.f;
+    }
+    state.live.bind_variants(kit, meshes);
+    pass.begin_plant_frame();
+    ASSERT_EQ(RebakeAllPlants(state, &pass, reg, state.sunDir, state.season), 1u);
+    const auto& id = kit.scatterPart("tuft", F::PlantSimulationId(reg, plant));
+    const auto checkLevel = [&](std::size_t level) {
+        const auto& src = meshes.at(kit.parts.at(id).lodGlbs.at(level));
+        const auto vertices = Vertices();
+        ASSERT_EQ(pass.index_count(), 3u);
+        ASSERT_GE(vertices.size(), 3u);
+        EXPECT_NEAR(vertices.at(2).pos.y - vertices.front().pos.y,
+                    src.vertices.back().pos.y *
+                        glm::length(vertices.at(1).pos - vertices.front().pos),
+                    .001f);
+    };
+    // Use the rendered unit edge to account for genotype, stage and biomass.
+    const auto vertices = Vertices();
+    ASSERT_GE(vertices.size(), 3u);
+    const float scale = glm::length(vertices.at(1).pos - vertices.front().pos);
+    ASSERT_GT(scale, 0.f);
+    kit.parts.at(id).maxDeviationM = {std::nullopt, .1};
+    state.live.bind_variants(kit, meshes);
+    const glm::vec3 camera{256, 0, 256 + 10 * scale};
+    const auto draw = [&](float projectionY, GraphicsPreset preset, std::size_t level) {
+        const auto view = LodView::FromProjection(400, projectionY, LodPolicy::ForPreset(preset));
+        pass.begin_plant_frame();
+        ASSERT_EQ(RebakeAllPlants(state, &pass, reg, state.sunDir, state.season, &camera, view),
+                  1u);
+        ASSERT_NO_FATAL_FAILURE(checkLevel(level));
+    };
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        ASSERT_NO_FATAL_FAILURE(draw(1, GraphicsPreset::Low, 1));
+        ASSERT_NO_FATAL_FAILURE(draw(2, GraphicsPreset::Low, 0));
+        ASSERT_NO_FATAL_FAILURE(draw(1, GraphicsPreset::Ultra, 0));
+    }
 }
 
 TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {

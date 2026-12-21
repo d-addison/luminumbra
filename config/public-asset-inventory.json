@@ -1758,6 +1758,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 2005,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/placements.json",
+      "sha256": "e4f2c1a4af65ebabf2126632e4e301c539fde90edb641c102404722377729724",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 1542,
       "license": "MIT",
       "path": "test/fixtures/world_content/prop_kit.json",

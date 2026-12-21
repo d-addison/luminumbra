@@ -4,6 +4,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import struct
 import sys
@@ -12,7 +13,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parts_library as parts
-from fixtures.make_fixtures import make_document, write_glb
+from fixtures.make_fixtures import GlbBuilder, make_document, write_glb
 import kit_turntable as turntable
 from test_parts_library import identity
 
@@ -65,6 +66,60 @@ def hashes(directory):
             for p in directory.rglob("*") if p.is_file()}
 
 
+def finish_sphere(directory, name):
+    # Gold is a conductor colour in the polished class. Use the reference balls
+    # and stress the two directional effects within their admitted ranges.
+    kind = "polished_metal" if name == "gold" else name
+    presets = json.loads((parts.ROOT / "tools/blender/kit_finish_presets.json").read_bytes())
+    ball = presets["classes"][kind]["ball"]
+    color = [1, .71, .29] if name == "gold" else ball["base_color"]
+    material = {"name": name, "extras": {"luminumbra_material_class": kind},
+                "pbrMetallicRoughness": {"baseColorFactor": [*color, 1],
+                                        "metallicFactor": ball["metallic"],
+                                        "roughnessFactor": ball["roughness"]}}
+    if kind == "brushed_metal":
+        material["extensions"] = {"KHR_materials_anisotropy": {
+            "anisotropyStrength": .8, "anisotropyRotation": math.pi / 2}}
+    if kind == "subsurface":
+        material["extensions"] = {"KHR_materials_diffuse_transmission": {
+            "diffuseTransmissionFactor": .8}}
+
+    # Split only U at +Z. Duplicate positions and smooth normals exactly there
+    # and at the poles, omitting the zero-area half of each polar quad.
+    slices, rings = 96, 48
+    positions, uvs, indices = [], [], []
+    for j in range(rings + 1):
+        latitude = math.pi * (j / rings - .5)
+        radius = 0 if j in (0, rings) else math.cos(latitude)
+        for i in range(slices + 1):
+            angle = math.tau * (i % slices) / slices
+            positions.extend((radius * math.sin(angle), math.sin(latitude),
+                              radius * math.cos(angle)))
+            uvs.extend((i / slices, j / rings))
+            if i < slices and j < rings:
+                a = j * (slices + 1) + i
+                b = a + slices + 1
+                if j > 0:
+                    indices.extend((a, a + 1, b))
+                if j < rings - 1:
+                    indices.extend((b, a + 1, b + 1))
+    builder = GlbBuilder()
+    count = len(positions) // 3
+    attributes = {"POSITION": builder.accessor("f", positions, "VEC3", 5126, count=count),
+                  "NORMAL": builder.accessor("f", positions, "VEC3", 5126, count=count),
+                  "TEXCOORD_0": builder.accessor("f", uvs, "VEC2", 5126, count=count)}
+    index = builder.accessor("H", indices, "SCALAR", 5123, count=len(indices))
+    primitive = dict(attributes=attributes, indices=index, material=0)
+    doc = dict(asset={"version": "2.0"}, buffers=[{}], bufferViews=builder.views,
+               accessors=builder.accessors, meshes=[{"primitives": [primitive]}],
+               nodes=[{"mesh": 0}], scenes=[{"nodes": [0]}], scene=0, materials=[material])
+    if "extensions" in material:
+        doc["extensionsUsed"] = list(material["extensions"])
+    path = directory / (name + ".glb")
+    write_glb(path, doc, bytes(builder.binary))
+    return path
+
+
 def glass_fixture(directory, refractive=False, mixed=False):
     doc, binary = make_document(skinned=False)
     glass = {"name": "glass_pane", "alphaMode": "BLEND",
@@ -105,6 +160,51 @@ class Turntable(unittest.TestCase):
         if args is None:
             self.skipTest("render tests need --processor and --renderer")
         return args.processor, args.renderer
+
+    def test_finish_spheres(self):
+        processor, renderer = self.tools()
+        for name in ("polished_metal", "gold", "brushed_metal", "subsurface"):
+            with self.subTest(name=name):
+                output = self.root / name
+                result = turntable.capture(finish_sphere(self.root, name), output,
+                                           processor, renderer)
+                studio = [f for f in result["frames"] if f["rig"] == "studio"]
+                self.assertEqual(len(studio), 16)
+                self.assertGreater(min(f["coverage"] for f in studio), .20)
+                if name in ("polished_metal", "gold"):
+                    # Covered, gamma-decoded Rec. 709 mean, even away from the key.
+                    floor = min(f["luminance"]["mean"] for f in studio)
+                    print(f"{name} minimum studio mean luminance {floor:.4f}")
+                    self.assertGreater(floor, .20)
+                    continue
+
+                def red_plane(view):
+                    w, h, channels, rgb = turntable.kit_finish.png((output / view).read_bytes())
+                    self.assertEqual((w, h, channels), (192, 192, 3))
+                    return [rgb[3*y*w:3*(y+1)*w:3] for y in range(h)]
+
+                if name == "brushed_metal":
+                    # Projected north pole at (96, 60.4), well inside the silhouette.
+                    red = red_plane("studio-45-000.png")
+                    jump = max(abs(red[y][x] - red[y + dy][x + dx])
+                               for x in range(93, 99) for y in range(57, 63)
+                               for dx, dy in ((1, 0), (0, 1)))
+                    print(f"{name} maximum polar step {jump}")
+                    self.assertLess(jump, 18)
+                else:
+                    # Side view puts the UV cut on the limb. The key terminator
+                    # crosses the middle rows near x=83. Measure the change of
+                    # column slope across it in the least attenuated channel.
+                    red = red_plane("studio-15-090.png")
+                    spikes = [max(abs(row[x - 6] - 2 * row[x] + row[x + 6])
+                                  for x in range(73, 94)) for row in red[88:104]]
+                    spike = sum(spikes) / len(spikes)
+                    print(f"{name} mean terminator spike {spike:.2f}")
+                    self.assertLess(spike, 10)
+                    # Face the cut directly too. A split normal or UV-dependent
+                    # stripe would move here with the mesh.
+                    front = red_plane("studio-15-000.png")
+                    self.assertLess(max(abs(row[95] - row[96]) for row in front[88:104]), 6)
 
     def test_missing_response(self):
         for peak in (0, 0.01, 0.015, float("nan")):
@@ -254,5 +354,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--processor", type=Path, required=True)
     parser.add_argument("--renderer", type=Path, required=True)
-    args = parser.parse_args()
-    unittest.main(argv=[sys.argv[0]], verbosity=2)
+    args, rest = parser.parse_known_args()
+    unittest.main(argv=[sys.argv[0], *rest], verbosity=2)

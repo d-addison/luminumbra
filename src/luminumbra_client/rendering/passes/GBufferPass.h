@@ -307,6 +307,8 @@ private:
         std::uint32_t materialPathIndex = 0;
         std::size_t variant = 0;
         const Canopy* canopy = nullptr; // Owned by m_canopies for the lifetime of the cache.
+        const std::optional<MeshLodChain>* lodChain = nullptr;
+        mutable int previousLod = -1;
         bool authoredTree = false;
         bool impostorTree = false;
         bool impostorLeaf = false;
@@ -320,7 +322,8 @@ private:
     };
     std::vector<std::shared_ptr<const Canopy>> m_canopies;
     std::vector<std::array<std::string, 3>> m_canopyPaths;
-    int tree_level(const CachedStaticProp& prop, float distance, bool atlas) const;
+    LodChoice
+    prop_level(const CachedStaticProp& prop, float distance, bool atlas, const LodView& view) const;
     std::vector<CachedStaticProp> m_staticPropCache;
     StaticPropSpatialIndex m_staticPropIndex;
     std::vector<std::size_t> m_staticPropAllCandidates;

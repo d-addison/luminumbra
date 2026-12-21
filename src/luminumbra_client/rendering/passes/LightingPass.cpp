@@ -299,6 +299,7 @@ void LightingPass::execute(const RenderContext& ctx,
         lighting_shader->setInt("u_farWorldLadder", ctx.far_world_ladder ? 1 : 0);
         lighting_shader->setMat4("u_gbufferInverseProjection", ctx.gbuffer_inverse_projection);
         lighting_shader->setInt("u_staticStudio", ctx.static_studio ? 1 : 0);
+        lighting_shader->setInt("u_studioReflections", ctx.studio_reflections ? 1 : 0);
         lighting_shader->setVec3("u_studioBackground", ctx.studio_background);
         lighting_shader->setInt("u_authoredEnabled", inputs.authored ? 1 : 0);
         // An authored mask may at most double at full field strength. The

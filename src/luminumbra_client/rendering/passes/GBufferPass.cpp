@@ -4,6 +4,7 @@
 #include "../FarTileVisibility.h"
 #include "../FarWorldReplay.h"
 #include "../GBufferTargets.h"
+#include "../KitLods.h"
 #include "../SurfaceWeatherFrame.h"
 #include "../rhi/DrawResources.h"
 #include "../rhi/GBufferDraw.h"
@@ -49,6 +50,7 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -298,8 +300,9 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
             const auto& basePath = m_propMeshPaths[cp.materialPathIndex];
             // Atlas billboards have no caster mesh; use mesh LOD2 for that band,
             // as the camera's mesh fallback does. Other procedural trees clamp to LOD2.
-            const int lod =
-                std::min(2, tree_level(cp, glm::length(cp.position - camera), impostors));
+            const auto choice =
+                prop_level(cp, glm::length(cp.position - camera), impostors, ctx.lod_view);
+            const int lod = std::min(2, choice.level);
             // Match the camera's resident fallback chain, then try the closest resident
             // LOD (lower detail index wins ties). Never request or load a missing mesh.
             Mesh* mesh = nullptr;
@@ -432,6 +435,8 @@ struct MeshReadTask {
     bool skinned = false;
     bool started = false; // owner-thread only
     std::unique_ptr<MeshPayload> payload;
+    std::shared_ptr<KitLods> catalog;
+    std::optional<MeshLodChain> chain;
     std::exception_ptr failure;
     std::mutex mutex;
     std::condition_variable completion;
@@ -442,6 +447,8 @@ struct MeshReadTask {
         try {
             task.payload = task.skinned ? MeshLoader::ReadSkinned(task.path)
                                         : MeshLoader::Read(task.path, true);
+            if (task.payload && !task.skinned)
+                task.chain = task.catalog->find(task.payload->resolvedPath);
         } catch (...) {
             task.failure = std::current_exception();
         }
@@ -471,6 +478,9 @@ struct GBufferPass::MeshPreparation {
     // One metadata entry per distinct requested asset/LOD. Only the head can
     // own a CPU payload or a dispatched job, bounding decoded backlog to one.
     std::deque<Pending> pending;
+    std::shared_ptr<KitLods> catalog = std::make_shared<KitLods>();
+    // Stable slots allow an asynchronous base mesh to arrive after cache construction.
+    std::map<std::string, std::optional<MeshLodChain>> chains;
     std::uint64_t generation = 1;
     std::weak_ptr<StaticPropCacheEvents> staticProps;
     std::uint64_t staticPropsRevision = 0;
@@ -572,12 +582,36 @@ void GBufferPass::bind_canopies(std::vector<std::shared_ptr<const Canopy>> trees
     }
 }
 
-int GBufferPass::tree_level(const CachedStaticProp& prop, float distance, bool atlas) const {
-    if (prop.canopy)
-        return prop.canopy->select(distance, prop.maxScale, atlas);
+LodChoice GBufferPass::prop_level(const CachedStaticProp& prop,
+                                  float distance,
+                                  bool atlas,
+                                  const LodView& view) const {
+    if (prop.canopy) {
+        const auto& tree = *prop.canopy;
+        if (!tree.lod.enabled)
+            return {0, -1};
+        const auto levels = atlas ? tree.deviation.size() : tree.meshes.size();
+        return SelectMeshLod(view,
+                             distance,
+                             prop.maxScale,
+                             std::span(tree.deviation).first(levels),
+                             tree.select(distance, prop.maxScale, atlas),
+                             prop.previousLod);
+    }
     if (prop.authoredTree)
-        return SelectTreeLod(distance, AuthoredTreeLodConfig(atlas));
-    return SelectStaticPropLod(distance);
+        return {SelectTreeLod(distance, AuthoredTreeLodConfig(atlas)), -1};
+    const auto legacy = SelectStaticPropLod(distance);
+    if (!prop.lodChain || !*prop.lodChain)
+        return {legacy, -1};
+    const auto& chain = **prop.lodChain;
+    return SelectMeshLod(view,
+                         distance,
+                         prop.maxScale,
+                         chain.deviation,
+                         legacy,
+                         prop.previousLod,
+                         chain.held,
+                         chain.hero);
 }
 
 CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) const {
@@ -594,6 +628,8 @@ CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) con
             const auto site = Core::Fnv1a64(&cp.model, sizeof(cp.model), 0x43414e4f505901ULL);
             result = cp.canopy->source(
                 site, cp.position, glm::length(camera - cp.position), atlas, cp.maxScale);
+            if (cp.previousLod >= 0)
+                result.level = static_cast<std::size_t>(std::min(cp.previousLod, atlas ? 3 : 2));
             return false;
         });
     return result;
@@ -602,6 +638,9 @@ CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) con
 void GBufferPass::register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh) {
     if (mesh) {
         m_meshCache[key] = std::move(mesh);
+        if (const auto it = m_mesh_preparation->chains.find(key);
+            it != m_mesh_preparation->chains.end())
+            it->second.reset();
         ++m_mesh_preparation->generation;
         m_staticPropIndexValid = false;
         m_resolveMemo.clear();
@@ -734,6 +773,7 @@ GBufferPass::prepare_meshes(entt::registry& registry,
         if (!pending.task) {
             pending.task = std::make_shared<MeshReadTask>();
             pending.task->path = pending.path;
+            pending.task->catalog = preparation.catalog;
             pending.task->skinned = pending.skinned;
         }
         auto& task = *pending.task;
@@ -763,8 +803,11 @@ GBufferPass::prepare_meshes(entt::registry& registry,
         // Runtime registration wins over a previously queued file candidate.
         if (!resident && task.payload) {
             resident = MeshLoader::Adopt(*task.payload);
-            if (resident)
+            if (resident) {
+                if (task.chain)
+                    preparation.chains[pending.key] = task.chain;
                 ++preparation.generation;
+            }
         }
         budget.charge(bytes, true); // resolved absence is completed work too
         preparation.pending.pop_front();
@@ -1296,6 +1339,13 @@ StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
                                           impostorRadius * cp.maxScale);
             }
         }
+        if (cp.lodChain && *cp.lodChain) {
+            // Zoom and hysteresis can select any measured mesh within a legacy band.
+            StaticPropBounds all;
+            for (const auto& bounds : item.lodBounds)
+                all.Include(bounds);
+            item.lodBounds.fill(all);
+        }
         if (const auto* canopy = cp.canopy) {
             // The spatial index uses legacy distance bands. Bound every
             // custom band by the admitted sphere, including wind and scale.
@@ -1348,6 +1398,8 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
     // Publish the acknowledgement last. A partial rebuild must be retried even
     // when the component population and event revision have not changed again.
     m_staticPropCachePopulation = SIZE_MAX;
+    if (preparation.staticProps.lock() != *events)
+        m_staticPropCache.clear();
     build_static_prop_cache(registry);
     preparation.staticProps = *events;
     preparation.staticPropsRevision = (*events)->revision;
@@ -1364,6 +1416,12 @@ const glm::mat4* GBufferPass::cached_static_prop_model(entt::entity entity) cons
 // Rebuild only after relevant ECS changes; all dependent bounds and retained
 // streams are invalidated together before any instance indices can be reused.
 void GBufferPass::build_static_prop_cache(entt::registry& registry) {
+    // Unrelated spawns or transform edits must not reset a stationary prop's band.
+    std::unordered_map<entt::entity, std::pair<std::uint64_t, int>> history;
+    for (const auto& cp : m_staticPropCache) {
+        if (cp.previousLod >= 0)
+            history.emplace(cp.entity, std::pair{cp.baseMeshHash, cp.previousLod});
+    }
     m_staticPropCache.clear();
     m_mesh_preparation->roots = {};
     m_staticPropIndexValid = false;
@@ -1471,6 +1529,11 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         const auto& meshPath = m_propMeshPaths[cp.pathIndex];
         cp.baseMeshHash =
             Core::Fnv1a64(meshPath.data(), meshPath.size(), Core::kFnv1a64HistoricalBasis);
+        if (!cp.impostorTree && !bp.starts_with("procgen://"))
+            cp.lodChain = &m_mesh_preparation->chains[bp];
+        if (const auto it = history.find(entity);
+            it != history.end() && it->second.first == cp.baseMeshHash)
+            cp.previousLod = it->second.second;
         cp.materialId = mesh_info.materialId;
         if (cp.impostorTree && cp.authoredTree)
             m_mesh_preparation->roots.Include(cp.position);
@@ -1708,12 +1771,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
     SetSpecularAntialiasing(*shader, m_specular_aa);
     prepare_static_props(registry, ctx.frozen_replay);
-    // groups carry the material id (per-group uniform). tree rendering: each
-    // instance picks a LOD bucket from its camera distance (SelectTreeLod) and the
-    // group is keyed by the RESOLVED LOD mesh path so distant trees draw a coarser
-    // variant; texture/material lookup uses the BASE path so LOD never loses the
-    // bark/leaf textures. Authored trees and the far static band try successively
-    // finer levels when their selected mesh is unavailable.
+    // Group by the resolved mesh after per-instance selection. Keep material
+    // lookup on the base path so every level retains its bark/leaf textures.
     const glm::vec3 cameraPos = camera.Position;
     const bool impostorsOn = input.tree_impostor_enabled;
     const auto& candidates = static_prop_candidates(ctx, input, cameraPos, frustum_planes);
@@ -1732,7 +1791,10 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         const CachedStaticProp& cp = m_staticPropCache[propIndex];
         const float dist = glm::length(cp.position - cameraPos);
         const bool authoredTree = cp.authoredTree;
-        int lod = tree_level(cp, dist, impostorsOn);
+        const auto choice = prop_level(cp, dist, impostorsOn, ctx.lod_view);
+        if (!ctx.frozen_replay)
+            cp.previousLod = choice.history;
+        int lod = choice.level;
         // This atlas covers only the authored species. All other trees retain mesh LOD2;
         // never fall back to the old LOD3 cross-card when no usable atlas covers them.
         if (cp.impostorTree && !authoredTree) {

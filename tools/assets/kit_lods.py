@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import struct
 from pathlib import Path
 
-from kit_contract import detail_budget
+from kit_contract import detail_budget, valid_deviation
 from luminumbra_author.contracts import parse_json
 from luminumbra_author.formats import mesh_info
 
 # Acceptance limits from prop-kit-contract.md. Never take budgets from the delivery.
 TRIANGLE_PERCENT = (100, 60, 35, 20)
 LOD4_MAX_TRIANGLES = 600
-ERROR_PPM = (0, 5000, 10000, 20000, 20000)
+SWITCH_PIXELS = (0, 200, 100, 50, 25)
 
 
 def check_draws(row, mesh):
@@ -40,12 +42,15 @@ def readback(directory: Path, source: dict, pin: str):
         key, authored = part["id"], part["lods"]
         rows = doc["parts"][key]
         caps, _ = detail_budget(part)
-        if (not isinstance(authored, list) or not 1 <= len(authored) <= len(ERROR_PPM)
+        if (not isinstance(authored, list) or not 1 <= len(authored) <= len(SWITCH_PIXELS)
                 or any(type(lod["level"]) is not int or lod["level"] != level
                        for level, lod in enumerate(authored))):
             raise ValueError(f"{key}: invalid authored LODs")
-        if not isinstance(rows, list) or len(rows) != len(ERROR_PPM) or len(rows) > len(caps):
+        if not isinstance(rows, list) or len(rows) != len(SWITCH_PIXELS) or len(rows) > len(caps):
             raise ValueError(f"{key}: missing LODs")
+        strict = part.get("detail_role") == "held" or part.get("detail_tier") == "hero"
+        pixel_limit = 1 if strict else 2
+        previous = 0
         base_format = None
         for level, row in enumerate(rows):
             generated = level >= len(authored)
@@ -58,6 +63,8 @@ def readback(directory: Path, source: dict, pin: str):
             info = mesh_info(data)
             if level == 0:
                 base_format = info["format"]
+                # LMSH and LMS5 both store the sphere radius after the centre.
+                diameter = 2 * struct.unpack_from("<f", data, 24)[0]
             if (info["format"] not in ("LMSH", "LMS5")
                     or (generated and info["format"] != base_format)
                     or type(row["triangles"]) is not int
@@ -69,12 +76,24 @@ def readback(directory: Path, source: dict, pin: str):
             if generated:
                 limit = (LOD4_MAX_TRIANGLES if level == 4 else
                          max(1, rows[0]["triangles"] * TRIANGLE_PERCENT[level] // 100))
-                if (type(row["generator_version"]) is not int or row["generator_version"] != 2
-                        or type(row["error_ppm"]) is not int
-                        or not 0 <= row["error_ppm"] <= ERROR_PPM[level]
-                        or row["triangles"] > limit):
+                deviation = row.get("max_deviation_m")
+                if (type(row.get("generator_version")) is not int or row["generator_version"] != 3
+                        or diameter <= 0 or type(deviation) not in (int, float)
+                        or not previous <= deviation <= diameter / SWITCH_PIXELS[level] * pixel_limit
+                        or type(row.get("error_ppm")) is not int
+                        or row["error_ppm"] != math.ceil(deviation * 1_000_000 / diameter)
+                        or row["triangles"] > limit
+                        or (level > len(authored) and row["triangles"] > rows[level - 1]["triangles"])):
                     raise ValueError(f"{mesh}: generated LOD budget or version")
+                previous = deviation
                 check_draws(row, mesh)
-            elif {"generator_version", "error_ppm", "draws"}.intersection(row):
-                raise ValueError(f"{mesh}: authored LOD has generated metadata")
+            else:
+                if {"generator_version", "error_ppm", "draws"}.intersection(row):
+                    raise ValueError(f"{mesh}: authored LOD has generated metadata")
+                if "max_deviation_m" in row or "max_deviation_m" in authored[level]:
+                    deviation = row.get("max_deviation_m")
+                    if (not valid_deviation(deviation, previous)
+                            or deviation != authored[level].get("max_deviation_m")):
+                        raise ValueError(f"{mesh}: authored deviation mismatch")
+                    previous = deviation
     return doc
