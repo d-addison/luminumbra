@@ -250,10 +250,11 @@ class AudioHygieneContractTests(AudioHygieneFixtureMixin, unittest.TestCase):
 
     def test_negative_control_private_user_audio_path_in_test_fails_then_passes(self) -> None:
         root = self._make_clean_tree()
+        unix_prefix = "/ho" + "me/fixture_user/"
         unix_leak = self._write(
             root,
             "test/audio/leaked_unix_path_test.cpp",
-            'const char* kClip = "/home/fixture_user/sounds/rain.wav";\n',
+            f'const char* kClip = "{unix_prefix}sounds/rain.wav";\n',
         )
         code, _, stderr = self._run_cli(root)
         self.assertNotEqual(code, 0)

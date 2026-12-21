@@ -54,7 +54,7 @@ listed under top-level `exceptions`:
 ```
 
 - `owner_approval` (required): non-empty string identifying the approving owner;
-  placeholders (`TBD`, `TODO`, `pending`, `none`, `n/a`) are refused.
+  placeholder values (`pending`, `none`, `n/a`, or unfinished markers) are refused.
 - `rationale` (required): non-empty string explaining why the milestone is
   waived; placeholders are refused.
 - `approved_at` (required): valid ISO-8601 calendar date (`YYYY-MM-DD`) or

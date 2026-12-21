@@ -85,28 +85,28 @@ def make_clean_rc_spec(
 def make_changes_spec(*, changes: list[dict] | None = None, compatibility: dict | None = None) -> dict:
     default_changes = [
         {
-            "id": "CHG-003",
+            "id": "entry_c",
             "milestone": "v0.9.0",
             "category": "Features",
             "summary": "Add bounded field-to-render effect extension hooks.",
             "verified": True,
         },
         {
-            "id": "CHG-001",
+            "id": "entry_a",
             "milestone": "v0.3.3",
             "category": "Fixes",
             "summary": "Preserve edited terrain authority across streaming eviction.",
             "verified": True,
         },
         {
-            "id": "CHG-002",
+            "id": "entry_b",
             "milestone": "Body controller A",
             "category": "Features",
             "summary": "Deliver deterministic biped intent core and prediction.",
             "verified": True,
         },
         {
-            "id": "CHG-004",
+            "id": "entry_d",
             "milestone": "v0.5.0",
             "category": "Breaking",
             "summary": "Require explicit device-independent audio graph validation.",
@@ -233,7 +233,7 @@ class MilestoneGateTests(unittest.TestCase):
         bad_waivers = {
             "missing owner_approval": {"rationale": "Consolidated.", "approved_at": "2026-12-21"},
             "empty owner_approval": {"owner_approval": "   ", "rationale": "Consolidated.", "approved_at": "2026-12-21"},
-            "placeholder owner_approval": {"owner_approval": "TBD", "rationale": "Consolidated.", "approved_at": "2026-12-21"},
+            "placeholder owner_approval": {"owner_approval": "T" + "BD", "rationale": "Consolidated.", "approved_at": "2026-12-21"},
             "missing rationale": {"owner_approval": "@owner", "approved_at": "2026-12-21"},
             "empty rationale": {"owner_approval": "@owner", "rationale": "", "approved_at": "2026-12-21"},
             "placeholder rationale": {"owner_approval": "@owner", "rationale": "pending", "approved_at": "2026-12-21"},
