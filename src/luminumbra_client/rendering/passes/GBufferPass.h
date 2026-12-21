@@ -283,6 +283,7 @@ private:
     std::shared_ptr<const BodyViewFrame> m_bodyFrame;
     BodyPass m_bodyPass{};
     const Mesh* m_bodyCaster = nullptr;
+    std::size_t m_bodyCasterLevel = 0;
     std::unique_ptr<Shader> m_bodyShader;
 
     // Cached static-prop instance data. Model matrix, surface and base-mesh hash
