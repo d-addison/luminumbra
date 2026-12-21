@@ -1408,7 +1408,10 @@ User overlays contain only `user.*` plus `settings_schema_version` (currently 2,
 independent of world, save and protocol formats). Schema 1 keeps its graphics,
 controls, audio and developer settings. Older profiles start with hybrid theme C
 and reduced motion off. The next save records `user.video.theme_id` and
-`user.video.reduced_motion`. Saved false vsync and saved
+`user.video.reduced_motion`. Accessibility policies, UI scaling bounds,
+colour-blind-safe palettes, subtitles/captions, localization catalogs, and
+pseudo-locale verification are documented in
+[accessibility-and-localization.md](accessibility-and-localization.md). Saved false vsync and saved
 volumes win over defaults. `user.graphics` owns presentation settings: a
 `base_preset`, its `preset_revision`, explicit `overrides` and optional detection
 metadata. A file without a schema version migrates to Ultra plus its explicit

@@ -46,6 +46,20 @@ std::vector<PreviewSite> Evaluate(const EcotopeRules& rules,
     return sites;
 }
 
+std::vector<std::string> LowerGraphs(std::span<const EcotopeGraph> graphs) {
+    Require(!graphs.empty() && graphs.size() <= 64, "expected 1 to 64 ecotope graphs");
+    std::vector<std::string> irFiles;
+    irFiles.reserve(graphs.size());
+    for (const auto& graph : graphs) {
+        irFiles.push_back(graph.compileToIr());
+    }
+    return irFiles;
+}
+
+bool SameCanonicalFiles(std::span<const std::string> a, std::span<const std::string> b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end());
+}
+
 std::vector<PreviewLayer> Layers(const EcotopeRules& rules, const std::vector<PreviewLayer>& old) {
     constexpr auto passes = std::to_array<const char*>(
         {"Authored", "Infrastructure", "Trees", "Vignettes", "Dependents", "Ground cover"});
@@ -79,6 +93,38 @@ EcotopePreview::EcotopePreview(EcotopePreviewInput source,
     , currentSeed(initialSeed) {
     Require(!input.files.empty() && input.files.size() <= 64, "expected 1 to 64 ecotope files");
     reload();
+}
+
+EcotopePreview::EcotopePreview(EcotopePreviewInput source,
+                               EcotopeWindow bounds,
+                               std::uint64_t initialSeed,
+                               EcotopeRules compiled,
+                               std::vector<PreviewLayer> initialLayers,
+                               std::vector<PreviewSite> initialFootprint,
+                               std::vector<std::string> initialBytes)
+    : input(std::move(source))
+    , window(bounds)
+    , currentSeed(initialSeed)
+    , bytes(std::move(initialBytes))
+    , rules(std::move(compiled))
+    , filters(std::move(initialLayers))
+    , footprint(std::move(initialFootprint)) {}
+
+EcotopePreview EcotopePreview::FromGraphs(std::span<const EcotopeGraph> graphs,
+                                          EcotopePreviewInput source,
+                                          EcotopeWindow bounds,
+                                          std::uint64_t initialSeed) {
+    auto irFiles = LowerGraphs(graphs);
+    auto compiled = EcotopeRules::Compile(irFiles, source.biomes, source.pools, source.classify);
+    auto layers = Layers(compiled, {});
+    auto footprint = Evaluate(compiled, bounds, source.sample, initialSeed);
+    return EcotopePreview(std::move(source),
+                          bounds,
+                          initialSeed,
+                          std::move(compiled),
+                          std::move(layers),
+                          std::move(footprint),
+                          std::move(irFiles));
 }
 
 EcotopePreview EcotopePreview::Open(const std::filesystem::path& scene,
@@ -134,19 +180,52 @@ EcotopePreview EcotopePreview::Open(const std::filesystem::path& scene,
 }
 
 bool EcotopePreview::reload() {
+    if (input.files.empty()) {
+        return false;
+    }
     std::vector<std::string> next;
     for (const auto& file : input.files) {
         auto& contents = next.emplace_back(Read(file));
-        Require(contents.size() <= 65536, "ecotope file exceeds 64 KiB");
+        Require(contents.size() <= EcotopeGraph::maxGraphBytes, "ecotope file exceeds 256 KiB");
+        if (!IsEcotopeGraphJson(contents)) {
+            Require(contents.size() <= 65536, "ecotope file exceeds 64 KiB");
+        }
     }
     if (bytes == next)
         return false;
-    auto compiled = EcotopeRules::Compile(next, input.biomes, input.pools, input.classify);
+    std::vector<std::string> irFiles;
+    irFiles.reserve(next.size());
+    for (const auto& contents : next) {
+        if (IsEcotopeGraphJson(contents)) {
+            irFiles.push_back(EcotopeGraph::FromJson(contents).compileToIr());
+        } else {
+            irFiles.push_back(contents);
+        }
+    }
+    auto compiled = EcotopeRules::Compile(irFiles, input.biomes, input.pools, input.classify);
+    if (!bytes.empty() && SameCanonicalFiles(rules.canonicalFiles(), compiled.canonicalFiles())) {
+        bytes = std::move(next);
+        return false;
+    }
     auto layers = Layers(compiled, filters);
     footprint = Evaluate(compiled, window, input.sample, currentSeed);
     rules = std::move(compiled);
     filters = std::move(layers);
     bytes = std::move(next);
+    return true;
+}
+
+bool EcotopePreview::applyGraphs(std::span<const EcotopeGraph> graphs) {
+    auto irFiles = LowerGraphs(graphs);
+    auto compiled = EcotopeRules::Compile(irFiles, input.biomes, input.pools, input.classify);
+    if (SameCanonicalFiles(rules.canonicalFiles(), compiled.canonicalFiles())) {
+        return false;
+    }
+    auto layers = Layers(compiled, filters);
+    footprint = Evaluate(compiled, window, input.sample, currentSeed);
+    rules = std::move(compiled);
+    filters = std::move(layers);
+    bytes = std::move(irFiles);
     return true;
 }
 

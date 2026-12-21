@@ -1954,6 +1954,18 @@ add_executable(ui_layout_test
 target_include_directories(ui_layout_test PRIVATE ../src/luminumbra_client)
 target_link_libraries(ui_layout_test PRIVATE gtest_main nlohmann_json::nlohmann_json)
 
+# Pure CPU localization and accessibility policy tests (no GL or RmlUi linkage).
+add_executable(accessibility_localization_test
+    ui/accessibility_localization_test.cpp
+)
+target_compile_definitions(accessibility_localization_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(accessibility_localization_test PRIVATE ../src/luminumbra_client)
+target_link_libraries(accessibility_localization_test PRIVATE gtest_main nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(accessibility_localization_test)
+gtest_discover_tests(accessibility_localization_test PROPERTIES LABELS "ui;tools" TIMEOUT 30)
+
 add_executable(ui_smoke_test
     ui/ui_smoke_test.cpp
     ui/graphics_preset_startup_test.cpp
@@ -3048,6 +3060,13 @@ target_compile_definitions(prop_foundations_test PRIVATE
     VIGNETTE_FIXTURES="${CMAKE_SOURCE_DIR}/test/fixtures/world_content")
 luminumbra_configure_first_party_target(prop_foundations_test)
 luminumbra_pin_fp_determinism(prop_foundations_test)
+
+add_executable(ecotope_graph_test common/EcotopeGraph_test.cpp)
+target_compile_definitions(ecotope_graph_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(ecotope_graph_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(ecotope_graph_test)
+luminumbra_pin_fp_determinism(ecotope_graph_test)
+gtest_discover_tests(ecotope_graph_test PROPERTIES LABELS "world;authoring" TIMEOUT 30)
 
 add_executable(sdk_services_test sdk/Services_test.cpp)
 target_link_libraries(sdk_services_test PRIVATE gtest_main Luminumbra::SimulationClock Luminumbra::Fields)
