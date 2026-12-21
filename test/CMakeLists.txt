@@ -5127,6 +5127,7 @@ set_tests_properties(RenderRunnerEvidencePython PROPERTIES TIMEOUT 60)
 add_test(NAME RenderSceneMatrixPython COMMAND "${Python3_EXECUTABLE}" -B ${CMAKE_SOURCE_DIR}/tools/rendering/acceptance/test_scene_matrix.py)
 add_test(NAME ReferenceWorkloadsPython COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/perf/test_reference_workloads.py)
 set_tests_properties(ReferenceWorkloadsPython PROPERTIES TIMEOUT 60)
+add_test(NAME RenderLightingBaselinePython COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/rendering/acceptance/test_lighting_baseline.py)
 
 # Opt-in advisory scenes do not enter required native test plans.
 option(LUMINUMBRA_SHADER_SCENES "Register software shader reference scenes" OFF)

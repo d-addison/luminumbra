@@ -208,6 +208,7 @@ PYTHON_TESTS = (
     "tools/persistence/test_recovery_cell_validator.py",
     "tools/persistence/test_recovery_qualification_runner.py",
     "tools/rendering/acceptance/test_scene_matrix.py",
+    "tools/rendering/acceptance/test_lighting_baseline.py",
     "tools/ci/test_vendor_hermetic.py",
     "test/static_preview/test_runtime_closure.py",
     "test/static_preview/test_shader_install_closure.py",
@@ -293,6 +294,7 @@ PYTHON_MODULES = {
     "tools/persistence/recovery_cell_validator.py",
     "tools/persistence/recovery_qualification_runner.py",
     "tools/rendering/acceptance/scene_matrix.py",
+    "tools/rendering/acceptance/lighting_baseline.py",
 }
 # blender-authoring.yml covers these explicit files on Linux and Windows.
 # The service implementation, package/launch scripts and prefab fixture stay on
@@ -543,6 +545,7 @@ def needs_python(path: str) -> bool:
             or path == "docs/schemas/reference-workloads.v1.schema.json"
             or path == "test/fixtures/world_content/placements.json"
             or path == "tools/rendering/acceptance/world_content_routes.v1.json"
+            or path == "tools/rendering/acceptance/lighting_baseline_scenes.json"
             or path == "vendor/rmlui/rmlui-6.1-source.json"
             or path == "cmake/rmlui_source.cmake" or path.startswith("cmake/patches/rmlui-"))
 

@@ -1,0 +1,352 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra lighting visual baseline suite",
+  "description": "Machine-readable scene suite, per-scene perceptual diff thresholds, tint-regression bounds, night-readability floors, and reviewed baseline-update workflow for lighting regression gating.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "milestone",
+    "issue_refs",
+    "title",
+    "world",
+    "capture_profiles",
+    "baseline_update_workflow",
+    "detectors",
+    "scenes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "luminumbra.lighting_visual_baseline.v1"
+    },
+    "milestone": {
+      "type": "string",
+      "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "issue_refs": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "world": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default_preset", "world_seed_implied"],
+      "properties": {
+        "default_preset": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "world_seed_implied": {
+          "const": 424242
+        }
+      }
+    },
+    "capture_profiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["software_gl", "native"],
+      "properties": {
+        "software_gl": {"$ref": "#/$defs/capture_profile"},
+        "native": {"$ref": "#/$defs/capture_profile"}
+      }
+    },
+    "baseline_update_workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tool",
+        "golden_helper",
+        "requires_explicit_approval",
+        "requires_diff_review",
+        "forbids_auto_rebless_on_fail",
+        "approval_states",
+        "per_backend_thresholds_required"
+      ],
+      "properties": {
+        "tool": {"type": "string", "minLength": 1},
+        "golden_helper": {"type": "string", "minLength": 1},
+        "requires_explicit_approval": {"const": true},
+        "requires_diff_review": {"const": true},
+        "forbids_auto_rebless_on_fail": {"const": true},
+        "approval_states": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "enum": ["pending_capture", "candidate", "approved"]
+          }
+        },
+        "per_backend_thresholds_required": {"const": true}
+      }
+    },
+    "detectors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tint_regression", "night_readability"],
+      "properties": {
+        "tint_regression": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "flag",
+            "min_sample_luma",
+            "default_max_global_tint_delta",
+            "default_max_mean_chroma_delta",
+            "default_max_p95_chroma_delta"
+          ],
+          "properties": {
+            "flag": {"const": "TINT_REGRESSION"},
+            "min_sample_luma": {"type": "number", "minimum": 0, "maximum": 128},
+            "default_max_global_tint_delta": {"type": "number", "exclusiveMinimum": 0, "maximum": 64},
+            "default_max_mean_chroma_delta": {"type": "number", "exclusiveMinimum": 0, "maximum": 64},
+            "default_max_p95_chroma_delta": {"type": "number", "exclusiveMinimum": 0, "maximum": 128}
+          }
+        },
+        "night_readability": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "flag",
+            "moonless_max_moon_illumination",
+            "crushed_black_luma",
+            "default_min_mean_luma",
+            "default_min_p90_luma",
+            "default_min_emissive_peak_luma",
+            "default_min_emissive_pixel_fraction",
+            "default_max_crushed_black_fraction"
+          ],
+          "properties": {
+            "flag": {"const": "NIGHT_READABILITY_FLOOR"},
+            "moonless_max_moon_illumination": {"type": "number", "minimum": 0, "maximum": 0.1},
+            "crushed_black_luma": {"type": "number", "minimum": 0, "maximum": 32},
+            "default_min_mean_luma": {"type": "number", "exclusiveMinimum": 0, "maximum": 128},
+            "default_min_p90_luma": {"type": "number", "exclusiveMinimum": 0, "maximum": 255},
+            "default_min_emissive_peak_luma": {"type": "number", "exclusiveMinimum": 0, "maximum": 255},
+            "default_min_emissive_pixel_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 0.5},
+            "default_max_crushed_black_fraction": {"type": "number", "minimum": 0, "exclusiveMaximum": 1}
+          }
+        }
+      }
+    },
+    "scenes": {
+      "type": "array",
+      "minItems": 10,
+      "items": {"$ref": "#/$defs/scene"}
+    }
+  },
+  "$defs": {
+    "capture_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resolution", "arguments", "environment", "requires_xvfb"],
+      "properties": {
+        "resolution": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "integer", "minimum": 64, "maximum": 7680}
+        },
+        "arguments": {
+          "type": "array",
+          "minItems": 2,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
+        "requires_xvfb": {"type": "boolean"}
+      }
+    },
+    "backend_thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["flip", "ssim", "luma", "stdlib"],
+      "properties": {
+        "flip": {"type": "number", "exclusiveMinimum": 0, "maximum": 0.25},
+        "ssim": {"type": "number", "exclusiveMinimum": 0, "maximum": 0.25},
+        "luma": {"type": "number", "exclusiveMinimum": 0, "maximum": 0.25},
+        "stdlib": {"type": "number", "exclusiveMinimum": 0, "maximum": 0.25}
+      }
+    },
+    "scene": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "description",
+        "world_preset",
+        "lighting_regime",
+        "authored_emission",
+        "scene",
+        "perceptual_diff",
+        "tint_guard",
+        "night_readability",
+        "baseline"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "world_preset": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "lighting_regime": {
+          "enum": [
+            "daylight",
+            "twilight",
+            "moonless_night",
+            "storm_overcast",
+            "cave_transition",
+            "canopy_shade",
+            "water_reflection",
+            "snow_albedo",
+            "interior_emissive"
+          ]
+        },
+        "authored_emission": {"type": "boolean"},
+        "scene": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["camera", "time_of_day", "moon", "weather", "clouds"],
+          "properties": {
+            "camera": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["pos", "yaw", "pitch", "fov"],
+              "properties": {
+                "pos": {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "items": {"type": "number"}
+                },
+                "yaw": {"type": "number"},
+                "pitch": {"type": "number", "minimum": -90, "maximum": 90},
+                "fov": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180}
+              }
+            },
+            "time_of_day": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+            "moon": {"type": "number", "minimum": 0, "maximum": 1},
+            "weather": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "intensity"],
+              "properties": {
+                "type": {"enum": ["none", "rain", "snow", "fog", "storm"]},
+                "intensity": {"type": "number", "minimum": 0, "maximum": 1}
+              }
+            },
+            "clouds": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["coverage", "biome_variation", "plane_height", "shadow", "shadow_strength"],
+              "properties": {
+                "coverage": {"type": "number", "minimum": 0, "maximum": 1},
+                "biome_variation": {"type": "number", "minimum": 0, "maximum": 1},
+                "plane_height": {"type": "number", "exclusiveMinimum": 0},
+                "shadow": {"type": "boolean"},
+                "shadow_strength": {"type": "number", "minimum": 0, "maximum": 1}
+              }
+            }
+          }
+        },
+        "perceptual_diff": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["preferred_backend", "native", "software_gl"],
+          "properties": {
+            "preferred_backend": {"enum": ["auto", "flip", "ssim", "luma", "stdlib"]},
+            "native": {"$ref": "#/$defs/backend_thresholds"},
+            "software_gl": {"$ref": "#/$defs/backend_thresholds"}
+          }
+        },
+        "tint_guard": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "max_global_tint_delta",
+            "max_mean_chroma_delta",
+            "max_p95_chroma_delta"
+          ],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "max_global_tint_delta": {"type": "number", "exclusiveMinimum": 0, "maximum": 64},
+            "max_mean_chroma_delta": {"type": "number", "exclusiveMinimum": 0, "maximum": 64},
+            "max_p95_chroma_delta": {"type": "number", "exclusiveMinimum": 0, "maximum": 128}
+          }
+        },
+        "night_readability": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["enabled"],
+              "properties": {
+                "enabled": {"const": false}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "enabled",
+                "min_mean_luma",
+                "min_p90_luma",
+                "min_emissive_peak_luma",
+                "min_emissive_pixel_fraction",
+                "max_crushed_black_fraction"
+              ],
+              "properties": {
+                "enabled": {"const": true},
+                "min_mean_luma": {"type": "number", "exclusiveMinimum": 0, "maximum": 128},
+                "min_p90_luma": {"type": "number", "exclusiveMinimum": 0, "maximum": 255},
+                "min_emissive_peak_luma": {"type": "number", "exclusiveMinimum": 0, "maximum": 255},
+                "min_emissive_pixel_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 0.5},
+                "max_crushed_black_fraction": {"type": "number", "minimum": 0, "exclusiveMaximum": 1}
+              }
+            }
+          ]
+        },
+        "baseline": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "approval_status",
+            "reference_file",
+            "reference_sha256",
+            "approved_by",
+            "approved_profile"
+          ],
+          "properties": {
+            "approval_status": {"enum": ["pending_capture", "candidate", "approved"]},
+            "reference_file": {"type": "string", "pattern": "^[a-z][a-z0-9_]*\\.(?:ppm|png)$"},
+            "reference_sha256": {
+              "type": ["string", "null"],
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "approved_by": {"type": ["string", "null"], "minLength": 1},
+            "approved_profile": {"enum": ["native", "software_gl", null]}
+          }
+        }
+      }
+    }
+  }
+}
