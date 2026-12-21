@@ -1326,6 +1326,10 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
 
 ## Where to read next
 
+- [v1-compatibility-charter.md](v1-compatibility-charter.md) for the 1.0
+  compatibility charter covering saves, modding surfaces, native ABI, network
+  protocol, release platforms, stability tiers, deprecations, and CLI/config
+  contracts.
 - [Architecture](architecture.md) for dependency boundaries.
 - [Development and testing](development.md) for builds and CI tiers.
 - [Performance measurement](performance.md) for relative regression gates.
