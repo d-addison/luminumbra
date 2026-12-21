@@ -47,6 +47,7 @@ bool resolve_glass(const GlassResolve&);
 struct MeshNames {
     u32 vao, vbo, ebo;
     u32 wind = 0;
+    u32 base = 0, emission = 0;
 };
 bool valid_static_mesh(MeshNames mesh, u32 indices);
 

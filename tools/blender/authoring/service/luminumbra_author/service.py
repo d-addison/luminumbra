@@ -438,7 +438,8 @@ class BuildService:
                     "asset.lmesh")
         outputs = {}
         for name, data in sorted(payloads.items()):
-            info = clip_info(data, primary["joint_ids"]) if name.endswith(".lanim") else mesh_info(data)
+            info = (clip_info(data, primary["joint_ids"], primary.get("morph"))
+                    if name.endswith(".lanim") else mesh_info(data))
             if max_tris is not None and name in ("asset.lod1.lmesh", "asset.lod2.lmesh"):
                 require(info["triangles"] <= primary["triangles"], "output.lod_exceeded",
                         "LOD triangle count exceeds the primary mesh.", name)

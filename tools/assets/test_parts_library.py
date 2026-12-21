@@ -42,6 +42,29 @@ class SkinReadbackTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parts.mesh_info(damaged)
 
+        # A morph body keeps the complete v2 chain ahead of the shared target table.
+        prefix = data[:4] + struct.pack("<I", 3) + data[8:]
+        table = struct.pack("<I64sf", 1, b"Jaw", 0.25)
+        deltas = struct.pack("<6f", 0.25, 0, 0, 0, 0, 0) * 3
+        body = prefix + table + deltas * 4
+        info = parts.mesh_info(body)
+        self.assertEqual(info["body"], parts.mesh_info(data)["body"])
+        self.assertEqual(info["morph"]["names"], ["Jaw"])
+        single = prefix[:len(header + geometry + joint)] + struct.pack("<2I", 0xffffffff, 1)
+        self.assertEqual(parts.mesh_info(single + table + deltas)["morph"], info["morph"])
+        for damaged in (prefix, body[:-1], body + b"x", data + table + deltas * 4,
+                        body[:-4] + struct.pack("<f", float("nan")),
+                        prefix[:-16] + bytes([128, 127, 0, 0]) + prefix[-12:] + table + deltas * 4):
+            with self.assertRaises(ValueError):
+                parts.mesh_info(damaged)
+        clip = struct.pack("<4sIIf5I4f", b"LANM", 3, 1, 1, info["morph"]["signature"],
+                           3, 2, 1, 2, 0, 1, 0.25, 0.75)
+        self.assertEqual(parts.clip_info(clip, [1], info["morph"])["version"], 3)
+        with self.assertRaises(ValueError):
+            parts.clip_info(clip, [1])
+        with self.assertRaises(ValueError):
+            parts.clip_info(clip[:-4] + struct.pack("<f", 2), [1], info["morph"])
+
 
 class AtlasCoverTest(unittest.TestCase):
     def test_each_scatter_part_has_two_distinct_rooted_shapes(self):
