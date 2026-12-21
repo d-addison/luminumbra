@@ -3685,6 +3685,9 @@ add_test(NAME CaveFlourishWorldResetContractPython COMMAND "${Python3_EXECUTABLE
     "${CMAKE_SOURCE_DIR}/test/rendering/test_cave_flourish_world_reset_contract.py")
 add_test(NAME GlNameScanWiringPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/rendering/test_gl_name_scan_wiring.py")
+add_test(NAME LightingAdrContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/rendering/test_lighting_adr.py")
+set_tests_properties(LightingAdrContract PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
 set(_common_isa_compiler_args --compiler "${CMAKE_CXX_COMPILER}")
 if(MSVC)
     list(APPEND _common_isa_compiler_args --msvc)

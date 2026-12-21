@@ -35,6 +35,8 @@ See [world format compatibility](engine-guide.md).
   gate and its statistical interpretation.
 - [Rendering backend proposal](@ref rendering-backend-proposal) compares production
   APIs and specifies the staged OpenGL migration and parity gates.
+- [Lighting architecture decision record](@ref lighting-adr) defines the lighting
+  tiers, raster fallbacks, denoiser order and ownership of field effects.
 - [OpenGL GPU capture recipe](gpu-capture-recipe.md) covers named passes, resource
   labels, RenderDoc and Nsight Graphics evidence, and separate CPU-side PIX timing.
 - [Visual regression](visual-regression.md) explains maintained captures and
