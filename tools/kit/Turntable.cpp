@@ -1,5 +1,6 @@
 // Offline inspection only. The same StaticDrawPass and LightingPass used by
 // authored statics supply both the review image and the diagnostic attachments.
+#include "LodVisual.h"
 #include "rendering/ExposureModel.h"
 #include "rendering/SkyAtmosphereLut.h"
 #include "rendering/SunLightModel.h"
@@ -16,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -23,6 +25,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 using namespace Luminumbra::Rendering;
@@ -124,7 +127,10 @@ double Specular(const StaticInspection& inspection, std::size_t offset) {
     return .2126 * data[offset] + .7152 * data[offset + 1] + .0722 * data[offset + 2];
 }
 
-Json Measure(const StaticFrame& frame, const StaticInspection& inspection, std::ostream& images) {
+Json Measure(const StaticFrame& frame,
+             const StaticInspection& inspection,
+             const StaticFrame* background,
+             std::ostream& images) {
     Distribution luminance, saturation;
     std::size_t count = 0;
     double peak = 0;
@@ -135,7 +141,12 @@ Json Measure(const StaticFrame& frame, const StaticInspection& inspection, std::
             const auto i = static_cast<std::size_t>(y * kPixels + x);
             const auto p = 4 * i;
             images.write(reinterpret_cast<const char*>(color.data() + p), 3);
-            if (!frame.coverage8[i])
+            const bool opaque = frame.coverage8[i] != 0;
+            bool glass = false;
+            if (!opaque && background)
+                for (std::size_t c = 0; c < 3; ++c)
+                    glass |= std::abs(int(color[p + c]) - int(background->rgba8[p + c])) > 1;
+            if (!opaque && !glass)
                 continue;
             ++count;
             const auto r = color[p], g = color[p + 1], b = color[p + 2];
@@ -143,16 +154,17 @@ Json Measure(const StaticFrame& frame, const StaticInspection& inspection, std::
             const auto magenta = [p](const auto& v) {
                 return v[p] >= 240 && v[p + 1] <= 12 && v[p + 2] >= 240;
             };
-            // The lighting shader floors surface channels to 4/255.
-            if (hi <= 4 || magenta(base) || magenta(color))
+            // Opaque lighting floors surface channels to 4/255; absorbing glass may be black.
+            if ((opaque && (hi <= 4 || magenta(base))) || magenta(color))
                 throw std::runtime_error(std::string(hi <= 4 ? "black" : "magenta") + " pixel at " +
                                          std::to_string(x) + "," + std::to_string(kPixels - 1 - y));
             const auto linear = [](double channel) {
                 return std::pow(channel / 255, 2.2);
             };
             luminance.Add(.2126 * linear(r) + .7152 * linear(g) + .0722 * linear(b));
-            saturation.Add(1.0 - double(std::min({r, g, b})) / hi);
-            peak = std::max(peak, Specular(inspection, p));
+            saturation.Add(hi ? 1.0 - double(std::min({r, g, b})) / hi : 0);
+            if (opaque)
+                peak = std::max(peak, Specular(inspection, p));
         }
     }
     return {{"covered_pixels", count},
@@ -160,6 +172,59 @@ Json Measure(const StaticFrame& frame, const StaticInspection& inspection, std::
             {"luminance", luminance.Report(count)},
             {"saturation", saturation.Report(count)},
             {"specular_peak", peak}};
+}
+
+// Invert the neutral inspection grade (ACES followed by power-2.2 encoding).
+// Taking a difference between two backdrops cancels glass reflection and emission.
+double Linear(int byte) {
+    const double g = std::pow(byte / 255.0, 2.2);
+    const double a = 2.51 - 2.43 * g;
+    const double b = .03 - .59 * g;
+    return (-b + std::sqrt(std::max(0.0, b * b + .56 * g * a))) / (2 * a);
+}
+
+Json GlassFinish(StaticRenderer& renderer, const RenderView& view, const StaticDraw& sample) {
+    constexpr auto center = static_cast<std::size_t>(kPixels / 2 * (kPixels + 1));
+    std::array<std::array<double, 3>, 2> bare{}, through{};
+    double delta = 0;
+    for (std::size_t level = 0; level < 2; ++level) {
+        auto material = std::make_shared<StaticMaterial>();
+        material->base_color = {0, 0, 0, 1};
+        material->metallic = 0;
+        const double light = level ? .7 : .1;
+        material->emissive = {light, light, light};
+        auto scene = std::make_shared<StaticDrawSnapshot>();
+        auto backdrop = sample;
+        backdrop.key.node_id = "backdrop";
+        backdrop.material = material;
+        backdrop.model[14] = -.25;
+        scene->draws.push_back(backdrop);
+        StaticInspection rig;
+        rig.light_direction = {0, 0, -1};
+        const auto reference = renderer.Render(view, scene, &rig);
+        if (!reference.coverage8[center])
+            throw std::runtime_error("missing glass backdrop");
+        auto blended = std::make_shared<StaticDrawSnapshot>(*scene);
+        blended->draws.push_back(sample);
+        const auto frame = renderer.Render(view, blended, &rig);
+        if (frame.depth32f != reference.depth32f)
+            throw std::runtime_error("glass probe wrote depth");
+        for (std::size_t c = 0; c < 3; ++c) {
+            const auto p = 4 * center + c;
+            bare[level][c] = Linear(reference.rgba8[p]);
+            through[level][c] = Linear(frame.rgba8[p]);
+            delta =
+                std::max(delta, std::abs(int(frame.rgba8[p]) - int(reference.rgba8[p])) / 255.0);
+        }
+    }
+    std::array<double, 3> transmission{};
+    for (std::size_t c = 0; c < 3; ++c) {
+        const auto range = bare[1][c] - bare[0][c];
+        if (range <= .1)
+            throw std::runtime_error("missing glass backdrop response");
+        transmission[c] = (through[1][c] - through[0][c]) / range;
+    }
+    return {{"glass_transmission_rgb", transmission}, {"glass_rendered_delta", delta}};
 }
 
 // Compare the same material at normal incidence and sixty degrees off-axis.
@@ -177,13 +242,16 @@ Json Finish(StaticRenderer& renderer, const StaticDraw& draw) {
     auto scene = std::make_shared<StaticDrawSnapshot>();
     auto& sample = scene->draws.emplace_back();
     sample.mesh = mesh;
-    // A masked-out centroid must not discard the controlled lobe probe.
+    // A masked-out centroid must not discard the controlled opaque lobe probe.
     auto material = std::make_shared<StaticMaterial>(*draw.material);
-    material->alpha_mode = StaticAlphaMode::Opaque;
+    if (material->alpha_mode == StaticAlphaMode::Mask)
+        material->alpha_mode = StaticAlphaMode::Opaque;
     sample.material = material;
     sample.normal = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     const Bounds bounds{{-1, -1, 0}, {1, 1, 0}};
     const auto view = bounds.Camera(0, 0);
+    if (material->alpha_mode == StaticAlphaMode::Blend)
+        return GlassFinish(renderer, view, sample);
     const auto response = [&](float angle) {
         StaticInspection rig;
         rig.light_color = {1, 1, 1};
@@ -217,7 +285,13 @@ void Capture(const std::string& root,
     studio.light_direction = {.35f, -.55f, -.75f};
     studio.light_color = {1, 1, 1};
     studio.sky_ambient = {.22f, .22f, .22f};
+    studio.studio_reflections = true;
     auto dawn = Dawn();
+    const bool has_glass =
+        std::any_of(snapshot->draws.begin(), snapshot->draws.end(), [](const auto& draw) {
+            return draw.material->alpha_mode == StaticAlphaMode::Blend;
+        });
+    const auto empty = std::make_shared<StaticDrawSnapshot>();
     const auto coordinates = [](glm::dvec3 p) {
         return Json::array({p.x, p.y, p.z});
     };
@@ -228,10 +302,16 @@ void Capture(const std::string& root,
     images.exceptions(std::ios::badbit | std::ios::failbit);
     images.open(std::filesystem::path(project) / "frames.rgb", std::ios::binary);
     for (auto* rig : {&studio, &dawn}) {
+        // WBOIT leaves depth coverage empty. Compare uncovered pixels with an
+        // empty capture of the same studio rig, retaining depth coverage for opaque draws.
+        StaticFrame background;
+        if (has_glass)
+            background = renderer.Render(bounds.Camera(0, 15), empty, rig);
         const std::string name = rig == &studio ? "studio" : "dawn";
         report["rigs"][name] = {{"direction", rig->light_direction},
                                 {"color", rig->light_color},
-                                {"sky_ambient", rig->sky_ambient}};
+                                {"sky_ambient", rig->sky_ambient},
+                                {"studio_reflections", rig->studio_reflections}};
         for (int elevation : {15, 45}) {
             for (int azimuth = 0; azimuth < 360; azimuth += 45) {
                 const auto frame =
@@ -240,7 +320,7 @@ void Capture(const std::string& root,
                     throw std::runtime_error("incomplete static draw");
                 report["renderer"] = frame.renderer;
                 report["version"] = frame.version;
-                auto metrics = Measure(frame, *rig, images);
+                auto metrics = Measure(frame, *rig, has_glass ? &background : nullptr, images);
                 metrics["rig"] = name;
                 metrics["elevation"] = elevation;
                 metrics["azimuth"] = azimuth;
@@ -261,9 +341,14 @@ void Capture(const std::string& root,
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 5)
+        if (argc == 4 && std::string_view(argv[1]) == "--lod") {
+            Luminumbra::Kit::CompareLods(argv[2], argv[3]);
+            return 0;
+        }
+        if (argc != 5) {
             throw std::invalid_argument(
-                "expected RESOURCE_ROOT PROJECT GENERATION MANIFEST_SHA256");
+                "expected RESOURCE_ROOT PROJECT GENERATION MANIFEST_SHA256 or --lod ROOT WORK");
+        }
         Capture(argv[1], argv[2], argv[3], argv[4]);
         return 0;
     } catch (const std::exception& error) {

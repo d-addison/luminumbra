@@ -165,17 +165,23 @@ void KitBrowserPanel::Restore(Rendering::RenderPipeline& renderer) {
     attached = false;
 }
 
-void KitBrowserPanel::BeginFrame(Rendering::RenderPipeline& renderer,
-                                 bool visible,
-                                 bool sceneCapture) {
+void KitBrowserPanel::BeginFrame(
+    Rendering::RenderPipeline& renderer,
+    bool visible,
+    bool sceneCapture,
+    const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed) {
+    if (!placed) {
+        ground.Import({});
+    }
     if (capture && !sceneCapture) {
         Stop();
         capture = false;
     }
     if (!visible && !capture && browser.Active())
         Stop();
-    if (!browser.Active())
+    if (!browser.Active() && !placed) {
         Restore(renderer);
+    }
     if (sceneCapture && !capture) {
         if (const auto setting = Core::ReadEnvironment("LUMIN_KIT_PREVIEW")) {
             Load();
@@ -187,16 +193,32 @@ void KitBrowserPanel::BeginFrame(Rendering::RenderPipeline& renderer,
     }
 }
 
-void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer, const Rendering::Camera& camera) {
-    if (!browser.Active())
+void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
+                             const Rendering::Camera& camera,
+                             std::shared_ptr<const Rendering::StaticDrawSnapshot> current) {
+    ground.Import(std::move(current));
+    if (!browser.Active() && !ground.HasParts()) {
+        Restore(renderer);
         return;
+    }
     try {
         const auto width = renderer.screen_width();
         const auto height = renderer.screen_height();
         if (width == 0 || height == 0 || width > 4096 || height > 4096)
             throw std::invalid_argument("Static preview requires a viewport up to 4096 per axis.");
         const glm::dmat4 view = camera.GetViewMatrix();
-        const auto frame = browser.Frame(glm::inverse(view), yaw, finish);
+        const auto frame =
+            browser.Active() ? browser.Frame(glm::inverse(view), yaw, finish) : KitPreview{};
+        const auto placed = ground.Select(renderer.lod_view(camera), camera.Position);
+        auto draws = placed ? placed : frame.draws;
+        if (placed && frame.draws) {
+            auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*placed);
+            combined->draws.insert(
+                combined->draws.end(), frame.draws->draws.begin(), frame.draws->draws.end());
+            draws = std::move(combined);
+        }
+        if (draws->draws.size() > 65536)
+            throw std::invalid_argument("Kit draws exceed the static draw budget.");
         // StaticDrawPass requires native resolution and has no temporal history.
         if (!attached) {
             previousScale = renderer.render_scale();
@@ -208,8 +230,8 @@ void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer, const Renderin
             renderer.set_render_scale(1);
         if (renderer.render_scale() != 1)
             throw std::runtime_error("Native resolution unavailable for kit preview.");
-        renderer.set_authored_static_draws(frame.draws);
-        if (overlay && !capture)
+        renderer.set_authored_static_draws(std::move(draws));
+        if (frame.draws && overlay && !capture)
             DrawBounds(frame,
                        glm::dmat4(camera.GetProjectionMatrix(static_cast<int>(width),
                                                              static_cast<int>(height))) *

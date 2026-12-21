@@ -2,6 +2,7 @@
 
 #include "app/KitBrowser.h"
 #include "app/RegisterDeveloperWidgets.h"
+#include "rendering/ClusterLod.h"
 
 namespace Luminumbra::Rendering {
 class Camera;
@@ -14,8 +15,13 @@ class KitBrowserPanel {
 public:
     KitBrowserPanel(std::filesystem::path root, KitBrowser::Placement place);
     DeveloperWidgetService Widget(Debug::AvailabilityFn available);
-    void BeginFrame(Rendering::RenderPipeline& renderer, bool visible, bool sceneCapture);
-    void Submit(Rendering::RenderPipeline& renderer, const Rendering::Camera& camera);
+    void BeginFrame(Rendering::RenderPipeline& renderer,
+                    bool visible,
+                    bool sceneCapture,
+                    const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed);
+    void Submit(Rendering::RenderPipeline& renderer,
+                const Rendering::Camera& camera,
+                std::shared_ptr<const Rendering::StaticDrawSnapshot> current);
 
 private:
     void Load();
@@ -25,6 +31,7 @@ private:
 
     std::filesystem::path root;
     KitBrowser browser;
+    Rendering::ClusterLod ground;
     std::string kit, part, message;
     std::size_t level = 0;
     float yaw = 0;

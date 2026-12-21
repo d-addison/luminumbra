@@ -1,7 +1,12 @@
 #include "luminumbra_client/app/WorldContentKit.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/world/BiomeTable.h"
+#include "rendering/Canopy.h"
+#include "rendering/GroundCover.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <deque>
 #include <filesystem>
@@ -10,6 +15,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <meshoptimizer.h>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
@@ -130,6 +136,105 @@ protected:
     }
 };
 
+class VariationSetTest : public PartSoundTest {
+protected:
+    std::string document = Read(root / "test/fixtures/world_content/variation_sets.json");
+    Json cases = Json::parse(Read(root / "test/fixtures/world_content/variation_cases.json"));
+};
+
+TEST_F(VariationSetTest, SharesOneOrderedPoolAcrossConsumers) {
+    auto kit = Load();
+    EXPECT_TRUE(kit.variations.sets.empty());
+    kit.loadVariationSets(document);
+    const auto& pools = kit.variations;
+    const auto& pool = pools.vignetteSlots.at("bank_edge");
+    ASSERT_EQ(pool, pools.loot.at("forage"));
+    ASSERT_EQ(pool, pools.soundscape.at("forest"));
+    ASSERT_EQ(pool->pool.size(), 2u);
+    EXPECT_EQ(pool->pool.front().part, "fern");
+    EXPECT_EQ(pool->pool.front().weight, 0.5);
+    EXPECT_EQ(pool->pool.back().part, "moss");
+    EXPECT_EQ(pool->pool.back().weight, 1.5);
+    EXPECT_EQ(pool->tintRamp.back().front(), 0.75);
+    EXPECT_EQ(pool->wearRange.back(), 1);
+    EXPECT_EQ(pool->scaleRange.front(), 0.8);
+    EXPECT_EQ(pool->seasonRamp.back(), 0);
+
+    const auto table = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(table.ok());
+    const auto scatter = Json::parse(Read(root / "data/common/foliage/scatter_set.json"));
+    const auto cover =
+        Luminumbra::Rendering::GroundCover::Compile(scatter, &table, 42, std::nullopt, &kit);
+    const auto byPart = LoadPartSounds(kit, sounds.dump(), bank);
+    const auto tree = Luminumbra::Rendering::Canopy::Compile(
+        Read(root / "test/fixtures/world_content/canopy.json"),
+        "a448afd8f6b196eb9d0c8b3ff7977bd23d60682258774188aab662d791e7e01d",
+        kit,
+        byPart,
+        fs::path(KIT_FIXTURE_DIR) / "canopy");
+    ASSERT_EQ(tree.variation, pool);
+    std::size_t bound = 0;
+    for (const auto& biome : table.biomes()) {
+        for (const auto& key : cover.row(biome.id).keys) {
+            if (cover.cards.at(key.first).part != "fern")
+                continue;
+            ++bound;
+            ASSERT_EQ(key.variation, pool);
+            for (const auto& pick : cases.at("picks")) {
+                const auto seed = pick.at(0).get<std::uint64_t>();
+                const auto part = pick.at(1).get<std::string>();
+                EXPECT_EQ(pool->select(seed).part, part);
+                EXPECT_EQ(pools.loot.at("special")->select(seed).part, "fern");
+                EXPECT_EQ(cover.cards.at(key.variants(seed).first).part, part);
+                const auto nearSource = tree.source(seed, {}, 0, true);
+                EXPECT_EQ(nearSource.sound->soundId, byPart.at(part).soundId);
+                EXPECT_EQ(nearSource.sound, tree.source(seed, {}, 100, true).sound);
+            }
+        }
+    }
+    EXPECT_EQ(bound, 2u);
+}
+
+TEST_F(VariationSetTest, RefusesWrongBiomeWithoutFilteringThePool) {
+    auto kit = Load();
+    auto data = Json::parse(document);
+    data["sets"][0]["pool"][1]["part"] = "cactus";
+    kit.loadVariationSets(data.dump());
+    const auto table = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    const auto scatter = Json::parse(Read(root / "data/common/foliage/scatter_set.json"));
+    EXPECT_THROW(
+        (void)Luminumbra::Rendering::GroundCover::Compile(scatter, &table, 42, std::nullopt, &kit),
+        std::invalid_argument);
+}
+
+TEST_F(VariationSetTest, MatchesOfflineRefusalsAndPreservesPriorBindings) {
+    auto kit = Load();
+    kit.loadVariationSets(document);
+    const auto previous = kit.variations.loot.at("forage");
+    const auto refuse = [&](const std::string& text, const std::string& reason) {
+        try {
+            kit.loadVariationSets(text);
+            FAIL() << "accepted invalid variation set, expected " << reason;
+        } catch (const std::invalid_argument& error) {
+            EXPECT_EQ(reason, error.what());
+        }
+        EXPECT_EQ(kit.variations.loot.at("forage"), previous);
+    };
+    for (const auto& row : cases.at("refusals")) {
+        const auto path = row.at(0).get<std::string>();
+        SCOPED_TRACE(path);
+        auto data = Json::parse(document);
+        data[Json::json_pointer(path)] = row.at(1);
+        refuse(data.dump(), row.at(2).get<std::string>());
+    }
+    for (const auto& raw : cases.at("raw_weights")) {
+        auto text = document;
+        text.replace(text.find("0.5"), 3, raw.get<std::string>());
+        refuse(text, "invalid variation JSON");
+    }
+    refuse(R"({"sets":[],"sets":[]})", "duplicate JSON key sets");
+}
+
 TEST_F(PartSoundTest, RejectsUnsupportedAcousticVersion) {
     sounds["acoustic_version"] = 2;
     Reject("unsupported acoustic version");
@@ -187,6 +292,65 @@ TEST_F(PartSoundTest, ResolvesEveryPartAndAllowsSharedEvents) {
     }
     EXPECT_EQ(bindingsByPart.at("stone").event, "footstep_stone");
     EXPECT_EQ(bindingsByPart.at("stone").event, bindingsByPart.at("deepslate").event);
+}
+
+Json VariantAtlas(std::size_t count) {
+    auto doc = Json::parse(Read(root / "test/fixtures/world_content/atlas_kit.json"));
+    doc["schema"] = "luminumbra.asset_kit.v2";
+    const auto originals = doc.at("parts");
+    for (const auto& part : originals) {
+        if (part.at("kind") != "scatter")
+            continue;
+        const auto anchor = part.at("id").get<std::string>();
+        auto& variants = doc["species_variants"][anchor];
+        variants.push_back(anchor);
+        for (std::size_t i = 1; i < count; ++i) {
+            auto copy = part;
+            const auto id = anchor + "_" + std::to_string(i);
+            copy["id"] = id;
+            copy["sound_id"] = "sound_" + id;
+            variants.push_back(id);
+            doc["parts"].push_back(copy);
+        }
+    }
+    return doc;
+}
+
+TEST_F(WorldContentKitTest, SpeciesVariantsValidateBeforePinAndResolveAllLods) {
+    for (const auto count : {1u, 6u}) {
+        manifest = VariantAtlas(count).dump();
+        Refuses("3 to 5");
+    }
+    auto doc = VariantAtlas(4);
+    doc["parts"].back()["lods"] = Json::array({Json{{"level", 0}, {"glb", "far.glb"}}});
+    const auto text = doc.dump();
+    const auto kit = LoadAssetKit(text, glbs, AssetKitDigest(text));
+    std::set<std::string> used;
+    for (std::uint64_t seed = 0; seed < 1024; ++seed) {
+        const auto& id = kit.scatterPart("tuft", seed);
+        used.insert(id);
+        EXPECT_EQ(kit.parts.at(id).lodGlbs.front(), id == "tuft_3" ? "far.glb" : "near.glb");
+    }
+    EXPECT_EQ(used, (std::set<std::string>{"tuft", "tuft_1", "tuft_2", "tuft_3"}));
+    for (const auto* invalid : {"fern", "tuft", "stone", "missing"}) {
+        doc["species_variants"]["fern"][1] = invalid;
+        manifest = doc.dump();
+        Refuses("variant");
+    }
+    const auto legacy = LoadWorldContentKit(
+        atlas, bindings, Read(root / "test/fixtures/world_content/atlas_kit.json"), glbs, pin);
+    EXPECT_EQ(legacy.scatterPart("fern", 7), "fern");
+    EXPECT_FALSE(legacy.warnings.empty());
+    KitLoadOptions strict;
+    strict.strictVariants = true;
+    EXPECT_THROW(
+        (void)LoadWorldContentKit(atlas,
+                                  bindings,
+                                  Read(root / "test/fixtures/world_content/atlas_kit.json"),
+                                  glbs,
+                                  pin,
+                                  strict),
+        std::invalid_argument);
 }
 
 TEST_F(WorldContentKitTest, ResolvesShippingAtlas) {
@@ -469,6 +633,130 @@ TEST_F(PropKitTest, LoadsThePropFixtureEndToEnd) {
     EXPECT_EQ(prop.fractureGlb, "readback.glb");
     EXPECT_EQ(prop.containerJson, R"({"reserved":true})");
     EXPECT_EQ(kit.glbDigests.size(), 3u);
+}
+
+TEST_F(PropKitTest, KeepsDetailMetadataWithTheAuthoredLevels) {
+    const auto original = Load();
+    const auto& placed = original.parts.at("tin_cup");
+    EXPECT_FALSE(placed.held);
+    EXPECT_FALSE(placed.hero);
+    EXPECT_EQ(placed.TriangleLimit(0), 12000u);
+    EXPECT_EQ(placed.LodPixelLimit(), 2u);
+    auto doc = Json::parse(manifest);
+    auto& part = doc["parts"][0];
+    part["detail_role"] = "held";
+    part["detail_tier"] = "hero";
+    part["lods"][1]["max_deviation_m"] = 0.005;
+    manifest = doc.dump();
+    const auto kit = Load();
+    const auto& held = kit.parts.at("tin_cup");
+    EXPECT_TRUE(held.held);
+    EXPECT_TRUE(held.hero);
+    EXPECT_EQ(held.TriangleLimit(0), 60000u);
+    EXPECT_EQ(held.LodPixelLimit(), 1u);
+    ASSERT_EQ(held.maxDeviationM.size(), 2u);
+    EXPECT_FALSE(held.maxDeviationM[0]);
+    EXPECT_EQ(held.maxDeviationM[1], 0.005);
+}
+
+TEST(KitLodTest, LockBorderPreservesTheModularJoin) {
+    // Vertex 1 subdivides the bottom edge of a tile where two neighbours meet.
+    // Removing it costs zero geometric error but creates a T-junction.
+    constexpr auto positions = std::to_array<float>({0, 0, 0, 1, 0, 0, 2, 0, 0, 2, 1, 0, 0, 1, 0});
+    constexpr auto faces = std::to_array<unsigned>({0, 1, 4, 1, 3, 4, 1, 2, 3});
+    const auto preservesJoin = [&](unsigned options) {
+        std::array<unsigned, faces.size()> result{};
+        const auto count = meshopt_simplify(result.data(),
+                                            faces.data(),
+                                            faces.size(),
+                                            positions.data(),
+                                            positions.size() / 3,
+                                            3 * sizeof(float),
+                                            6,
+                                            0.01f,
+                                            options,
+                                            nullptr);
+        const auto hasEdge = [&](unsigned a, unsigned b) {
+            for (std::size_t i = 0; i < count; i += 3)
+                for (std::size_t j = 0; j < 3; ++j)
+                    if (result[i + j] == a && result[i + (j + 1) % 3] == b)
+                        return true;
+            return false;
+        };
+        return hasEdge(0, 1) && hasEdge(1, 2);
+    };
+    EXPECT_FALSE(preservesJoin(meshopt_SimplifyErrorAbsolute));
+    EXPECT_TRUE(preservesJoin(meshopt_SimplifyErrorAbsolute | meshopt_SimplifyLockBorder));
+}
+
+TEST_F(PropKitTest, EitherHeldOrHeroTightensTheSwitchError) {
+    const auto original = Json::parse(manifest);
+    for (const auto* key : {"detail_role", "detail_tier"}) {
+        auto doc = original;
+        doc["parts"][0][key] = std::string_view(key) == "detail_role" ? "held" : "hero";
+        manifest = doc.dump();
+        const auto kit = Load();
+        EXPECT_EQ(kit.parts.at("tin_cup").LodPixelLimit(), 1u);
+    }
+}
+
+TEST_F(PropKitTest, PropVariationIsBoundedAndRepeatable) {
+    using Words = std::array<std::uint32_t, 3>;
+    const auto load_variation = [&]() -> std::optional<Luminumbra::Rendering::PropVariationRanges> {
+        const auto prop = Load().parts.at("tin_cup").prop;
+        if (!prop.has_value()) {
+            ADD_FAILURE() << "tin_cup prop metadata missing";
+            return std::nullopt;
+        }
+        return prop->variation;
+    };
+    const auto defaults = load_variation();
+    if (!defaults.has_value())
+        return;
+    for (const auto seed : {0u, 3u, 14u})
+        EXPECT_EQ(std::bit_cast<Words>(defaults->Sample(seed)), Words{});
+
+    auto input = Json::parse(manifest);
+    auto& variation = input.at("parts").at(0).at("prop")["variation"];
+    variation = {{"tint", .25}, {"dirt", 1}, {"edge_wear", 1}};
+    manifest = input.dump();
+    const auto ranges = load_variation();
+    const auto reloaded = load_variation();
+    if (!ranges.has_value() || !reloaded.has_value())
+        return;
+    // Pin the exact three binary32 words, including dependence on the upper seed bits.
+    EXPECT_EQ(std::bit_cast<Words>(ranges->Sample(0)), (Words{0x3e444152, 0x3edcf13e, 0x3cd88ba0}));
+    EXPECT_EQ(std::bit_cast<Words>(ranges->Sample(1ull << 32)),
+              (Words{0x3e0858b6, 0x3e5eb57c, 0x3f2f5797}));
+    for (std::uint64_t seed = 0; seed < 4096; ++seed) {
+        const auto sample = ranges->Sample(seed);
+        EXPECT_LT(std::abs(sample.tint), .25f);
+        EXPECT_GT(sample.dirt, 0.f);
+        EXPECT_LT(sample.dirt, 1.f);
+        EXPECT_GT(sample.edgeWear, 0.f);
+        EXPECT_LT(sample.edgeWear, 1.f);
+        EXPECT_EQ(std::bit_cast<Words>(sample), std::bit_cast<Words>(reloaded->Sample(seed)));
+    }
+    variation = {{"dirt", .125}};
+    manifest = input.dump();
+    const auto small_spec = load_variation();
+    if (!small_spec.has_value())
+        return;
+    const auto small = small_spec->Sample(3);
+    EXPECT_EQ(small.tint, 0.f);
+    EXPECT_EQ(small.dirt, ranges->Sample(3).dirt * .125f);
+    EXPECT_EQ(small.edgeWear, 0.f);
+}
+
+TEST_F(PropKitTest, PropVariationRefusesInvalidRanges) {
+    constexpr auto path = "/parts/0/prop/variation";
+    Change(path, Json::array(), "unexpected kit fields");
+    Change(path, Json{{"seed", 1}}, "unexpected kit fields");
+    Change(path, Json{{"tint", .251}}, "tint out of range");
+    Change(path, Json{{"dirt", -.1}}, "dirt out of range");
+    Change(path, Json{{"edge_wear", 1.01}}, "edge_wear out of range");
+    Change(path, Json{{"dirt", true}}, "dirt must be a number");
+    Change(path, Json{{"edge_wear", "1"}}, "edge_wear must be a number");
 }
 
 TEST_F(PropKitTest, DigestPinsTheManifestButIgnoresFormatting) {
@@ -807,8 +1095,7 @@ TEST_F(SplitKitTest, RefusesIncompleteOrConflictingBundles) {
 }
 
 TEST_F(SplitKitTest, BiomeBindingRefusesAnUnmergedBundle) {
-    auto document = Json::parse(Read(root / "test/fixtures/world_content/atlas_kit.json"));
-    document["schema"] = "luminumbra.asset_kit.v2";
+    auto document = VariantAtlas(3);
     document["bundle"] = Json{{"index", 0}, {"count", 2}};
     const auto text = document.dump();
     const auto atlas = Read(root / "data/common/atlas_biomes.json");
@@ -829,8 +1116,7 @@ TEST_F(SplitKitTest, BiomeBindingRefusesAnUnmergedBundle) {
 TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
     // Same atlas kit as version 2 plus the prop part. Resolution runs before the pin check, so
     // reaching the digest mismatch proves every join passed without an "unused kit part".
-    auto document = Json::parse(Read(root / "test/fixtures/world_content/atlas_kit.json"));
-    document["schema"] = "luminumbra.asset_kit.v2";
+    auto document = VariantAtlas(3);
     const auto prop = Json::parse(manifest).at("parts").at(0);
     document.at("glbs")["readback.glb"] = Json::parse(manifest).at("glbs").at("readback.glb");
     document.at("parts").push_back(prop);
@@ -851,7 +1137,7 @@ TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
         digest = std::string(message.substr(message.rfind(' ') + 1));
     }
     const auto kit = LoadWorldContentKit(atlas, bindings, text, files, digest, options);
-    EXPECT_EQ(kit.parts.size(), 15u);
+    EXPECT_EQ(kit.parts.size(), 33u);
     EXPECT_EQ(kit.parts.at("tin_cup").kind, "prop");
     EXPECT_EQ(kit.biomes.size(), 9u);
 
@@ -874,6 +1160,8 @@ int main(int argc, char** argv) {
         }
         try {
             const auto kit = AdmitSnapshot(argv[2], argv[3]);
+            for (const auto& warning : kit.warnings)
+                std::cerr << "Warning: " << warning << '\n';
             if (argc == 6) {
                 const auto sidecar = Read(argv[4]);
                 if (Luminumbra::Authoring::Detail::Sha256(Bytes(sidecar)) != argv[5])

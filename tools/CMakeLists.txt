@@ -1,5 +1,8 @@
 # tools/CMakeLists.txt
 
+# Only the composed build has the private simulation implementation.
+add_subdirectory(sdk/session)
+
 # Read-only persisted-ledger evidence; no host or save lifecycle is started.
 add_executable(luminumbra_active_regions_dump active_regions_dump.cpp)
 target_include_directories(luminumbra_active_regions_dump PRIVATE "${CMAKE_SOURCE_DIR}/src")
@@ -91,11 +94,18 @@ if(MSVC)
 else()
     target_compile_options(meshoptimizer PRIVATE -ffp-contract=off)
 endif()
+add_library(lod_deviation STATIC kit/KitLodDeviation.cpp)
+target_include_directories(lod_deviation PUBLIC kit PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(lod_deviation PRIVATE glm)
+luminumbra_configure_first_party_target(lod_deviation)
+luminumbra_pin_fp_determinism(lod_deviation)
+
 add_library(kit_lod STATIC kit/KitLod.cpp kit/KitLodManifest.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_client/app/WorldContentKit.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/authoring/VariationSet.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp")
-target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src")
-target_link_libraries(kit_lod PRIVATE meshoptimizer nlohmann_json::nlohmann_json)
+target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
+target_link_libraries(kit_lod PRIVATE lod_deviation glm meshoptimizer nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(kit_lod)
 luminumbra_pin_fp_determinism(kit_lod)
 
@@ -105,6 +115,7 @@ add_executable(asset_processor
     morph_asset_processor.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/MorphMesh.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyPalette.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/RigCompanion.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/FilesystemPath.cpp"
 )
@@ -178,7 +189,7 @@ endif()
 # The Linux admission shard already runs under software GL. Share the client
 # library there. Standalone inspection builds can avoid building the game.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING))
-    add_executable(kit_turntable kit/Turntable.cpp)
+    add_executable(kit_turntable kit/Turntable.cpp kit/LodVisual.cpp)
     add_dependencies(kit_turntable asset_processor)
     target_include_directories(kit_turntable PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common ../include)
     if(TARGET luminumbra_render_static)
@@ -2773,11 +2784,13 @@ endif()
 # Headless kit compiler. Keep the producer SDK usable without the native target.
 if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
     add_executable(kit_loader kit/main.cpp kit/KitLoader.cpp kit/Piece.cpp
+        ../src/luminumbra_client/app/WorldContentKit.cpp
+        ../src/luminumbra_common/authoring/VariationSet.cpp
         morph_asset_processor.cpp
         ../src/luminumbra_common/animation/MorphMesh.cpp
         ../src/luminumbra_common/core/FilesystemPath.cpp
         ../src/luminumbra_common/authoring/PrefabDigest.cpp)
-    target_include_directories(kit_loader PRIVATE ../src)
+    target_include_directories(kit_loader PRIVATE ../src ../include)
     target_include_directories(kit_loader SYSTEM PRIVATE ../vendor/cgltf)
     target_link_libraries(kit_loader PRIVATE nlohmann_json kit_mesh_codec)
     luminumbra_configure_first_party_target(kit_loader)
@@ -2789,6 +2802,8 @@ add_custom_command(OUTPUT "${kit_checker}"
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_check.py"
             --bundle "${kit_checker}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_check.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/asset_kit.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/physical_materials.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_geometry.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/blender/prop_rig.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_contract.py"

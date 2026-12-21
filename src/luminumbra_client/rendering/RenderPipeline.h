@@ -67,6 +67,9 @@ namespace Luminumbra {
 class Chunk;
 class JobSystem;
 } // namespace Luminumbra
+namespace Luminumbra::Client::App {
+struct WorldContentKit;
+}
 namespace Luminumbra::Systems {
 class SHIELD_WorldSystem;
 struct TerrainGenParams;
@@ -77,6 +80,8 @@ enum class DecalQuality : std::uint8_t;
 } // namespace Luminumbra::Materials
 
 namespace Luminumbra::Rendering {
+enum class BodyPass;
+struct BodyViewFrame;
 struct Canopy;
 struct CanopySource;
 struct StaticDrawSnapshot;
@@ -108,6 +113,7 @@ class GlassOitPass;
 class FroxelPass;
 class LuminanceMeterPass;
 struct ScentFieldRenderMirror;
+class TraceFieldRenderMirror;
 } // namespace Luminumbra::Rendering
 
 namespace Luminumbra::Rendering {
@@ -270,6 +276,7 @@ public:
     };
 
     struct RenderPassFrameStats {
+        HeldItemStats held_items{};
         size_t snapshot_count = 0;
         size_t culling_hierarchy_rebuilds = 0;
         size_t culling_hierarchy_chunks = 0;
@@ -520,6 +527,10 @@ public:
     bool apply_graphics(const luminumbra::core::ResolvedGraphics& resolved);
     // Narrow const diagnostic of the values the passes actually receive.
     GraphicsRuntimeConfig graphics_runtime_config() const;
+    LodView lod_view(const Camera& camera) const;
+    // Select the presented body for this view. A null frame clears the selection.
+    void
+    select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
 
     //   (ADDITIVE offscreen render-target redirect for the
     // create-world live preview diorama). When an offscreen target is set, the
@@ -1214,6 +1225,7 @@ public:
     // push the one-way scent snapshot for the pheromone ground decal.
     // Defined in the.cpp (GroundDecalPass is forward-declared here). Render-only.
     void UpdateScentDecals(const ScentFieldRenderMirror& mirror);
+    void UpdateGroundTraces(const TraceFieldRenderMirror& mirror);
     // Render-only instanced box decals (docs/decals.md, {#decals}). The caller derives the
     // instances from retained part state each frame; nothing here is saved or replicated.
     // Defined in the .cpp (DecalBoxPass is forward-declared here). An empty list, or a quality of
@@ -1613,6 +1625,7 @@ private:
     // graphics configures the scale; at 1.0 m_internal_* == m_screen_*.
     bool resize_graphics_targets(float scale, u32 shadow_resolution);
     float m_render_scale = 1.0f;
+    LodPolicy m_lod_policy{};
     luminumbra::core::UiBlurQuality m_ui_blur = luminumbra::core::UiBlurQuality::Full;
     u32 m_internal_width = 0;
     u32 m_internal_height = 0;
@@ -2005,6 +2018,10 @@ public:
     // camera-facing quad per far tree sampling it. Read-only accessors for GBufferPass.
     // Optional authored replacement, supplied by the content owner before startup.
     void set_canopy(Canopy tree);
+    void set_canopy_variants(const Client::App::WorldContentKit& kit,
+                             const std::string& anchor,
+                             std::vector<Canopy> trees);
+    float tree_height_bound() const;
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
         return m_treeImpostorsEnabled && m_treeImpostorCoverage.usable();
@@ -2024,7 +2041,8 @@ public:
     }
 
 private:
-    std::shared_ptr<const Canopy> m_canopy;
+    std::vector<std::shared_ptr<const Canopy>> m_canopies;
+    std::vector<Rhi::ImpostorImages> m_treeVariantImages;
     bool m_treeImpostorsEnabled = false;
     ImpostorCoverage m_treeImpostorCoverage;
     Rhi::ImpostorImages m_treeImpostorImages;

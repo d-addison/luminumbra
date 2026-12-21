@@ -69,6 +69,7 @@ struct Work {
     BodyKey key;
     ResolvedTick resolved;
     BodyState begin;
+    std::uint64_t state_hash = 0;
     std::array<std::int32_t, 3> impulse{};
     Decision decision;
     SweepShapeSet end_shapes;
@@ -180,6 +181,7 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
     const std::vector<std::size_t> order = registry.SortedIndices();
     std::vector<BodyEntry>& entries = registry.entries();
     std::vector<Work> work;
+    result.outcomes.reserve(order.size());
 
     // ---- Read --------------------------------------------------------------
     for (const std::size_t index : order) {
@@ -194,7 +196,12 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
             continue;
         }
         result.outcomes.push_back({key, BodyDisposition::Published});
-        Work item;
+        if (work.empty()) {
+            work.reserve(order.size());
+            constexpr auto stages = static_cast<std::size_t>(StepStage::Publish) + 1;
+            result.visits.reserve(order.size() * stages);
+        }
+        Work& item = work.emplace_back();
         item.index = index;
         item.key = key;
         item.begin = entry.ledger.state();
@@ -215,7 +222,6 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
             item.impulse[axis] = static_cast<std::int32_t>(sum[axis]);
         }
         visit(StepStage::Read, key);
-        work.push_back(std::move(item));
     }
     if (work.empty()) {
         return result;
@@ -273,7 +279,8 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         return true;
     };
     std::vector<SweepBody> bodies;
-    bodies.reserve(work.size());
+    if (work.size() > 1)
+        bodies.reserve(work.size());
     for (Work& item : work) {
         visit(StepStage::Sweep, item.key);
         item.candidates = std::make_unique<CandidateSet>();
@@ -448,12 +455,15 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         if (!EncodeState(state, bytes).ok()) {
             return refuse(RefusalReason::Encode, SweepFault::None, item.key);
         }
+        // Publication uses exactly the bytes admitted by the settlement gate.
+        item.state_hash = HashBytes(bytes);
         if (hooks.settle && !hooks.settle(item.key, state)) {
             return refuse(RefusalReason::Settle, SweepFault::None, item.key);
         }
     }
 
     // ---- Publish: nothing above mutated the registry --------------------------
+    result.published.reserve(work.size());
     for (Work& item : work) {
         BodyEntry& entry = entries[item.index];
         item.resolved.next = item.proposed;
@@ -502,9 +512,9 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         BodyPublication pub;
         pub.tick = tick;
         pub.key = item.key;
-        pub.state = item.proposed;
-        pub.state_hash = StateHashOf(item.proposed);
-        pub.anchor_mm = item.proposed.position_mm;
+        pub.state = std::move(item.proposed);
+        pub.state_hash = item.state_hash;
+        pub.anchor_mm = pub.state.position_mm;
         pub.pose_begin = item.pose_begin;
         pub.pose_end = item.pose_end;
         pub.impulse_applied_mm_s = item.impulse;

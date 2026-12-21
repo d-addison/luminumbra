@@ -1,19 +1,24 @@
 #pragma once
 
 #include "../app/WorldContentKit.h"
+#include "SeasonRamp.h"
 
 #include <glm/glm.hpp>
 #include <nlohmann/json_fwd.hpp>
 
 #include <array>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::World {
 class BiomeTable;
-}
+struct EcotopeResult;
+} // namespace Luminumbra::World
 
 namespace Luminumbra::Rendering {
 
@@ -31,23 +36,52 @@ struct CoverCard {
     glm::vec2 wetness{0, 1};
     std::string part;
     Client::App::PartSound sound{};
+    std::optional<SeasonRamp> seasonRamp{};
+    float rampIndex = 0; // one-based draw palette index, zero keeps the original tint
 };
 
 // Relative weights are local to their parent. Adding a variant never changes
 // a key's share of the biome, or the number of candidates attempted.
-struct CoverKey {
+struct CoverVariants {
     std::size_t first = 0;
     std::size_t count = 0;
-    float weight = 1;
     float variant_weight = 0;
+    bool meshVariants = false;
 };
+
+struct CoverKey : CoverVariants {
+    float weight = 1;
+    std::shared_ptr<const Client::App::VariationSet> variation{};
+    std::vector<CoverVariants> members{};
+
+    CoverKey() = default;
+    CoverKey(std::size_t start, std::size_t length, float keyWeight, float variantWeight)
+        : CoverVariants{start, length, variantWeight}
+        , weight(keyWeight) {}
+
+    const CoverVariants& variants(std::uint64_t seed) const {
+        if (variation)
+            return members.at(variation->selectIndex(seed));
+        return *this;
+    }
+};
+
 struct CoverRow {
     std::vector<CoverKey> keys;
     float total = 0;
 };
 
 struct GroundCover {
+    struct Anchor {
+        float x{}, z{};
+        std::size_t card{};
+    };
+    using Columns = std::map<std::pair<int, int>, std::vector<Anchor>>;
+    std::optional<Columns> ecotopes;
+    void bindEcotopes(const World::EcotopeResult& result);
+
     std::vector<CoverCard> cards;
+    std::vector<std::uint32_t> packedRamps;
     std::array<CoverRow, 256> rows;
     bool keyed = false;
     std::uint64_t seed = 0;
@@ -59,7 +93,8 @@ struct GroundCover {
     static GroundCover Compile(const nlohmann::json& document,
                                const World::BiomeTable* biomes,
                                int seed,
-                               std::optional<glm::vec2> spawn);
+                               std::optional<glm::vec2> spawn,
+                               const Client::App::WorldContentKit* kit = nullptr);
 };
 
 } // namespace Luminumbra::Rendering

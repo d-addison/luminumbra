@@ -10,6 +10,7 @@
 
 #include "FarWorldSelection.h"
 #include "GBufferInstanceData.h"
+#include "HeldItemBudget.h"
 #include "StaticModelTex.h"        // namespace-scope StaticModelTex (the lookup return)
 #include "TerrainSubmit.h"         // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "luminumbra/core/Types.h" // u32
@@ -21,12 +22,14 @@
 #include <glm/glm.hpp> // glm::mat4 (WaterDrawItem model)
 #include <memory>
 #include <optional>
+#include <span>
 #include <string> // mesh-path lookup key
 #include <vector> // WaterDrawItem list
 
 namespace Luminumbra::Rendering {
 
 struct StaticDrawSnapshot;
+class GBufferPass;
 class RenderView;
 class FarLodSystem; // far-LOD region meshes drawn with the GBuffer pass's own shader
 class SubmittedLiveTerrain;
@@ -74,6 +77,8 @@ struct GBufferPassInput {
     //  far-field tree impostors (opt-in; all 0/false when disabled).
     bool tree_impostor_enabled = false;
     Rhi::ImpostorImages tree_impostor_images;
+    // The primary pair above is variant zero. Additional pairs follow manifest order.
+    std::span<const Rhi::ImpostorImages> tree_variant_images{};
     int tree_impostor_grid = 0;
     float tree_impostor_radius = 0.0f;
     glm::vec3 tree_impostor_center{0.0f};
@@ -96,6 +101,7 @@ struct GBufferDrawStats {
     std::uint64_t far_water_indices = 0;    // actual combined G-buffer submission
     std::size_t authored_draws = 0;
     std::size_t authored_indices = 0;
+    HeldItemStats held_items{};
 };
 
 // ----------------------------------------------------------------------------
@@ -168,6 +174,10 @@ struct ShadowPassInput {
     bool force_full_refresh = false;
     // Callers without a complete caster revision cannot opt into reuse.
     std::optional<std::uint64_t> terrain_revision;
+    // Prepared for this camera, shared with the following G-buffer submission.
+    GBufferPass* held_items = nullptr;
+    u32 static_model_texture_array = 0;
+    decltype(GBufferPassInput::static_model_tex) static_model_tex;
 };
 
 } // namespace Luminumbra::Rendering

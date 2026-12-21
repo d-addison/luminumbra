@@ -185,10 +185,13 @@ python3 -B tools/assets/prepare_kit_browser.py --processor build/lane/bin/asset_
 ```
 
 Preparation verifies installed members against `parts-library/pins.json`, checks
-the GLBs and compiles a static prefab per distinct LOD source into
-`build/kit-browser`. Repeat after changing the pins, installed bundles or
-processor. The client checks the manifest, GLB and generated output digests
-again when loading the list and selecting a part.
+the GLBs and compiles each distinct LOD source into `build/kit-browser`.
+For [shared material kits](@ref parts-matlib), append `--matlib DIR SHA256`
+with the pack directory and reviewed manifest digest. Ordinary LODs use
+static prefabs. Linked LODs use the compiled mesh and its material ranges.
+Repeat after changing the pins, installed bundles or processor. The client
+checks the manifest, GLB and generated output digests again when loading the
+list and selecting a part.
 
 The preview uses the static prefab renderer's core PBR channels and
 alpha masks. Optional material extensions retain their class label.
@@ -202,23 +205,26 @@ distance. Drag **Rotation** to turn the part in front of the camera under
 the current lighting. **Finish classes** colours material slots to match the
 legend. **Bounds and pivot** draws a cyan world-space box and an orange
 origin marker. Static previews use native resolution up to 4096 pixels per
-axis with TAAU temporarily disabled. **Clear preview**, hiding the panel or
-leaving the world removes the draw and restores the rendering settings.
+axis with TAAU temporarily disabled. **Clear preview** or hiding the panel
+removes the preview. Rendering settings return to their previous values
+when the last preview or placed kit draw leaves the scene.
 
 Preview state stays outside simulation, saves and world hashes. The browser
 never names game items. For a prop part, **Place** passes the bundle key, kit
-ID, part ID, manifest pin and displayed pivot to a placement handler supplied
-by the host, which owns the join from kit parts to game items. The client
+ID, part ID, manifest pin, displayed pivot and resolved draws to a placement
+handler supplied by the host, which joins kit parts to game items. The client
 handler reloads `data/common/items/items.json` and `parts-library`, admits the
 catalogue against the pins, and requires the browser's manifest pin to match.
 It spawns the one item whose `render.model_id` names the part, such as
 `salvage-v1:tin_cup`, as a ground object at the pivot. That spawn follows
 the normal ground object rules, so it needs active regions and a valid site.
-Rotation is for inspection only. A refused request leaves the preview active
-and logs the reason: no item or several items render the part, the catalogue
-is refused, the pin differs, or the world refuses the spawn. The engine's own
-catalogue renders no kit part, and the Atlas fixture has only surface and
-scatter parts.
+The selected LOD follows the spawned object as it settles and disappears
+when the object despawns. These visual bindings last for the current world
+session. Rotation and finish colours are for inspection only.
+A refused request leaves the preview active and logs the reason. Placement
+requires one matching item, a valid catalogue, matching pins and a successful
+world spawn. The engine's own catalogue renders no kit part, and the Atlas
+fixture has only surface and scatter parts.
 
 For a headless documentation shot, set `LUMIN_KIT_PREVIEW` in the environment
 of the scene capture process. A turntable can change `yaw` in degrees per shot.

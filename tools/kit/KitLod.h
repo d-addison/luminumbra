@@ -1,5 +1,7 @@
 #pragma once
 
+#include "luminumbra_common/authoring/StaticPropLod.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +15,8 @@ struct LodVertex {
     float pos[3];
     float norm[3];
     float uv[2];
+    // Include the bytes in the weld key and every fetch remap.
+    std::array<std::uint8_t, 4> wind;
 };
 
 // Appending a primitive gives it its own indices, including along material boundaries.
@@ -25,6 +29,7 @@ struct LodPrimitive {
 
 struct LodMeasurement {
     std::size_t triangles = 0;
+    double maxDeviationM = 0;
     std::uint32_t errorPpm = 0;
     std::vector<LodPrimitive> draws;
 };
@@ -32,13 +37,25 @@ struct LodMeasurement {
 struct LodBuild {
     // Manifest mode compiles the very bytes checked by LoadAssetKit.
     std::span<const std::uint8_t> source;
+    bool authoredWind = false;
+    bool windStream = false;
     std::size_t firstGenerated = 1;
-    std::array<LodMeasurement, 4> levels{};
+    unsigned pixelLimit = 2;
+    double authoredDeviationM = 0;
+    std::array<LodMeasurement, Authoring::kStaticPropLodCount> levels{};
 };
+
+std::array<float, 4> StaticMeshSphere(std::span<const LodVertex> vertices,
+                                      std::span<const std::uint32_t> indices = {});
+
+double MeasureDeviation(std::span<const LodVertex> vertices,
+                        std::span<const std::uint32_t> previous,
+                        std::span<const std::uint32_t> simplified);
 
 bool WriteStaticMesh(const std::string& path,
                      std::span<const LodVertex> vertices,
-                     std::span<const std::uint32_t> indices);
+                     std::span<const std::uint32_t> indices,
+                     bool windStream);
 
 bool GenerateLods(const std::string& basePath,
                   std::span<const LodVertex> vertices,

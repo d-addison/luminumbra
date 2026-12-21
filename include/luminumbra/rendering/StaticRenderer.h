@@ -59,6 +59,7 @@ struct StaticInspection {
     std::array<float, 3> light_direction{}, light_color{}, sky_ambient{};
     std::vector<float> specular_rgba;
     std::vector<std::uint8_t> albedo_roughness;
+    bool studio_reflections = false; // Analytic environment for turntable review frames.
 };
 
 // Initial installed inspection module: one hidden context on its owning thread,
@@ -77,11 +78,11 @@ public:
     StaticRenderer(const StaticRenderer&) = delete;
     StaticRenderer& operator=(const StaticRenderer&) = delete;
     // Resolve a compiled kit material against this context's sampling formats.
-    // Force RGBA8 for devices or comparisons that need the portable path.
+    // CPU fallback uses RGBA8 for standard maps and linear RGBA16F for HDR.
     void LoadKitTextures(StaticMaterial& material,
                          const std::string& mesh,
                          std::size_t material_index,
-                         bool force_rgba8 = false);
+                         bool force_uncompressed = false);
     StaticFrame Render(const RenderView& view,
                        const std::shared_ptr<const StaticDrawSnapshot>& scene);
     // Same capture with an explicit light rig and optional material-plane readback.

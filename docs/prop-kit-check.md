@@ -32,6 +32,15 @@ identifies this version's checks and module digests.
   addition to the legacy metadata checks. Supply
   `--world BIOMES BINDINGS SHA256` to check the ordered v1 biome join.
   The atlas fixture has 36 surface uses and 18 scatter uses.
+* A `luminumbra.asset_kit.v2` delivery supplies its inventory and, for
+  props, a `materials.json` array of physical material IDs. Each prop may
+  select its [detail budgets](@ref prop-kit-detail-budgets). Each authored
+  LOD row may include `max_deviation_m`. The checker measures supplied levels.
+* The `asset_kit.v2` profile accepts an unsplit surface and scatter kit.
+  The [vegetation contract](@ref prop-kit-variety) requires
+  one ordered group of three to five part IDs per species. World bindings
+  use the first ID. Use `tools/assets/asset_kit.py` for props and split kits.
+  V1 scatter parts produce report warnings. Supply `--strict` to refuse them.
 * For the [rig profile](@ref prop-check-rig), supply one
   `luminumbra.prop_rig.v1` sidecar as the entry document, its GLBs and
   `materials.json`. The sidecar hash appears separately in the report.
@@ -55,12 +64,14 @@ triangles. The companion has closed fields. All contract IDs match
 Every frame contains `translation` in metres and unit XYZW `rotation` in
 the [local frame convention](@ref prop-frames). The report sorts ID sets,
 keeps ordered tracks, normalizes quaternion signs and represents measured
-sidecar values in integer micro-units. File hashes still cover exact bytes.
+sidecar values in integer micro-units. LOD deviations retain their authored
+metre values. File hashes still cover exact bytes.
 
 | Field | Contract |
 | --- | --- |
 | `schema`, `revision`, `kit_id`, `part_id`, `glbs` | The rig tag, integer 1, two IDs and a relative GLB path to SHA-256 map. |
-| `pieces` | Each has `id`, `profile`, `parent_role`, `surface`, `mask` and four ordered `lods` with `level` and `glb`. One rigid carrier scene supplies the motion tree. Other pieces use separate skinned or static morph files. Every instance contributes triangles to the placed budget. |
+| `detail_role`, `detail_tier` | Optional. Choose `placed` (default) or `held`, and `default` or `hero`, for the whole part. |
+| `pieces` | Each has `id`, `profile`, `parent_role`, `surface`, `mask` and four ordered `lods` with `level`, `glb` and optional `max_deviation_m`. One rigid carrier scene supplies the motion tree. Other pieces use separate skinned or static morph files. Every instance contributes triangles to the selected budget. |
 | Morph piece | Each LOD also supplies the same ordered `target_ids`. Supply 1–32 `recipes` with `id` and one weight in [0,1] per target, at most eight nonzero. Defaults come from node, mesh or zero in that order. |
 | `surfaces` | Each `id` binds one `material_id`. A piece has a uniform surface across all its draws. Mask source is `plain`, `texture` or normalized four-byte `vertex` data. Morph pieces require `texture`. |
 | `mass_g`, `roles` | Up to eight positive shares sum to the integer total. Each role has `role_id`, nullable `parent_role`, four `node_by_lod` names, `frame`, `swept_bounds` as min and max vectors, `mass_g` and `center_m`. Each carrier is an empty with a mesh descendant. |
@@ -118,7 +129,7 @@ compare exit status, rule, location, complete normalized records and hashes
 on positive and mutated inputs. `RigContractRoundTrip` and `PieceReadback`
 run in the same suite.
 
-This version checks the placed view, structural line records and mask
+This version checks one held or placed view per rig, structural line records and mask
 source selection. Full solver travel, LTEX compilation, additional views
 and variants, mesh quality and silhouette qualification, atlas baking,
 and production visual approval remain outside the advertised checks.

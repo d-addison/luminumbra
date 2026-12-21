@@ -612,6 +612,55 @@ INSTANTIATE_TEST_SUITE_P(CaptureBoundaries,
                          testing::Combine(testing::Values(std::size_t{1}, 2, 3, 4),
                                           testing::Bool()));
 
+TEST_F(ReplayModeAdmission, HeavyRegionalWaterSurvivesZeroAvatarReload) {
+    options.ticks = 60;
+    options.heavy_resim = 30;
+    for (const auto* seed : {"424242", "1337"}) {
+        SCOPED_TRACE(seed);
+        options.seed = seed;
+        EXPECT_EQ(RunHeavy(options), 0) << logs.str();
+        ASSERT_TRUE(fs::exists(options.artifact_path));
+        const auto artifact = Artifact();
+        ASSERT_EQ(artifact.at("seed"), seed);
+        ASSERT_TRUE(artifact.at("original_at_save").at("sub_hashes").contains("regions"));
+        ExpectHeavySettleContract(artifact);
+        EXPECT_GT(artifact.at("boot_settle_original").at("water_chunks").get<std::size_t>(), 0u);
+        const auto& loaded = artifact.at("boot_settle_loaded");
+        EXPECT_GT(loaded.at("water_chunks").get<std::size_t>(), 0u);
+        EXPECT_EQ(loaded.at("iterations"), 0);
+        EXPECT_EQ(artifact.at("water_sim_cursor_at_load"), artifact.at("water_sim_cursor_at_save"));
+        EXPECT_EQ(artifact.at("roundtrip_match"), true);
+        EXPECT_EQ(artifact.at("resim_match"), true);
+    }
+}
+
+TEST_F(ReplayModeAdmission, HeavyRegionalRostersRoundTripAndContinue) {
+    const fs::path species = "data/common/creatures/species";
+    fs::create_directories(root / species.parent_path());
+    fs::copy(
+        fs::path(LUMINUMBRA_SOURCE_ROOT) / species, root / species, fs::copy_options::recursive);
+    options.ecology_roster = true;
+    options.planted_roster = true;
+    EXPECT_EQ(RunHeavy(options), 0) << logs.str();
+    ASSERT_TRUE(fs::exists(options.artifact_path));
+    const auto artifact = Artifact();
+    const auto& saved = artifact.at("original_at_save").at("sub_hashes");
+    const auto& final = artifact.at("original_final").at("sub_hashes");
+    for (const auto* key : {"creatures", "ecology", "plants", "regions"}) {
+        SCOPED_TRACE(key);
+        EXPECT_NE(saved.at(key), "");
+        EXPECT_NE(saved.at(key), final.at(key));
+        EXPECT_EQ(artifact.at("loaded_at_load").at("sub_hashes").at(key), saved.at(key));
+        EXPECT_EQ(artifact.at("loaded_final").at("sub_hashes").at(key), final.at(key));
+    }
+    // Both owner comparisons include the scheduler's next persistent ID.
+    EXPECT_EQ(artifact.at("roundtrip_owner_difference"), "");
+    EXPECT_EQ(artifact.at("resim_owner_difference"), "");
+    EXPECT_EQ(artifact.at("roundtrip_match"), true);
+    EXPECT_EQ(artifact.at("resim_match"), true);
+    ExpectHeavySettleContract(artifact);
+}
+
 TEST_F(ReplayModeAdmission, HeavyCliComparesUnchangedOwnerCheckpoints) {
     ConfigureLegacyHeavyCheckpoints();
     ASSERT_EQ(RunHeavy(options), 0) << logs.str();

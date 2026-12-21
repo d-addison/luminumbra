@@ -438,8 +438,8 @@ void LoadTextures(Rendering::StaticMaterial& material,
         const auto map = binding.at("map").get<std::size_t>();
         const auto& row = index.at("maps").at(map);
         const auto kind = KindNamed(row.at("kind").get<std::string>());
-        // A mask is single-channel occlusion; other roles need their own kind.
-        Require(kind == kinds[slot] || (kind == MapKind::Mask && name == "occlusionTexture"),
+        Require(kind == kinds[slot] || (kind == MapKind::Mask && name == "occlusionTexture") ||
+                    (kind == MapKind::Hdr && name == "emissiveTexture"),
                 "KTX2: map kind does not match binding role");
         auto& texture = loaded[{map, kind}];
         if (!texture) {

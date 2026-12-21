@@ -6,7 +6,10 @@ from decimal import Decimal
 from fractions import Fraction
 import math
 
-from kit_contract import canonical, digest, fields, identifier, integer, inventory, number, require
+from kit_contract import (
+    canonical, detail_budget, digest, fields, identifier, integer, inventory, number, require,
+    valid_deviation,
+)
 from kit_geometry import IDENTITY, matrix, mul, vector
 
 
@@ -72,6 +75,7 @@ def projection(value, key=""):
         "revision",
         "mass_g",
         "level",
+        "max_deviation_m",
         "faces",
         "direction",
         "numerator",
@@ -93,8 +97,11 @@ def profiles(rig):
         rig,
         "schema revision kit_id part_id glbs pieces surfaces mass_g roles proxies sockets "
         "joints couplings paths contacts clips",
+        optional=("detail_role", "detail_tier"),
     )
     require(integer(rig["revision"], 1, 1), "rig.revision")
+    require(rig.get("detail_role", "placed") in ("placed", "held"), "rig.detail_role")
+    require(rig.get("detail_tier", "default") in ("default", "hero"), "rig.detail_tier")
     identifier(rig["kit_id"])
     identifier(rig["part_id"])
     inventory(rig["glbs"])
@@ -107,8 +114,13 @@ def profiles(rig):
         require(profile in ("rigid", "skinned", "static_morph"), "piece.profile", piece=piece)
         carriers += profile == "rigid"
         require(isinstance(row["lods"], list) and len(row["lods"]) == 4, "piece.lods", piece=piece)
+        previous = 0
         for level, lod in enumerate(row["lods"]):
-            fields(lod, "level glb target_ids" if morph else "level glb")
+            fields(lod, "level glb target_ids" if morph else "level glb", optional=("max_deviation_m",))
+            if "max_deviation_m" in lod:
+                require(valid_deviation(lod["max_deviation_m"], previous), "piece.max_deviation_m",
+                        piece=piece, lod=level)
+                previous = lod["max_deviation_m"]
             require(integer(lod["level"], level, level), "piece.level", piece=piece, lod=level)
             path = lod["glb"]
             require(
@@ -529,12 +541,16 @@ def validate(rig, assets, resolve_material):
         require(s["role"] in roles, "rig.socket")
     root = [key for key, row in roles.items() if row["parent_role"] is None]
     require(len(root) == 1, "rig.root")
+    caps, edge = detail_budget(rig)
     totals = [0] * 4
     for piece in rig["pieces"]:
         require(piece["surface"] in surfaces and piece["parent_role"] in roles, "piece.binding")
         for level, lod in enumerate(piece["lods"]):
             asset = assets[lod["glb"]]
             totals[level] += asset["triangles"]
+            if edge is not None:
+                require(asset.get("texture_edge", 0) <= edge, "piece.texture",
+                        piece=piece["id"], lod=level, limit=edge)
             require(
                 piece["mask"] in ("plain", "texture", "vertex")
                 and all(v == (piece["mask"] == "vertex") for v in asset["vertex_masks"]),
@@ -545,7 +561,7 @@ def validate(rig, assets, resolve_material):
                 carriers(asset, level, roles, sockets)
             if asset["profile"] == "static_morph":
                 require(len(lod["target_ids"]) == asset["targets"], "morph.orphan", lod=level)
-    for level, cap in enumerate((12000, 7200, 4200, 2400)):
+    for level, cap in enumerate(caps[:4]):
         require(
             totals[level] <= cap and (not level or totals[level] <= totals[level - 1]),
             "piece.triangles",

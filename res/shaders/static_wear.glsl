@@ -1,8 +1,9 @@
 // Shared wear for static kit and prefab meshes. Included once by static_asset.frag
 // just before the G-buffer write. The baked channel arrives as wearData:
 // x convex, y concave, z cavity (1 = open), w relief (128/255 = flat).
-// u_wearActive is 0 unless the mesh carries bake data and the material enables wear,
-// and then applyStaticWear returns before touching any value.
+// Authored layering needs both a bake and an enabled material.
+uniform vec3 u_propVariation;
+uniform bool u_hasWearBake;
 uniform int u_wearActive;
 uniform vec4 u_wearEdge;    // edge_gain, edge_threshold, grime_gain, grime_threshold
 uniform vec4 u_wearLayer;   // layer_contrast, layer_height_influence, cavity_ao, macro_amplitude
@@ -34,9 +35,8 @@ float wearNoise(vec3 x) {
                mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
 }
 
-void applyStaticWear(vec3 worldPos, inout vec3 albedo, inout float roughness,
+void applyStaticWear(vec3 worldPos, vec3 variation, inout vec3 albedo, inout float roughness,
                      inout float metallic, inout float ao) {
-    if (u_wearActive == 0) return;
     float convex = wearData.x;
     float concave = wearData.y;
     float cavity = wearData.z;
@@ -44,7 +44,8 @@ void applyStaticWear(vec3 worldPos, inout vec3 albedo, inout float roughness,
 
     // Layer two (exposed material) covers convex edges, height blended so raised
     // areas wear through first and the contrast sharpens the border.
-    float edgeMask = clamp(u_wearEdge.x * smoothstep(u_wearEdge.y, 1.0, convex), 0.0, 1.0);
+    float edgeGain = u_wearEdge.x + variation.z;
+    float edgeMask = clamp(edgeGain * smoothstep(u_wearEdge.y, 1.0, convex), 0.0, 1.0);
     float coverage = edgeMask * (1.0 + u_wearLayer.y * (height - 0.5));
     float layer = clamp((coverage - 0.5) * u_wearLayer.x + 0.5, 0.0, 1.0);
     albedo = mix(albedo, u_wearLayerAlbedo, layer);
@@ -53,7 +54,8 @@ void applyStaticWear(vec3 worldPos, inout vec3 albedo, inout float roughness,
 
     // Crevice grime sits in concave seams and closed cavities, never on the exposed layer.
     float closed = max(concave, 1.0 - cavity);
-    float grime = clamp(u_wearEdge.z * smoothstep(u_wearEdge.w, 1.0, closed), 0.0, 1.0)
+    float grimeGain = u_wearEdge.z + variation.y;
+    float grime = clamp(grimeGain * smoothstep(u_wearEdge.w, 1.0, closed), 0.0, 1.0)
                 * (1.0 - layer);
     albedo = mix(albedo, albedo * u_wearGrimeColor, grime);
     roughness = clamp(roughness + u_wearSurface.w * grime, 0.0, 1.0);

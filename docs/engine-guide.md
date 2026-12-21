@@ -64,6 +64,12 @@ Malformed and future values also fail admission before chunk decoding or
 replacement. No migration is available. The snapshot index, LMR1 payloads,
 water debt and scheduler cursor encodings stay unchanged.
 
+The `luminumbra.plants.v2` member in `chunks/region/plant-entities.json` has its
+own revision. Its `authority_revision` field must equal `kPlantEnvelopeRevision`
+(24) in both region modes. This revision changes only when the plant snapshot
+layout or semantics change. The loader still checks world metadata and the
+manifest before loading plants.
+
 ### Terrain presets and metadata
 
 `generation_params.terrain.shaping.enabled` and
@@ -915,6 +921,36 @@ Avatar state contributes to the `entities` sub-hash. Opt-in creature and plant
 rosters exercise simulation and persistence through separate ecology and plant
 sub-hashes in the composite world hash.
 
+### Edited terrain {#edited-terrain}
+
+Use `--edited-terrain` to run the heavy save and reload comparison with
+a fixed voxel roster. From the repository root, capture the short fixture with
+
+```sh
+build/debug/bin/luminumbra_server_app --root . --edited-terrain \
+  --preset default --seed 424242 --radius 1 --collision-radius 1 \
+  --test-streaming-radius-cap 2 --ticks 2 --heavy-resim 1 \
+  --artifact build/edited-terrain.json
+```
+
+At tick zero the runner digs a 3 m sphere across the west face of the spawn
+chunk, fills the inner 1.5 m and paints the solid core stone. Each stage
+records six lattice samples in increasing X order. The middle two are the
+shared node read from each chunk. The outer samples stay air after the fill.
+After `--ticks` steps the server saves a full snapshot, reopens it in another
+runner and advances both worlds by `--heavy-resim` steps. Each count must
+be an integer from 1 through 54,000.
+
+The `luminumbra.server_tick_heavy.v1` artifact adds `edited_terrain.center`
+and four stages under `edited_terrain` named `initial`, `dig`, `fill` and
+`material`. Pin `world_hash` and `sub_hashes.terrain` at each stage and at
+the top-level checkpoints `original_at_save`, `loaded_at_load`,
+`original_final` and `loaded_final`. Ignore the throwaway `world_id`.
+Each checkpoint also reports the observed `sdf` and `materials` arrays.
+Exit 0 requires matching saved and continued state. A failed edit, capture,
+comparison or artifact write returns 1. Missing output paths, invalid tick
+counts, conflicting modes and existing world IDs return 2.
+
 ### Smoke budget profiles {#smoke-budget-profiles}
 
 `--sim-budget-profile <path>` enables paired smoke and telemetry. Supply a
@@ -1037,6 +1073,7 @@ variables in CMake are build options, not these runtime environment controls.
 | `LUMIN_MOON_WRAP_FLOOR` | Float, default `0.25`; parse failure retains the default. The C++ environment parser does not clamp it. | Once per process on first lighting use |
 | `LUMIN_CAVE_AO` | `enabled,maxDist,floor,steps,thickness`; defaults `1,24,0.06,8,1.5` (on). Parses a float prefix with an integer fourth field; unparsed fields retain defaults. This is screen-space cave/sky-visibility AO, independent of terrain cave generation. | Once per process on first lighting use |
 | `LUMIN_SCENT_DECAL` | On when absent. Exactly `0` disables the scent ground decal; other values enable it. Requires scent data to display. | Cached on first scent-decal initialization |
+| `LUMIN_TRACE_FIELDS` | On by default. Exactly `0` disables ground traces and grass wear. | Client startup |
 | `LUMIN_FRAME_SCAN_SETTLE` | Frame-scan capture default `90` frames. A positive `atoi` result overrides the settle target; other values leave it unchanged. This diagnostic override is not set by the gates. | Client argument/capture setup |
 | `LUMIN_GL_DEBUG` | Off if absent, empty or exactly `0`. Other values install synchronous GL debug output when KHR_debug entry points exist; exactly `verbose` also enables notification messages (low/medium warnings are already enabled). | Callback installation; subsequent calls return immediately once installed |
 | `LUMIN_RHI` | Selector default `gl`; case-insensitive `gl`/`opengl`, `vulkan`/`vk`. Empty or unknown values select GL. Exposed by the RHI selector helper; the shipping client does not call it and it does not switch its renderer. | Each `SelectedBackendFromEnv()` call; no static cache |
@@ -1051,6 +1088,26 @@ flag, default on: explicit false selects Medium, with 8×8 cells per 16 m chunk 
 16×16 (1 m cells). It changes hashed water state and must match on every peer.
 `GameSession` applies the chosen resolution at world creation/load; the underlying
 solver also supports amortized grid resizing. See the [water limits](known-limitations.md).
+
+### Ground traces
+
+The client samples grounded walking, combustion transitions and predator catches
+after simulation ticks. Each entry into a one-metre cell increases soil tint and
+reduces grass density and height. Four crossings leave about a quarter of the
+blades at a quarter of their height. Fire suppresses grass and darkens the soil
+until 900 simulation ticks (30 seconds) after burnout. Regrowth restores any
+underlying path or blood stain.
+
+World authors can supply `worlds/atlas/ecotopes/<worldType>.json` with an
+`old_roads` array of world-space ground positions in metres. For example,
+`{"old_roads":[[12,8,-5],[13,8,-5]]}` seeds two fully worn cells. Missing
+inputs leave the ground untouched.
+
+The renderer publishes up to 256 changed cells per frame, including seeds and
+expirations. Bursts drain over subsequent frames. A 512 by 512 cache checks
+world tile and ground height before applying each stamp. Distant cells sharing
+a slot evict one another. Traces reset on world entry and never enter simulation
+authority, saves or replication.
 
 ## Install and embed the runtime {#installed-runtime-sdk}
 
@@ -1090,6 +1147,57 @@ builds a minimal producer, relocates its installation, deletes the producer
 and builds both consumers. It runs each executable twice from an empty directory
 after removing the installation. The graphical check uses `xvfb-run` for
 window creation and pixel readback.
+
+### Host a headless game session {#sdk-session-host}
+
+The full engine build adds `Luminumbra::SessionHost` to the SDK. From a configured
+Release engine build, install the shared library, public header and default
+simulation content together.
+
+```sh
+cmake --build build --config Release --target luminumbra_session_host --parallel 1
+cmake --install build --config Release --prefix "$PWD/build/prefix" --component SDK
+```
+
+Set `CMAKE_PREFIX_PATH` to that prefix in the game project. Use a matching C++20
+toolchain and runtime. On Windows, deploy the installed DLL beside the executable.
+
+```cmake
+find_package(Luminumbra CONFIG REQUIRED COMPONENTS SessionHost)
+target_link_libraries(game PRIVATE Luminumbra::SessionHost)
+enable_testing()
+add_test(NAME GameSessionSmoke COMMAND game "${Luminumbra_SESSION_ROOT}")
+```
+
+Pass the content directory from `Luminumbra_SESSION_ROOT` and a writable save root
+to the host. The latter contains `worlds/saves/<id>/`. Use a nonempty seed for
+repeatable creation. The engine assigns a separate ID to each new world.
+
+```cpp
+#include <luminumbra/session/SessionHost.h>
+
+bool RoundTrip(const std::filesystem::path& content_root, const std::filesystem::path& save_root) {
+    using namespace luminumbra::session;
+    const SessionPaths paths{content_root, save_root};
+    WorldId id;
+    std::string hash;
+    {
+        SessionHost game(paths, NewWorld{"Example", "1337"});
+        id = game.world_id();
+        game.tick();
+        hash = game.world_hash();
+        game.save();
+    }
+    SessionHost resumed(paths, id);
+    return resumed.tick_count() == 1 && resumed.world_hash() == hash;
+}
+```
+
+Each call to `tick()` runs one fixed simulation step. The host owns the ECS,
+world and persistence services. It leaves rendering, player input and networking
+to the game. Use it on one thread and save explicitly. Failed operations throw.
+The independent project in `test/sdk/session_consumer/` exercises reload,
+continuation and corrupt save refusal against a relocated installation.
 
 ### Register simulation services {#sdk-simulation-services}
 
@@ -1146,6 +1254,11 @@ the unversioned case and revisions 6 through 9. On a mismatch, inspect the
 reported JSON changes against the intended compatibility decision. Refresh
 only the affected fixture and rerun both hosts. The field fixture also pins
 the canonical projection and `EFS1` record across a page seam.
+
+For [edited terrain](#edited-terrain), `EditedTerrainContract` compares two
+independent server processes. The `ExtractionCompatibility` material test
+changes stone to soil while retaining the same geometry and requires distinct
+terrain hashes after painting, saving, loading and continuing.
 
 ## Embed the common engine
 

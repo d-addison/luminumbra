@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import hashlib
 import json
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +22,10 @@ sys.path.insert(0, str(ROOT / "tools" / "blender"))
 
 import asset_kit as ak  # noqa: E402
 import physical_materials as pm  # noqa: E402
+from fixtures.make_fixtures import make_document, write_glb
+from test_part_admission import surface, texture
+
+CHECKER = None
 
 FIXTURES = ROOT / "test" / "fixtures" / "world_content"
 PROP_KIT = FIXTURES / "prop_kit.json"
@@ -71,6 +77,13 @@ P = "/parts/0/prop"
 # (pointer, replacement or REMOVE, expected refusal text). Every reason is also required to
 # appear in the engine loader test so the two validators cannot drift apart silently.
 REFUSALS = [
+    (f"{P}/variation", [], "unexpected kit fields"),
+    (f"{P}/variation", {"seed": 1}, "unexpected kit fields"),
+    (f"{P}/variation", {"tint": 0.251}, "tint out of range"),
+    (f"{P}/variation", {"dirt": -0.1}, "dirt out of range"),
+    (f"{P}/variation", {"edge_wear": 1.01}, "edge_wear out of range"),
+    (f"{P}/variation", {"dirt": True}, "dirt must be a number"),
+    (f"{P}/variation", {"edge_wear": "1"}, "edge_wear must be a number"),
     (f"{P}/material_id", "no_such_material", "unknown physical material"),
     (f"{P}/material_id", "Steel", "invalid material_id"),
     (f"{P}/material_id", 7, "material_id must be a string"),
@@ -146,6 +159,17 @@ class ShippedFixtureTests(unittest.TestCase):
         self.assertEqual(summary["schema"], 2)
         self.assertEqual(list(summary["parts"]), ["tin_cup"])
 
+    def test_prop_variation(self) -> None:
+        manifest = prop_manifest()
+        prop = manifest["parts"][0]["prop"]
+        for ranges in ({}, {"dirt": 0}, {"tint": 0.25, "dirt": 1, "edge_wear": 0.5}):
+            prop["variation"] = ranges
+            ak.load_manifest(manifest, materials=self.materials)
+        for invalid in (math.nan, math.inf, -math.inf):
+            prop["variation"] = {"tint": invalid}
+            with self.assertRaisesRegex(ak.KitError, "tint out of range"):
+                ak.load_manifest(manifest, materials=self.materials)
+
     def test_version_one_kit_validates_unchanged(self) -> None:
         manifest = json.loads(ATLAS_KIT.read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema"], ak.SCHEMA_V1)
@@ -202,6 +226,243 @@ class ShippedFixtureTests(unittest.TestCase):
         ak.load_manifest(manifest, materials=self.materials)
 
 
+class DetailTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.doc = prop_manifest()
+        self.part = self.doc["parts"][0]
+        self.part["prop"].pop("fracture")
+        self.part["lods"] = []
+        self.doc["glbs"] = {}
+        self.glbs = {}
+
+    def test_body_tags_require_a_complete_chain_without_library_bindings(self):
+        doc, data = make_document(skinned=True)
+        doc["asset"]["extras"] = {"body_role": "player"}
+        doc["meshes"][0]["extras"] = {"body_lod": 0}
+        path = self.root / "body.glb"
+        write_glb(path, doc, data)
+        self.part["lods"].append({"level": 0, "glb": path.name})
+        with self.assertRaisesRegex(ak.KitError, "skin.lod.chain"):
+            ak.check_library_parts([self.part], {path.name: path.read_bytes()}, None, False)
+
+    def level(self, level, triangles, edge=None, instances=1):
+        doc, data = make_document(skinned=False)
+        data = data[:-6] + data[-6:] * triangles
+        doc["bufferViews"][3]["byteLength"] = triangles * 6
+        doc["accessors"][3]["count"] = triangles * 3
+        # The last instance belongs to another scene.
+        doc["nodes"] = [{"mesh": 0}] * (instances + 1)
+        doc["scenes"] = [{"nodes": list(range(instances))}, {"nodes": [instances]}]
+        if edge:
+            doc["materials"] = [surface()]
+            doc["meshes"][0]["primitives"][0]["material"] = 0
+            width = edge if edge == 4096 else 1
+            doc, data = texture((doc, data), "baseColorTexture", [(120, 120, 120)] * width,
+                                repeats=edge)
+        name = f"level{level}.glb"
+        write_glb(self.root / name, doc, data)
+        self.glbs[name] = (self.root / name).read_bytes()
+        self.doc["glbs"][name] = ak.sha256_hex(self.glbs[name])
+        if level == len(self.part["lods"]):
+            self.part["lods"].append(dict(level=level, glb=name))
+
+    def check(self, reason=None):
+        if CHECKER:
+            raw = json.dumps(self.doc, sort_keys=True, separators=(",", ":")).encode()
+            (self.root / "manifest.json").write_bytes(raw)
+            result = subprocess.run([CHECKER, "--admit", self.root, ak.sha256_hex(raw)],
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, int(reason is not None), result.stderr)
+            self.assertEqual(result.stderr.strip(), reason or "")
+        try:
+            ak.load_manifest(self.doc, self.glbs, {"steel", "wood_dry"})
+        except ak.KitError as error:
+            self.assertEqual(str(error), reason)
+        else:
+            self.assertIsNone(reason)
+
+    def test_triangle_chains(self):
+        for role, tier, limits in (
+            ("placed", "default", (12000, 7200, 4200, 2400, 600)),
+            ("placed", "hero", (24000, 14400, 8400, 4800, 600)),
+            ("held", "default", (30000, 18000, 10500, 6000, 600)),
+            ("held", "hero", (60000, 36000, 21000, 12000, 600)),
+        ):
+            self.part.update(detail_role=role, detail_tier=tier)
+            for level, cap in enumerate(limits):
+                self.level(level, cap // 2, instances=2)
+            for level, cap in enumerate(limits):
+                with self.subTest(role=role, tier=tier, level=level):
+                    self.check()
+                    self.level(level, cap + 1)
+                    self.check(f"triangle budget exceeded tin_cup LOD{level} limit {cap}")
+                    self.level(level, cap // 2, instances=2)
+
+    def test_defaults_and_shared_files(self):
+        self.level(0, 6001, instances=2)
+        self.check("triangle budget exceeded tin_cup LOD0 limit 12000")
+        self.level(0, 12001)
+        self.check("triangle budget exceeded tin_cup LOD0 limit 12000")
+        self.part["detail_role"] = "held"
+        self.check()
+        self.level(0, 30001)
+        self.check("triangle budget exceeded tin_cup LOD0 limit 30000")
+        self.part["detail_tier"] = "hero"
+        self.check()
+        self.doc["parts"].append(dict(self.part, id="other", detail_tier="default"))
+        self.check("triangle budget exceeded other LOD0 limit 30000")
+
+    def test_texture_edges(self):
+        self.part["detail_role"] = "held"
+        self.level(0, 1, 2048)
+        self.check()
+        for edge in (2049, 4096):
+            self.level(0, 1, edge)
+            self.check("texture budget exceeded tin_cup LOD0 limit 2048")
+        self.part["detail_role"] = "placed"
+        self.check("texture budget exceeded tin_cup LOD0 limit 4095")
+        self.part.update(detail_role="held", detail_tier="hero")
+        self.check()
+        self.level(0, 1, 4097)
+        self.check("texture budget exceeded tin_cup LOD0 limit 4096")
+
+    def test_deviations_across_missing_levels(self):
+        for level in range(3):
+            self.level(level, 1)
+        lods = self.part["lods"]
+        lods[0]["max_deviation_m"] = 0.01
+        for value in (0.01, 0.02):
+            lods[2]["max_deviation_m"] = value
+            self.check()
+        for value in (0.001, 0, -1, True, "0.1", None):
+            lods[2]["max_deviation_m"] = value
+            self.check("invalid max_deviation_m tin_cup LOD2")
+        for value in (math.inf, -math.inf, math.nan):
+            lods[2]["max_deviation_m"] = value
+            with self.assertRaisesRegex(ak.KitError, "invalid max_deviation_m"):
+                ak.load_manifest(self.doc, materials={"steel", "wood_dry"})
+
+    def test_generated_metadata_stays_out_of_source(self):
+        self.level(0, 1)
+        lod = self.part["lods"][0]
+        lod["max_deviation_m"] = 0.005
+        self.check()
+        for key, value in (("generator_version", 3), ("error_ppm", 5000)):
+            lod[key] = value
+            self.check("unexpected kit fields")
+            del lod[key]
+
+    def test_closed_fields(self):
+        self.level(0, 1)
+        for key, value in (("detail_tier", "high"), ("detail_tier", True), ("detail_role", "mob")):
+            self.part[key] = value
+            self.check(f"invalid {key} tin_cup")
+            del self.part[key]
+        self.part.pop("prop")
+        self.part.update(kind="surface", sound_id="stone")
+        for tier in ("hero", "default"):
+            self.part["detail_tier"] = tier
+            self.check("unexpected kit fields")
+        del self.part["detail_tier"]
+        self.level(0, 1, 4096)
+        self.check("texture budget exceeded tin_cup LOD0 limit 4095")
+        self.part["lods"][0]["max_deviation_m"] = 0.1
+        ak.load_manifest(self.doc)
+        self.doc["schema"] = ak.SCHEMA_V1
+        with self.assertRaisesRegex(ak.KitError, "unexpected kit fields"):
+            ak.load_manifest(self.doc)
+
+
+class SpeciesVariantTests(unittest.TestCase):
+    @staticmethod
+    def kit(count):
+        manifest = ak.read_manifest(ATLAS_KIT)
+        manifest["schema"] = ak.SCHEMA_V2
+        names = ["oak"] + [f"oak_{i}" for i in range(1, count)]
+        manifest["species_variants"] = {"oak": names}
+        manifest["parts"] = [
+            {"id": name, "kind": "scatter", "sound_id": f"sound_{name}",
+             "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]}
+            for name in names
+        ]
+        return manifest
+
+    def test_species_count_and_inclusive_limits(self):
+        for count in (1, 2, 6):
+            with self.subTest(count=count), self.assertRaisesRegex(ak.KitError, "oak.*3 to 5"):
+                ak.load_manifest(self.kit(count))
+        for count in (3, 4, 5):
+            with self.subTest(count=count), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                kit = self.kit(count)
+                self.assertEqual(ak.load_manifest(kit)["species_variants"], kit["species_variants"])
+
+    def test_legacy_warns_until_strict_admission(self):
+        kit = ak.read_manifest(ATLAS_KIT)
+        with self.assertWarnsRegex(UserWarning, "fern.*3 to 5"):
+            self.assertEqual(ak.load_manifest(kit)["schema"], 1)
+        with self.assertRaisesRegex(ak.KitError, "3 to 5"):
+            ak.load_manifest(kit, strict=True)
+        kit["schema"] = ak.SCHEMA_V2
+        with self.assertRaisesRegex(ak.KitError, "3 to 5"):
+            ak.load_manifest(kit)
+
+    def test_unique_scatter_ownership(self):
+        for replacement in ("oak", "missing", "stone", 3):
+            kit = self.kit(4)
+            kit["parts"].append(ak.read_manifest(ATLAS_KIT)["parts"][0])
+            kit["species_variants"]["oak"][1] = replacement
+            with self.subTest(replacement=replacement), self.assertRaises(ak.KitError):
+                ak.load_manifest(kit)
+        kit = self.kit(4)
+        kit["species_variants"]["oak"].pop()
+        with self.assertRaisesRegex(ak.KitError, "oak_3"):
+            ak.load_manifest(kit)
+
+
+class VariationSetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.kit = ak.load_manifest(json.loads(ATLAS_KIT.read_text(encoding="utf-8")))
+        self.document = (FIXTURES / "variation_sets.json").read_text(encoding="utf-8")
+        self.cases = json.loads((FIXTURES / "variation_cases.json").read_text(encoding="utf-8"))
+
+    def test_shared_pool_and_seed_vectors(self) -> None:
+        variations = ak.load_variation_sets(self.kit, self.document)
+        pool = variations["cover"]["fern"]
+        for group, key in (("canopy", "fixture_oak"), ("vignette_slots", "bank_edge"),
+                           ("loot", "forage"), ("soundscape", "forest")):
+            self.assertIs(variations[group][key], pool)
+        self.assertEqual(pool, json.loads(self.document)["sets"][0])
+        for seed, part in self.cases["picks"]:
+            self.assertEqual(ak.select_variation(pool, seed), part)
+            self.assertEqual(ak.select_variation(variations["loot"]["special"], seed), "fern")
+
+    def test_matches_engine_refusals_exactly(self) -> None:
+        def refuses(text, reason):
+            with self.assertRaises(ak.KitError) as caught:
+                ak.load_variation_sets(self.kit, text)
+            self.assertEqual(str(caught.exception), reason)
+
+        for pointer, value, reason in self.cases["refusals"]:
+            with self.subTest(pointer=pointer, value=value):
+                data = json.loads(self.document)
+                pointer_set(data, pointer, value)
+                refuses(json.dumps(data), reason)
+        for raw in self.cases["raw_weights"]:
+            refuses(self.document.replace("0.5", raw, 1), "invalid variation JSON")
+        refuses('{"sets":[],"sets":[]}', "duplicate JSON key sets")
+
+    def test_cli_checks_the_sidecar_against_the_admitted_kit(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-B", str(HERE / "asset_kit.py"), str(ATLAS_KIT),
+             "--variations", str(FIXTURES / "variation_sets.json")],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class SchemaTests(unittest.TestCase):
     """The structural schema and the validator share one set of limits."""
 
@@ -209,10 +470,31 @@ class SchemaTests(unittest.TestCase):
         self.schema = json.loads((ROOT / "docs/schemas/asset-kit.v2.schema.json").read_text(encoding="utf-8"))
         self.defs = self.schema["$defs"]
 
+    def test_species_arrays_have_unique_bounded_ids(self) -> None:
+        ids = self.schema["properties"]["species_variants"]["additionalProperties"]
+        self.assertEqual((ids["minItems"], ids["maxItems"]), (3, 5))
+        self.assertTrue(ids["uniqueItems"])
+        self.assertEqual(ids["items"], {"$ref": "#/$defs/id"})
+
     def test_prop_fields_match_the_validator(self) -> None:
         prop = self.defs["prop"]
         self.assertEqual(set(prop["required"]), set(ak.PROP_KEYS))
         self.assertEqual(set(prop["properties"]), set(ak.PROP_KEYS) | set(ak.PROP_OPTIONAL))
+
+    def test_detail_fields_are_optional_and_closed(self):
+        props = self.defs["propPart"]
+        biome = self.defs["biomePart"]
+        for field, values in (("detail_tier", ["default", "hero"]), ("detail_role", ["placed", "held"])):
+            self.assertEqual(props["properties"][field]["enum"], values)
+            self.assertEqual(props["properties"][field]["default"], values[0])
+            self.assertNotIn(field, props["required"])
+            self.assertNotIn(field, biome["properties"])
+        lods = self.defs["lods"]
+        self.assertEqual(lods["maxItems"], 5)
+        row = lods["items"]
+        self.assertEqual(row["properties"]["level"]["maximum"], 4)
+        self.assertEqual(row["properties"]["max_deviation_m"]["exclusiveMinimum"], 0)
+        self.assertNotIn("max_deviation_m", row["required"])
 
     def test_limits_match_the_validator(self) -> None:
         prop = self.defs["prop"]["properties"]
@@ -221,6 +503,12 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(prop["footprint"]["maxItems"], ak.MAX_FOOTPRINT_VERTICES)
         self.assertEqual(prop["mass_g"]["maximum"], ak.MAX_MASS_GRAMS)
         self.assertEqual(prop["material_slots"]["maxProperties"], ak.MAX_MATERIAL_SLOTS)
+        variation = prop["variation"]
+        self.assertFalse(variation["additionalProperties"])
+        self.assertEqual(variation["properties"], {
+            key: {"type": "number", "minimum": 0, "maximum": maximum, "default": 0}
+            for key, maximum in ak.VARIATION_LIMITS.items()
+        })
         hull = self.defs["proxy"]["oneOf"][3]["properties"]["points"]
         self.assertEqual(hull["maxItems"], ak.MAX_HULL_POINTS)
         self.assertEqual(self.schema["properties"]["bundle"]["properties"]["count"]["maximum"], ak.MAX_BUNDLES)
@@ -314,6 +602,12 @@ class CommandLineTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(HERE / "asset_kit.py"), *args], check=False,
                               capture_output=True, text=True, encoding="utf-8")
 
+    def test_cli_legacy_warning_and_strict_refusal(self) -> None:
+        for flags, expected in (([], 0), (["--strict"], 1)):
+            result = self.run_tool(str(ATLAS_KIT), *flags)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertIn("3 to 5 variants", result.stderr)
+
     def test_cli_accepts_the_prop_fixture(self) -> None:
         result = self.run_tool(str(PROP_KIT), "--materials", str(ROOT / "data/common/physical_materials.json"))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -340,4 +634,8 @@ class CommandLineTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--checker", type=Path)
+    args, rest = parser.parse_known_args()
+    CHECKER = args.checker
+    unittest.main(argv=[sys.argv[0], *rest])

@@ -419,7 +419,8 @@ std::vector<std::string> UndeclaredReceiverClasses(const DecalManifest& manifest
 std::vector<PlacedStamp> PlaceStamps(const DecalManifest& manifest,
                                      std::string_view role,
                                      std::uint64_t seed,
-                                     std::span<const std::string_view> activeStates) {
+                                     std::span<const std::string_view> activeStates,
+                                     Props::StoryState story) {
     std::vector<PlacedStamp> placed;
     const StampRule* rule = manifest.FindRule(role);
     if (!rule)
@@ -428,15 +429,23 @@ std::vector<PlacedStamp> PlaceStamps(const DecalManifest& manifest,
     const auto stamps = manifest.Stamps();
     for (std::size_t s = 0; s < rule->slots.size() && placed.size() < kMaxStampsPerPart; ++s) {
         const StampSlot& slot = rule->slots[s];
-        if (!slot.state.empty() &&
-            std::find(activeStates.begin(), activeStates.end(), slot.state) == activeStates.end())
-            continue;
         // Every random value has its own salt, so editing one field never shifts the others.
         const std::uint64_t slotKey = Mix(base ^ Fnv1a(slot.id));
         if (Mix(slotKey ^ 1u) % 1000u >= slot.chanceMilli)
             continue;
         const auto choice = static_cast<std::size_t>(Mix(slotKey ^ 2u) % slot.stampIndices.size());
         const DecalStamp& stamp = stamps[slot.stampIndices[choice]];
+        const bool scorch = stamp.kind == StampKind::Scorch;
+        const bool repair = stamp.layer == StampLayer::Repair;
+        const bool damage = stamp.layer == StampLayer::Damage;
+        const bool worn =
+            slot.state == "worn" && damage && (scorch ? story.burn != 0 : story.damage != 0);
+        const bool mended = slot.state == "repaired" && repair && story.damage != 0 &&
+                            (story.flags & Props::StoryState::repaired);
+        if (!slot.state.empty() && !worn && !mended &&
+            std::find(activeStates.begin(), activeStates.end(), slot.state) == activeStates.end()) {
+            continue;
+        }
 
         const StampVec3 helper = std::fabs(slot.normal[1]) < 0.9f ? StampVec3{0.0f, 1.0f, 0.0f}
                                                                   : StampVec3{1.0f, 0.0f, 0.0f};
@@ -456,6 +465,12 @@ std::vector<PlacedStamp> PlaceStamps(const DecalManifest& manifest,
         out.rollRad = roll * kDegToRad;
         out.sizeM = stamp.sizeM;
         out.depthM = stamp.depthM;
+        // Explicit state keys keep their original opacity without a story channel.
+        if (scorch && story.burn != 0) {
+            out.weight = story.burn / 255.f;
+        } else if (!scorch && (damage || repair) && story.damage != 0) {
+            out.weight = story.FractureWeight();
+        }
         placed.push_back(out);
     }
     std::stable_sort(placed.begin(), placed.end(), [&](const PlacedStamp& a, const PlacedStamp& b) {

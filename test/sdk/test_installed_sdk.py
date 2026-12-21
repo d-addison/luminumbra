@@ -1,4 +1,4 @@
-"""Relocated SDK contracts, the C/C++ consumer and standalone runtime hosts."""
+"""Relocated SDK contracts, independent consumers and standalone runtime hosts."""
 
 import ast
 from pathlib import Path
@@ -47,9 +47,9 @@ PACKAGE_FILES = {
 }
 
 
-def run(*args, cwd, timeout=HANG_GUARD_SECONDS):
+def run(*args, cwd, timeout=HANG_GUARD_SECONDS, expected_code=0):
     result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
-    if result.returncode:
+    if result.returncode != expected_code:
         # Report the tool's own diagnosis; CalledProcessError alone hides stderr.
         raise AssertionError(f"{args!r} exited {result.returncode}:\n"
                              f"{(result.stderr or result.stdout).strip()[-2000:]}")
@@ -80,23 +80,30 @@ def install_relocated(root, *, runtime=False):
     """Use a source tree containing only the package recipe and its fixed inputs."""
     source = copy_fixture_source(root, version_probe=False, runtime=runtime)
     build = root / "producer build"
-    original = root / "original prefix"
-    relocated = root / "relocated prefix"
     options = ("-G", "Ninja") if runtime else ("-DLUMINUMBRA_SDK_RUNTIME=OFF",)
     run("cmake", "-S", str(source / "tools/sdk"), "-B", str(build), *options, cwd=root,
         timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
     if runtime:
         for target in ARCHIVES:
             run("cmake", "--build", str(build), "--target", target, "--parallel", "1", cwd=root)
-    run("cmake", "--install", str(build), "--prefix", str(original),
-        "--component", "SDK", cwd=root)
-    original.rename(relocated)
-    for config in (relocated / "lib/cmake/Luminumbra").glob("*.cmake"):
-        text = config.read_text(encoding="utf-8")
-        if any(path in text for path in (ROOT.as_posix(), root.as_posix(), str(ROOT), str(root))):
-            raise AssertionError(f"non-relocatable SDK file: {config.name}")
+    relocated = relocate_sdk(root, build)
     shutil.rmtree(source)
     shutil.rmtree(build)
+    return relocated
+
+
+def relocate_sdk(root, build, config=""):
+    original = root / "original prefix"
+    relocated = root / "relocated prefix"
+    options = ("--config", config) if config else ()
+    run("cmake", "--install", str(build), *options, "--prefix", str(original),
+        "--component", "SDK", cwd=root)
+    original.rename(relocated)
+    for package_file in (relocated / "lib/cmake/Luminumbra").glob("*.cmake"):
+        text = package_file.read_text(encoding="utf-8")
+        if any(path in text for directory in (ROOT, root, build)
+               for path in (directory.as_posix(), str(directory))):
+            raise AssertionError(f"non-relocatable SDK file: {package_file.name}")
     return relocated
 
 
@@ -201,6 +208,9 @@ endif()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             result = probe(root, prefix, "headers only", "CONFIG REQUIRED COMPONENTS Runtime")
             self.assertNotEqual(result.returncode, 0)
+            result = probe(root, prefix, "session", "CONFIG REQUIRED COMPONENTS SessionHost")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Luminumbra_FOUND", result.stdout + result.stderr)
             result = probe(root, prefix, "unknown", "CONFIG REQUIRED COMPONENTS Renderer")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Luminumbra_FOUND", result.stdout + result.stderr)
@@ -258,6 +268,8 @@ endif()
                           f"Luminumbra::{capability})", test_cmake)
         self.assertRegex(test_cmake, r'if\(CMAKE_SYSTEM_NAME STREQUAL "Linux"\)\s+'
                                     r'add_test\(NAME InstalledSdkConsumer')
+        self.assertIn("add_test(NAME InstalledSdkSession COMMAND", test_cmake)
+        self.assertIn('"${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --session', test_cmake)
         self.assertIn('"test/sdk/test_installed_sdk.py",',
                       (ROOT / "tools/ci/ci_paths.py").read_text(encoding="utf-8"))
 
@@ -614,6 +626,43 @@ def consume():
         print(result.stdout, end="")
 
 
+def consume_session(producer, compiler, config=""):
+    """Install the composed SDK and build a fresh project using only the relocated package."""
+    with tempfile.TemporaryDirectory(prefix="installed-session-") as temporary:
+        root = Path(temporary)
+        prefix = relocate_sdk(root, Path(producer).resolve(), config)
+        headers = {path.relative_to(prefix).as_posix() for path in (prefix / "include").rglob("*")
+                   if path.is_file()}
+        expected = set(PUBLIC_HEADERS) | set(RUNTIME_HEADERS) | {
+            "include/luminumbra/session/SessionHost.h"}
+        if headers != expected:
+            raise AssertionError(f"unexpected session SDK headers: {headers ^ expected}")
+        source = root / "consumer source"
+        shutil.copytree(ROOT / "test/sdk/session_consumer", source)
+        build = root / "consumer build"
+        run("cmake", "-G", "Ninja", "-S", str(source), "-B", str(build),
+            f"-DCMAKE_PREFIX_PATH={prefix.as_posix()}", f"-DCMAKE_CXX_COMPILER={compiler}",
+            f"-DCMAKE_BUILD_TYPE={config}", cwd=root, timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
+        run("cmake", "--build", str(build), "--target", "session_consumer", "--parallel", "1",
+            cwd=root)
+
+        # Require the hash comparison itself to catch an extra tick. A boot, loader or
+        # process failure must never count as detection.
+        mismatch = run(str(build / "session_consumer"), "--extra-tick",
+                       str(prefix / "share/luminumbra"), cwd=root, expected_code=2)
+        hashes = re.search(r"World hash mismatch: ([0-9a-f]{16}) != ([0-9a-f]{16})", mismatch.stderr)
+        if not hashes or hashes[1] == hashes[2]:
+            raise AssertionError(f"extra tick missed: {mismatch.stdout}\n{mismatch.stderr}")
+        print(hashes[0])
+        for _ in range(2):
+            result = run("ctest", "--test-dir", str(build), "--verbose", "--no-tests=error",
+                         cwd=root)
+            observed = re.findall(r"Session hashes ([0-9a-f]{16}) ([0-9a-f]{16})", result.stdout)
+            if observed != [hashes.groups()]:
+                raise AssertionError(f"session hashes diverged: {observed} vs {hashes.groups()}")
+            print("Session hashes", *observed[0])
+
+
 def prepare_runtime():
     # CTest runs both fixture stages in the test build directory. Transfer
     # only the installation between them, never a source or build tree.
@@ -699,6 +748,8 @@ def contract_suite(partition):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--consume"]:
         consume()
+    elif sys.argv[1:2] == ["--session"]:
+        consume_session(*sys.argv[2:])
     elif sys.argv[1:] == ["--prepare-runtime"]:
         prepare_runtime()
     elif sys.argv[1:] in (["--hosts"], ["--hosts", "--prepared"]):

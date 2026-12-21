@@ -7,6 +7,7 @@
 
 #include <array>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string_view>
 
@@ -28,6 +29,8 @@ struct Canopy {
     std::string part;
     std::string digest;
     Client::App::PartSound sound;
+    std::shared_ptr<const Client::App::VariationSet> variation;
+    std::vector<Client::App::PartSound> variationSounds;
     TreeLodConfig lod;
     std::array<std::size_t, 4> triangles{};
     std::array<float, 4> deviation{};
@@ -64,7 +67,8 @@ struct Canopy {
     }
     CanopySource source(
         std::uint64_t site, glm::vec3 position, float distance, bool atlas, float scale = 1) const {
-        return {&sound, site, position, static_cast<std::size_t>(select(distance, scale, atlas))};
+        const auto& donor = variation ? variationSounds.at(variation->selectIndex(site)) : sound;
+        return {&donor, site, position, static_cast<std::size_t>(select(distance, scale, atlas))};
     }
 };
 } // namespace Luminumbra::Rendering

@@ -261,7 +261,8 @@ class PathGateTests(unittest.TestCase):
         self.assertIn('python3 -B tools/ci/ci_paths.py python-tests', workflow)
 
     def test_visual_critique_suites_are_registered_as_separate_commands(self):
-        paths = ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py")
+        paths = ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py",
+                 "tools/test_capture_repetition.py")
         self.assertEqual(gate.PYTHON_SELF_CHECKS["tools/visual_critique.py"], paths)
         self.assertEqual(gate.PYTHON_SELF_CHECKS[paths[1]], (paths[1],))
         commands = gate.python_test_commands(ROOT)
@@ -276,6 +277,25 @@ class PathGateTests(unittest.TestCase):
                 self.assertEqual(commands.count((path,)), 1)
             self.assertNotIn(paths, commands)
             self.assertIn(("tools/timelapse.py", "--selftest"), commands)
+
+    def test_repetition_detectors_are_registered(self):
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        for module, name, fixture in (
+            ("placement_repetition", "PlacementRepetition",
+             "test/fixtures/world_content/placements.json"),
+            ("capture_repetition", "CaptureRepetition",
+             "tools/rendering/acceptance/world_content_routes.v1.json"),
+        ):
+            suite = f"tools/test_{module}.py"
+            with self.subTest(suite=suite):
+                for path in (f"tools/{module}.py", suite):
+                    self.assertEqual(gate.PYTHON_SELF_CHECKS[path], (suite,))
+                    self.assertTrue(gate.needs_python(path))
+                self.assertTrue(gate.needs_python(fixture))
+                self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
+                self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+                self.assertIn("add_test(NAME " + name + "\n", cmake)
+                self.assertIn("${CMAKE_SOURCE_DIR}/" + suite, cmake)
 
     def test_frame_defect_detectors_are_registered(self):
         suite = "tools/test_frame_defects.py"
@@ -681,7 +701,7 @@ class PathGateTests(unittest.TestCase):
     NATIVE_INERT_PATHS = (
         "README.md", "CONTRIBUTING.md", "docs/development.md", "docs/new.md", "Doxyfile",
         "tools/blender/test_validate_glb.py", "test/tools/check_profiler_contract.py",
-        "tools/assets/asset_kit.py", "tools/perf/far_budget.py", "tools/perf/test_perf.py",
+        "tools/assets/test_asset_kit.py", "tools/perf/far_budget.py", "tools/perf/test_perf.py",
         "tools/persistence/save_receipt.py",
     )
 
@@ -825,7 +845,7 @@ class PathGateTests(unittest.TestCase):
     def test_server_performance_skips_reviewed_python_outside_measurement_tools(self):
         for path, expected in (("tools/blender/test_validate_glb.py", False), ("test/tools/check_profiler_contract.py", False),
                                ("tools/blender/validate_glb.py", True),
-                               ("tools/assets/asset_kit.py", False), ("Doxyfile", False),
+                               ("tools/assets/test_asset_kit.py", False), ("Doxyfile", False),
                                ("tools/perf/far_budget.py", True), ("tools/perf/test_perf.py", True),
                                ("tools/persistence/save_receipt.py", True), ("tools/assets/acquire.py", True),
                                ("tools/new.py", True), ("tools/ci/ci_paths.py", True)):

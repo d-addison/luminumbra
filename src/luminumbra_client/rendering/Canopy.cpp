@@ -66,17 +66,25 @@ Canopy Canopy::Compile(std::string_view document,
     for (const auto* version : {"material_version", "acoustic_version"})
         Require(data.at(version).is_number_unsigned() && data.at(version) == 1, "version");
     tree.part = Id(data.at("part"));
-    const auto soundPart = Id(data.at("sound_part"));
-    Require(kit.parts.contains(soundPart) && sounds.contains(soundPart), "missing sound");
-    tree.sound = sounds.at(soundPart);
-    Require(tree.sound.soundId == Id(data.at("sound_id")) &&
-                tree.sound.soundId == kit.parts.at(soundPart).soundId &&
-                tree.sound.acousticClass == Client::App::AcousticClass::Rustle &&
-                !tree.sound.event.empty(),
-            "sound binding");
-    // The loop is shared by the three mesh levels and the atlas, regardless
-    // of the number of visual levels on the donor of the recording.
-    tree.sound.lodCount = kTreeLodCount;
+    const auto donor = [&](const std::string& part) {
+        Require(kit.parts.contains(part) && sounds.contains(part), "missing sound");
+        auto sound = sounds.at(part);
+        Require(sound.soundId == kit.parts.at(part).soundId &&
+                    sound.acousticClass == Client::App::AcousticClass::Rustle &&
+                    !sound.event.empty(),
+                "sound binding");
+        // The loop spans the three mesh levels and atlas regardless of the donor's LOD count.
+        sound.lodCount = kTreeLodCount;
+        return sound;
+    };
+    tree.sound = donor(Id(data.at("sound_part")));
+    Require(tree.sound.soundId == Id(data.at("sound_id")), "sound binding");
+    const auto& pools = kit.variations.canopy;
+    if (const auto found = pools.find(tree.part); found != pools.end()) {
+        tree.variation = found->second;
+        for (const auto& member : tree.variation->pool)
+            tree.variationSounds.push_back(donor(member.part));
+    }
     const auto& atlas = data.at("atlas");
     Require(atlas.size() == 5 && atlas.at("grid").is_number_unsigned() && atlas.at("grid") >= 2 &&
                 atlas.at("grid") <= kImpostorMaxGrid && atlas.at("tile_px").is_number_unsigned() &&
@@ -142,6 +150,8 @@ Canopy Canopy::Compile(std::string_view document,
         for (const auto& mesh : tree.meshes[i]) {
             append(mesh.vertices);
             append(mesh.indices);
+            if (!mesh.wind.empty())
+                append(mesh.wind);
         }
         Require(levels.at(i).at("mesh_sha256") == Sha256(bytes),
                 "mesh digest LOD" + std::to_string(i));
@@ -191,9 +201,13 @@ void Canopy::CheckLevels() const {
         if (i == 3)
             break;
         std::size_t count = 0;
-        float top = 0;
+        double maxSway = 0;
         bool grounded = false;
-        for (const auto& mesh : meshes[i]) {
+        for (std::size_t role = 0; role < meshes[i].size(); ++role) {
+            const auto& mesh = meshes[i][role];
+            Require(mesh.wind.empty() == meshes.front()[role].wind.empty() &&
+                        (mesh.wind.empty() || mesh.wind.size() == mesh.vertices.size()),
+                    "inconsistent wind stream" + label);
             Require(!mesh.indices.empty() && mesh.indices.size() % 3 == 0,
                     "partial triangle" + label);
             count += mesh.indices.size() / 3;
@@ -207,16 +221,20 @@ void Canopy::CheckLevels() const {
                             std::isfinite(v.uv.x) && std::isfinite(v.uv.y),
                         "vertex attributes" + label);
                 Require(glm::distance(p, center) <= radius, "atlas bounds" + label);
-                if (&mesh == &meshes[i].front() && p.y == 0)
+                double amplitude = p.y * (.06 + .025);
+                if (!mesh.wind.empty()) {
+                    const auto& w = mesh.wind[index];
+                    amplitude = (.060 * w[0] + .018 * w[1] + .007 * w[2]) / 255.;
+                }
+                if (role == 0 && p.y == 0 && amplitude == 0)
                     grounded = true;
-                top = std::max(top, p.y);
+                maxSway = std::max(maxSway, amplitude);
             }
         }
         Require(grounded, "root" + label);
-        // Both instanced_mesh and shadow_map use the same two sine amplitudes
-        // and a Z displacement of 0.6 times the X displacement.
-        Require(top * windStrength * (.06 + .025) * std::hypot(1., .6) <= windBound,
-                "wind bound" + label);
+        // The authored amplitudes sum to .085 m. Legacy sway uses the same
+        // sum per metre of height. Both displace Z by 0.6 times X.
+        Require(maxSway * windStrength * std::hypot(1., .6) <= windBound, "wind bound" + label);
         Require(count == triangles[i], "compiled count" + label);
     }
 }

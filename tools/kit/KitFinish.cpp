@@ -40,17 +40,27 @@ void CheckExtensions(const Json& value,
     if (value.is_object() && value.contains("extensions")) {
         const auto& extensions = value.at("extensions");
         Check(extensions.is_object(), "extension.unsupported");
+        const auto listed = [&doc](const char* field, const std::string& target) {
+            return doc.contains(field) && doc.at(field).is_array() &&
+                   std::find(doc.at(field).begin(), doc.at(field).end(), target) !=
+                       doc.at(field).end();
+        };
         for (const auto& [name, payload] : extensions.items()) {
-            if (name == "KHR_texture_basisu") {
-                const auto listed = [&](const char* field) {
-                    return doc.contains(field) && doc.at(field).is_array() &&
-                           std::find(doc.at(field).begin(),
-                                     doc.at(field).end(),
-                                     "KHR_texture_basisu") != doc.at(field).end();
-                };
-                Check(listed("extensionsUsed") &&
-                          (value.contains("source") || listed("extensionsRequired")),
-                      "KTX2: missing KHR_texture_basisu declaration");
+            if (name == "KHR_texture_basisu" || name == kTextureBc) {
+                if (name == kTextureBc) {
+                    Check(listed("extensionsUsed", name),
+                          "KTX2: missing direct BC in extensionsUsed");
+                    Check(value.contains("source") || extensions.contains("KHR_texture_basisu"),
+                          "KTX2: direct BC needs a PNG or Basis fallback");
+                    if (value.contains("source"))
+                        Check(value.at("source").is_number_unsigned() && doc.contains("images") &&
+                                  value.at("source") < doc.at("images").size(),
+                              "KTX2: invalid PNG fallback source");
+                } else {
+                    Check(listed("extensionsUsed", name) &&
+                              (value.contains("source") || listed("extensionsRequired", name)),
+                          "KTX2: missing KHR_texture_basisu declaration");
+                }
                 Check(doc.contains("textures") && parent == &doc.at("textures") &&
                           payload.contains("source") && payload.at("source").is_number_unsigned() &&
                           doc.contains("images") && payload.at("source") < doc.at("images").size(),
@@ -121,13 +131,13 @@ void CompileEmission(const Json& material,
 }
 
 struct Map {
-    std::vector<stbi_uc> basis;
+    std::vector<stbi_uc> decoded;
     std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> png{nullptr, stbi_image_free};
     const stbi_uc* pixels = nullptr;
     int width = 1, height = 1, coord = 0;
     cgltf_wrap_mode s = cgltf_wrap_mode_repeat, t = cgltf_wrap_mode_repeat;
 
-    Map(const Json& pbr, const char* slot, const cgltf_texture_view& view) {
+    Map(const cgltf_data& data, const Json& pbr, const char* slot, const cgltf_texture_view& view) {
         if (!pbr.contains(slot))
             return;
         const auto& info = pbr.at(slot);
@@ -142,15 +152,15 @@ struct Map {
             s = sampler->wrap_s;
             t = sampler->wrap_t;
         }
-        if (view.texture->has_basisu) {
+        if (const auto bytes = EmbeddedKtx(data, *view.texture); !bytes.empty()) {
             const auto kind =
                 std::string_view(slot) == "baseColorTexture" ? MapKind::Color : MapKind::Orm;
-            auto texture = Transcode(EmbeddedBasis(view.texture->basisu_image), kind);
+            auto texture = Transcode(bytes, kind);
             auto& first = texture.mips.front();
             width = static_cast<int>(first.width);
             height = static_cast<int>(first.height);
-            basis = std::move(first.rgba8);
-            pixels = basis.data();
+            decoded = std::move(first.rgba8);
+            pixels = decoded.data();
             return;
         }
         const auto& image = *view.texture->image;
@@ -320,8 +330,8 @@ void CheckFinish(const cgltf_data& data,
     const double metallic = m.get<double>(), roughness = r.get<double>();
     const double threshold = limits.value("luminance_when_metallic_above", -1.0);
     const auto& source = material.pbr_metallic_roughness;
-    const Map packed(pbr, "metallicRoughnessTexture", source.metallic_roughness_texture);
-    const Map colour(pbr, "baseColorTexture", source.base_color_texture);
+    const Map packed(data, pbr, "metallicRoughnessTexture", source.metallic_roughness_texture);
+    const Map colour(data, pbr, "baseColorTexture", source.base_color_texture);
     std::vector<bool> seen(static_cast<size_t>(packed.width * packed.height));
     std::vector<bool> check(static_cast<size_t>(colour.width * colour.height));
     Histogram greens{}, blues{};
@@ -577,14 +587,26 @@ bool CompileKitMaterials(const cgltf_data& data, const std::string& output) {
                                 .get<std::string>());
             }
         }
+        bool direct = false;
         for (const auto* field : {"extensionsUsed", "extensionsRequired"}) {
-            if (doc.contains(field))
-                for (const auto& name : doc.at(field))
+            if (!doc.contains(field))
+                continue;
+            Check(doc.at(field).is_array(), "extension.unsupported");
+            for (const auto& name : doc.at(field)) {
+                if (name == kTextureBc) {
+                    Check(std::string_view(field) == "extensionsUsed",
+                          "KTX2: direct BC forbidden in extensionsRequired");
+                    direct = true;
+                } else {
                     Check(name == "KHR_texture_basisu" ||
                               std::find(allowed.begin(), allowed.end(), name) != allowed.end(),
                           "extension.unsupported");
+                }
+            }
         }
         CheckExtensions(doc, allowed, doc);
+        if (direct)
+            ValidateDirectTextures(data);
         Json records = Json::array();
         for (; index < materials.size(); ++index) {
             auto record = CheckMaterial(data, index, materials[index], table, static_glass_ok);

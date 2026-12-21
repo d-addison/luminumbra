@@ -1,6 +1,8 @@
 #include "GroundCover.h"
 
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/world/BiomeTable.h"
+#include "luminumbra_common/world/Ecotope.h"
 
 #include <nlohmann/json.hpp>
 
@@ -33,15 +35,86 @@ CoverCard Card(const Json& node, const std::string& key) {
     card.color = {color[0], color[1], color[2]};
     card.half_width = Positive(node, "half_width");
     card.height = Positive(node, "height");
+    card.seasonRamp = SeasonRamp::Parse(node);
     card.loaded = true;
     return card;
 }
+void Append(GroundCover& table, CoverCard card) {
+    if (card.seasonRamp) {
+        const auto packed = card.seasonRamp->Pack();
+        table.packedRamps.insert(table.packedRamps.end(), packed.begin(), packed.end());
+        card.rampIndex = static_cast<float>(table.packedRamps.size() / packed.size());
+    }
+    table.cards.emplace_back(std::move(card));
+}
 } // namespace
+
+std::optional<SeasonRamp> SeasonRamp::Parse(const Json& material) {
+    if (!material.contains("season_ramp"))
+        return std::nullopt;
+    const auto& keys = material.at("season_ramp");
+    Require(keys.is_array() && keys.size() == 4, "season_ramp needs four RGB keys");
+    SeasonRamp ramp;
+    int key = 0;
+    for (const auto& rgb : keys) {
+        Require(rgb.is_array() && rgb.size() == 3, "season_ramp needs RGB triples");
+        int channel = 0;
+        for (const auto& component : rgb) {
+            Require(component.is_number(), "non-numeric season tint");
+            const float value = component.get<float>();
+            Require(value >= 0 && value <= 255.f / 64.f, "season tint out of range");
+            ramp.keys[key][channel++] = value;
+        }
+        ramp.keys[key++].w = 1;
+    }
+    return ramp;
+}
+
+std::array<std::uint32_t, 3> SeasonRamp::Pack() const {
+    std::array<std::uint32_t, 3> packed{};
+    for (int key = 0; key < 4; ++key) {
+        for (int channel = 0; channel < 3; ++channel) {
+            const auto value = static_cast<std::uint32_t>(std::round(keys[key][channel] * 64.f));
+            packed[static_cast<std::size_t>(channel)] |= value << (8 * key);
+        }
+    }
+    return packed;
+}
+
+void GroundCover::bindEcotopes(const World::EcotopeResult& result) {
+    if (!result.replacesCover) {
+        ecotopes.reset();
+        return;
+    }
+    Require(keyed, "ecotope cover requires a biome palette");
+    std::map<std::string, std::vector<std::size_t>> variants;
+    for (std::size_t i = 0; i < cards.size(); ++i) {
+        variants[cards[i].part].push_back(i);
+    }
+    Columns columns;
+    for (const auto& site : result.cosmetic) {
+        if (site.pass != World::EcotopePass::GroundCover) {
+            continue;
+        }
+        const auto found = variants.find(site.part);
+        Require(found != variants.end(), "missing ecotope cover part " + site.part);
+        const auto& choices = found->second;
+        const auto card = choices[Client::App::SpeciesVariantIndex(site.seed, choices.size())];
+        auto& column =
+            columns[{Core::FloorDiv(site.x, CHUNK_SIZE_X), Core::FloorDiv(site.z, CHUNK_SIZE_Z)}];
+        Require(column.size() <
+                    static_cast<std::size_t>(World::EcotopePlacement::candidatesPerCell),
+                "ecotope cover column exceeds candidate limit");
+        column.push_back({static_cast<float>(site.x), static_cast<float>(site.z), card});
+    }
+    ecotopes = std::move(columns);
+}
 
 GroundCover GroundCover::Compile(const Json& document,
                                  const World::BiomeTable* biomes,
                                  int world_seed,
-                                 std::optional<glm::vec2> route) {
+                                 std::optional<glm::vec2> route,
+                                 const Client::App::WorldContentKit* kit) {
     GroundCover table;
     // Standalone previews without a biome table retain their explicit palette.
     if (!biomes) {
@@ -56,7 +129,7 @@ GroundCover GroundCover::Compile(const Json& document,
             card.density_weight = Positive(node, "density_weight");
             row.keys.push_back({table.cards.size(), 1, card.density_weight, card.density_weight});
             row.total += card.density_weight;
-            table.cards.push_back(std::move(card));
+            Append(table, std::move(card));
         }
         return table;
     }
@@ -69,7 +142,8 @@ GroundCover GroundCover::Compile(const Json& document,
     table.seed = (1ull << 32) | static_cast<std::uint32_t>(world_seed);
     table.spawn = route;
     std::map<std::string, CoverKey> groups;
-    std::set<std::string> parts, sounds;
+    std::map<std::string, std::string> profilesByPart;
+    std::set<std::string> sounds;
     const auto& profiles = cover.at("profiles");
     Require(profiles.is_object() && !profiles.empty(), "missing cover profiles");
     for (const auto& [key, profile] : profiles.items()) {
@@ -77,7 +151,7 @@ GroundCover GroundCover::Compile(const Json& document,
         const auto sound = profile.at("sound_id").get<std::string>();
         const auto event = profile.at("rustle").get<std::string>();
         const auto levels = profile.at("lod_count").get<std::size_t>();
-        Require(!part.empty() && parts.insert(part).second && !sound.empty() &&
+        Require(!part.empty() && profilesByPart.emplace(part, key).second && !sound.empty() &&
                     sounds.insert(sound).second && !event.empty() && levels >= 1 && levels <= 4,
                 "invalid cover binding " + key);
         const auto& variants = profile.at("variants");
@@ -85,10 +159,16 @@ GroundCover GroundCover::Compile(const Json& document,
                     variants.size() <= 256 - table.cards.size(),
                 "invalid cover variants " + key);
         CoverKey group{table.cards.size(), variants.size(), Positive(profile, "weight"), 0};
+        const std::vector<std::string>* ids = nullptr;
+        if (kit && kit->speciesVariants.contains(part)) {
+            ids = &kit->speciesVariants.at(part);
+            Require(ids->size() == group.count, "cover variant count mismatch " + key);
+            group.meshVariants = true;
+        }
         float clearance = 0;
         for (const auto& variant : variants) {
             auto card = Card(variant, key);
-            card.part = part;
+            card.part = ids ? ids->at(table.cards.size() - group.first) : part;
             card.sound = {sound, event, Client::App::AcousticClass::Rustle, levels};
             card.density_weight = Positive(variant, "weight");
             group.variant_weight += card.density_weight;
@@ -110,7 +190,7 @@ GroundCover GroundCover::Compile(const Json& document,
             card.tip_weight = std::round(wind[1] * 255.0f) / 255.0f;
             card.sways = card.tip_weight > 0;
             clearance = std::max(clearance, 1.2f * (card.half_width + 0.45f * card.height));
-            table.cards.push_back(std::move(card));
+            Append(table, std::move(card));
         }
         // Reserve room for the largest shape in the key. Reweighting the
         // variants must not add or remove anchors along the spawn route.
@@ -118,6 +198,24 @@ GroundCover GroundCover::Compile(const Json& document,
             table.cards[i].route_clearance = clearance;
         Require(std::isfinite(group.variant_weight), "variant weight overflow " + key);
         groups.emplace(key, group);
+    }
+    if (kit) {
+        // Resolve the part layer once. Each selected part keeps its own cards and rustle.
+        for (const auto& [key, pool] : kit->variations.cover) {
+            Require(groups.contains(key), "unknown cover profile " + key);
+            auto& group = groups.at(key);
+            group.variation = pool;
+            for (const auto& entry : pool->pool) {
+                Require(profilesByPart.contains(entry.part), "missing cover part " + entry.part);
+                const auto& member = groups.at(profilesByPart.at(entry.part));
+                const auto& card = table.cards.at(member.first);
+                const auto& part = kit->parts.at(entry.part);
+                Require(part.kind == "scatter" && part.soundId == card.sound.soundId &&
+                            part.lodGlbs.size() == card.sound.lodCount,
+                        "invalid cover part " + entry.part);
+                group.members.push_back(member);
+            }
+        }
     }
     for (const auto& biome : biomes->biomes()) {
         auto& row = table.rows[biome.id];
@@ -129,6 +227,11 @@ GroundCover GroundCover::Compile(const Json& document,
             const auto& group = groups.at(name);
             Require(approved.at(row.keys.size()) == table.cards[group.first].part,
                     "wrong-biome plant " + name + " in " + biome.name);
+            for (const auto& member : group.members) {
+                const auto& part = table.cards.at(member.first).part;
+                Require(std::find(approved.begin(), approved.end(), part) != approved.end(),
+                        "wrong-biome plant " + part + " in " + biome.name);
+            }
             row.keys.push_back(group);
             row.total += group.weight;
         }

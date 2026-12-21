@@ -538,6 +538,7 @@ inline nlohmann::json render_overrides(int argc, char** argv) {
                              "LUMIN_GRADE",
                              "LUMIN_CAVE_AO",
                              "LUMIN_SCENT_DECAL",
+                             "LUMIN_TRACE_FIELDS",
                              "LUMIN_PERF_LEVERS_OFF",
                              "LUMIN_RHI",
                              "LUMIN_FRAME_SCAN_SETTLE",

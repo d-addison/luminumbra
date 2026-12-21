@@ -4,8 +4,11 @@
 // (test/fixtures/fracture/make_fracture_fixture.py).
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -519,6 +522,210 @@ TEST(DestructionDeterminism, ObjectOrderDoesNotMatter) {
     }
     EXPECT_EQ(forward.system.state_hash(forward.registry, 1),
               reverse.system.state_hash(reverse.registry, 1));
+}
+
+// Restore one wall block in flight with no spin. The rest of the source wall
+// stands four metres away so the only support under the block is the test subject.
+constexpr std::int32_t kDropX = 6000;
+constexpr std::int32_t kDropZ = 8000;
+
+entt::entity drop_block(Scene& scene, std::int32_t x = kDropX, std::uint64_t id = 1) {
+    const auto entity = scene.add(id, x + 4000, kDropZ);
+    auto& c = scene.get(entity);
+    c.stage = static_cast<std::uint8_t>(Comp::DestructionStage::Broken);
+    c.damage = c.break_threshold;
+    auto& block = c.fragments[kR1C1];
+    block.state = static_cast<std::uint8_t>(Comp::FragmentState::Free);
+    block.pos_mm[0] = x;
+    block.pos_mm[1] = 4000;
+    block.pos_mm[2] = kDropZ;
+    block.rot_q[3] = 32767;
+    return entity;
+}
+
+// Project the box onto world Y so a block that tips onto a different face
+// still has to put its lowest corner on the sampled surface.
+double bottom_mm(const Scene& scene, const Comp::FragmentRecord& block) {
+    const auto& half = scene.set->fragments[kR1C1].collider_half_mm;
+    const double x = block.rot_q[0] / 32767.0;
+    const double y = block.rot_q[1] / 32767.0;
+    const double z = block.rot_q[2] / 32767.0;
+    const double w = block.rot_q[3] / 32767.0;
+    return block.pos_mm[1] - half[0] * std::abs(2 * (x * y + w * z)) -
+           half[1] * std::abs(1 - 2 * (x * x + z * z)) - half[2] * std::abs(2 * (y * z - w * x));
+}
+
+TEST(DestructionTerrain, SharedRampSupportsBlocksAtDifferentWorldHeights) {
+    Scene scene;
+    scene.system.set_terrain_height_sampler(
+        [](std::int32_t x, std::int32_t) { return (x - kDropX) / 12 - 2000; });
+    const auto lower = drop_block(scene);
+    const auto upper = drop_block(scene, kDropX + 12000, 2);
+    scene.step(300);
+    const auto& low = scene.get(lower).fragments[kR1C1];
+    const auto& high = scene.get(upper).fragments[kR1C1];
+    ASSERT_EQ(scene.get(lower).fragment_state(kR1C1), Comp::FragmentState::Rubble);
+    ASSERT_EQ(scene.get(upper).fragment_state(kR1C1), Comp::FragmentState::Rubble);
+    EXPECT_NEAR(bottom_mm(scene, low), (low.pos_mm[0] - kDropX) / 12 - 2000, 65);
+    EXPECT_NEAR(bottom_mm(scene, high), (high.pos_mm[0] - kDropX) / 12 - 2000, 65);
+    EXPECT_GT(bottom_mm(scene, high) - bottom_mm(scene, low), 650);
+}
+
+TEST(DestructionTerrain, DelayedCarveReplacesCachedSurfaceAndDeepDebrisSurvives) {
+    Scene flat;
+    const auto control = drop_block(flat);
+    flat.run_until_settled(control);
+    ASSERT_EQ(flat.get(control).fragment_state(kR1C1), Comp::FragmentState::Rubble);
+    EXPECT_NEAR(bottom_mm(flat, flat.get(control).fragments[kR1C1]), 0, 40);
+
+    Scene scene;
+    const auto entity = drop_block(scene);
+    scene.get(entity).carve_state = static_cast<std::uint8_t>(Comp::CarveState::Pending);
+    bool carved = false;
+    scene.system.set_terrain_height_sampler([&](std::int32_t x, std::int32_t z) {
+        return carved && std::abs(x - kDropX) <= 1500 && std::abs(z - kDropZ) <= 1500 ? -6500 : 0;
+    });
+    scene.system.set_carve_hook([&](const Sys::CarveRequest&) {
+        carved = scene.tick >= 3;
+        return carved;
+    });
+    scene.run_until_settled(entity);
+    ASSERT_TRUE(carved);
+    ASSERT_EQ(scene.get(entity).fragment_state(kR1C1), Comp::FragmentState::Rubble);
+    EXPECT_NEAR(bottom_mm(scene, scene.get(entity).fragments[kR1C1]), -6500, 40);
+    EXPECT_EQ(scene.count_events(Sys::DestructionEventType::FragmentLost), 0u);
+}
+
+Dest::AvatarProxy avatar_at(std::int32_t x) {
+    return {77, {x + 460, 1000, kDropZ}, 400, 500};
+}
+
+TEST(DestructionImpact, SyncedCapsuleDeflectsDebrisAndReportsPushAndHurt) {
+    Scene scene;
+    const auto entity = drop_block(scene);
+    std::array proxies{avatar_at(kDropX + 1500)};
+    scene.system.set_avatar_proxies(proxies);
+    scene.step(2);
+    proxies.front() = avatar_at(kDropX);
+    scene.system.set_avatar_proxies(proxies);
+    for (int i = 0; i < 45 && scene.system.impacts().empty(); ++i) {
+        scene.step();
+    }
+    ASSERT_FALSE(scene.system.impacts().empty());
+    const auto& hit = scene.system.impacts().front();
+    EXPECT_EQ(hit.tick, scene.tick);
+    EXPECT_EQ(hit.source.stable_id, 1u);
+    EXPECT_EQ(hit.source.fragment, kR1C1);
+    EXPECT_EQ(hit.target.kind, Dest::ContactKind::Avatar);
+    EXPECT_EQ(hit.target.stable_id, 77u);
+    EXPECT_GT(hit.position_mm[1], 1500);
+    EXPECT_GT(hit.normal_milli[0], 0);
+    EXPECT_LT(hit.normal_milli[1], 0);
+    EXPECT_GE(hit.impulse_milli_ns, Dest::kAvatarDamageMilliNs);
+    EXPECT_GT(hit.damage, 0);
+    EXPECT_LT(scene.get(entity).fragments[kR1C1].lin_vel_mm_s[0], -100);
+}
+
+TEST(DestructionImpact, RemovedCapsuleLeavesAnUnobstructedDrop) {
+    Scene scene;
+    const auto entity = drop_block(scene);
+    scene.system.set_avatar_proxies(std::array{avatar_at(kDropX)});
+    scene.step(2);
+    scene.system.set_avatar_proxies({});
+    scene.run_until_settled(entity);
+    ASSERT_FALSE(scene.system.impacts().empty());
+    EXPECT_EQ(scene.system.impacts().front().target.kind, Dest::ContactKind::Terrain);
+    EXPECT_NEAR(scene.get(entity).fragments[kR1C1].pos_mm[0], kDropX, 40);
+}
+
+TEST(DestructionImpact, HeavyBlockDamagesIntactWallOnlyOnTheNextTick) {
+    Scene scene;
+    const auto source = drop_block(scene);
+    const auto target = scene.add(2, kDropX, kDropZ);
+    for (int i = 0; i < 45 && scene.system.impacts().empty(); ++i) {
+        scene.step();
+    }
+    const auto& hits = scene.system.impacts();
+    const auto it = std::find_if(hits.begin(), hits.end(), [](const auto& hit) {
+        return hit.target.kind == Dest::ContactKind::Destructible && hit.damage > 0;
+    });
+    ASSERT_NE(it, hits.end());
+    const auto hit = *it;
+    EXPECT_EQ(hit.source.stable_id, 1u);
+    EXPECT_EQ(hit.source.fragment, kR1C1);
+    EXPECT_EQ(hit.target.stable_id, 2u);
+    EXPECT_EQ(hit.target.fragment, kR1C1);
+    EXPECT_NEAR(hit.position_mm[0], kDropX, 300);
+    EXPECT_NEAR(hit.position_mm[1], 1000, 50);
+    EXPECT_NEAR(hit.position_mm[2], kDropZ, 100);
+    EXPECT_LT(hit.normal_milli[1], -900);
+    EXPECT_GT(hit.impulse_milli_ns, Dest::kStructureDamageMilliNs);
+    EXPECT_EQ(scene.get(target).damage, 0);
+    scene.system.clear_events();
+    EXPECT_TRUE(scene.system.impacts().empty());
+    scene.step();
+    EXPECT_EQ(scene.get(target).damage, hit.damage);
+    EXPECT_GE(scene.get(target).stage_value(), Comp::DestructionStage::Broken);
+    EXPECT_EQ(scene.get(target).break_tick, hit.tick + 1);
+    scene.step(120);
+    EXPECT_EQ(scene.get(source).damage, scene.get(source).break_threshold);
+    EXPECT_EQ(scene.get(target).damage, hit.damage);
+}
+
+TEST(DestructionImpact, LightImpactReportsContactWithoutDamage) {
+    Json sidecar = fixture_sidecar();
+    sidecar["fragments"][kR1C1]["mass_g"] = 2000;
+    const auto loaded = load_with(sidecar, read_glb());
+    ASSERT_TRUE(loaded.ok());
+    Scene scene(loaded.set);
+    drop_block(scene);
+    const auto target = scene.add(2, kDropX, kDropZ);
+    scene.step(180);
+    ASSERT_FALSE(scene.system.impacts().empty());
+    const auto& hit = scene.system.impacts().front();
+    EXPECT_EQ(hit.target.kind, Dest::ContactKind::Destructible);
+    EXPECT_LT(hit.impulse_milli_ns, Dest::kStructureDamageMilliNs);
+    EXPECT_EQ(hit.damage, 0);
+    EXPECT_EQ(scene.get(target).damage, 0);
+}
+
+TEST(DestructionImpact, HeavyRestingContactCannotAccumulateDamage) {
+    Json sidecar = fixture_sidecar();
+    sidecar["fragments"][kR1C1]["mass_g"] = 2000000;
+    const auto loaded = load_with(sidecar, read_glb());
+    ASSERT_TRUE(loaded.ok());
+    Scene scene(loaded.set);
+    const auto source = drop_block(scene);
+    scene.get(source).fragments[kR1C1].pos_mm[1] = 1250;
+    const auto target = scene.add(2, kDropX, kDropZ);
+    scene.step(180);
+    ASSERT_EQ(scene.get(source).fragment_state(kR1C1), Comp::FragmentState::Rubble);
+    EXPECT_NEAR(scene.get(source).fragments[kR1C1].pos_mm[1], 1250, 40);
+    EXPECT_TRUE(scene.system.impacts().empty());
+    EXPECT_EQ(scene.get(target).damage, 0);
+}
+
+TEST(DestructionDeterminism, ReplayMatchesRubbleAndOrderedImpacts) {
+    Scene first;
+    Scene second;
+    const auto replay = [](Scene& scene) {
+        const auto source = drop_block(scene);
+        scene.system.set_terrain_height_sampler([](std::int32_t, std::int32_t) { return -1200; });
+        scene.system.set_avatar_proxies(std::array{avatar_at(kDropX)});
+        drop_block(scene, -kDropX, 3);
+        scene.add(2, -kDropX, kDropZ);
+        scene.step(700);
+        EXPECT_EQ(scene.get(source).fragment_state(kR1C1), Comp::FragmentState::Rubble);
+        EXPECT_GT(scene.system.impacts().size(), 1u);
+        return scene.get(source).fragments[kR1C1];
+    };
+    const auto a = replay(first);
+    const auto b = replay(second);
+    EXPECT_EQ(std::to_array(a.pos_mm), std::to_array(b.pos_mm));
+    EXPECT_EQ(std::to_array(a.rot_q), std::to_array(b.rot_q));
+    EXPECT_EQ(first.system.impacts(), second.system.impacts());
+    EXPECT_EQ(first.system.state_hash(first.registry, 1),
+              second.system.state_hash(second.registry, 1));
 }
 
 // ---------------------------------------------------------------- terrain carve
