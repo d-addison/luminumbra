@@ -32,7 +32,7 @@ inline constexpr std::uint32_t kCarveRetryLimit = 8;         // refusals before 
 
 // Lifecycle of the whole object. Monotonic: it only moves forward.
 enum class DestructionStage : std::uint8_t {
-    Intact = 0,  // below the crack threshold; no physics, no cost
+    Intact = 0,  // below the crack threshold; static target for nearby debris
     Cracked = 1, // crack-stage chips released; fragment view active
     Broken = 2,  // break threshold crossed; links cut, unsupported pieces falling
     Settled = 3, // nothing left in flight
@@ -81,8 +81,7 @@ struct DestructibleComponent {
     // turns keep object-to-world exact (no sin/cos in sim truth).
     std::int32_t origin_mm[3] = {0, 0, 0};
     std::uint8_t yaw_quarter = 0;
-    // World height of the support plane under the object (mm). Debris that lands
-    // here rests; see docs/destruction.md for the terrain-collider gap.
+    // Fallback support height (mm) when no terrain sampler is installed.
     std::int32_t ground_y_mm = 0;
 
     // Plain-number health model. Damage accumulates; thresholds are in the same unit.

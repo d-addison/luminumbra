@@ -1,5 +1,8 @@
 # tools/CMakeLists.txt
 
+# Only the composed build has the private simulation implementation.
+add_subdirectory(sdk/session)
+
 # Read-only persisted-ledger evidence; no host or save lifecycle is started.
 add_executable(luminumbra_active_regions_dump active_regions_dump.cpp)
 target_include_directories(luminumbra_active_regions_dump PRIVATE "${CMAKE_SOURCE_DIR}/src")
@@ -93,6 +96,7 @@ else()
 endif()
 add_library(kit_lod STATIC kit/KitLod.cpp kit/KitLodDeviation.cpp kit/KitLodManifest.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_client/app/WorldContentKit.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/authoring/VariationSet.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp")
 target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
 target_link_libraries(kit_lod PRIVATE glm meshoptimizer nlohmann_json::nlohmann_json)
@@ -2664,6 +2668,7 @@ endif()
 if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
     add_executable(kit_loader kit/main.cpp kit/KitLoader.cpp kit/Piece.cpp
         ../src/luminumbra_client/app/WorldContentKit.cpp
+        ../src/luminumbra_common/authoring/VariationSet.cpp
         morph_asset_processor.cpp
         ../src/luminumbra_common/animation/MorphMesh.cpp
         ../src/luminumbra_common/core/FilesystemPath.cpp

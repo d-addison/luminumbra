@@ -248,4 +248,53 @@ TEST(ExtractionCompatibility, OuterPhysics) {
 TEST(ExtractionCompatibility, RegionalPhysics) {
     ExerciseHost(true);
 }
+
+TEST(ExtractionCompatibility, CrossBorderMaterialChangesTerrainAfterReload) {
+    using Luminumbra::MaterialType;
+    const auto capture = [](MaterialType material, Json& result) {
+        const support::HeadlessRoot root;
+        Luminumbra::Server::ServerWorldRunnerConfig config;
+        config.root_path = root.root_string();
+        config.heavy_snapshot = true;
+        config.surface_radius = 1;
+        config.collision_radius = 1;
+        config.test_streaming_radius_cap = 2;
+        Runner original(config, {.owner_continuation = true});
+        ASSERT_TRUE(original.Boot()) << original.GetBootError();
+        const auto edits = original.ApplyTerrainEdits(material);
+        result["before_paint"] = edits.fill.terrain;
+        result["painted"] = edits.material.terrain;
+        ASSERT_EQ(original.RunFixedTicks(2).ticks_executed, 2u);
+        ASSERT_GT(original.SaveFullSnapshot(), 0u);
+        config.world_id = original.Session()->GetMetadata().worldId;
+        ASSERT_FALSE(config.world_id.empty());
+        result["saved"] = Checkpoint(original);
+
+        Runner loaded(config, {.owner_continuation = true});
+        ASSERT_TRUE(loaded.Boot()) << loaded.GetBootError();
+        ASSERT_EQ(loaded.TickCount(), 2u);
+        result["loaded"] = Checkpoint(loaded);
+        EXPECT_EQ(result.at("saved").at("terrain"), result.at("loaded").at("terrain"));
+        ASSERT_EQ(loaded.RunFixedTicks(1).ticks_executed, 1u);
+        result["continued"] = Checkpoint(loaded);
+        const auto samples = edits.Observe(*loaded.Session());
+        EXPECT_EQ(samples, edits.material.samples);
+        result["sdf"] = samples.sdf;
+        result["materials"] = samples.materials;
+    };
+
+    Json stone;
+    Json soil;
+    ASSERT_NO_FATAL_FAILURE(capture(MaterialType::Stone, stone));
+    ASSERT_NO_FATAL_FAILURE(capture(MaterialType::Soil, soil));
+    EXPECT_EQ(stone.at("before_paint"), soil.at("before_paint"));
+    EXPECT_EQ(stone.at("sdf"), soil.at("sdf"));
+    EXPECT_NE(stone.at("materials"), soil.at("materials"));
+    EXPECT_NE(stone.at("painted"), soil.at("painted"));
+    for (const auto* stage : {"saved", "loaded", "continued"}) {
+        SCOPED_TRACE(stage);
+        EXPECT_NE(stone.at(stage).at("terrain"), soil.at(stage).at("terrain"));
+        EXPECT_NE(stone.at(stage).at("world"), soil.at(stage).at("world"));
+    }
+}
 } // namespace

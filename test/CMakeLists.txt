@@ -368,6 +368,10 @@ add_test(NAME PopulatedContinuationContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
             "$<TARGET_FILE:luminumbra_server_app>")
 
+add_test(NAME EditedTerrainContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_edited_terrain.py"
+            "$<TARGET_FILE:luminumbra_server_app>" -v)
+
 add_test(NAME MovingResidencyContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_moving_residency.py"
             "$<TARGET_FILE:luminumbra_server_app>" -v)
@@ -2486,6 +2490,7 @@ add_executable(world_open_refusal_test
     persistence/host_scheduler_fault_test.cpp
     persistence/verified_snapshot_region_test.cpp
     ../src/luminumbra_server/ServerWorldRunner.cpp
+    ../src/luminumbra_server/TerrainEditRoster.cpp
     ../src/luminumbra_server/modes/ModeHelpers.cpp
     ../src/luminumbra_server/modes/Replay.cpp
     ../src/luminumbra_server/modes/Heavy.cpp
@@ -2970,11 +2975,16 @@ target_link_libraries(eventbus_order_gate_test PRIVATE
 )
 
 add_executable(prop_foundations_test
+    common/Ecotope_test.cpp
     common/PropIslandFoundation_test.cpp
     common/PropStateFoundation_test.cpp
+    common/Vignette_test.cpp
     common/PropModFoundation_test.cpp
 )
+target_compile_definitions(prop_foundations_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(prop_foundations_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(prop_foundations_test PRIVATE
+    VIGNETTE_FIXTURES="${CMAKE_SOURCE_DIR}/test/fixtures/world_content")
 luminumbra_configure_first_party_target(prop_foundations_test)
 luminumbra_pin_fp_determinism(prop_foundations_test)
 
@@ -3123,6 +3133,9 @@ set_target_properties(installed_sdk_abi_compile PROPERTIES C_STANDARD 11 C_STAND
 add_library(installed_sdk_modules_compile OBJECT EXCLUDE_FROM_ALL sdk/installed_consumer/main.cpp)
 target_link_libraries(installed_sdk_modules_compile PRIVATE Luminumbra::ModuleContracts)
 luminumbra_configure_first_party_target(installed_sdk_modules_compile)
+add_library(installed_sdk_session_compile OBJECT EXCLUDE_FROM_ALL sdk/session_consumer/main.cpp)
+target_link_libraries(installed_sdk_session_compile PRIVATE Luminumbra::SessionHost)
+luminumbra_configure_first_party_target(installed_sdk_session_compile)
 # Keep independent Python cases below the existing loaded-runner deadline.
 add_test(NAME InstalledSdkPackageContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 0)
@@ -3178,6 +3191,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME InstalledSdkConsumer COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --consume)
     set_tests_properties(InstalledSdkConsumer PROPERTIES TIMEOUT 30)
+    add_test(NAME InstalledSdkSession COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --session
+        "${CMAKE_BINARY_DIR}" "${CMAKE_CXX_COMPILER}" "$<CONFIG>")
+    set_tests_properties(InstalledSdkSession PROPERTIES TIMEOUT 300)
     add_test(NAME InstalledSdkRuntimePackage COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --prepare-runtime)
     set_tests_properties(InstalledSdkRuntimePackage PROPERTIES TIMEOUT 30 FIXTURES_SETUP SdkRuntimePackage)

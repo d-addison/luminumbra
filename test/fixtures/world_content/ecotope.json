@@ -1,0 +1,25 @@
+{
+  "schema": "luminumbra.ecotope.v1",
+  "id": "deadwood",
+  "kit_id": "atlas",
+  "tier": "sim_data",
+  "ecotopes": [
+    {
+      "id": "forest_floor",
+      "biome": "woodland",
+      "channel": 3,
+      "cultures": ["forest"],
+      "rules": [
+        {
+          "pass": 4, "pool": "mushrooms", "attempts": 40, "density": 1,
+          "requires": [{"field": "near:log", "radius_m": 3}],
+          "excludes": [], "falloff": [], "writes": []
+        },
+        {
+          "pass": 2, "pool": "logs", "attempts": 8, "density": 0.75,
+          "requires": [], "excludes": [], "falloff": [], "writes": ["near:log"]
+        }
+      ]
+    }
+  ]
+}

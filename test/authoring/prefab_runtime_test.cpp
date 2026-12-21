@@ -176,6 +176,24 @@ TEST(PrefabDigest, MatchesIndependentSha256Vectors) {
               "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
 }
 
+TEST_F(PrefabRuntimeTest, PinsOptionalVignetteAlongsideStaticGeometry) {
+    EXPECT_TRUE(Load()->vignette_json().empty());
+    const std::string sidecar = R"({
+        "schema":"luminumbra.vignette.v1","kit_id":"atlas","id":"bank",
+        "slots":[{"id":"edge","pool":"bank_edge","class":"cosmetic","count":[1,1],
+                  "position":[0,0,0],"support":"ground"}]
+    })";
+    files["vignette.json"] = Bytes(sidecar);
+    manifest["outputs"]["vignette.json"] = {{"format", "VIGNETTE"},
+                                            {"schema", "luminumbra.vignette.v1"}};
+    Publish();
+    const auto asset = Load();
+    ASSERT_EQ(asset->vignette_json(), sidecar);
+    Write("vignette.json", Bytes("{}"));
+    EXPECT_THROW(Load(), std::runtime_error);
+    EXPECT_EQ(asset->vignette_json(), sidecar);
+}
+
 TEST_F(PrefabRuntimeTest, LoadsOwnedSharedGeometryAndExactMaterialBindings) {
     const auto asset = Load();
     ASSERT_EQ(asset->nodes().size(), 3u);

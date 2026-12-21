@@ -49,7 +49,13 @@ public:
                 placement[14] = offset.z;
                 const auto moved = Rendering::PlaceStaticDraws(
                     *part.draws, "ground_" + std::to_string(id), placement, revision);
-                next->draws.insert(next->draws.end(), moved->draws.begin(), moved->draws.end());
+                // Settlement translates the existing story and its waterline with the part.
+                for (std::size_t i = 0; i < moved->draws.size(); ++i) {
+                    const auto& original = part.draws->draws[i];
+                    auto& draw = next->draws.emplace_back(moved->draws[i]);
+                    draw.story = original.story;
+                    draw.story_origin_y = original.story_origin_y + offset.y;
+                }
             }
             snapshot = std::move(next);
         }

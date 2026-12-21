@@ -399,16 +399,17 @@ std::shared_ptr<const PrefabAsset> PrefabAsset::Load(const std::filesystem::path
     asset->m_generation_id = generation_id;
     asset->m_manifest_sha256 = manifest_sha256;
     const auto& outputs = manifest.at("outputs");
+    const bool hasVignette = outputs.contains("vignette.json");
     Require(outputs.is_object() && outputs.contains("prefab.json") && outputs.size() >= 2 &&
-                outputs.size() <= 129,
+                outputs.size() <= (hasVignette ? 130u : 129u),
             "Invalid prefab generation member count");
     std::map<std::string, std::shared_ptr<const PrefabMesh>> meshes;
     std::map<std::string, std::shared_ptr<const PrefabTexture>> textures;
     Json descriptor;
     std::size_t total = 0;
     for (const auto& [name, entry] : outputs.items()) {
-        Require(name == "prefab.json" || MemberName(name, 'm', ".lmesh") ||
-                    MemberName(name, 't', ".ltex"),
+        Require(name == "prefab.json" || name == "vignette.json" ||
+                    MemberName(name, 'm', ".lmesh") || MemberName(name, 't', ".ltex"),
                 "Unsupported prefab generation member name");
         auto bytes = Read(Child(directory, name), kOutputLimit - total);
         total += bytes.size();
@@ -422,6 +423,16 @@ std::shared_ptr<const PrefabAsset> PrefabAsset::Load(const std::filesystem::path
                         entry.at("schema") == "luminumbra.asset.prefab.v1",
                     "Unsupported prefab descriptor format");
             descriptor = Document(bytes);
+        } else if (name == "vignette.json") {
+            Fields(entry, {"format", "schema", "bytes", "sha256"});
+            const auto sidecar = Document(bytes);
+            Require(entry.at("format") == "VIGNETTE" &&
+                        entry.at("schema") == "luminumbra.vignette.v1" &&
+                        sidecar.at("schema") == entry.at("schema") &&
+                        sidecar.at("slots").is_array() && !sidecar.at("slots").empty(),
+                    "Invalid vignette descriptor");
+            asset->m_vignette_json.assign(reinterpret_cast<const char*>(bytes.data()),
+                                          bytes.size());
         } else if (MemberName(name, 'm', ".lmesh")) {
             meshes.emplace(name, Mesh(std::move(bytes), entry));
         } else {
@@ -447,9 +458,12 @@ std::shared_ptr<const PrefabAsset> PrefabAsset::Load(const std::filesystem::path
                 descriptor.at("runtime_components") == false,
             "Unsupported prefab descriptor contract");
     std::set<std::string> referenced;
+    if (hasVignette) {
+        referenced.insert("vignette.json");
+    }
     std::map<std::string, std::shared_ptr<const PrefabMaterial>> materials;
     const auto& material_descriptions = descriptor.at("materials");
-    Require(material_descriptions.is_object() && !material_descriptions.empty() &&
+    Require(material_descriptions.is_object() && (hasVignette || !material_descriptions.empty()) &&
                 material_descriptions.size() <= 128,
             "Invalid prefab materials");
     for (const auto& [id, material] : material_descriptions.items()) {
@@ -458,7 +472,7 @@ std::shared_ptr<const PrefabAsset> PrefabAsset::Load(const std::filesystem::path
     }
     std::map<std::string, std::vector<PrefabDraw>> mesh_draws;
     const auto& mesh_descriptions = descriptor.at("meshes");
-    Require(mesh_descriptions.is_object() && !mesh_descriptions.empty() &&
+    Require(mesh_descriptions.is_object() && (hasVignette || !mesh_descriptions.empty()) &&
                 mesh_descriptions.size() <= 4096,
             "Invalid prefab meshes");
     std::set<std::string> used_materials;

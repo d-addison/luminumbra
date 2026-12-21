@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <deque>
+#include <map>
+#include <set>
+#include <utility>
 
 #include "core/DeterministicMath.h"
 #include "core/DeterministicRng.h"
@@ -12,8 +16,11 @@
 namespace Luminumbra::Systems {
 
 namespace Comp = ::Luminumbra::Components;
+using Destruction::AvatarProxy;
+using Destruction::ContactKind;
 using Destruction::DebrisBodyState;
 using Destruction::DebrisBox;
+using Destruction::DebrisImpact;
 using Destruction::DebrisWorld;
 using Destruction::FractureSet;
 
@@ -127,10 +134,51 @@ void dequantise_quat(const std::int16_t q[4], float out[4]) {
     }
 }
 
+using Tile = std::pair<std::int32_t, std::int32_t>;
+
+std::int32_t tile_origin(std::int32_t mm) {
+    constexpr auto size = Destruction::kTerrainTileMm;
+    // Floor division, including for world positions below zero.
+    return (mm / size - (mm % size < 0 ? 1 : 0)) * size;
+}
+
 struct Object {
     Comp::DestructibleComponent* c = nullptr;
     const FractureSet* set = nullptr;
 };
+
+Object* find_object(std::span<Object> objects, std::uint64_t id) {
+    const auto it = std::lower_bound(
+        objects.begin(), objects.end(), id, [](const Object& o, std::uint64_t key) {
+            return o.c->stable_id < key;
+        });
+    return it != objects.end() && it->c->stable_id == id ? &*it : nullptr;
+}
+
+// Conservative bounds also cover rotated, off-centre colliders.
+bool overlaps_tiles(const Object& object, const std::set<Tile>& tiles) {
+    if (tiles.empty()) {
+        return false;
+    }
+    for (const auto& fragment : object.set->fragments) {
+        std::int32_t rest[3];
+        yaw_rotate(object.c->yaw_quarter, fragment.rest_mm, rest);
+        const auto x = object.c->origin_mm[0] + rest[0];
+        const auto z = object.c->origin_mm[2] + rest[2];
+        std::int32_t radius = 0;
+        for (int k = 0; k < 3; ++k) {
+            radius += std::abs(fragment.collider_center_mm[k]) + fragment.collider_half_mm[k];
+        }
+        for (auto tx = tile_origin(x - radius); tx <= x + radius;
+             tx += Destruction::kTerrainTileMm) {
+            const auto it = tiles.lower_bound({tx, tile_origin(z - radius)});
+            if (it != tiles.end() && it->first == tx && it->second <= z + radius) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 std::int64_t dist2(const std::int32_t a[3], const std::int32_t b[3]) {
     std::int64_t sum = 0;
@@ -276,6 +324,16 @@ std::uint64_t destructible_hash(const Comp::DestructibleComponent& c) {
 struct DestructionSystem::Impl {
     std::map<std::uint64_t, std::shared_ptr<const FractureSet>> library;
     CarveHook carve_hook;
+    Destruction::TerrainHeightSampler height_sampler;
+    std::map<Tile, std::uint32_t> terrain;
+    bool terrain_dirty = false;
+
+    struct Capsule {
+        AvatarProxy proxy;
+        std::uint32_t handle = 0;
+    };
+    std::map<std::uint64_t, AvatarProxy> avatars;
+    std::map<std::uint64_t, Capsule> capsules;
     std::vector<DamageRequest> requests;
     std::unique_ptr<DebrisWorld> world;
     std::uint32_t tick = 0;
@@ -307,13 +365,6 @@ struct DestructionSystem::Impl {
     void build_bodies(Object& o) {
         DebrisWorld& w = ensure_world();
         auto& c = *o.c;
-        const std::uint8_t stage = c.stage;
-        if (stage != static_cast<std::uint8_t>(Comp::DestructionStage::Settled)) {
-            c.runtime_ground = w.add_ground(static_cast<float>(c.ground_y_mm) * 0.001f,
-                                            static_cast<float>(c.origin_mm[0]) * 0.001f,
-                                            static_cast<float>(c.origin_mm[2]) * 0.001f,
-                                            kGroundHalfExtentM);
-        }
         for (std::uint32_t i = 0; i < o.set->fragments.size(); ++i) {
             auto& r = c.fragments[i];
             r.runtime_body = 0;
@@ -331,7 +382,9 @@ struct DestructionSystem::Impl {
                 }
                 dequantise_quat(r.rot_q, rot);
             }
-            r.runtime_body = w.add_box(make_box(*o.set, i, pos, rot), false);
+            auto box = make_box(*o.set, i, pos, rot);
+            box.owner = {ContactKind::Destructible, c.stable_id, static_cast<std::uint8_t>(i)};
+            r.runtime_body = w.add_box(box, false);
             if (state == Comp::FragmentState::Free && r.runtime_body != 0) {
                 const float lin[3] = {static_cast<float>(r.lin_vel_mm_s[0]) * 0.001f,
                                       static_cast<float>(r.lin_vel_mm_s[1]) * 0.001f,
@@ -348,6 +401,142 @@ struct DestructionSystem::Impl {
     void ensure_bodies(Object& o) {
         if (!o.c->bodies_ready) {
             build_bodies(o);
+        }
+    }
+
+    void sync_avatars() {
+        std::erase_if(capsules, [&](const auto& entry) {
+            const auto it = avatars.find(entry.first);
+            const auto& old = entry.second.proxy;
+            if (free_count == 0 || it == avatars.end() || it->second.radius_mm != old.radius_mm ||
+                it->second.half_height_mm != old.half_height_mm) {
+                world->remove(entry.second.handle);
+                return true;
+            }
+            return false;
+        });
+        if (free_count == 0) {
+            return;
+        }
+        for (const auto& [id, proxy] : avatars) {
+            const auto it = capsules.find(id);
+            if (it != capsules.end()) {
+                world->move_avatar(it->second.handle, proxy);
+            } else if (const auto body = world->add_avatar(proxy); body != 0) {
+                capsules.emplace(id, Capsule{proxy, body});
+            }
+        }
+    }
+
+    std::set<Tile> active_tiles(std::span<const Object> objects) {
+        std::set<Tile> tiles;
+        for (const auto& o : objects) {
+            auto& c = *o.c;
+            if (!c.bodies_ready || c.stage_value() == Comp::DestructionStage::Intact) {
+                continue;
+            }
+            bool active = false;
+            for (const auto& r : c.fragments) {
+                if (r.state != static_cast<std::uint8_t>(Comp::FragmentState::Free) ||
+                    r.runtime_body == 0) {
+                    continue;
+                }
+                active = true;
+                const auto center = world->center_mm(r.runtime_body);
+                // The margin covers even a 4 m half-extent box and its launch
+                // step. Include the sweep for fast pieces restored in flight.
+                constexpr std::int32_t margin = 12000;
+                const auto x_end = center[0] + r.lin_vel_mm_s[0] / 30;
+                const auto z_end = center[2] + r.lin_vel_mm_s[2] / 30;
+                const auto x_start = tile_origin(std::min(center[0], x_end) - margin);
+                const auto z_start = tile_origin(std::min(center[2], z_end) - margin);
+                for (auto x = x_start; x <= std::max(center[0], x_end) + margin;
+                     x += Destruction::kTerrainTileMm) {
+                    for (auto z = z_start; z <= std::max(center[2], z_end) + margin;
+                         z += Destruction::kTerrainTileMm) {
+                        tiles.emplace(x, z);
+                    }
+                }
+            }
+            if (height_sampler || !active) {
+                world->remove(c.runtime_ground);
+                c.runtime_ground = 0;
+            } else if (c.runtime_ground == 0) {
+                c.runtime_ground = world->add_ground(static_cast<float>(c.ground_y_mm) * 0.001f,
+                                                     static_cast<float>(c.origin_mm[0]) * 0.001f,
+                                                     static_cast<float>(c.origin_mm[2]) * 0.001f,
+                                                     kGroundHalfExtentM);
+            }
+        }
+        return tiles;
+    }
+
+    void sync_terrain(const std::set<Tile>& tiles) {
+        std::erase_if(terrain, [&](const auto& entry) {
+            if (terrain_dirty || !tiles.contains(entry.first)) {
+                world->remove(entry.second);
+                return true;
+            }
+            return false;
+        });
+        terrain_dirty = false;
+        if (height_sampler) {
+            for (const auto& tile : tiles) {
+                if (!terrain.contains(tile)) {
+                    const auto handle = world->add_terrain(tile.first, tile.second, height_sampler);
+                    if (handle != 0) {
+                        terrain.emplace(tile, handle);
+                    }
+                }
+            }
+        }
+    }
+
+    void process_impacts(std::span<Object> objects, std::vector<DebrisImpact>& output) {
+        const auto contacts = world->step();
+        // At most one request per target and tick. Ties follow stable contact order.
+        std::map<std::uint64_t, const DebrisImpact*> strongest;
+        for (const auto& hit : contacts) {
+            if (hit.target.kind != ContactKind::Destructible ||
+                hit.source.stable_id == hit.target.stable_id ||
+                hit.impulse_milli_ns < Destruction::kStructureDamageMilliNs) {
+                continue;
+            }
+            const auto* target = find_object(objects, hit.target.stable_id);
+            const auto* source = find_object(objects, hit.source.stable_id);
+            // Damage flows only toward less damaged stages. A broken object can
+            // never be a chain target, nor can a loose piece or frozen rubble.
+            if (!target || !source || target->c->stage >= source->c->stage ||
+                target->c->fragment_state(hit.target.fragment) != Comp::FragmentState::Attached) {
+                continue;
+            }
+            auto& best = strongest[hit.target.stable_id];
+            if (!best || best->impulse_milli_ns < hit.impulse_milli_ns) {
+                best = &hit;
+            }
+        }
+        for (const auto& hit : contacts) {
+            auto event = hit;
+            event.tick = tick;
+            const auto damage = hit.impulse_milli_ns / 1000;
+            const auto best = strongest.find(hit.target.stable_id);
+            if (best != strongest.end() && best->second == &hit) {
+                event.damage = damage;
+                DamageRequest request;
+                request.stable_id = hit.target.stable_id;
+                request.amount = damage;
+                std::copy(hit.position_mm.begin(), hit.position_mm.end(), request.hit_mm);
+                std::copy(hit.normal_milli.begin(), hit.normal_milli.end(), request.dir_milli);
+                requests.push_back(request);
+            } else if (hit.target.kind == ContactKind::Avatar &&
+                       hit.impulse_milli_ns >= Destruction::kAvatarDamageMilliNs) {
+                event.damage = damage;
+            }
+            if (output.size() < kMaxDestructionEvents) {
+                output.push_back(event);
+            } else {
+                ++dropped_events;
+            }
         }
     }
 
@@ -640,6 +829,7 @@ struct DestructionSystem::Impl {
             }
             req.radius_mm = spheres[i].radius_mm;
             if (carve_hook(req)) {
+                terrain_dirty = true;
                 c.carve_applied_mask = static_cast<std::uint8_t>(c.carve_applied_mask | (1u << i));
             } else {
                 ++c.carve_retries;
@@ -681,6 +871,20 @@ void DestructionSystem::set_carve_hook(CarveHook hook) {
     m_impl->carve_hook = std::move(hook);
 }
 
+void DestructionSystem::set_terrain_height_sampler(Destruction::TerrainHeightSampler sampler) {
+    m_impl->height_sampler = std::move(sampler);
+    m_impl->terrain_dirty = true;
+}
+
+void DestructionSystem::set_avatar_proxies(std::span<const AvatarProxy> proxies) {
+    m_impl->avatars.clear();
+    for (const auto& proxy : proxies) {
+        if (proxy.radius_mm > 0 && proxy.half_height_mm > 0) {
+            m_impl->avatars.emplace(proxy.stable_id, proxy);
+        }
+    }
+}
+
 void DestructionSystem::queue_damage(const DamageRequest& request) {
     m_impl->requests.push_back(request);
 }
@@ -701,6 +905,7 @@ void DestructionSystem::invalidate_view(Comp::DestructibleComponent& c) {
 
 void DestructionSystem::clear_events() {
     m_events.clear();
+    m_impacts.clear();
     m_impl->dropped_events = 0;
 }
 
@@ -750,13 +955,8 @@ void DestructionSystem::tick(entt::registry& registry, std::uint32_t tick) {
                              return a.stable_id < b.stable_id;
                          });
         for (const auto& req : im.requests) {
-            const auto it = std::lower_bound(
-                objects.begin(),
-                objects.end(),
-                req.stable_id,
-                [](const Object& o, std::uint64_t id) { return o.c->stable_id < id; });
-            if (it != objects.end() && it->c->stable_id == req.stable_id) {
-                im.apply_damage(*it, req);
+            if (auto* object = find_object(objects, req.stable_id)) {
+                im.apply_damage(*object, req);
             }
         }
         im.requests.clear();
@@ -781,8 +981,21 @@ void DestructionSystem::tick(entt::registry& registry, std::uint32_t tick) {
         return;
     }
 
-    // D. Step the private world one fixed tick.
-    im.world->step();
+    // D. Finish all carves before sampling. Nearby intact objects need collision
+    // bodies even if no damage request has ever referenced them.
+    const auto tiles = im.active_tiles(objects);
+    im.sync_terrain(tiles);
+    im.sync_avatars();
+    for (auto& o : objects) {
+        if (o.c->stage_value() == Comp::DestructionStage::Intact) {
+            if (overlaps_tiles(o, tiles)) {
+                im.ensure_bodies(o);
+            } else if (o.c->bodies_ready) {
+                invalidate_view(*o.c);
+            }
+        }
+    }
+    im.process_impacts(objects, m_impacts);
 
     // E. Read poses back, freeze settled/aged debris, drop lost pieces.
     for (auto& o : objects) {
@@ -808,7 +1021,10 @@ void DestructionSystem::tick(entt::registry& registry, std::uint32_t tick) {
                 im.emit(DestructionEventType::FragmentLost, o, static_cast<std::uint8_t>(i), 0);
                 continue;
             }
-            if (r.pos_mm[1] < c.ground_y_mm - kLostBelowGroundMm) {
+            const auto center = im.world->center_mm(r.runtime_body);
+            const auto surface =
+                im.height_sampler ? im.height_sampler(center[0], center[2]) : c.ground_y_mm;
+            if (static_cast<std::int64_t>(center[1]) + kLostBelowGroundMm < surface) {
                 im.world->remove(r.runtime_body);
                 r.runtime_body = 0;
                 r.state = static_cast<std::uint8_t>(Comp::FragmentState::Culled);

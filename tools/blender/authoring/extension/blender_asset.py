@@ -75,8 +75,9 @@ def validate_collection(scene, collection, require_ids=True):
     if scene.unit_settings.scale_length != 1:
         raise ValueError("This geometry profile requires scene unit scale 1 (meters)")
     objects = set(collection.all_objects)
-    if not objects or not any(obj.type == "MESH" for obj in objects):
-        raise ValueError("The asset collection needs mesh geometry")
+    if not any(obj.type == "MESH" or (obj.type == "EMPTY" and obj.name.startswith("slot:"))
+               for obj in objects):
+        raise ValueError("The asset collection needs mesh geometry or slot empties")
     referenced = dependencies(collection)
     for data in referenced:
         if isinstance(data, (bpy.types.Sound, bpy.types.Speaker, bpy.types.Text, bpy.types.Scene,
@@ -223,6 +224,8 @@ def validate_prefab_materials(collection):
 
 def capture(scene, collection, project, revision, guard, guard_hash, *, prefab=False):
     profile, _ = validate_collection(scene, collection)
+    if not prefab and not any(obj.type == "MESH" for obj in collection.all_objects):
+        raise ValueError("Use the static prefab profile for slot empties")
     if prefab:
         if profile != "static":
             raise ValueError("Use the geometry profile for character assets")
