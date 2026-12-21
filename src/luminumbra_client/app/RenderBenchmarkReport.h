@@ -359,6 +359,19 @@ inline void add_distributions(nlohmann::json& report, SampleRing& ring) {
                 metrics[metric].push_back(*value);
         }
         add_far_render_metrics(row, sample.far_render);
+        const auto& stats = sample.instances;
+        row["cpu_static_prop_ms"] = sample.prop_submit_ms;
+        row["instance_candidates"] = stats.candidates;
+        row["instance_indirect_calls"] = stats.indirect_calls;
+        row["instance_direct_calls"] = stats.direct_calls;
+        row["instance_culling"] = nullptr;
+        if (stats.has_readback) {
+            row["instance_culling"] = {{"source_frame", stats.source_frame},
+                                       {"visible", stats.completed.visible},
+                                       {"frustum_rejected", stats.completed.frustum},
+                                       {"hiz_tested", stats.completed.tested},
+                                       {"hiz_rejected", stats.completed.occluded}};
+        }
         row["gpu_timer_unavailable"] = nlohmann::json::object();
         if (!sample.gpu)
             row["gpu_timer_unavailable"]["frame"] = sample.gpu_unavailable;

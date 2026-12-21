@@ -14,6 +14,8 @@
 
 #include "dual_backend_diligent.h"
 
+#include "rendering/rhi/diligent/InstanceDraw.h"
+
 #include "Buffer.h"
 #include "DeviceContext.h"
 #include "EngineFactoryOpenGL.h"
@@ -33,6 +35,9 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include <cstring>
+#include <fstream>
+#include <numeric>
+#include <sstream>
 
 namespace luminumbra_test {
 
@@ -250,6 +255,57 @@ bool RenderWithDevice(IRenderDevice* device,
         return false;
     }
 
+    // Run the production culler before the calibration draw on both backends.
+    // A rejected second instance leaves a zero tail on fixed-count drivers.
+    namespace Rendering = Luminumbra::Rendering;
+    std::ifstream file(LUMINUMBRA_SOURCE_ROOT "/res/shaders/instance_cull.comp");
+    std::ostringstream kernel;
+    kernel << file.rdbuf();
+    Rendering::CullView visibility;
+    visibility.planes[0] = {-1, 0, 0, 2};
+    std::array<Rendering::CullInstance, 2> items{};
+    items[1].slot = 1;
+    items[1].model[3].x = 100;
+    Rendering::CullGroup family;
+    family.radius = 1;
+    for (auto& level : family.levels) {
+        level.indices = static_cast<Uint32>(mesh.size());
+        level.sphere.w = 1;
+    }
+    const std::array bins{Rendering::CullBin{0, 2}};
+    const std::array history{-1, -1};
+    TextureDesc sky;
+    sky.Name = "empty depth history";
+    sky.Type = RESOURCE_DIM_TEX_2D;
+    sky.Width = sky.Height = 1;
+    sky.Format = TEX_FORMAT_R32_FLOAT;
+    sky.BindFlags = BIND_SHADER_RESOURCE;
+    RefCntAutoPtr<ITexture> empty;
+    device->CreateTexture(sky, nullptr, &empty);
+    auto* depth = empty ? empty->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE) : nullptr;
+    Rendering::Rhi::DiligentBackend::InstanceDraw indirect;
+    if (!file || !indirect.dispatch(*device, *context, kernel.str().c_str(), visibility,
+                                    items, std::span(&family, 1), bins, history, depth, depth)) {
+        out.diagnostic = "Instance culling failed";
+        return false;
+    }
+    std::vector<Uint32> indices(mesh.size());
+    std::iota(indices.begin(), indices.end(), 0u);
+    BufferDesc ib;
+    ib.Name = "cube indices";
+    ib.BindFlags = BIND_INDEX_BUFFER;
+    ib.Size = indices.size() * sizeof(Uint32);
+    ib.Usage = USAGE_IMMUTABLE;
+    BufferData data;
+    data.pData = indices.data();
+    data.DataSize = ib.Size;
+    RefCntAutoPtr<IBuffer> index_buffer;
+    device->CreateBuffer(ib, &data, &index_buffer);
+    if (!index_buffer) {
+        out.diagnostic = "CreateBuffer (index) failed";
+        return false;
+    }
+
     TextureDesc rt_desc;
     rt_desc.Name = "cube color RT";
     rt_desc.Type = RESOURCE_DIM_TEX_2D;
@@ -294,10 +350,11 @@ bool RenderWithDevice(IRenderDevice* device,
                               RESOURCE_STATE_TRANSITION_MODE_TRANSITION,
                               SET_VERTEX_BUFFERS_FLAG_RESET);
 
-    DrawAttribs draw;
-    draw.NumVertices = static_cast<Uint32>(mesh.size());
-    draw.Flags = DRAW_FLAG_VERIFY_ALL;
-    context->Draw(draw);
+    context->SetIndexBuffer(index_buffer, 0, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    if (!indirect.submit(*device, *context, 0)) {
+        out.diagnostic = "Indexed indirect submission unsupported";
+        return false;
+    }
 
     TextureDesc stg_desc = rt_desc;
     stg_desc.Name = "cube staging";
@@ -318,7 +375,39 @@ bool RenderWithDevice(IRenderDevice* device,
     copy.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
     context->CopyTexture(copy);
 
-    context->WaitForIdle(); // ensure the readback copy has completed
+    // Pixel equality alone cannot tell whether an extra cube was submitted.
+    BufferDesc result_desc;
+    result_desc.Name = "instance counters staging";
+    result_desc.Usage = USAGE_STAGING;
+    result_desc.CPUAccessFlags = CPU_ACCESS_READ;
+    result_desc.Size = sizeof(Rendering::CullCounters) + sizeof(Uint32);
+    RefCntAutoPtr<IBuffer> result;
+    device->CreateBuffer(result_desc, nullptr, &result);
+    if (!result) {
+        out.diagnostic = "CreateBuffer (instance counters staging) failed";
+        return false;
+    }
+    context->CopyBuffer(indirect.counters(),
+                        0,
+                        RESOURCE_STATE_TRANSITION_MODE_TRANSITION,
+                        result,
+                        0,
+                        result_desc.Size,
+                        RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    context->WaitForIdle();
+    void* counters = nullptr;
+    context->MapBuffer(result, MAP_READ, MAP_FLAG_DO_NOT_WAIT, counters);
+    if (!counters) {
+        out.diagnostic = "Unable to read instance counts";
+        return false;
+    }
+    std::array<Uint32, 5> observed{};
+    std::memcpy(observed.data(), counters, sizeof(observed));
+    context->UnmapBuffer(result, MAP_READ);
+    if (observed != std::array<Uint32, 5>{1, 1, 0, 0, 1}) {
+        out.diagnostic = "Expected one compacted cube and one frustum rejection";
+        return false;
+    }
 
     MappedTextureSubresource mapped;
     context->MapTextureSubresource(staging, 0, 0, MAP_READ, MAP_FLAG_NONE, nullptr, mapped);
