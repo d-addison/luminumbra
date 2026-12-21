@@ -1112,11 +1112,10 @@ add_executable(soundscape_test
     audio/soundscape_test.cpp
     ../src/luminumbra_client/audio/Soundscape.cpp
     ../src/luminumbra_common/authoring/VariationSet.cpp
-    ../src/luminumbra_common/core/FilesystemPath.cpp
 )
 target_compile_definitions(soundscape_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_include_directories(soundscape_test PRIVATE ../include ../src)
-target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json)
+target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
 
 # world-dressing placement determinism. Compiles the
