@@ -1161,10 +1161,21 @@ level. Distant clusters of buildings and rocks draw as engine-built merged
 proxies (HLOD), one mesh and material set per cluster, until the camera
 comes close enough to need the parts. Proxies are presentation only.
 
-The renderer reports the visible-instance LOD histogram and the average
-submitted triangles per visible instance. A reference scene fails the
-quality gate when that average exceeds **800**. This is a deterministic count,
-not a timing.
+The developer console GPU profiler and the frame recorder's
+`render_pass.model_detail` show static prop counts for the camera's
+`gbuffer` and `glass` passes and for each entry in `shadow_cascades`.
+The five `lod_histogram` bins run from LOD0 to LOD4 and reflect the resident
+mesh after fallback. A tree billboard contributes two triangles at LOD3.
+Each merged cluster contributes one `merged_proxies` instance in place of
+its members. Multiple primitives of an authored placement contribute all
+their triangles and one instance per pass.
+
+Each world visual sweep cell records the same counts. The sweep and strict
+visual critique fail when either camera pass exceeds **800** submitted
+triangles per visible instance. Both compare the triangle count directly
+with `800 * visible_instances`. Empty passes report zero. Shadow counts
+describe work submitted to each light view separately, including casters
+outside the camera frustum. Reused cascades report zero submissions.
 
 #### Placed cluster imports
 

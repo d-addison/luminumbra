@@ -1,5 +1,7 @@
+#include "ClusterLodFixture.h"
 #include "app/KitGroundDraws.h"
 #include "rendering/ClusterLod.h"
+#include "rendering/ModelDetailJson.h"
 
 #include <algorithm>
 #include <glm/ext/matrix_clip_space.hpp>
@@ -11,61 +13,7 @@
 namespace {
 using namespace Luminumbra;
 using namespace Luminumbra::Rendering;
-
-// Subdivide each octahedron face once. Independent corners exercise the position weld.
-std::shared_ptr<const StaticMesh> Stone(bool broken) {
-    auto mesh = std::make_shared<StaticMesh>();
-    mesh->identity = broken ? "rubble" : "stone";
-    mesh->bounds = {{-1, -1, -1}, {1, broken ? .1 : 1.0, 1}};
-    const auto vertex = [&](glm::vec3 point) {
-        if (broken && point.y > 0) {
-            point.y *= .1f;
-        }
-        const auto normal = glm::normalize(point);
-        mesh->indices.push_back(static_cast<std::uint32_t>(mesh->vertices.size()));
-        mesh->vertices.push_back({{point.x, point.y, point.z}, {normal.x, normal.y, normal.z}, {}});
-    };
-    for (float x : {-1.f, 1.f}) {
-        for (float y : {-1.f, 1.f}) {
-            for (float z : {-1.f, 1.f}) {
-                glm::vec3 a(x, 0, 0), b(0, y, 0), c(0, 0, z);
-                if (x * y * z < 0) {
-                    std::swap(b, c);
-                }
-                const auto ab = glm::normalize(a + b);
-                const auto bc = glm::normalize(b + c);
-                const auto ca = glm::normalize(c + a);
-                for (auto p : {a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca}) {
-                    vertex(p);
-                }
-            }
-        }
-    }
-    return mesh;
-}
-
-constexpr std::size_t kBudget = 24;
-
-std::shared_ptr<StaticDrawSnapshot> Reference() {
-    auto scene = std::make_shared<StaticDrawSnapshot>();
-    scene->revision = 1;
-    const auto stone = Stone(false);
-    for (int i = 0; i < 3; ++i) {
-        auto& draw = scene->draws.emplace_back();
-        draw.key = {"part_" + std::to_string(i), "body", 0};
-        draw.mesh = stone;
-        auto material = std::make_shared<StaticMaterial>();
-        material->identity = i == 0 ? "masonry" : "rock";
-        material->base_color = {i == 0 ? .8 : .2, .5, .3, 1};
-        draw.material_id = material->identity;
-        draw.material = std::move(material);
-        draw.model[12] = 3 * (i - 1);
-        draw.model[14] = -8;
-        draw.normal = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-        draw.world_bounds = {{draw.model[12] - 1, -1, -9}, {draw.model[12] + 1, 1, -7}};
-    }
-    return scene;
-}
+using namespace Luminumbra::TestSupport::Cluster;
 
 std::optional<ClusterProxy> Bake(const StaticDrawSnapshot& scene) {
     std::vector<const StaticDraw*> parts;
@@ -73,6 +21,46 @@ std::optional<ClusterProxy> Bake(const StaticDrawSnapshot& scene) {
         parts.push_back(&draw);
     }
     return BuildClusterProxy(parts, kBudget);
+}
+
+TEST(ClusterLod, ModelDetailGateUsesExactCountsPerPass) {
+    ModelDetailFrame frame;
+    auto& camera = frame.gbuffer;
+    EXPECT_FALSE(camera.over_budget());
+    EXPECT_DOUBLE_EQ(camera.triangles_per_visible_instance(), 0);
+    camera.submit(3, 2400, 8192);
+    EXPECT_TRUE(camera.over_budget());
+    EXPECT_DOUBLE_EQ(camera.triangles_per_visible_instance(), 2400);
+    EXPECT_EQ(camera.submitted_triangles, 19'660'800u);
+    EXPECT_EQ(camera.visible_instances(), 8192u);
+
+    // One expensive placement and nine far ones cost exactly 800 each on average.
+    camera = {};
+    camera.submit(3, 2400);
+    camera.submit(4, 600, 7);
+    camera.submit(2, 800);
+    ModelDetailStats merged;
+    merged.merged_proxies = 1;
+    merged.submitted_triangles = 600;
+    camera.merge(merged);
+    EXPECT_DOUBLE_EQ(camera.triangles_per_visible_instance(), 800);
+    EXPECT_FALSE(camera.over_budget());
+    ++camera.submitted_triangles;
+    EXPECT_TRUE(camera.over_budget());
+    frame.glass.submit(0, 2);
+    frame.shadow_cascades.front().submit(2, 1000, 3);
+    const nlohmann::json report = frame;
+    const auto& row = report.at("gbuffer");
+    EXPECT_EQ(row.at("lod_histogram"), nlohmann::json::array({0, 0, 1, 1, 7}));
+    EXPECT_EQ(row.at("merged_proxies"), 1);
+    EXPECT_EQ(row.at("visible_instances"), 10);
+    EXPECT_EQ(row.at("submitted_triangles"), 8001);
+    EXPECT_EQ(row.at("triangles_per_visible_instance"), 800.1);
+    EXPECT_EQ(row.at("over_budget"), true);
+    EXPECT_EQ(report.at("glass").at("triangles_per_visible_instance"), 2);
+    const auto& shadows = report.at("shadow_cascades");
+    EXPECT_EQ(shadows.front().at("submitted_triangles"), 3000);
+    EXPECT_EQ(shadows.back().at("visible_instances"), 0);
 }
 
 TEST(ClusterLod, CanonicalBytesIncludeGeometryPaletteAndMeasuredError) {

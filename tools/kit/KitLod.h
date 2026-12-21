@@ -1,5 +1,6 @@
 #pragma once
 
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "luminumbra_common/authoring/StaticPropLod.h"
 
 #include <array>
@@ -34,7 +35,14 @@ struct LodMeasurement {
     std::vector<LodPrimitive> draws;
 };
 
+struct LodSurface {
+    Authoring::LMeshMaterial material;
+    Authoring::LMeshGlass glass;
+    Authoring::LMeshMaps maps;
+};
+
 struct LodBuild {
+    LodSurface surface;
     // Manifest mode compiles the very bytes checked by LoadAssetKit.
     std::span<const std::uint8_t> source;
     bool authoredWind = false;
@@ -55,7 +63,8 @@ double MeasureDeviation(std::span<const LodVertex> vertices,
 bool WriteStaticMesh(const std::string& path,
                      std::span<const LodVertex> vertices,
                      std::span<const std::uint32_t> indices,
-                     bool windStream);
+                     bool windStream,
+                     const LodSurface& surface);
 
 bool GenerateLods(const std::string& basePath,
                   std::span<const LodVertex> vertices,

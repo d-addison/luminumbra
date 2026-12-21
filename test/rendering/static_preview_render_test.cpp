@@ -464,6 +464,30 @@ TEST_F(StaticPreviewRender, FinishTagsPreserveModerateGlowAcrossTheBloomThreshol
     }
 }
 
+TEST_F(StaticPreviewRender, EmissionProfileDrivesHdrInDarknessWithoutStackingSourceStrength) {
+    Luminumbra::TestSupport::GlowFixture fixture;
+    auto source = std::make_shared<StaticMaterial>(*fixture.levels.front());
+    source->emissive_strength = 3;
+    fixture.levels.front() = source;
+    fixture.profile["linear_rgb"] = {1., .5, 0.};
+    StaticRenderOptions options;
+    options.rig.sun_color = {};
+    options.rig.sky_ambient = {};
+    const auto render = [&](int intensity) {
+        fixture.profile["intensity"] = intensity;
+        auto lamp = std::make_shared<StaticMaterial>(fixture.admit().material(0, 0));
+        return renderer->Render(OrthographicView(), Scene(lamp, MaskedTile()), options);
+    };
+    const auto dark = render(0);
+    EXPECT_FLOAT_EQ(AuthoredSurface(79)[0], 0);
+    const auto lit = render(6);
+    const auto hdr = AuthoredSurface(79);
+    EXPECT_FLOAT_EQ(hdr[0], 6);
+    EXPECT_FLOAT_EQ(hdr[1], 3);
+    EXPECT_FLOAT_EQ(hdr[2], 0);
+    EXPECT_GT(TileRed(lit, 79), TileRed(dark, 79) + 150);
+}
+
 TEST_F(StaticPreviewRender, MaskedHdrTileBloomsAcrossTheUnlitEdge) {
     const auto mesh = MaskedTile();
     auto lamp = Material();

@@ -42,6 +42,7 @@ import lighting_baseline  # noqa: E402  (lighting baseline detectors, issue #245
 # Every threshold is pinned by a fixture in tools/test_visual_critique.py. Do
 # not retune one without updating its evidence-backed fixture.
 T = {
+    "triangles_per_visible_instance": 800,
     "plant_saturation_max": 0.65,  # provisional mean HSV saturation on masked bark and leaves
     "black_frac_dead": 0.92,        # >92% near-black => dead/black frame (night dome was once fully unlit)
     "near_black": 14,               # luma <= this counts as "near black"
@@ -105,6 +106,7 @@ T = {
 # new flag must be consciously added here to gain blocking power, and so the
 # fixture test can assert the set is complete.
 HARD_FLAGS = {
+    "TRIANGLES_PER_VISIBLE_INSTANCE",
     "PLANT_OVERSATURATED",
     "DEAD_BLACK_FRAME",
     "FLAT_DARK_NO_DETAIL",
@@ -581,6 +583,24 @@ def analyze_cell(path, m):
     res["file"] = os.path.basename(path)
     return res
 
+def model_detail_excess(detail):
+    """Recompute the camera pass verdict from counts, independent of display rounding."""
+    excess = []
+    for name in ("gbuffer", "glass"):
+        row = detail[name]
+        histogram = row["lod_histogram"]
+        proxies = row["merged_proxies"]
+        visible = row["visible_instances"]
+        triangles = row["submitted_triangles"]
+        if (not isinstance(histogram, list) or len(histogram) != 5
+                or any(type(n) is not int or n < 0 for n in (*histogram, proxies, visible, triangles))
+                or sum(histogram) + proxies != visible):
+            raise ValueError(f"Invalid model detail counts for {name}")
+        if triangles > T["triangles_per_visible_instance"] * visible:
+            excess.append(name)
+    return excess
+
+
 def analyze_array(a, m):
     """Pure-numpy objective critique of one cell. `a` is an HxWx3 float32 RGB
     array (0..255); `m` is the manifest cell dict (labels + engine counters).
@@ -603,6 +623,12 @@ def analyze_array(a, m):
         "ground_luma": float(luma(region(a,"ground")).mean()),
         "ground_detail_energy": detail_energy(luma(region(a,"ground"))),
     }
+    # Legacy sweeps and standalone images may predate submission telemetry.
+    if "model_detail" in m:
+        excess = model_detail_excess(m["model_detail"])
+        metrics["model_detail_over_budget"] = excess
+        if excess:
+            flags.append("TRIANGLES_PER_VISIBLE_INSTANCE")
     band_metrics, band_flags = capture_band_metrics(a, m)
     metrics.update(band_metrics)
     flags.extend(sorted(band_flags))
@@ -767,7 +793,7 @@ def analyze_array(a, m):
     return {"file": (os.path.basename(m["file"]) if m.get("file") else None),
             "label": {k: m.get(k) for k in
             ("season","tod","angle","weather","feature")}, "metrics": metrics,
-            "engine": {k: m.get(k) for k in ("foliage_draws","particle_draws",
+            "engine": {k: m.get(k) for k in ("model_detail","foliage_draws","particle_draws",
             "lightning_active","cloud_coverage","water_like_ratio","mean_luminance")},
             "flags": flags}
 

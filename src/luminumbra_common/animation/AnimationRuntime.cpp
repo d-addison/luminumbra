@@ -1,6 +1,7 @@
 #include "AnimationRuntime.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -153,9 +154,10 @@ void SampleTrack(const ClipTrack& track, float time, float* out) {
     const bool cubic = track.interpolation == AnimInterpolation::CubicSpline;
     const size_t stride = size_t(comps) * (cubic ? 3u : 1u);
     const size_t offset = cubic ? comps : 0;
-    if (keyCount == 0 || comps != (track.targetType == AnimTargetType::Rotation ? 4u : 3u) ||
-        track.values.size() != uint64_t(keyCount) * stride)
+    if (keyCount == 0 || !ValidTrackShape(static_cast<uint32_t>(track.targetType), comps) ||
+        track.values.size() != uint64_t(keyCount) * stride) {
         return;
+    }
 
     if (time <= track.times.front() || keyCount == 1) {
         for (uint32_t c = 0; c < comps; ++c)
@@ -194,10 +196,15 @@ void SampleTrack(const ClipTrack& track, float time, float* out) {
         if (track.targetType == AnimTargetType::Rotation)
             NormalizeQuat(out);
     } else if (track.targetType == AnimTargetType::Rotation) {
-        if (track.interpolation == AnimInterpolation::Linear)
+        if (track.interpolation == AnimInterpolation::Linear) {
             SlerpQuat(a, b, u, out);
-        else
+        } else {
             NlerpQuat(a, b, u, out);
+        }
+    } else if (track.targetType == AnimTargetType::Weights) {
+        for (uint32_t c = 0; c < comps; ++c) {
+            out[c] = Lerp(a[c], b[c], u);
+        }
     } else {
         LerpVec3(a, b, u, out);
     }
@@ -215,6 +222,7 @@ int32_t FindJointIndex(const Skeleton& skeleton, uint32_t nameHash) {
 
 Skeleton BuildSkeleton(const SkinnedMeshAsset& asset) {
     Skeleton skeleton;
+    skeleton.morph = BindMorphTargets(asset.morphTargets);
     skeleton.joints.resize(asset.joints.size());
     for (size_t j = 0; j < asset.joints.size(); ++j) {
         const Lms2Joint& src = asset.joints[j];
@@ -249,6 +257,7 @@ AnimationClip BuildClip(const AnimClipAsset& asset) {
 
 Pose MakeBindPose(const Skeleton& skeleton) {
     Pose pose;
+    pose.morphWeights = skeleton.morph.defaults;
     pose.joints.resize(skeleton.joints.size());
     for (size_t j = 0; j < skeleton.joints.size(); ++j) {
         pose.joints[j] = skeleton.joints[j].bindPose;
@@ -260,18 +269,32 @@ Pose SamplePose(const Skeleton& skeleton, const AnimationClip& clip, float time)
     Pose pose = MakeBindPose(skeleton);
 
     float clamped = std::isnan(time) ? 0.0f : time;
-    if (clamped < 0.0f)
+    if (clamped < 0.0f) {
         clamped = 0.0f;
-    if (clamped > clip.duration)
+    }
+    if (clamped > clip.duration) {
         clamped = clip.duration;
+    }
 
     for (const ClipTrack& track : clip.tracks) {
-        const int32_t jointIndex = FindJointIndex(skeleton, track.jointNameHash);
-        if (jointIndex < 0)
+        if (track.targetType == AnimTargetType::Weights) {
+            if (track.jointNameHash == skeleton.morph.signature &&
+                track.componentCount == skeleton.morph.count && skeleton.morph.count > 0) {
+                std::array<float, kMaxSkinMorphs> values{};
+                SampleTrack(track, clamped, values.data());
+                std::ranges::transform(values, pose.morphWeights.begin(), QuantizeMorphWeight);
+            }
             continue;
+        }
+        const int32_t jointIndex = FindJointIndex(skeleton, track.jointNameHash);
+        if (jointIndex < 0) {
+            continue;
+        }
 
         JointPose& joint = pose.joints[static_cast<size_t>(jointIndex)];
         switch (track.targetType) {
+            case AnimTargetType::Weights:
+                break; // Sampled independently of the joint palette above.
             case AnimTargetType::Translation:
                 SampleTrack(track, clamped, joint.translation);
                 break;
@@ -290,6 +313,11 @@ Pose BlendPoses(const Pose& a, const Pose& b, float alpha) {
     Pose out;
     const size_t count = (a.joints.size() < b.joints.size()) ? a.joints.size() : b.joints.size();
     out.joints.resize(count);
+    for (size_t i = 0; i < out.morphWeights.size(); ++i) {
+        const float start = a.morphWeights[i];
+        const float end = b.morphWeights[i];
+        out.morphWeights[i] = QuantizeMorphWeight((start + (end - start) * alpha) / 255.0f);
+    }
     for (size_t j = 0; j < count; ++j) {
         LerpVec3(
             a.joints[j].translation, b.joints[j].translation, alpha, out.joints[j].translation);
@@ -353,6 +381,12 @@ uint64_t PoseChecksum(const Pose& pose, uint64_t seed) {
         hash = FloatSpanChecksum(joint.translation, 3, hash);
         hash = FloatSpanChecksum(joint.rotation, 4, hash);
         hash = FloatSpanChecksum(joint.scale, 3, hash);
+    }
+    // Retain the established checksum for ordinary and zero-weight poses.
+    if (pose.morphWeights != MorphWeights{}) {
+        for (const auto weight : pose.morphWeights) {
+            hash = (hash ^ weight) * 1099511628211ull;
+        }
     }
     return hash;
 }

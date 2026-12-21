@@ -5207,6 +5207,18 @@ class WorldVisualSweepWiring(unittest.TestCase):
         self.assertIn("if(c.produced&&SkyDeckMissed(c.deck,c.storm,c.angle,c.cloud_coverage))"
                       '{failures.push_back("sky_deck_unjudged:"+c.file);}', source)
 
+    def test_model_detail_detector_uses_the_settled_cell_and_fails_the_sweep(self):
+        capture = block(self.sweep, "if (ok && fb_w > 0 && fb_h > 0)")
+        self.assertIn("pipeline->get_last_render_pass_stats()", capture)
+        self.assertIn("cell.model_detail = stats.model_detail;", capture)
+        self.assertIn('{"model_detail", c.model_detail}', self.sweep)
+        for name in ("gbuffer", "glass"):
+            failure = block(self.sweep, f"if (c.produced && c.model_detail.{name}.over_budget())")
+            self.assertIn(f'failures.push_back("triangles_per_visible_instance:{name}:" + c.file)',
+                          failure)
+        self.assertIn("const bool passed = failures.empty() && produced == cells.size();", self.sweep)
+        self.assertIn("return passed && manifest_written;", self.sweep)
+
     def test_sweep_streams_at_camera_until_residency_with_water_initialization(self):
         main = read(CLIENT / "main_client.cpp")
         anchored = main.split("const bool cam_anchored =", 1)[1].split(";", 1)[0]
@@ -6704,7 +6716,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0x2203abaac558c6a7)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0xbeafb6ab11ca64e8)
+                         0xfc43a8dedd06806d)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -6742,6 +6754,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         inventory = json.loads(read(ROOT / "test/rendering/shader_scenes/scenes.json"))
         self.assertEqual(set(inventory["regression_inputs"]),
                          {"res/shaders/froxel_inject.comp", "res/shaders/water.frag",
+                          "res/shaders/skinned_mesh.vert", "res/shaders/shadow_map.vert",
                           "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():
             self.assertEqual(hashlib.sha256(read(ROOT / path).encode()).hexdigest(), expected)
