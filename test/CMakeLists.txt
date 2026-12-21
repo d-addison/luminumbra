@@ -945,6 +945,16 @@ luminumbra_configure_first_party_target(motion_history_test)
 add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_motion_thresholds.py")
 
+# Render-owned history isolation proof against simulation, replay, and lockstep hashes.
+add_executable(render_history_ownership_test
+    rendering/render_history_ownership_test.cpp)
+target_include_directories(render_history_ownership_test PRIVATE ../src)
+target_compile_definitions(render_history_ownership_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(render_history_ownership_test PRIVATE
+    gtest_main luminumbra_common glm::glm)
+luminumbra_configure_first_party_target(render_history_ownership_test)
+
 # Native sweep deck scoring uses display pixels without a client or GL link.
 add_executable(sky_deck_metrics_test rendering/sky_deck_metrics_test.cpp)
 target_include_directories(sky_deck_metrics_test PRIVATE ../src)
@@ -3396,6 +3406,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     tree_lod_test
     rendering_defaults_test
     motion_history_test
+    render_history_ownership_test
     sky_deck_metrics_test
     sky_band_metrics_test
     water_mesh_audit_test
@@ -3575,6 +3586,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         # Keep every case in the required suite and give its measurement the CPU.
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES RUN_SERIAL TRUE)
+    elseif(_lum_gtest_target STREQUAL render_history_ownership_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES TIMEOUT 30)
     elseif(_lum_gtest_target STREQUAL world_open_refusal_test)
         # Carries the populated 3,600-tick telemetry parity runs, which execute
         # three full simulations per parameter. They take about four minutes each
