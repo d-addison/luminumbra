@@ -33,8 +33,10 @@ from PIL import Image
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "rendering", "acceptance"))
 import capture_repetition  # noqa: E402
 import frame_defects  # noqa: E402  (single-frame detectors, issue #1873)
+import lighting_baseline  # noqa: E402  (lighting baseline detectors, issue #2459)
 
 # --- objective thresholds -----------------------------------------------------
 # Every threshold is pinned by a fixture in tools/test_visual_critique.py. Do
@@ -166,6 +168,8 @@ HARD_FLAGS.update({"SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_R
 # recapture. Use the same camera and weather for the two sides of a comparison.
 HARD_FLAGS.update({"MOON_DISC_MISSING", "NIGHT_HORIZON_BAND", "AURORA_STRAIGHT_EDGE",
                    "STORM_FOG_TINT", "SHRUB_DISC"})
+HARD_FLAGS.update({lighting_baseline.TINT_REGRESSION_FLAG,
+                   lighting_baseline.NIGHT_READABILITY_FLAG})
 
 
 def moon_disc(a, camera, toward):
@@ -608,6 +612,23 @@ def analyze_array(a, m):
     if "ground_y" in m:
         metrics["chunk_edges"], edges = chunk_edge_metrics(a, m.get("camera"), m["ground_y"])
         flags.extend(edges)
+    if m.get("baseline_rgb") is not None:
+        tint_bounds = m.get("tint_bounds") or {}
+        tint = lighting_baseline.detect_tint_regression(
+            a,
+            m["baseline_rgb"],
+            approved=bool(m.get("approved_tint_scene", False)),
+            **tint_bounds,
+        )
+        metrics["tint_regression"] = tint
+        if tint["flag"]:
+            flags.append(tint["flag"])
+    if m.get("require_night_readability"):
+        night_bounds = m.get("night_readability_bounds") or {}
+        readability = lighting_baseline.measure_night_readability(a, **night_bounds)
+        metrics["night_readability"] = readability
+        if readability["flag"]:
+            flags.append(readability["flag"])
     # Brightness-normalized micro-contrast: |Laplacian| / mean-luma is light-independent,
     # so the SAME texture scores identically at noon and dusk (the raw |Laplacian| above
     # scales with luma and spuriously fails dim-but-textured terrain). This is the metric
@@ -844,7 +865,8 @@ def combine(sweep_dir, ai_json):
     return {"objective": obj, "ai": ai, "high_confidence": high}
 
 def analyze_scene(image_path, config=None, weather=None, time_of_day=None, plant_materials=None,
-                  ground_y=None):
+                  ground_y=None, baseline=None, approve_tint_shift=False,
+                  require_night_readability=False):
     """Single-frame critique of one --scene-config capture (scene.ppm/png).
 
     `config` is the scene.json the capture was made from ({"time_of_day": t,
@@ -902,6 +924,21 @@ def analyze_scene(image_path, config=None, weather=None, time_of_day=None, plant
             raise ValueError("insufficient projected ground strips")
         found["metrics"]["chunk_edges"] = metrics
         found["flags"].extend(flags)
+    if baseline is not None:
+        tint = lighting_baseline.detect_tint_regression(
+            pixels, load(baseline), approved=bool(approve_tint_shift)
+        )
+        found["metrics"]["tint_regression"] = tint
+        if tint["flag"]:
+            found["flags"].append(tint["flag"])
+    moon = settings.get("moon_illumination", conf.get("moon"))
+    moonless = (moon is not None and float(moon) <= lighting_baseline.DEFAULT_NIGHT_READABILITY_BOUNDS["moonless_max_moon_illumination"])
+    authored_emission = bool(conf.get("authored_emission", False))
+    if require_night_readability or (meta.get("tod") == "night" and moonless and authored_emission):
+        readability = lighting_baseline.measure_night_readability(pixels)
+        found["metrics"]["night_readability"] = readability
+        if readability["flag"]:
+            found["flags"].append(readability["flag"])
     return {"file": os.path.basename(image_path), "weather": weather,
             "time_of_day": time_of_day, "sun_elevation": sun_elevation,
             "flags": found["flags"], "metrics": found["metrics"]}
@@ -914,6 +951,11 @@ def _scene_main(args, strict):
     parser.add_argument("--plant-materials", help="require this frame's P5 material mask")
     parser.add_argument("--weather")
     parser.add_argument("--ground-y", type=float, help="world height of a flat patch, requires capture manifest")
+    parser.add_argument("--baseline", help="Reference baseline image for tint-regression detection")
+    parser.add_argument("--approve-tint-shift", action="store_true",
+                        help="Exempt an explicitly approved scene from tint-regression blocking")
+    parser.add_argument("--require-night-readability", action="store_true",
+                        help="Enforce moonless-night readability luminance floor on this scene")
     parser.add_argument("--time-of-day",
                         type=lambda value: frame_defects.SWEEP_TIME_OF_DAY["dusk"] if value == "dusk" else float(value),
                         help="Solar time as a day fraction, or dusk (0.25)")
@@ -921,7 +963,9 @@ def _scene_main(args, strict):
     opts = parser.parse_args(args)
     try:
         rep = analyze_scene(opts.image, opts.config, opts.weather, opts.time_of_day,
-                            plant_materials=opts.plant_materials, ground_y=opts.ground_y)
+                            plant_materials=opts.plant_materials, ground_y=opts.ground_y,
+                            baseline=opts.baseline, approve_tint_shift=opts.approve_tint_shift,
+                            require_night_readability=opts.require_night_readability)
     except (OSError, ValueError) as error:
         print(f"scene critique error: {error}", file=sys.stderr)
         sys.exit(2)
