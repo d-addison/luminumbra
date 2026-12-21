@@ -4081,12 +4081,15 @@ void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
         glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
         RenderContext decal_ctx = make_ground_decal_context(camera);
-        if (m_ground_decal_pass->traces_active()) {
-            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-            m_ground_decal_pass->execute(decal_ctx, true);
+        for (const bool trace : {true, false}) {
+            if (trace && !m_ground_decal_pass->traces_active())
+                continue;
+            glBlendFuncSeparate(GL_SRC_ALPHA,
+                                trace ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE,
+                                trace ? GL_ZERO : GL_SRC_ALPHA,
+                                GL_ONE);
+            m_ground_decal_pass->execute(decal_ctx, trace);
         }
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE); // additive trail tint
-        m_ground_decal_pass->execute(decal_ctx);
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
         glEnable(GL_DEPTH_TEST);
