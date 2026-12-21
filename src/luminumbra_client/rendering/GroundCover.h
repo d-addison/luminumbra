@@ -79,6 +79,7 @@ struct GroundCover {
 
     std::vector<CoverCard> cards;
     std::array<CoverRow, 256> rows;
+    std::shared_ptr<const World::BiomeTable> blend_table;
     bool keyed = false;
     std::uint64_t seed = 0;
     std::optional<glm::vec2> spawn;
@@ -90,7 +91,8 @@ struct GroundCover {
                                const World::BiomeTable* biomes,
                                int seed,
                                std::optional<glm::vec2> spawn,
-                               const Client::App::WorldContentKit* kit = nullptr);
+                               const Client::App::WorldContentKit* kit = nullptr,
+                               const Client::App::BiomeScatterBindings* bindings = nullptr);
 };
 
 } // namespace Luminumbra::Rendering

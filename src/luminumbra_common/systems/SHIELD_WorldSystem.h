@@ -657,6 +657,11 @@ public:
     // fall back to the legacy single-material classifier.
     u8 BiomeIdAt(float world_x, float world_z) const;
 
+    // Ground cover snapshots the same local climate margins used for surface palettes.
+    World::BiomeClimateSample BiomeClimateAt(float world_x, float world_z) const;
+    World::BiomeBlend BiomeBlendAt(float world_x, float world_z) const;
+    u8 SurfaceBiomeIdAt(float world_x, float world_z) const;
+
     // environmental-audio reverb profile for the biome at a column.
     // Returns the active biome's reverb when biomes are enabled, else the
     // default profile. Pure function of (seed, params, table).
@@ -664,7 +669,7 @@ public:
 
     //  biome-aware surface material. Given a solid surface sample (its
     // world Y, the column's final terrain height, and the column biome id from
-    // BiomeIdAt), returns the palette material for the band the sample sits in:
+    // SurfaceBiomeIdAt), returns the palette material for the band the sample sits in:
     //   below the waterline -> palette.underwater
     //   depth < 1 m (top)   -> palette.top
     //   depth < 5 m (filler)-> palette.filler
@@ -1889,14 +1894,7 @@ private:
     // ComputeShapedHeightSample reads them) so terrain and biomes agree;
     // temperature/humidity are the new +8/+9 climate noises. Only meaningful
     // when m_biomes_enabled.
-    struct ClimateSample {
-        float continentalness = 0.0f;
-        float erosion = 0.0f;
-        float peaks_valleys = 0.0f;
-        float temperature = 0.0f;
-        float humidity = 0.0f;
-    };
-    ClimateSample ComputeClimateSample(float world_x, float world_z) const;
+    World::BiomeClimate ComputeClimateSample(float world_x, float world_z) const;
 
     // river influence [0, 1] from the +10 noise folded into PV space,
     // ramped across the valleys band. 0 outside the band / rivers disabled.

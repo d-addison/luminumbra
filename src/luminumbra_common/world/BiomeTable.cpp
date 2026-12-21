@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
@@ -12,6 +13,7 @@
 
 #include "nlohmann/json.hpp"
 
+#include "../core/DeterministicRng.h"
 #include "../core/FilesystemPath.h"
 #include "../core/Log.h"
 
@@ -166,7 +168,19 @@ BiomeTable BiomeTable::LoadImpl(const std::filesystem::path& table_path,
         return table;
     }
 
-    WarnUnknownKeys(data, "$", {"schema", "description", "biomes"}, table_path, table.m_warnings);
+    WarnUnknownKeys(data,
+                    "$",
+                    {"schema", "description", "blend_width_m", "biomes"},
+                    table_path,
+                    table.m_warnings);
+    if (data.contains("blend_width_m")) {
+        const auto& width = data.at("blend_width_m");
+        if (!width.is_number() || width < 0 || !std::isfinite(width.get<float>())) {
+            table.m_errors.emplace_back("blend_width_m requires a finite nonnegative number");
+            return table;
+        }
+        table.m_blend_width_m = width.get<float>();
+    }
 
     std::array<bool, 256> id_seen{};
     for (const auto& entry : data["biomes"]) {
@@ -324,6 +338,92 @@ u8 BiomeTable::lookup(float continentalness,
     return kNoBiome;
 }
 
+BiomeBlend BiomeTable::blend(const BiomeClimateSample& climate) const {
+    const auto resolve = [this](const BiomeClimate& c) {
+        return lookup(c[0], c[1], c[2], c[3], c[4]);
+    };
+    const auto& values = climate.values;
+    const u8 primary = resolve(values);
+    BiomeBlend result{primary, kNoBiome, 0, vegetation_for(primary).density};
+    if (primary == kNoBiome || m_blend_width_m == 0) {
+        return result;
+    }
+
+    // In climate space the winner can change by entering an earlier rectangle
+    // or leaving its own. Project onto each such face and use first-match again
+    // just across it, so a hidden row cannot leak through an overlapping one.
+    const float radius = m_blend_width_m * 0.5f;
+    float nearest = radius;
+    const auto consider = [&](float distance, const BiomeClimate& across) {
+        if (distance < nearest) {
+            const u8 other = resolve(across);
+            if (other != primary && other != kNoBiome) {
+                nearest = distance;
+                result.neighbor = other;
+            }
+        }
+    };
+    for (const auto& row : m_biomes) {
+        const std::array ranges{
+            row.continentalness, row.erosion, row.peaks_valleys, row.temperature, row.humidity};
+        if (row.id == primary) {
+            for (std::size_t i = 0; i < ranges.size(); ++i) {
+                const float rate = climate.rates[i];
+                if (!(rate > 0)) {
+                    continue;
+                }
+                auto across = values;
+                if (ranges[i].min > -1) {
+                    across[i] = std::nextafter(ranges[i].min, -1.0f);
+                    consider((values[i] - ranges[i].min) / rate, across);
+                }
+                if (ranges[i].max < 1) {
+                    across[i] = ranges[i].max;
+                    consider((ranges[i].max - values[i]) / rate, across);
+                }
+            }
+            break;
+        }
+
+        // For a corner all violated dimensions must reach their ranges.
+        auto across = values;
+        float distance = 0;
+        for (std::size_t i = 0; i < ranges.size(); ++i) {
+            const auto& range = ranges[i];
+            if (range.contains(values[i])) {
+                continue;
+            }
+            if (!(climate.rates[i] > 0)) {
+                distance = radius;
+                break;
+            }
+            const float edge = std::clamp(values[i], range.min, range.max);
+            across[i] = edge == range.min ? edge : std::nextafter(edge, range.min);
+            distance = std::max(distance, std::abs(values[i] - edge) / climate.rates[i]);
+        }
+        consider(distance, across);
+    }
+    if (result.neighbor != kNoBiome) {
+        result.neighbor_weight = 0.5f * (1 - nearest / radius);
+        result.density = std::lerp(
+            result.density, vegetation_for(result.neighbor).density, result.neighbor_weight);
+    }
+    return result;
+}
+
+u8 BiomeTable::surface_biome(const BiomeBlend& sample, int seed, float x, float z) const {
+    if (sample.neighbor_weight == 0) {
+        return sample.primary;
+    }
+    // One draw per signed metre column, shared by every depth and mesh path.
+    const auto column = [](float coordinate) {
+        return std::bit_cast<u32>(std::floor(coordinate) + 0.0f);
+    };
+    auto rng = luminumbra::core::DeterministicRng::seeded(
+        static_cast<u32>(seed) ^ 0x5355524641434501ull, column(x), column(z));
+    return sample.choose(rng.next_unit());
+}
+
 const BiomeSurfacePalette& BiomeTable::palette_for(u8 biome_id) const {
     if (biome_id < m_id_to_index.size()) {
         const u8 index = m_id_to_index[biome_id];
@@ -388,6 +488,10 @@ u64 BiomeTable::compute_content_hash() const {
         FnvMixValue(hash, biome.palette.filler);
         FnvMixValue(hash, biome.palette.depth);
         FnvMixValue(hash, biome.palette.underwater);
+    }
+    // Preserve the historical stream for omitted and explicit zero widths.
+    if (m_blend_width_m > 0) {
+        FnvMixValue(hash, m_blend_width_m);
     }
     return hash;
 }

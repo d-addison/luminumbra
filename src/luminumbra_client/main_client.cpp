@@ -1217,12 +1217,12 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
         if (fol_ws != nullptr && g_camera) {
             if (!g_app.foliage.loaded) {
                 const bool grass_enabled = foliage->enabled();
-                foliage->load_scatter_set(FoliageDirectory(root_dir) / "scatter_set.json",
-                                          fol_ws->biomes_enabled() ? &fol_ws->biome_table()
-                                                                   : nullptr,
-                                          fol_ws->get_seed(),
-                                          glm::vec2(gameSession->GetMetadata().spawnPoint.x,
-                                                    gameSession->GetMetadata().spawnPoint.z));
+                Luminumbra::Rendering::LoadWorldFoliage(
+                    *foliage,
+                    root_dir / "data",
+                    *fol_ws,
+                    glm::vec2(gameSession->GetMetadata().spawnPoint.x,
+                              gameSession->GetMetadata().spawnPoint.z));
                 foliage->set_enabled(grass_enabled);
                 g_app.foliage.loaded = true;
             }
@@ -6818,10 +6818,7 @@ int main(int argc, char* argv[]) {
                             return ws->StructureOccupiesSurfaceCell(x, z);
                         };
                         dcbs.vegetation_density = [ws](float x, float z) {
-                            return ws->biomes_enabled() ? ws->biome_table()
-                                                              .vegetation_for(ws->BiomeIdAt(x, z))
-                                                              .density
-                                                        : 0.3f;
+                            return ws->biomes_enabled() ? ws->BiomeBlendAt(x, z).density : 0.3f;
                         };
                         dcbs.biome_name = [ws](float x, float z) -> std::string {
                             return ws->biome_table().name_for(ws->BiomeIdAt(x, z));
