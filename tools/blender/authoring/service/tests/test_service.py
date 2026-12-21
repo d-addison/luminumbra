@@ -1839,6 +1839,14 @@ class Formats(unittest.TestCase):
             return struct.pack("<4s8f5I", b"GLS1", .8, ior, width, distance, .1, 1, 1, .4, 0, 0, 0, 1, 0)
 
         self.assertEqual(mesh_info(mesh + glass())["format"], "LMS4")
+        bindings = struct.pack("<4s3I", b"KTX1", 5, 3, 4)
+        for optics in (b"", glass()):
+            self.assertEqual(mesh_info(mesh + bindings + optics)["format"], "LMS4")
+            for bad in (bindings[:-1], b"BAD!" + bindings[4:], bindings[:8] + bytes(8),
+                        struct.pack("<4s3I", b"KTX1", 5, 4, 0),
+                        struct.pack("<4s3I", b"KTX1", 5, 1, 5)):
+                with self.assertRaises(Refusal):
+                    mesh_info(mesh + bad + optics)
         for tail in (glass()[:-1], glass() + b"x", glass(ior=.5), glass(distance=-1),
                      glass(width=3), glass(width=float("nan")), b"GLS2" + glass()[4:]):
             with self.assertRaises(Refusal):

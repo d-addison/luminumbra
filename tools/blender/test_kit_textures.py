@@ -418,8 +418,12 @@ def run(processor, root, render, diligent):
     original = fixture(root)
     check_recompilation(processor, root)
     blobs = process("png")
+    first_mesh = (root / "png.lmesh").read_bytes()
+    assert first_mesh[:4] == b"LMS4"
+    assert struct.unpack_from("<4sIII", first_mesh, -16) == (b"KTX1", 0, 3, 0)
     first_index = (root / "png.lmesh.textures.json").read_bytes()
     assert blobs == process("png"), "non-deterministic compressor"
+    assert first_mesh == (root / "png.lmesh").read_bytes(), "non-deterministic mesh bindings"
     assert first_index == (root / "png.lmesh.textures.json").read_bytes()
     index = json.loads(first_index)
     for i, (kind, blob, row) in enumerate(zip(KINDS, blobs, index["maps"], strict=True)):

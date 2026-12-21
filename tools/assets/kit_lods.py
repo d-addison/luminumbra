@@ -66,9 +66,9 @@ def readback(directory: Path, source: dict, pin: str):
                         or row.get("detail_tier") != part.get("detail_tier", "default")):
                     raise ValueError(f"{mesh}: LOD detail policy mismatch")
                 base_format = info["format"]
-                # LMSH and LMS5 both store the sphere radius after the centre.
+                # Static mesh versions store the sphere radius after the centre.
                 diameter = 2 * struct.unpack_from("<f", data, 24)[0]
-            if (info["format"] not in ("LMSH", "LMS5")
+            if (info["format"] not in ("LMSH", "LMS4", "LMS5")
                     or (generated and info["format"] != base_format)
                     or type(row["triangles"]) is not int
                     or info["triangles"] != row["triangles"]
