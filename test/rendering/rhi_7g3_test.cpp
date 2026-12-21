@@ -65,11 +65,11 @@ struct BatchProbe {
             stream(7, base, n, sizeof(StaticInstanceSurface), "surface");
             GLint tint = 0, variation = 0, step = 0, divisor = 0;
             glGetVertexAttribiv(7, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &tint);
-            glGetVertexAttribiv(8, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &variation);
-            glGetVertexAttribiv(8, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &step);
-            glGetVertexAttribiv(8, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, &divisor);
+            glGetVertexAttribiv(9, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &variation);
+            glGetVertexAttribiv(9, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &step);
+            glGetVertexAttribiv(9, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, &divisor);
             void* offset = nullptr;
-            glGetVertexAttribPointerv(8, GL_VERTEX_ATTRIB_ARRAY_POINTER, &offset);
+            glGetVertexAttribPointerv(9, GL_VERTEX_ATTRIB_ARRAY_POINTER, &offset);
             EXPECT_EQ(variation, tint);
             EXPECT_EQ(static_cast<unsigned>(step), sizeof(StaticInstanceSurface));
             EXPECT_EQ(divisor, 1);
