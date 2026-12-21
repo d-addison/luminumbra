@@ -786,6 +786,9 @@ namespace {
 bool IsContainerFrameType(ReplMessageType type) {
     return type == ReplMessageType::ContainerDelta || type == ReplMessageType::ContainerAck;
 }
+bool IsTraceFrameType(ReplMessageType type) {
+    return type == ReplMessageType::TraceDelta || type == ReplMessageType::TraceAck;
+}
 } // namespace
 
 std::vector<std::uint8_t> EncodeContainerFrame(ReplMessageType type,
@@ -793,6 +796,18 @@ std::vector<std::uint8_t> EncodeContainerFrame(ReplMessageType type,
     std::vector<std::uint8_t> frame;
     if (!IsContainerFrameType(type) || payload.empty() ||
         payload.size() > kMaxContainerFramePayloadBytes)
+        return frame;
+    frame.reserve(5 + payload.size());
+    PutU8(frame, static_cast<std::uint8_t>(type));
+    PutU32(frame, static_cast<std::uint32_t>(payload.size()));
+    frame.insert(frame.end(), payload.begin(), payload.end());
+    return frame;
+}
+
+std::vector<std::uint8_t> EncodeTraceFrame(ReplMessageType type,
+                                           const std::vector<std::uint8_t>& payload) {
+    std::vector<std::uint8_t> frame;
+    if (!IsTraceFrameType(type) || payload.empty() || payload.size() > kMaxTraceFramePayloadBytes)
         return frame;
     frame.reserve(5 + payload.size());
     PutU8(frame, static_cast<std::uint8_t>(type));
@@ -872,6 +887,19 @@ bool DecodeContainerFrame(const std::vector<std::uint8_t>& frame,
         return false;
     const std::size_t length = frame.size() - 5;
     if (length == 0 || length > kMaxContainerFramePayloadBytes)
+        return false;
+    payload.assign(frame.begin() + 5, frame.end());
+    return true;
+}
+
+bool DecodeTraceFrame(const std::vector<std::uint8_t>& frame,
+                      ReplMessageType expected,
+                      std::vector<std::uint8_t>& payload) {
+    Cursor c(frame);
+    if (!IsTraceFrameType(expected) || !OpenFrame(frame, expected, c))
+        return false;
+    const std::size_t length = frame.size() - 5;
+    if (length == 0 || length > kMaxTraceFramePayloadBytes)
         return false;
     payload.assign(frame.begin() + 5, frame.end());
     return true;

@@ -1,0 +1,701 @@
+#include "../support/GameSessionTestWorld.h"
+
+#include "luminumbra_client/app/TraceEvents.h"
+#include "luminumbra_client/rendering/TraceFieldRenderMirror.h"
+#include "luminumbra_common/components/CombustionComponents.h"
+#include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/components/CreatureComponents.h"
+#include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/fields/SimulatedTraceField.h"
+#include "luminumbra_common/fields/TraceFieldReplication.h"
+#include "luminumbra_common/net/LockstepSession.h"
+#include "luminumbra_common/net/ReplicationEndpoint.h"
+#include "luminumbra_common/net/ReplicationProtocol.h"
+#include "luminumbra_common/persistence/SaveTransaction.h"
+#include "luminumbra_common/persistence/TraceFieldPersistence.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/world/GameSession.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+namespace N = Luminumbra::Net;
+namespace P = Luminumbra::Persistence;
+namespace W = Luminumbra::world;
+using Luminumbra::JobSystem;
+using Luminumbra::Vec3;
+using Luminumbra::Rendering::TraceFieldRenderMirror;
+using Luminumbra::TestSupport::HeadlessRoot;
+using Luminumbra::TestSupport::ReadClockTestFile;
+using W::GameSession;
+using W::SimulatedTraceCell;
+using W::SimulatedTraceField;
+using W::TraceActorKind;
+using W::TraceCellKey;
+using W::TraceQueryFilter;
+
+void ConfigureSession(GameSession& session,
+                      const HeadlessRoot& root,
+                      JobSystem& jobs,
+                      bool active_regions) {
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(active_regions);
+    session.SetAetherStateEnabled(false);
+    session.SetWeatherRainEnabled(false);
+    if (active_regions) {
+        session.SetRegionSchedulerConfig({.work_limit = 0, .hold_ticks = 8, .reduced_shift = 4});
+        session.SetReplicatedSimulationAnchors({});
+    }
+}
+
+std::string CompositeHash(GameSession& session) {
+    const auto result = session.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
+    if (!result.capture) {
+        return {};
+    }
+    return result.capture->composite;
+}
+
+SimulatedTraceField MakeSampleField() {
+    SimulatedTraceField field;
+    EXPECT_TRUE(field.seed_road({0.5f, 2.0f, 0.5f}, 10));
+    EXPECT_TRUE(
+        field.stamp_step({1.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 20, TraceActorKind::Player));
+    EXPECT_TRUE(
+        field.stamp_step({2.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 30, TraceActorKind::Player));
+    EXPECT_TRUE(
+        field.stamp_step({2.5f, 2.0f, 1.5f}, {0.0f, 0.0f, 1.0f}, 45, TraceActorKind::Creature));
+    EXPECT_TRUE(field.stamp_burn({-3.5f, 2.0f, -1.5f}, 50, 100));
+    EXPECT_TRUE(
+        field.stamp_spill({4.5f, 2.0f, -2.5f}, 60, {0.6f, 0.0f, 0.8f}, TraceActorKind::Blood));
+    return field;
+}
+
+TEST(SimulatedTraceFieldTest, EmptyFieldProducesZeroPersistenceAndHashContribution) {
+    const SimulatedTraceField empty;
+    EXPECT_TRUE(empty.empty());
+    EXPECT_TRUE(P::SerializeTraceField(empty).empty());
+
+    P::TraceFieldAuthorityContributor contributor;
+    contributor.Refresh(empty);
+    EXPECT_TRUE(contributor.canonical_state().empty());
+
+    P::AuthorityContributorRegistry registry;
+    ASSERT_TRUE(registry.Register(contributor));
+    EXPECT_TRUE(registry.Empty());
+    EXPECT_TRUE(registry.CanonicalSuffix().empty());
+
+    SimulatedTraceField decoded;
+    EXPECT_TRUE(decoded.stamp_step({1.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f}, 5));
+    std::string error = "prior";
+    ASSERT_TRUE(P::DecodeTraceField("", decoded, error));
+    EXPECT_TRUE(decoded.empty());
+    EXPECT_TRUE(error.empty());
+}
+
+TEST(SimulatedTraceFieldTest, CodecRoundTripIsDeterministicAndPreservesAllFields) {
+    const SimulatedTraceField original = MakeSampleField();
+    const std::string encoded = P::SerializeTraceField(original);
+    ASSERT_FALSE(encoded.empty());
+    EXPECT_EQ(encoded, P::SerializeTraceField(original));
+
+    SimulatedTraceField restored;
+    std::string error;
+    ASSERT_TRUE(P::DecodeTraceField(encoded, restored, error)) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_TRUE(original.equivalent_state(restored));
+    EXPECT_EQ(P::SerializeTraceField(restored), encoded);
+}
+
+TEST(SimulatedTraceFieldTest, CodecRefusesInvalidMagicVersionChecksumAndLength) {
+    const SimulatedTraceField original = MakeSampleField();
+    const std::string valid = P::SerializeTraceField(original);
+    ASSERT_GT(valid.size(), 24u);
+
+    SimulatedTraceField baseline;
+    ASSERT_TRUE(baseline.seed_road({9.5f, 1.0f, 9.5f}, 7));
+
+    const auto expect_refused = [&](const std::string& candidate, const char* label) {
+        SCOPED_TRACE(label);
+        SimulatedTraceField target = baseline;
+        std::string error;
+        EXPECT_FALSE(P::DecodeTraceField(candidate, target, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_TRUE(target.equivalent_state(baseline));
+    };
+
+    {
+        std::string bad_magic = valid;
+        bad_magic[3] = 'X';
+        expect_refused(bad_magic, "bad_magic");
+    }
+    {
+        std::string bad_version = valid;
+        bad_version[4] = 2;
+        expect_refused(bad_version, "unsupported_version");
+    }
+    {
+        std::string bad_checksum = valid;
+        bad_checksum.back() = static_cast<char>(bad_checksum.back() ^ 0x01);
+        expect_refused(bad_checksum, "corrupt_checksum");
+    }
+    {
+        std::string bad_payload = valid;
+        bad_payload[12] = static_cast<char>(bad_payload[12] ^ 0x40);
+        expect_refused(bad_payload, "corrupt_payload_byte");
+    }
+    { expect_refused(valid.substr(0, valid.size() - 1), "truncated"); }
+    { expect_refused(valid + '\0', "trailing_byte"); }
+    {
+        std::string framing_error;
+        EXPECT_FALSE(P::ValidateTraceFieldMemberFraming("", framing_error));
+        EXPECT_FALSE(framing_error.empty());
+    }
+}
+
+std::string RecomputeTraceChecksum(std::string bytes) {
+    constexpr std::uint64_t kFnvOffset = 14695981039346656037ull;
+    constexpr std::uint64_t kFnvPrime = 1099511628211ull;
+    std::uint64_t hash = kFnvOffset;
+    const std::size_t body = bytes.size() - 8;
+    for (std::size_t i = 0; i < body; ++i) {
+        hash ^= static_cast<std::uint8_t>(bytes[i]);
+        hash *= kFnvPrime;
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        bytes[body + i] = static_cast<char>((hash >> (8u * i)) & 0xffu);
+    }
+    return bytes;
+}
+
+TEST(SimulatedTraceFieldTest, CodecRefusesCorruptCellSemanticsEvenWithValidChecksum) {
+    SimulatedTraceField two_cells;
+    ASSERT_TRUE(two_cells.stamp_step({1.5f, 1.0f, 1.5f}, {1.0f, 0.0f, 0.0f}, 10));
+    ASSERT_TRUE(two_cells.stamp_step({2.5f, 1.0f, 1.5f}, {1.0f, 0.0f, 0.0f}, 11));
+    const std::string valid_two = P::SerializeTraceField(two_cells);
+    ASSERT_EQ(valid_two.size(), 10u + 2u * 34u + 8u);
+
+    SimulatedTraceField one_cell;
+    ASSERT_TRUE(one_cell.stamp_step({1.5f, 1.0f, 1.5f}, {1.0f, 0.0f, 0.0f}, 10));
+    const std::string valid_one = P::SerializeTraceField(one_cell);
+    ASSERT_EQ(valid_one.size(), 10u + 34u + 8u);
+
+    const auto expect_refused = [&](const std::string& candidate, const char* label) {
+        SCOPED_TRACE(label);
+        SimulatedTraceField out;
+        std::string error;
+        EXPECT_FALSE(P::DecodeTraceField(candidate, out, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_TRUE(out.empty());
+    };
+
+    // Unsorted / swapped keys.
+    {
+        std::string swapped = valid_two;
+        for (std::size_t i = 0; i < 34; ++i) {
+            std::swap(swapped[10 + i], swapped[10 + 34 + i]);
+        }
+        expect_refused(RecomputeTraceChecksum(swapped), "unsorted_keys");
+    }
+    // Duplicate keys.
+    {
+        std::string dup = valid_two;
+        for (std::size_t i = 0; i < 8; ++i) {
+            dup[10 + 34 + i] = dup[10 + i];
+        }
+        expect_refused(RecomputeTraceChecksum(dup), "duplicate_keys");
+    }
+    // Zero flags.
+    {
+        std::string zero_flags = valid_one;
+        zero_flags[10 + 12] = 0;
+        expect_refused(RecomputeTraceChecksum(zero_flags), "zero_flags");
+    }
+    // Path wear above 4 (wear = 5).
+    {
+        std::string bad_wear = valid_one;
+        bad_wear[10 + 12] = 5;
+        expect_refused(RecomputeTraceChecksum(bad_wear), "wear_over_limit");
+    }
+    // Reserved upper flag bit set.
+    {
+        std::string bad_bit = valid_one;
+        bad_bit[10 + 12] = static_cast<char>(0x21);
+        expect_refused(RecomputeTraceChecksum(bad_bit), "reserved_flag_bit");
+    }
+    // Unknown actor kind.
+    {
+        std::string bad_actor = valid_one;
+        bad_actor[10 + 13] = 99;
+        expect_refused(RecomputeTraceChecksum(bad_actor), "unknown_actor_kind");
+    }
+    // Direction magnitude > 1.0 (dx = 1000, dz = 1000 -> sq = 2,000,000).
+    {
+        std::string bad_dir = valid_one;
+        bad_dir[10 + 16] = static_cast<char>(1000 & 0xff);
+        bad_dir[10 + 17] = static_cast<char>((1000 >> 8) & 0xff);
+        expect_refused(RecomputeTraceChecksum(bad_dir), "direction_magnitude_over_unit");
+    }
+    // Scorch bit set without burn expiry tick.
+    {
+        std::string bad_scorch = valid_one;
+        bad_scorch[10 + 12] = static_cast<char>(SimulatedTraceField::kScorchBit);
+        expect_refused(RecomputeTraceChecksum(bad_scorch), "scorch_without_expiry");
+    }
+    // Burn expiry tick set without scorch bit.
+    {
+        std::string bad_expiry = valid_one;
+        bad_expiry[10 + 26] = 1;
+        expect_refused(RecomputeTraceChecksum(bad_expiry), "expiry_without_scorch");
+    }
+}
+
+TEST(SimulatedTraceFieldTest,
+     TrackingQueriesReturnIdenticalAgeDirectionAndFreshnessAcrossReloadAndReplay) {
+    SimulatedTraceField server_field;
+    ASSERT_TRUE(server_field.stamp_step(
+        {10.5f, 3.0f, 20.5f}, {1.0f, 0.0f, 0.0f}, 100, TraceActorKind::Creature));
+    ASSERT_TRUE(server_field.stamp_step(
+        {11.5f, 3.0f, 20.5f}, {1.0f, 0.0f, 0.0f}, 120, TraceActorKind::Creature));
+    ASSERT_TRUE(server_field.stamp_step(
+        {12.5f, 3.0f, 20.5f}, {1.0f, 0.0f, 0.0f}, 140, TraceActorKind::Creature));
+    ASSERT_TRUE(server_field.stamp_burn({14.5f, 3.0f, 20.5f}, 130, 0));
+
+    // Different vertical layer at the same horizontal cell must not match.
+    EXPECT_FALSE(server_field.query_track({12.5f, 8.0f, 20.5f}, 200).has_value());
+
+    const auto direct = server_field.query_track({12.5f, 3.0f, 20.5f}, 240, 1000);
+    ASSERT_TRUE(direct.has_value());
+    if (!direct) {
+        return;
+    }
+    EXPECT_EQ(direct->age_ticks, 100u);
+    EXPECT_EQ(direct->freshness_milli, 900u);
+    EXPECT_EQ(direct->dir_x_milli, 1000);
+    EXPECT_EQ(direct->dir_z_milli, 0);
+    EXPECT_EQ(direct->actor, TraceActorKind::Creature);
+    EXPECT_EQ(direct->path_wear(), 1u);
+
+    // Save + reload round-trip via standalone PublicationFilesystem member IO.
+    const HeadlessRoot root;
+    const fs::path save_dir = root.path() / "standalone-trace-save";
+    const std::string encoded = P::SerializeTraceField(server_field);
+    std::string io_error;
+    ASSERT_TRUE(P::WriteTraceFieldMember(save_dir, encoded, io_error)) << io_error;
+
+    std::string loaded_bytes;
+    ASSERT_TRUE(P::ReadTraceFieldMember(save_dir, loaded_bytes, io_error)) << io_error;
+    SimulatedTraceField replayed_field;
+    ASSERT_TRUE(P::DecodeTraceField(loaded_bytes, replayed_field, io_error)) << io_error;
+
+    TraceQueryFilter filter;
+    filter.actor_filter = TraceActorKind::Creature;
+    filter.max_age_ticks = 1000;
+
+    const auto server_list =
+        server_field.query_tracks_in_radius({11.5f, 3.0f, 20.5f}, 4, 240, filter);
+    const auto replay_list =
+        replayed_field.query_tracks_in_radius({11.5f, 3.0f, 20.5f}, 4, 240, filter);
+    ASSERT_EQ(server_list.size(), 3u);
+    EXPECT_EQ(server_list, replay_list);
+    EXPECT_EQ(server_list[0].cell, (TraceCellKey{12, 20}));
+    EXPECT_EQ(server_list[1].cell, (TraceCellKey{11, 20}));
+    EXPECT_EQ(server_list[2].cell, (TraceCellKey{10, 20}));
+
+    const auto server_freshest =
+        server_field.find_freshest_track({11.5f, 3.0f, 20.5f}, 4, 240, filter);
+    const auto replay_freshest =
+        replayed_field.find_freshest_track({11.5f, 3.0f, 20.5f}, 4, 240, filter);
+    ASSERT_TRUE(server_freshest.has_value());
+    ASSERT_TRUE(replay_freshest.has_value());
+    if (!server_freshest || !replay_freshest) {
+        return;
+    }
+    EXPECT_EQ(*server_freshest, *replay_freshest);
+
+    const auto server_dir =
+        server_field.follow_trail_direction({11.5f, 3.0f, 20.5f}, 4, 240, filter);
+    const auto replay_dir =
+        replayed_field.follow_trail_direction({11.5f, 3.0f, 20.5f}, 4, 240, filter);
+    ASSERT_TRUE(server_dir.has_value());
+    ASSERT_TRUE(replay_dir.has_value());
+    if (!server_dir || !replay_dir) {
+        return;
+    }
+    EXPECT_EQ(*server_dir, *replay_dir);
+    EXPECT_FLOAT_EQ(server_dir->x, 1.0f);
+    EXPECT_FLOAT_EQ(server_dir->y, 0.0f);
+
+    // Burn expires identically at regrowth deadline on both server and replay.
+    const std::uint64_t expiry_tick = 130 + SimulatedTraceField::kDefaultRegrowthTicks;
+    EXPECT_EQ(server_field.advance(expiry_tick - 1), 0u);
+    EXPECT_EQ(replayed_field.advance(expiry_tick - 1), 0u);
+    EXPECT_TRUE(server_field.query_track({14.5f, 3.0f, 20.5f}, expiry_tick - 1).has_value());
+    EXPECT_EQ(server_field.advance(expiry_tick), 1u);
+    EXPECT_EQ(replayed_field.advance(expiry_tick), 1u);
+    EXPECT_FALSE(server_field.query_track({14.5f, 3.0f, 20.5f}, expiry_tick).has_value());
+    EXPECT_FALSE(replayed_field.query_track({14.5f, 3.0f, 20.5f}, expiry_tick).has_value());
+    EXPECT_TRUE(server_field.equivalent_state(replayed_field));
+}
+
+TEST(SimulatedTraceFieldTest, GameSessionSaveReloadPreservesTracesAndRefusesCorruption) {
+    EXPECT_TRUE(P::member_path_allowed(P::kTraceFieldStatePath));
+    for (const bool active_regions : {false, true}) {
+        SCOPED_TRACE(active_regions ? "regional" : "legacy");
+        const HeadlessRoot root;
+        JobSystem jobs;
+        jobs.startup(1);
+
+        GameSession baseline;
+        ConfigureSession(baseline, root, jobs, active_regions);
+        ASSERT_TRUE(baseline.CreateWorld("Trace baseline", "4242", "default"));
+        const std::string baseline_hash = CompositeHash(baseline);
+        ASSERT_FALSE(baseline_hash.empty());
+
+        const fs::path empty_save = root.path() / "empty-save";
+        ASSERT_TRUE(baseline.SaveWorldStateTo(empty_save, nullptr, true));
+        EXPECT_FALSE(fs::exists(empty_save / P::kTraceFieldStatePath));
+        EXPECT_TRUE(P::WorldSaveService::validate_save(empty_save));
+
+        GameSession session;
+        ConfigureSession(session, root, jobs, active_regions);
+        ASSERT_TRUE(session.CreateWorld("Trace world", "4242", "default"));
+        EXPECT_EQ(CompositeHash(session), baseline_hash);
+
+        ASSERT_TRUE(session.RecordTraceStep({5.5f, 2.0f, 6.5f}, {1.0f, 0.0f, 0.0f}));
+        ASSERT_TRUE(session.RecordTraceBurn({7.5f, 2.0f, 6.5f}, 40));
+        ASSERT_TRUE(session.RecordTraceSpill({8.5f, 2.0f, 6.5f}, {0.0f, 0.0f, 1.0f}));
+        const std::string traced_hash = CompositeHash(session);
+        ASSERT_FALSE(traced_hash.empty());
+        EXPECT_NE(traced_hash, baseline_hash);
+
+        const fs::path traced_save = root.path() / "traced-save";
+        ASSERT_TRUE(session.SaveWorldStateTo(traced_save, nullptr, true));
+        EXPECT_TRUE(fs::exists(traced_save / P::kTraceFieldStatePath));
+        EXPECT_TRUE(P::WorldSaveService::validate_save(traced_save));
+
+        // Reload into a fresh session and verify state, hash and tracking queries match.
+        GameSession reloaded;
+        ConfigureSession(reloaded, root, jobs, active_regions);
+        ASSERT_TRUE(reloaded.CreateWorld("Trace reload target", "4242", "default"));
+        ASSERT_TRUE(reloaded.LoadWorldStateFrom(traced_save)) << reloaded.GetWorldOpenError();
+        EXPECT_TRUE(session.GetTraceField().equivalent_state(reloaded.GetTraceField()));
+        EXPECT_EQ(CompositeHash(reloaded), traced_hash);
+
+        const auto server_q = session.GetTraceField().query_track({5.5f, 2.0f, 6.5f}, 10);
+        const auto reload_q = reloaded.GetTraceField().query_track({5.5f, 2.0f, 6.5f}, 10);
+        ASSERT_TRUE(server_q.has_value());
+        ASSERT_TRUE(reload_q.has_value());
+        if (!server_q || !reload_q) {
+            return;
+        }
+        EXPECT_EQ(*server_q, *reload_q);
+
+        // Corrupt trace-field.trc on disk: validate_save and LoadWorldStateFrom must refuse
+        // cleanly without modifying the live reloaded session.
+        const fs::path corrupt_save = root.path() / "corrupt-save";
+        fs::copy(traced_save, corrupt_save, fs::copy_options::recursive);
+        {
+            std::string raw = ReadClockTestFile(corrupt_save / P::kTraceFieldStatePath);
+            ASSERT_FALSE(raw.empty());
+            raw.back() = static_cast<char>(raw.back() ^ 0xff);
+            std::ofstream out(corrupt_save / P::kTraceFieldStatePath,
+                              std::ios::binary | std::ios::trunc);
+            out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+            ASSERT_TRUE(out.good());
+        }
+        std::vector<std::string> errors;
+        EXPECT_FALSE(P::WorldSaveService::validate_save(corrupt_save, &errors));
+        EXPECT_FALSE(reloaded.LoadWorldStateFrom(corrupt_save));
+        EXPECT_TRUE(session.GetTraceField().equivalent_state(reloaded.GetTraceField()));
+        EXPECT_EQ(CompositeHash(reloaded), traced_hash);
+
+        // Clearing traces and re-saving removes stale trace-field.trc so old traces never return.
+        session.GetTraceField().clear();
+        ASSERT_TRUE(session.SaveWorldStateTo(traced_save, nullptr, true));
+        EXPECT_FALSE(fs::exists(traced_save / P::kTraceFieldStatePath));
+        EXPECT_TRUE(P::WorldSaveService::validate_save(traced_save));
+        ASSERT_TRUE(reloaded.LoadWorldStateFrom(traced_save)) << reloaded.GetWorldOpenError();
+        EXPECT_TRUE(reloaded.GetTraceField().empty());
+        EXPECT_EQ(CompositeHash(reloaded), baseline_hash);
+    }
+}
+
+TEST(SimulatedTraceFieldTest, ReplicationSyncsLiveClientsLateJoinersAndHandlesLossAndStaleFrames) {
+    SimulatedTraceField server_field;
+    N::ReplicationServer server;
+
+    auto [s1, c1] = N::MakeLoopbackPair();
+    server.AddClient(1, s1.get());
+    N::ReplicationClient live_client(1, c1.get());
+
+    // Empty trace field sends zero frames.
+    EXPECT_EQ(server.BroadcastTraceDeltas(1, server_field), 0u);
+
+    // Stamp 18 trace cells across path, burn and spill.
+    for (int i = 0; i < 12; ++i) {
+        ASSERT_TRUE(server_field.stamp_step(
+            {static_cast<float>(i) + 0.5f, 1.0f, 3.5f}, {1.0f, 0.0f, 0.0f}, 10 + i));
+    }
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(server_field.stamp_burn({static_cast<float>(i) + 0.5f, 1.0f, 6.5f}, 25, 0));
+    }
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(server_field.stamp_spill({static_cast<float>(i) + 0.5f, 1.0f, 9.5f}, 30));
+    }
+
+    // Small record budget forces multi-frame convergence for the live client.
+    const W::TraceReplBudgets budgets{.max_records = 5, .max_bytes = 4096};
+    for (std::uint64_t tick = 31; tick <= 40; ++tick) {
+        (void)server.BroadcastTraceDeltas(tick, server_field, budgets);
+        live_client.PumpInbound();
+        server.PumpInbound();
+    }
+    EXPECT_TRUE(server_field.equivalent_state(live_client.trace_mirror()));
+    EXPECT_EQ(server.BroadcastTraceDeltas(41, server_field, budgets), 0u);
+
+    // Late joiner connects AFTER all traces exist and converges cleanly across budgeted frames.
+    auto [s2, c2] = N::MakeLoopbackPair();
+    server.AddClient(2, s2.get());
+    N::ReplicationClient late_joiner(2, c2.get());
+    EXPECT_TRUE(late_joiner.trace_mirror().empty());
+
+    // Simulate a dropped first frame to prove ack-driven retransmission recovers cleanly.
+    ASSERT_EQ(server.BroadcastTraceDeltas(42, server_field, budgets), 1u);
+    {
+        std::vector<std::uint8_t> dropped;
+        ASSERT_TRUE(c2->ReceiveFrame(dropped));
+        EXPECT_FALSE(dropped.empty());
+    }
+    EXPECT_TRUE(late_joiner.trace_mirror().empty());
+    ASSERT_NE(server.TraceAcked(2), nullptr);
+    EXPECT_TRUE(server.TraceAcked(2)->empty());
+
+    for (std::uint64_t tick = 43; tick <= 52; ++tick) {
+        (void)server.BroadcastTraceDeltas(tick, server_field, budgets);
+        late_joiner.PumpInbound();
+        server.PumpInbound();
+    }
+    EXPECT_TRUE(server_field.equivalent_state(late_joiner.trace_mirror()));
+    EXPECT_EQ(server.BroadcastTraceDeltas(53, server_field, budgets), 0u);
+
+    // Tracking query answers on server, live client and late joiner match identically.
+    const auto server_tracks = server_field.query_tracks_in_radius({5.5f, 1.0f, 3.5f}, 8, 60);
+    EXPECT_EQ(live_client.trace_mirror().query_tracks_in_radius({5.5f, 1.0f, 3.5f}, 8, 60),
+              server_tracks);
+    EXPECT_EQ(late_joiner.trace_mirror().query_tracks_in_radius({5.5f, 1.0f, 3.5f}, 8, 60),
+              server_tracks);
+
+    // Burn expiry on server replicates removals to both live client and late joiner.
+    const std::uint64_t expiry_tick = 25 + SimulatedTraceField::kDefaultRegrowthTicks;
+    ASSERT_EQ(server_field.advance(expiry_tick), 4u);
+    for (std::uint64_t tick = expiry_tick; tick <= expiry_tick + 3; ++tick) {
+        (void)server.BroadcastTraceDeltas(tick, server_field, budgets);
+        live_client.PumpInbound();
+        late_joiner.PumpInbound();
+        server.PumpInbound();
+    }
+    EXPECT_TRUE(server_field.equivalent_state(live_client.trace_mirror()));
+    EXPECT_TRUE(server_field.equivalent_state(late_joiner.trace_mirror()));
+    EXPECT_EQ(late_joiner.trace_mirror().cell_count(), 14u);
+
+    // Stale (older-tick) TraceDelta frame must be ignored and never regress newer state.
+    SimulatedTraceField stale_source;
+    ASSERT_TRUE(stale_source.stamp_spill({99.5f, 1.0f, 99.5f}, 1));
+    const auto stale_delta = W::BuildTraceDelta(stale_source, 5, {});
+    const auto stale_frame =
+        N::EncodeTraceFrame(N::ReplMessageType::TraceDelta, W::EncodeTraceDelta(stale_delta));
+    ASSERT_TRUE(s2->SendFrame(stale_frame, N::FrameDelivery::Unreliable));
+    late_joiner.PumpInbound();
+    EXPECT_FALSE(late_joiner.trace_mirror().find_cell({99, 99}) != nullptr);
+    EXPECT_TRUE(server_field.equivalent_state(late_joiner.trace_mirror()));
+}
+
+TEST(SimulatedTraceFieldTest, ReplicationRefusesMalformedFramesAndRespectsInterest) {
+    SimulatedTraceField field;
+    ASSERT_TRUE(field.stamp_step({1.5f, 0.0f, 1.5f}, {1.0f, 0.0f, 0.0f}, 1));
+    ASSERT_TRUE(field.stamp_step({50.5f, 0.0f, 50.5f}, {0.0f, 0.0f, 1.0f}, 2));
+
+    // Envelope type guards.
+    EXPECT_TRUE(N::EncodeTraceFrame(N::ReplMessageType::Snapshot, {1, 2, 3}).empty());
+    EXPECT_TRUE(N::EncodeTraceFrame(N::ReplMessageType::TraceDelta, {}).empty());
+
+    // Truncation refusal on both delta and ack codecs.
+    const auto delta_payload = W::EncodeTraceDelta(W::BuildTraceDelta(field, 10, {}));
+    ASSERT_FALSE(delta_payload.empty());
+    for (std::size_t cut = 1; cut < delta_payload.size(); ++cut) {
+        std::vector<std::uint8_t> short_frame(
+            delta_payload.begin(), delta_payload.begin() + static_cast<std::ptrdiff_t>(cut));
+        W::TraceDeltaMsg decoded;
+        EXPECT_FALSE(W::DecodeTraceDelta(short_frame, decoded)) << "cut=" << cut;
+    }
+
+    W::TraceDeltaMsg valid_msg;
+    ASSERT_TRUE(W::DecodeTraceDelta(delta_payload, valid_msg));
+    const auto ack_payload = W::EncodeTraceAck(W::MakeTraceAck(valid_msg));
+    ASSERT_FALSE(ack_payload.empty());
+    for (std::size_t cut = 1; cut < ack_payload.size(); ++cut) {
+        std::vector<std::uint8_t> short_ack(ack_payload.begin(),
+                                            ack_payload.begin() + static_cast<std::ptrdiff_t>(cut));
+        W::TraceAckMsg decoded;
+        EXPECT_FALSE(W::DecodeTraceAck(short_ack, decoded)) << "cut=" << cut;
+    }
+
+    // Interest filter narrows visible cells and sends removal when a cell leaves interest.
+    N::ReplicationServer server;
+    auto [s, c] = N::MakeLoopbackPair();
+    server.AddClient(1, s.get());
+    N::ReplicationClient client(1, c.get());
+
+    const auto near_only = [](std::uint32_t) -> W::TraceInterestFilter {
+        return [](TraceCellKey key) {
+            return key.x < 10;
+        };
+    };
+    ASSERT_EQ(server.BroadcastTraceDeltas(10, field, {}, near_only), 1u);
+    client.PumpInbound();
+    server.PumpInbound();
+    EXPECT_EQ(client.trace_mirror().cell_count(), 1u);
+    EXPECT_NE(client.trace_mirror().find_cell({1, 1}), nullptr);
+    EXPECT_EQ(client.trace_mirror().find_cell({50, 50}), nullptr);
+
+    const auto empty_interest = [](std::uint32_t) -> W::TraceInterestFilter {
+        return [](TraceCellKey) {
+            return false;
+        };
+    };
+    ASSERT_EQ(server.BroadcastTraceDeltas(11, field, {}, empty_interest), 1u);
+    client.PumpInbound();
+    server.PumpInbound();
+    EXPECT_TRUE(client.trace_mirror().empty());
+}
+
+TEST(SimulatedTraceFieldTest, RenderMirrorReflectsSimulatedFieldAndPreservesRenderOnlyFallback) {
+    SimulatedTraceField sim;
+    ASSERT_TRUE(sim.stamp_step({4.5f, 2.0f, 5.5f}, {1.0f, 0.0f, 0.0f}, 10));
+    ASSERT_TRUE(sim.stamp_step({4.5f, 2.0f, 5.5f}, {1.0f, 0.0f, 0.0f}, 11));
+    ASSERT_TRUE(sim.stamp_burn({6.5f, 2.0f, 5.5f}, 12, 0));
+    ASSERT_TRUE(sim.stamp_spill({8.5f, 2.0f, 5.5f}, 13));
+
+    Luminumbra::Client::TraceEvents events;
+    events.bind_simulated(&sim);
+    EXPECT_EQ(events.mirror.simulated_source(), &sim);
+
+    // Local render-only observe is a no-op while bound to a simulated field.
+    entt::registry registry;
+    events.observe(registry, 14, Vec3{20.5f, 2.0f, 20.5f});
+    events.observe(registry, 15, Vec3{21.5f, 2.0f, 20.5f});
+    events.mirror.publish(15);
+
+    EXPECT_EQ(events.mirror.sample({4.5f, 2.0f, 5.5f}), 2u);
+    EXPECT_EQ(events.mirror.sample({6.5f, 2.0f, 5.5f}), TraceFieldRenderMirror::scorch);
+    EXPECT_EQ(events.mirror.sample({8.5f, 2.0f, 5.5f}), TraceFieldRenderMirror::spill);
+    EXPECT_EQ(events.mirror.sample({21.5f, 2.0f, 20.5f}), 0u);
+    EXPECT_FLOAT_EQ(events.mirror.grass_scale({6.5f, 2.0f, 5.5f}), 0.0f);
+
+    // Simulated burn expiration clears the mirror cell cleanly on publish.
+    const std::uint64_t expiry = 12 + SimulatedTraceField::kDefaultRegrowthTicks;
+    ASSERT_EQ(sim.advance(expiry), 1u);
+    events.mirror.publish(expiry);
+    EXPECT_EQ(events.mirror.sample({6.5f, 2.0f, 5.5f}), 0u);
+    EXPECT_EQ(events.mirror.sample({4.5f, 2.0f, 5.5f}), 2u);
+
+    // Unbinding restores render-only fallback and clears simulated cells cleanly.
+    events.bind_simulated(nullptr);
+    EXPECT_EQ(events.mirror.simulated_source(), nullptr);
+    events.mirror.publish(expiry + 1);
+    EXPECT_EQ(events.mirror.sample({4.5f, 2.0f, 5.5f}), 0u);
+    EXPECT_EQ(events.mirror.sample({8.5f, 2.0f, 5.5f}), 0u);
+
+    events.mirror.step({30.5f, 2.0f, 30.5f});
+    events.mirror.publish(expiry + 2);
+    EXPECT_EQ(events.mirror.sample({30.5f, 2.0f, 30.5f}), 1u);
+}
+
+TEST(SimulatedTraceFieldTest, SessionObserverRecordsMoversFiresAndCaughtCreatures) {
+    using namespace Luminumbra::Components;
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+
+    GameSession session;
+    ConfigureSession(session, root, jobs, false);
+    ASSERT_TRUE(session.CreateWorld("Observer traces", "9001", "default"));
+    session.SetSimulatedTracesEnabled(true);
+
+    auto& registry = session.GetRegistry();
+    const auto fuel = registry.create();
+    registry.emplace<TransformComponent>(fuel).position = {2.5f, 1.0f, 2.5f};
+    auto& combustible = registry.emplace<CombustibleComponent>(fuel);
+    combustible.set_state(BurnState::Burning);
+    combustible.burn_ticks_remaining = 50;
+
+    const auto prey = registry.create();
+    registry.emplace<TransformComponent>(prey).position = {3.5f, 1.0f, 2.5f};
+    registry.emplace<CreatureComponent>(prey).eaten = true;
+
+    const std::array<std::pair<std::uint64_t, Vec3>, 1> step0{{{1u, Vec3{0.5f, 1.0f, 0.5f}}}};
+    const std::array<std::pair<std::uint64_t, Vec3>, 1> step1{{{1u, Vec3{1.5f, 1.0f, 0.5f}}}};
+    session.ObserveSimulatedTraces(step0);
+    session.ObserveSimulatedTraces(step1);
+
+    const auto& field = session.GetTraceField();
+    const auto step_track = field.query_track({1.5f, 1.0f, 0.5f}, session.GetSimulationTickCount());
+    ASSERT_TRUE(step_track.has_value());
+    if (!step_track) {
+        return;
+    }
+    EXPECT_EQ(step_track->path_wear(), 1u);
+    EXPECT_EQ(step_track->dir_x_milli, 1000);
+    EXPECT_EQ(step_track->dir_z_milli, 0);
+
+    const auto burn_track = field.query_track({2.5f, 1.0f, 2.5f}, session.GetSimulationTickCount());
+    ASSERT_TRUE(burn_track.has_value());
+    if (!burn_track) {
+        return;
+    }
+    EXPECT_TRUE(burn_track->has_scorch());
+    EXPECT_EQ(burn_track->burn_expiry_tick,
+              session.GetSimulationTickCount() + 50u + SimulatedTraceField::kDefaultRegrowthTicks);
+
+    const auto spill_track =
+        field.query_track({3.5f, 1.0f, 2.5f}, session.GetSimulationTickCount());
+    ASSERT_TRUE(spill_track.has_value());
+    if (!spill_track) {
+        return;
+    }
+    EXPECT_TRUE(spill_track->has_spill());
+    EXPECT_EQ(spill_track->actor, TraceActorKind::Blood);
+}
+
+TEST(SimulatedTraceFieldTest, StandaloneMemberIoRefusesNonRegularAndInvalidPayloads) {
+    const HeadlessRoot root;
+    const fs::path save_dir = root.path() / "io-guards";
+
+    // Refuses writing corrupt non-empty bytes.
+    std::string error;
+    EXPECT_FALSE(P::WriteTraceFieldMember(save_dir, "BAD!", error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(fs::exists(save_dir / P::kTraceFieldStatePath));
+
+    // Refuses reading a non-regular entry (directory at the member path).
+    const fs::path member_path = save_dir / P::kTraceFieldStatePath;
+    fs::create_directories(member_path);
+    std::string loaded = "untouched";
+    EXPECT_FALSE(P::ReadTraceFieldMember(save_dir, loaded, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(loaded, "untouched");
+}
+
+} // namespace

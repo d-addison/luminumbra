@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "../containers/ContainerReplication.h"
+#include "../fields/TraceFieldReplication.h"
 #include "BodyCommands.h"     // body command envelope, inbox, sender
 #include "LockstepSession.h"  // ILockstepTransport
 #include "ReplicationDelta.h" // MakeSnapshotDelta / ApplySnapshotDelta
@@ -171,6 +172,17 @@ public:
     // Revisions this client has acknowledged (empty for an unknown client).
     [[nodiscard]] const Containers::AckedRevisions* ContainerAcked(std::uint32_t client_id) const;
 
+    // Simulated ground trace field replication (separate TraceDelta/TraceAck frame kinds;
+    // entity Snapshot/Ack wire bytes are untouched). Sends compact cell summaries changed
+    // or removed since each client's acked revisions so live clients and late joiners converge
+    // to the server's trace field state under bounded per-frame record/byte budgets.
+    using TraceInterestFactory = std::function<world::TraceInterestFilter(std::uint32_t)>;
+    std::size_t BroadcastTraceDeltas(std::uint64_t server_tick,
+                                     const world::SimulatedTraceField& field,
+                                     const world::TraceReplBudgets& budgets = {},
+                                     const TraceInterestFactory& interest_for = {});
+    [[nodiscard]] const world::TraceAckedRevisions* TraceAcked(std::uint32_t client_id) const;
+
     // ---- Body command traffic (opt-in; fresh tags only; see BodyCommands.h) ----
     // Registers a connected client as a body client once its transport completed the
     // positive body handshake. Body frames from any other client are dropped. False
@@ -280,6 +292,8 @@ private:
         std::uint32_t next_snapshot_seq = 1;
         // Container revisions this client has acked (bounded by kMaxAckedContainers).
         Containers::AckedRevisions container_acked;
+        // Trace cell revisions this client has acked (bounded by kMaxAckedTraceCells).
+        world::TraceAckedRevisions trace_acked;
         //  per-client FULL (post-AOI) snapshots we have sent, keyed by seq,
         // so a delta can be computed against whichever one the client last ACKed.
         // Pruned below the acked seq (older baselines can never be referenced again).
@@ -426,10 +440,18 @@ public:
         return m_container_mirror;
     }
 
+    // Client-side mirror of the server-authoritative simulated trace field.
+    // Updated by PumpInbound; stale (older server tick) trace frames are ignored.
+    [[nodiscard]] const world::SimulatedTraceField& trace_mirror() const {
+        return m_trace_mirror;
+    }
+
 private:
     void DrainInbound(FrameReceiveBudget& work);
     void ApplyContainerFrame(const std::vector<std::uint8_t>& frame);
     void SendContainerAck();
+    void ApplyTraceFrame(const std::vector<std::uint8_t>& frame);
+    void SendTraceAck();
     void TransportDisconnected(FrameReceiveBudget& work);
 
     std::uint32_t m_player_id = 0;
@@ -439,6 +461,10 @@ private:
     // Applied but not yet acknowledged to the server (merged, later wins).
     Containers::AckedRevisions m_container_ack_changed;
     std::set<std::uint64_t> m_container_ack_removed;
+    world::SimulatedTraceField m_trace_mirror;
+    std::uint64_t m_trace_last_tick = 0;
+    world::TraceAckedRevisions m_trace_ack_changed;
+    std::set<world::TraceCellKey> m_trace_ack_removed;
     bool m_disconnected = false;
     bool m_disconnect_pending = false;
     bool m_receive_drain_pending = false;
