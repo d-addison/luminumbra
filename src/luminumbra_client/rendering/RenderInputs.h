@@ -12,6 +12,7 @@
 #include "GBufferInstanceData.h"
 #include "HeldItemBudget.h"
 #include "InstanceSubmissionStats.h"
+#include "ModelDetail.h"
 #include "StaticModelTex.h" // namespace-scope StaticModelTex (the lookup return)
 #include "TerrainSubmit.h"  // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "TexturePool.h"
@@ -110,6 +111,7 @@ struct GBufferDrawStats {
     std::size_t authored_indices = 0;
     HeldItemStats held_items{};
     InstanceSubmissionStats instances{};
+    ModelDetailStats model_detail;
 };
 
 // ----------------------------------------------------------------------------
@@ -184,6 +186,7 @@ struct ShadowPassInput {
     std::optional<std::uint64_t> terrain_revision;
     // Prepared for this camera, shared with the following G-buffer submission.
     GBufferPass* held_items = nullptr;
+    std::span<ModelDetailStats> cascade_detail{};
     u32 static_model_texture_array = 0;
     decltype(GBufferPassInput::static_model_tex) static_model_tex;
 };

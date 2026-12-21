@@ -120,19 +120,11 @@ bool valid_program(GLuint program, bool diagnostic) {
 
 constexpr GLuint base_unit = 5, data_unit = 6;
 struct GlState {
-    GLint program{}, vao{}, front_face{}, active{}, array_buffer{}, unpack_buffer{};
+    GLint program{}, vao{}, front_face{}, active{}, array_buffer{};
     GLboolean blend{}, framebuffer_srgb{};
     RasterState raster;
     GLuint draw_framebuffer{};
-    static constexpr auto unpack_names = std::to_array<GLenum>({GL_UNPACK_ALIGNMENT,
-                                                                GL_UNPACK_ROW_LENGTH,
-                                                                GL_UNPACK_SKIP_ROWS,
-                                                                GL_UNPACK_SKIP_PIXELS,
-                                                                GL_UNPACK_IMAGE_HEIGHT,
-                                                                GL_UNPACK_SKIP_IMAGES,
-                                                                GL_UNPACK_SWAP_BYTES,
-                                                                GL_UNPACK_LSB_FIRST});
-    std::array<GLint, 8> unpack_values{};
+    Gl::TextureUnpack unpack;
     std::array<GLint, 6> textures{};
     std::array<GLint, data_unit + 1> samplers{};
     GLint library_base{}, library_data{};
@@ -151,12 +143,6 @@ struct GlState {
         // These bindings remain unknown after the preceding mesh subpasses,
         // including lazy uploads and diagnostic shader selection.
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_buffer);
-        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
-        for (size_t i = 0; i < unpack_names.size(); ++i) {
-            glGetIntegerv(unpack_names[i], &unpack_values[i]);
-            glPixelStorei(unpack_names[i], i == 0 ? 1 : 0);
-        }
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
         glGetIntegerv(GL_CURRENT_PROGRAM, &program);
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
         glGetIntegerv(GL_FRONT_FACE, &front_face);
@@ -187,9 +173,6 @@ struct GlState {
         AttributedGl::UseProgram(glUseProgram, static_cast<GLuint>(program));
         glBindVertexArray(static_cast<GLuint>(vao));
         glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(array_buffer));
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack_buffer));
-        for (size_t i = 0; i < unpack_names.size(); ++i)
-            glPixelStorei(unpack_names[i], unpack_values[i]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_framebuffer);
         raster.Restore();
         glFrontFace(static_cast<GLenum>(front_face));
@@ -257,23 +240,27 @@ struct LibraryObject : PooledTexture {
                       const std::uint8_t* pixels,
                       const char* label) const {
         const auto edge = static_cast<GLsizei>(source->edge >> first);
-        const auto levels = static_cast<GLsizei>(std::bit_width(source->edge) - first);
+        const auto levels =
+            static_cast<GLsizei>(static_cast<unsigned>(std::bit_width(source->edge)) - first);
         // The library carries only level zero. Filter the requested base on
         // the CPU so an over-budget full array never needs staging in VRAM.
         std::vector<std::uint8_t> reduced;
         if (first) {
             const auto stride = 1u << first;
             const auto width = source->edge;
-            reduced.reserve(static_cast<std::size_t>(layers) * edge * edge * 4);
+            reduced.reserve(static_cast<std::size_t>(layers) * static_cast<std::size_t>(edge) *
+                            static_cast<std::size_t>(edge) * 4u);
             for (GLsizei layer = 0; layer < layers; ++layer) {
                 for (unsigned y = 0; y < width; y += stride) {
                     for (unsigned x = 0; x < width; x += stride) {
                         std::array<unsigned, 4> sum{};
                         for (unsigned j = y; j < y + stride; ++j) {
                             for (unsigned i = x; i < x + stride; ++i) {
-                                const auto start = ((layer * width + j) * width + i) * 4;
+                                const auto start =
+                                    ((static_cast<std::size_t>(layer) * width + j) * width + i) *
+                                    4u;
                                 for (unsigned k = 0; k < 4; ++k)
-                                    sum[k] += pixels[start + k];
+                                    sum[k] += static_cast<unsigned>(pixels[start + k]);
                             }
                         }
                         for (const auto channel : sum)
@@ -980,8 +967,8 @@ bool Gl::draw_static(const StaticBatch& batch) {
     }
     auto next = storage.residency;
     // External inspection hosts request the unmodified authored chain.
-    const auto pool =
-        batch.caller ? batch.caller->texture_pool : TexturePoolConfig{.budget = 2048 * kTextureMiB};
+    const auto pool = batch.caller ? batch.caller->texture_pool
+                                   : TexturePoolConfig{.budget = std::uint64_t{2048} * kTextureMiB};
     // Frustum changes cannot affect a full set below the reclamation threshold.
     const bool replan = changed || pool.small_gpu || next.dropped || next.loading_stopped ||
                         pool.pinned + next.bytes >= pool.budget / 2;

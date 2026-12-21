@@ -72,10 +72,10 @@ TEST(TreeLod, OscillationCannotExtendTheDualDrawBudget) {
     LodFade fade;
     fade.select(1, 0, true);
     for (int i = 1; i < LodFade::steps; ++i) {
-        fade.select(i + 1, i % 2, true);
+        fade.select(static_cast<std::uint64_t>(i + 1), i % 2, true);
         EXPECT_NE(fade.mask(), 0);
     }
-    fade.select(LodFade::steps + 1, 0, true);
+    fade.select(static_cast<std::uint64_t>(LodFade::steps + 1), 0, true);
     EXPECT_EQ(fade.mask(), 0);
     EXPECT_EQ(fade.target, 0);
 }

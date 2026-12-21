@@ -266,6 +266,22 @@ void GBufferPass::select_body_view(entt::entity owner,
     m_bodyPass = pass;
 }
 
+namespace {
+glm::vec4 DrawMorphWeights(const Mesh& mesh,
+                           const luminumbra::animation::AnimationPlayerComponent* player) {
+    glm::vec4 result(0.0f);
+    const auto& binding = mesh.morph;
+    const bool matched = player && player->skeleton &&
+                         player->skeleton->morph.count == binding.count &&
+                         player->skeleton->morph.signature == binding.signature;
+    const auto& weights = matched ? player->pose.morphWeights : binding.defaults;
+    for (uint32_t i = 0; i < binding.count; ++i) {
+        result[static_cast<int>(i)] = static_cast<float>(weights[i]) / 255.0f;
+    }
+    return result;
+}
+} // namespace
+
 bool GBufferPass::aiming_down_sights() const {
     return m_bodyFrame && m_bodyPass == BodyPass::Local && m_bodyFrame->aiming_down_sights;
 }
@@ -290,6 +306,9 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
             m_bodyFrame->palette.size() * sizeof(float) <= m_palette.capacity_bytes()) {
             if (m_bodyShader->IsValid()) {
                 m_bodyCaster = mesh;
+                m_bodyMorphWeights = DrawMorphWeights(
+                    *mesh,
+                    registry.try_get<luminumbra::animation::AnimationPlayerComponent>(m_bodyOwner));
                 m_bodyCasterLevel =
                     ctx.camera
                         ? luminumbra::animation::SelectSkinLod(
@@ -321,6 +340,7 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
             // LOD (lower detail index wins ties). Never request or load a missing mesh.
             Mesh* mesh = nullptr;
             const std::string* drawPath = nullptr;
+            int residentLevel = 0;
             const auto probe = [&](int level) {
                 if (mesh)
                     return;
@@ -329,6 +349,7 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                 if (found != m_meshCache.end() && found->second) {
                     mesh = found->second.get();
                     drawPath = &path;
+                    residentLevel = level;
                 }
             };
             probe(lod);
@@ -365,7 +386,8 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                                                 .mats = {},
                                                 .surfaces = {},
                                                 .selection = {},
-                                                .active = true});
+                                                .active = true,
+                                                .residentLevel = residentLevel});
                 batch = std::prev(m_shadowCasterGroups.end());
                 if (cp.canopy)
                     batch->windStrength = cp.canopy->windStrength;
@@ -397,8 +419,12 @@ void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& vi
                                   material.alpha_test,
                                   material.albedo_layer,
                                   material.wind_strength,
-                                  material.two_sided}))
+                                  material.two_sided})) {
             m_shadowCasterWork.submitted_instances += batch.mats.size();
+            if (view.detail)
+                view.detail->submit(
+                    batch.residentLevel, batch.mesh->indexCount / 3u, batch.mats.size());
+        }
     }
     // ShadowPass restores its known caller enable state after this callback.
     Rhi::finish_casters();
@@ -496,6 +522,13 @@ struct GBufferPass::MeshPreparation {
     // Stable slots allow an asynchronous base mesh to arrive after cache construction.
     std::map<std::string, std::optional<MeshLodChain>> chains;
     std::uint64_t generation = 1;
+    bool needsEmission = false;
+
+    void note_material(const Mesh& mesh) {
+        if (mesh.material.alpha_mode != Authoring::LMeshAlphaMode::Blend &&
+            mesh.material.emission_intensity > 0)
+            needsEmission = true;
+    }
     std::weak_ptr<StaticPropCacheEvents> staticProps;
     std::uint64_t staticPropsRevision = 0;
     FarTileVisibility::Roots roots;
@@ -696,6 +729,7 @@ CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) con
 
 void GBufferPass::register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh) {
     if (mesh) {
+        m_mesh_preparation->note_material(*mesh);
         m_meshCache[key] = std::move(mesh);
         if (const auto it = m_mesh_preparation->chains.find(key);
             it != m_mesh_preparation->chains.end()) {
@@ -869,6 +903,7 @@ GBufferPass::prepare_meshes(entt::registry& registry,
         if (!resident && task.payload) {
             resident = MeshLoader::Adopt(*task.payload);
             if (resident) {
+                preparation.note_material(*resident);
                 if (task.chain.has_value()) {
                     preparation.chains[pending.key] = task.chain;
                     m_heldDirty = m_heldDirty || task.chain->held;
@@ -1001,7 +1036,7 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool
 }
 
 void GBufferPass::init_gbuffer(RenderResourceRegistry& registry, u32 width, u32 height) {
-    CreateGBufferTargets(m_gbuffer, registry, width, height);
+    CreateGBufferTargets(m_gbuffer, registry, width, height, m_mesh_preparation->needsEmission);
 }
 
 void GBufferPass::destroy_gbuffer(RenderResourceRegistry& registry) {
@@ -1099,6 +1134,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     m_propGlassDraws = 0;
     m_propGlassTriangles = 0;
     m_heldGlassTriangles = 0;
+    m_glassDetail = {};
     GBufferDrawStats stats;
     if (!ctx.frozen_replay) {
         ++m_lodFrame;
@@ -1133,14 +1169,18 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             throw std::logic_error("Replay cannot allocate authored resources");
         if (!m_authored_pass)
             m_authored_pass = std::make_unique<StaticDrawPass>(input.root_path);
-        if (!m_gbuffer.authored_texture) {
-            DestroyGBufferTargets(m_gbuffer, *resources);
-            CreateGBufferTargets(m_gbuffer, *resources, ctx.internal_w(), ctx.internal_h(), true);
-        }
     } else if (!ctx.frozen_replay) {
         // Closing the kit browser must release the last snapshot and its GPU resources.
         m_authored_pass.reset();
         m_texture_residency = {};
+    }
+    // Instanced LMS4 draws use the same linear HDR plane as prefab draws
+    // without requiring an inspection camera or disabling temporal rendering.
+    if ((authored || m_mesh_preparation->needsEmission) && !m_gbuffer.authored_texture) {
+        if (ctx.frozen_replay || (!authored && !m_gbuffer.fbo_id))
+            return refuse_target();
+        DestroyGBufferTargets(m_gbuffer, *resources);
+        CreateGBufferTargets(m_gbuffer, *resources, ctx.internal_w(), ctx.internal_h(), true);
     }
     // An authored view can create the first target on entry.
     if (!m_gbuffer.fbo_id)
@@ -1215,6 +1255,8 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             m_texture_residency = authored_stats.residency;
             stats.authored_draws += authored_stats.draws;
             stats.authored_indices += authored_stats.indices;
+            stats.model_detail.merge(authored_stats.model_detail);
+            m_glassDetail.merge(authored_stats.glass_detail);
         }
     }
 
@@ -1230,9 +1272,11 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         // One opt-in replay of participating deferred draws, no clear, no production writes.
         // Keep the normal draw statistics; diagnostics never count as scene geometry.
         const double production_static_cpu_ms = m_last_static_prop_cpu_ms;
-        ReplayRollback restore_timing([this, production_static_cpu_ms]() noexcept {
-            m_last_static_prop_cpu_ms = production_static_cpu_ms;
-        });
+        ReplayRollback restore_timing(
+            [this, production_static_cpu_ms, glass = m_glassDetail]() noexcept {
+                m_last_static_prop_cpu_ms = production_static_cpu_ms;
+                m_glassDetail = glass;
+            });
         DebugViewPass::SurfaceFrame replay(ctx, m_gbuffer, true);
         if (replay.ready()) {
             GBufferDrawStats replay_stats;
@@ -1543,7 +1587,8 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
     m_mesh_preparation->roots = {};
     m_staticPropIndexValid = false;
     m_impostorBatches.clear();
-    m_impostorBatches.resize(std::max(std::size_t{1}, m_canopies.size()) * LodFade::steps);
+    m_impostorBatches.resize(std::max(std::size_t{1}, m_canopies.size()) *
+                             static_cast<std::size_t>(LodFade::steps));
     m_propMeshPaths.clear();
     m_propLodPaths.clear();
     m_resolveMemo.clear();
@@ -1827,6 +1872,8 @@ void GBufferPass::draw_held_casters(Shader& caster, const ShadowCasterView& view
                                   mesh->hasWind ? 1.f : 0.f,
                                   texture && texture->doubleSided})) {
             m_heldStats.shadow_triangles += draw.cost();
+            if (view.detail)
+                view.detail->submit(draw.level, draw.cost());
         }
     }
     Rhi::finish_casters();
@@ -1854,21 +1901,25 @@ GBufferPass::ResolvedStaticProps::iterator GBufferPass::resolve_static_prop_lod(
         const std::string& basePath = m_propMeshPaths[cp.pathIndex];
         const std::string candidatePath = LodMeshPath(basePath, lod);
         auto resolved = resolve_mesh(candidatePath, candidatePath);
+        int residentLevel = lod;
         // A missing far mesh should fall back to LOD3 before trying finer levels.
         // Cache failed loads too so steady frames do no new probing or allocation.
         if (cp.authoredTree || lod == 4) {
             for (int mesh_lod = lod - 1; !resolved.first && mesh_lod >= 0; --mesh_lod) {
                 const std::string fallbackPath = LodMeshPath(basePath, mesh_lod);
                 resolved = resolve_mesh(fallbackPath, fallbackPath);
+                residentLevel = mesh_lod;
             }
         } else if (!resolved.first) {
             resolved = resolve_mesh(basePath, basePath);
+            residentLevel = 0;
         }
         rit = m_resolveMemo
                   .insert_or_assign(rkey,
                                     ResolvedMesh{resolved.first,
                                                  std::move(resolved.second),
-                                                 m_mesh_preparation->generation})
+                                                 m_mesh_preparation->generation,
+                                                 residentLevel})
                   .first;
     }
     return rit;
@@ -1989,17 +2040,6 @@ void UploadImpostorParameters(Shader& impostor_program,
     impostor_program.setInt("u_normal", 1);
 }
 
-std::uint64_t CountValidGlassInstances(const std::vector<glm::mat4>& matrices) {
-    std::uint64_t total = 0;
-    for (const auto& model : matrices) {
-        const auto determinant = glm::determinant(glm::mat3(model));
-        if (std::isfinite(determinant) && determinant != 0) {
-            ++total;
-        }
-    }
-    return total;
-}
-
 template<class Draws>
 std::uint64_t SumHeldDrawCosts(const Draws& draws) {
     std::uint64_t total = 0;
@@ -2052,7 +2092,7 @@ void UploadStaticFrameUniforms(Shader* shader,
 template<class CachedProp, class ResolveMesh>
 LodFade ResolveStaticPropFade(const RenderContext& ctx,
                               const CachedProp& cp,
-                              std::uint32_t lod_frame,
+                              std::uint64_t lod_frame,
                               bool held_aiming,
                               bool tree_atlas,
                               bool leaving_atlas,
@@ -2112,12 +2152,14 @@ template<class Batch, class CachedProp>
 void SyncStaticPropBatchMeta(Batch& batch,
                              Mesh* mesh,
                              const std::string& draw_path,
+                             int resident_level,
                              const std::string& base_path,
                              const CachedProp& cp,
                              int lod,
                              int mask) {
     if (batch.mesh != mesh) { // adoption can replace a temporary LOD fallback
         batch.drawPath = draw_path;
+        batch.residentLevel = resident_level;
         batch.basePath = base_path;
         batch.materialId = cp.materialId;
         batch.windStrength = cp.canopy ? cp.canopy->windStrength : 1.f;
@@ -2220,6 +2262,7 @@ bool GBufferPass::prepare_instance_bins(const RenderContext& ctx,
     const auto family = [&](const CachedStaticProp& cp) -> u32 {
         std::array<Mesh*, kStaticPropLodCount> meshes{};
         std::array<std::string, kStaticPropLodCount> paths;
+        std::array<int, kStaticPropLodCount> resident_levels{};
         for (int level = 0; level < kStaticPropLodCount; ++level) {
             const auto& resolved = resolve_static_prop_lod(ctx, input, cp, level)->second;
             if (!resolved.first || !resolved.first->indexCount ||
@@ -2228,6 +2271,7 @@ bool GBufferPass::prepare_instance_bins(const RenderContext& ctx,
             const auto i = static_cast<std::size_t>(level);
             meshes[i] = resolved.first;
             paths[i] = resolved.second;
+            resident_levels[i] = resolved.level;
         }
         const auto id = static_cast<u32>(gpu.groups.size());
         auto& group = gpu.groups.emplace_back();
@@ -2261,6 +2305,7 @@ bool GBufferPass::prepare_instance_bins(const RenderContext& ctx,
             auto& batch = gpu.batches.emplace_back();
             batch.mesh = meshes[i];
             batch.drawPath = std::move(paths[i]);
+            batch.residentLevel = resident_levels[i];
             batch.basePath = m_propMeshPaths[cp.materialPathIndex];
             batch.materialId = cp.materialId;
         }
@@ -2366,6 +2411,21 @@ bool GBufferPass::prepare_instance_bins(const RenderContext& ctx,
     stats.candidates = gpu.items.size();
     gpu.pass.observe(ctx.frame_index, stats, gpu.snapshot(), input.capture_instance_counts);
     return true;
+}
+
+void GBufferPass::count_glass(const InstanceBatchCached& batch) {
+    // Mirror the forward encoder's rejection of singular normal transforms.
+    const auto count = std::ranges::count_if(batch.mats, [](const glm::mat4& model) {
+        const auto determinant = glm::determinant(glm::mat3(model));
+        return std::isfinite(determinant) && determinant != 0;
+    });
+    const auto instances = static_cast<std::uint64_t>(count);
+    const auto triangles = static_cast<std::uint64_t>(batch.mesh->indexCount / 3u);
+    m_propGlassDraws += static_cast<std::size_t>(instances);
+    m_propGlassTriangles += triangles * instances;
+    m_glassDetail.submit(batch.residentLevel, triangles, instances);
+    if (batch.held)
+        m_heldGlassTriangles += triangles * instances;
 }
 
 void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
@@ -2545,7 +2605,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             if (atlasAvailable && lod == 3) {
                 // A single leaf representative draws the entire tree.
                 if (ImpostorLeafVisible(cp, input, frustum_planes)) {
-                    const auto slot = cp.variant * LodFade::steps + static_cast<std::size_t>(mask);
+                    const auto slot = cp.variant * static_cast<std::size_t>(LodFade::steps) +
+                                      static_cast<std::size_t>(mask);
                     auto& atlas = m_impostorBatches[slot];
                     atlas.fade = mask;
                     auto& impostorInstances = atlas.instances;
@@ -2579,6 +2640,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             SyncStaticPropBatchMeta(batch,
                                     mesh,
                                     rit->second.second,
+                                    rit->second.level,
                                     m_propMeshPaths[cp.materialPathIndex],
                                     cp,
                                     lod,
@@ -2678,13 +2740,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         if (mesh->material.alpha_mode == Authoring::LMeshAlphaMode::Blend) {
             // Forward glass samples the opaque snapshot. Writing its depth here
             // would both hide the background and reject the later glass draw.
-            // The forward glass encoder skips singular normal transforms.
-            const auto valid_instances = CountValidGlassInstances(matrices);
-            const auto triangles = valid_instances * (mesh->indexCount / 3u);
-            m_propGlassDraws += valid_instances;
-            m_propGlassTriangles += triangles;
-            if (batch.held)
-                m_heldGlassTriangles += triangles;
+            count_glass(batch);
             m_runtime_glass.push_back({mesh->geometry(),
                                        mesh->indexCount,
                                        mesh->material,
@@ -2718,13 +2774,17 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                      .cull = cull_was_enabled && !two_sided,
                                      .split_ids = capture != nullptr,
                                      .identity = Rhi::ParameterWriter(join),
-                                     .indirect = args})) {
+                                     .indirect = args,
+                                     .compiled_material = mesh->material})) {
             refuse();
-        } else if (args) {
+            return;
+        }
+        if (args) {
             ++stats.instances.indirect_calls;
         } else {
             RecordDirectStaticBatchStats(
                 stats, mesh->indexCount, matrices.size(), capture != nullptr, batch.held);
+            stats.model_detail.submit(batch.residentLevel, mesh->indexCount / 3u, matrices.size());
         }
     };
     if (binned) {
@@ -2740,7 +2800,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     // each coverage threshold, including the ordinary unmasked draw.
     for (std::size_t slot = 0; slot < m_impostorBatches.size(); ++slot) {
         const auto& atlas = m_impostorBatches[slot];
-        const auto i = slot / LodFade::steps;
+        const auto i = slot / static_cast<std::size_t>(LodFade::steps);
         const auto& impostorInstances = atlas.instances;
         if (impostorsOn && !impostorInstances.empty()) {
             PassGl::ScopedDebugGroup impostor_group("tree_impostors");
@@ -2783,6 +2843,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             }
             stats.static_prop_triangles += 2 * impostorInstances.size();
             stats.static_prop_draws += 1 + (impostorInstances.size() - 1) / kStaticInstanceCapacity;
+            // Each admitted atlas instance is a four-vertex triangle strip.
+            stats.model_detail.submit(3, 2, impostorInstances.size());
             Rhi::finish_instances(cull_was_enabled);
         }
     }
@@ -2834,6 +2896,7 @@ void GBufferPass::draw_shadow_casters(const glm::mat4& light_space) {
         return Rhi::IndexRange{range.first, range.count};
     });
     m_bodyShader->use();
+    m_bodyShader->setVec4("u_morphWeights", m_bodyMorphWeights);
     // prepare_shadow_casters admitted this caster outside replay with a
     // palette that already fits, so the shared upload never grows here.
     const auto& model = m_bodyFrame->model;
@@ -2964,7 +3027,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         const bool local = body && m_bodyPass == BodyPass::Local && !m_bodyFrame->third_person;
         const auto requested =
             local || base->skinLods.empty()
-                ? 0
+                ? std::size_t{0}
                 : anim::SelectSkinLod(glm::distance(camera.Position, glm::vec3(model[3])),
                                       base->skinLods.size());
         const bool enabled =
@@ -3009,6 +3072,8 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             std::ranges::transform(plan.ranges, ranges.begin(), [](const BodyIndexRange& range) {
                 return Rhi::IndexRange{range.first, range.count};
             });
+            // Reset every lane on every draw, including ordinary LMS2 after a morph mesh.
+            shader->setVec4("u_morphWeights", DrawMorphWeights(*mesh, &player));
             if (!encoder.draw_skinned({pipeline,
                                        mesh->geometry(),
                                        m_palette.handle(),

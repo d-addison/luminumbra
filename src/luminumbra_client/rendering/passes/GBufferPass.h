@@ -80,6 +80,7 @@ public:
         int cascade = 0;
         u32 static_model_texture_array = 0;
         const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
+        ModelDetailStats* detail = nullptr;
     };
     // Prepare once before ShadowPass using this frame's camera, then share both cascades.
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
@@ -97,6 +98,9 @@ public:
     }
     std::uint64_t prop_glass_triangles() const {
         return m_propGlassTriangles;
+    }
+    const ModelDetailStats& glass_detail() const {
+        return m_glassDetail;
     }
     std::uint64_t held_glass_triangles() const {
         return m_heldGlassTriangles;
@@ -327,6 +331,7 @@ private:
     std::shared_ptr<const BodyViewFrame> m_bodyFrame;
     BodyPass m_bodyPass{};
     const Mesh* m_bodyCaster = nullptr;
+    glm::vec4 m_bodyMorphWeights{0.0f};
     std::size_t m_bodyCasterLevel = 0;
     std::unique_ptr<Shader> m_bodyShader;
 
@@ -379,6 +384,7 @@ private:
     std::size_t m_propGlassDraws = 0;
     std::uint64_t m_propGlassTriangles = 0;
     std::uint64_t m_heldGlassTriangles = 0;
+    ModelDetailStats m_glassDetail;
     bool m_heldDirty = true;
     bool m_heldPlanned = false;
     bool m_heldAiming = false;
@@ -429,9 +435,11 @@ private:
         bool active = false;    // appeared this frame
         float windStrength = 1; // authored material lane, shared with shadows
         int canopyLevel = 0;
+        int residentLevel = 0;
         int fade = 0;
         bool held = false;
     };
+    void count_glass(const InstanceBatchCached& batch);
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;
     struct ShadowCasterMaterial {
         int alpha_test = 0;
@@ -453,6 +461,7 @@ private:
         Mesh* first = nullptr;
         std::string second;
         std::uint64_t generation = 0;
+        int level = 0;
     };
     using ResolvedStaticProps = std::unordered_map<std::uint64_t, ResolvedMesh>;
     ResolvedStaticProps m_resolveMemo; // persistent

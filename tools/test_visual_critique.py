@@ -37,6 +37,21 @@ def check(name, arr, meta, expect_present=(), expect_absent=()):
             _failures.append(f"[{name}] flag {f!r} should NOT fire but got {sorted(flags)}")
     return res
 
+# Keep the image fixed while changing only the submitted model counts.
+def model_row(lods, proxies, triangles):
+    return dict(lod_histogram=lods, merged_proxies=proxies,
+                visible_instances=sum(lods) + proxies, submitted_triangles=triangles)
+
+
+detail_flag = "TRIANGLES_PER_VISIBLE_INSTANCE"
+empty = model_row([0, 0, 0, 0, 0], 0, 0)
+forced = model_row([0, 0, 0, 8192, 0], 0, 8192 * 2400)
+tail = model_row([0, 0, 0, 0, 8191], 1, 8192 * 600)
+check("forced_lod3", frame(100), {"model_detail": dict(gbuffer=forced, glass=empty)},
+      expect_present=[detail_flag])
+check("lod4_and_proxy", frame(100), {"model_detail": dict(gbuffer=tail, glass=empty)},
+      expect_absent=[detail_flag])
+
 # --- DEAD_BLACK_FRAME: >92% near-black pixels ---
 check("dead_black", frame(0), {}, expect_present=["DEAD_BLACK_FRAME"])
 
@@ -565,6 +580,7 @@ raised = {"PLANT_OVERSATURATED", "DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WAS
 raised.update({"MOON_DISC_MISSING", "NIGHT_HORIZON_BAND", "AURORA_STRAIGHT_EDGE",
                "STORM_FOG_TINT", "SHRUB_DISC"})
 raised.update({"LUMA_TILE_REPEAT", "SKY_SILHOUETTE_REPEAT", "PATCH_REPEAT"})
+raised.add(detail_flag)
 assert raised == vc.HARD_FLAGS
 missing = raised - vc.HARD_FLAGS
 if missing:

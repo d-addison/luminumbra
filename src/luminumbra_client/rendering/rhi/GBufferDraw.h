@@ -1,6 +1,7 @@
 #pragma once
 #include "../GBufferInstanceData.h"
 #include "GraphicsDevice.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 
 namespace Luminumbra::Rendering {
 struct GBuffer;
@@ -84,6 +85,7 @@ struct InstanceDraw {
     bool flat, leaf_surface, cull, split_ids;
     ParameterWriter identity;
     const InstanceIndirect* indirect = nullptr;
+    Authoring::LMeshMaterial compiled_material{};
 };
 
 struct CasterDraw {

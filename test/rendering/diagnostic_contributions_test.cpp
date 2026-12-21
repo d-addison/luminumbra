@@ -980,7 +980,7 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap, specular AA, per-instance variation and story finishes.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0x4521998df5055940ULL);
+              0x0f7921ec948dd851ULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {

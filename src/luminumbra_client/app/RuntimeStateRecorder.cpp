@@ -11,6 +11,7 @@
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h" // retained Legacy compatibility telemetry
+#include "rendering/ModelDetailJson.h"
 #include "rendering/ProgramBinaryCache.h"
 #include "rendering/RenderPipeline.h"
 #include "ui/Rml_UIManager.h"
@@ -366,6 +367,7 @@ nlohmann::json RuntimeStateRecorder::UploadStatsToJson(
 nlohmann::json RuntimeStateRecorder::RenderPassStatsToJson(
     const Luminumbra::Rendering::RenderPipeline::RenderPassFrameStats& stats) {
     return {{"snapshot_count", stats.snapshot_count},
+            {"model_detail", stats.model_detail},
             {"culling_hierarchy_rebuilds", stats.culling_hierarchy_rebuilds},
             {"culling_hierarchy_chunks", stats.culling_hierarchy_chunks},
             {"terrain_visible_chunks", stats.terrain_visible_chunks},

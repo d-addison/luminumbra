@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../ModelDetail.h"
 #include "../TexturePool.h"
 #include "../rhi/StaticDraw.h"
 #include "PassDepthState.h"
@@ -19,6 +20,8 @@ struct StaticDrawStats {
     std::size_t uploaded_meshes = 0, uploaded_textures = 0;
     std::size_t updated_instances = 0;
     TextureResidency residency{};
+    ModelDetailStats model_detail;
+    ModelDetailStats glass_detail;
     Rhi::StaticGlass glass; // Prepared here, submitted after lighting by GlassOitPass.
 };
 

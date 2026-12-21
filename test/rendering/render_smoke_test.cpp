@@ -1,6 +1,7 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
 #include "AsyncReadbackRingTestPeer.h"
+#include "ClusterLodFixture.h"
 #include "DisplayProbe.h"
 #include "TerrainCullingTestPeer.h"
 #include "core/JobSystem.h"
@@ -18,6 +19,7 @@
 #include "luminumbra_client/rendering/AsyncReadbackRing.h"
 #include "luminumbra_client/rendering/BenchmarkGpuQueries.h"
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/ClusterLod.h"
 #include "luminumbra_client/rendering/DiagnosticDrawTable.h"
 #include "luminumbra_client/rendering/DiagnosticReadback.h"
 #include "luminumbra_client/rendering/EnvironmentBrdfLut.gen.h"
@@ -32,6 +34,7 @@
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/GpuFrameArena.h"
 #include "luminumbra_client/rendering/Mesh.h"
+#include "luminumbra_client/rendering/ModelDetailJson.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
 #include "luminumbra_client/rendering/PerfLeverEnvironment.h"
 #include "luminumbra_client/rendering/ProgramBinaryCache.h"
@@ -74,7 +77,9 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "gtest/gtest.h"
+#include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#include <luminumbra/rendering/RenderView.h>
 #include <nlohmann/json.hpp>
 
 #define GLFW_INCLUDE_NONE
@@ -12799,7 +12804,6 @@ TEST(RenderSmokeTest, StaticPropsSubmitFarMeshAndFallBackToLod3) {
     using namespace Luminumbra::Rendering;
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
-    ReloadShaderSources sources;
     RenderResourceRegistry resources;
     GBufferPass pass;
     pass.init_geometry_shader(SourceRoot());
@@ -12815,7 +12819,7 @@ TEST(RenderSmokeTest, StaticPropsSubmitFarMeshAndFallBackToLod3) {
             pass.destroy_gbuffer(resources);
         }
     } cleanup{pass, resources};
-    Camera camera({0, 0, 0});
+    Camera camera({0, 0, 100});
     Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
     glm::vec4 planes[6];
     std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
@@ -12826,7 +12830,7 @@ TEST(RenderSmokeTest, StaticPropsSubmitFarMeshAndFallBackToLod3) {
     ctx.isolation = &isolation;
     ctx.frustum_planes = planes;
     GBufferPassInput input;
-    input.root_path = sources.directory;
+    input.root_path = SourceRoot();
     input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
         return TerrainSubmitStats{};
     };
@@ -12843,24 +12847,108 @@ TEST(RenderSmokeTest, StaticPropsSubmitFarMeshAndFallBackToLod3) {
     }
     TreeSubmissionCapture submissions;
     auto& capture = TreeSubmissionCapture::Current();
+    // The camera requests LOD4 throughout. First only the expensive LOD3 is resident.
     for (int level : {3, 4}) {
-        const int indices = level == 3 ? 12 : 3;
-        auto mesh = MeshLoader::CreateFromArrays(
-            {{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
-             {{1, -1, 0}, {0, 0, 1}, {1, 0}},
-             {{0, 1, 0}, {0, 0, 1}, {.5f, 1}}},
-            std::vector<std::uint32_t>(static_cast<std::size_t>(indices), 0));
+        const int triangles = level == 3 ? 2400 : 600;
+        std::vector<std::uint32_t> indices;
+        for (int i = 0; i < triangles; ++i)
+            indices.insert(indices.end(), {0, 1, 2});
+        auto mesh = MeshLoader::CreateFromArrays({{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
+                                                  {{1, -1, 0}, {0, 0, 1}, {1, 0}},
+                                                  {{0, 1, 0}, {0, 0, 1}, {.5f, 1}}},
+                                                 indices);
         ASSERT_NE(mesh, nullptr);
         pass.register_cached_mesh(LodMeshPath(base, level), std::move(mesh));
         capture.mesh_draws = 0;
         const auto stats = pass.execute(ctx, entities, input);
         EXPECT_EQ(stats.invalid_program_refusals, 0u);
         EXPECT_EQ(capture.mesh_draws, 1u);
-        EXPECT_EQ(capture.mesh_indices, indices);
+        EXPECT_EQ(capture.mesh_indices, triangles * 3);
         EXPECT_EQ(capture.mesh_instances, 8);
         EXPECT_EQ(capture.impostor_draws, 0u);
+        const auto& detail = stats.model_detail;
+        EXPECT_EQ(detail.visible_instances(), 8u);
+        EXPECT_EQ(detail.lod_histogram.at(static_cast<std::size_t>(level)), 8u);
+        EXPECT_EQ(detail.submitted_triangles, static_cast<std::uint64_t>(triangles) * 8);
+        EXPECT_DOUBLE_EQ(detail.triangles_per_visible_instance(), triangles);
+        EXPECT_EQ(detail.over_budget(), level == 3);
+        EXPECT_EQ(pass.execute(ctx, entities, input).model_detail, detail);
+    }
+
+    // Draw the same far panels alongside a real merged cluster. The three source
+    // placements must contribute just one histogram entry and one index buffer.
+    namespace Fixture = Luminumbra::TestSupport::Cluster;
+    ClusterLod cluster(Fixture::kBudget);
+    cluster.Import(Fixture::Reference());
+    RenderViewDescription description;
+    description.width = description.height = 32;
+    description.revision = 1;
+    description.view[14] = -100;
+    description.far_plane = 2000;
+    const auto projection =
+        glm::perspectiveRH_ZO(glm::radians(60.), 1., description.far_plane, description.near_plane);
+    std::copy_n(glm::value_ptr(projection), 16, description.projection.begin());
+    const auto view = RenderView::Validate(description);
+    input.authored_view = &view;
+    input.authored_draws =
+        cluster.Select(LodView::FromProjection(32, view.projection()[5]), camera.Position);
+    ASSERT_TRUE(input.authored_draws);
+    ASSERT_EQ(input.authored_draws->draws.size(), 1u);
+    const auto reference = pass.execute(ctx, entities, input);
+    ASSERT_EQ(reference.authored_draws, 1u);
+    EXPECT_GT(reference.authored_indices, 0u);
+    const auto& detail = reference.model_detail;
+    EXPECT_EQ(detail.lod_histogram.back(), 8u);
+    EXPECT_EQ(detail.merged_proxies, 1u);
+    EXPECT_EQ(detail.visible_instances(), 9u);
+    EXPECT_EQ(detail.submitted_triangles, 8 * 600 + reference.authored_indices / 3);
+    EXPECT_FALSE(detail.over_budget());
+    EXPECT_LE(detail.triangles_per_visible_instance(), 800);
+    const auto repeat = pass.execute(ctx, entities, input);
+    EXPECT_EQ(repeat.model_detail, detail);
+    EXPECT_EQ(nlohmann::json(repeat.model_detail).dump(), nlohmann::json(detail).dump());
+
+    // Two primitives of one placement contribute both index buffers but only one instance.
+    auto parts = Fixture::Reference();
+    parts->draws.at(1).key.instance_id = parts->draws.front().key.instance_id;
+    parts->draws.at(1).key.primitive_index = 1;
+    for (auto& draw : parts->draws)
+        draw.lod_level = 1;
+    input.authored_draws = parts;
+    const auto split = pass.execute(ctx, entities, input);
+    ASSERT_EQ(split.authored_draws, 3u);
+    EXPECT_EQ(split.model_detail.lod_histogram.at(1), 2u);
+    EXPECT_EQ(split.model_detail.visible_instances(), 10u);
+    EXPECT_EQ(split.model_detail.merged_proxies, 0u);
+    EXPECT_EQ(split.model_detail.submitted_triangles, 8u * 600 + 3u * 32);
+}
+
+namespace {
+void VerifyTreeSupportDetail(Luminumbra::Rendering::GBufferPass& pass,
+                             const Luminumbra::Rendering::GBufferDrawStats& stats,
+                             const TreeSubmissionCapture::Counts& capture,
+                             const glm::vec3& root,
+                             int highest_lod,
+                             bool confirmed) {
+    EXPECT_EQ(stats.invalid_program_refusals, 0u);
+    EXPECT_EQ(capture.mesh_draws, !confirmed && highest_lod >= 0 ? 3u : 0u);
+    EXPECT_EQ(capture.impostor_draws, confirmed ? 1u : 0u);
+    const auto& detail = stats.model_detail;
+    EXPECT_EQ(detail.visible_instances(), capture.mesh_draws + capture.impostor_draws);
+    EXPECT_EQ(detail.lod_histogram.at(3), capture.impostor_draws);
+    if (confirmed) {
+        EXPECT_EQ(detail.submitted_triangles, 2u);
+    }
+    if (!confirmed && highest_lod >= 0) {
+        EXPECT_EQ(detail.lod_histogram.at(static_cast<std::size_t>(highest_lod)), 3u);
+        EXPECT_EQ(capture.mesh_indices, 3 * (highest_lod + 1));
+        glm::mat4 model(0);
+        glBindBuffer(GL_ARRAY_BUFFER, pass.instance_matrix_vbo());
+        glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(model), glm::value_ptr(model));
+        EXPECT_EQ(glm::vec3(model[3]), root);
     }
 }
+} // namespace
 
 TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
     using namespace Luminumbra::Rendering;
@@ -13027,17 +13115,7 @@ TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
                         capture.mesh_draws = 0;
                         capture.impostor_draws = 0;
                         const auto stats = pass.execute(ctx, entities, input);
-                        EXPECT_EQ(stats.invalid_program_refusals, 0u);
-                        EXPECT_EQ(capture.mesh_draws, !confirmed && highest_lod >= 0 ? 3u : 0u);
-                        EXPECT_EQ(capture.impostor_draws, confirmed ? 1u : 0u);
-                        if (!confirmed && highest_lod >= 0) {
-                            EXPECT_EQ(capture.mesh_indices, 3 * (highest_lod + 1));
-                            glm::mat4 model(0);
-                            glBindBuffer(GL_ARRAY_BUFFER, pass.instance_matrix_vbo());
-                            glGetBufferSubData(
-                                GL_ARRAY_BUFFER, 0, sizeof(model), glm::value_ptr(model));
-                            EXPECT_EQ(glm::vec3(model[3]), root);
-                        }
+                        VerifyTreeSupportDetail(pass, stats, capture, root, highest_lod, confirmed);
                     }
                 }
             }
@@ -15882,11 +15960,11 @@ TEST(RenderSmokeTest, TexturePoolResizeReconcilesLiveMipStorageAndReturnsToBasel
             bytes += entry->bytes;
         }
         EXPECT_EQ(meter.used(), bytes);
-        EXPECT_EQ(meter.config.budget, size * kTextureMiB);
+        EXPECT_EQ(meter.config.budget, static_cast<std::uint64_t>(size) * kTextureMiB);
         EXPECT_EQ(meter.text(), pipeline.get_runtime_render_stats().texture_pool.text());
         EXPECT_EQ(pipeline.get_resource_registry_stats().textures, count);
         if (size == 64) {
-            EXPECT_LT(bytes, 64 * kTextureMiB);
+            EXPECT_LT(bytes, std::uint64_t{64} * kTextureMiB);
             EXPECT_EQ(meter.resident.dropped, 1u);
         } else {
             EXPECT_EQ(bytes, baseline.used());
@@ -18596,6 +18674,8 @@ TEST(RenderSmokeTest, HeldItemSubmissionsShareTheViewBudgetAcrossScheduledShadow
         ctx.lod_view = LodView::FromProjection(
             32, camera.GetProjectionMatrix(32, 32)[1][1], LodPolicy::ForPreset(preset));
         GLuint casters = 0;
+        ModelDetailFrame frame;
+        depth.cascade_detail = frame.shadow_cascades;
         if (shadows) {
             EXPECT_TRUE(pass.prepare_held_items(ctx, entities));
             depth.camera_position = camera.Position;
@@ -18607,6 +18687,11 @@ TEST(RenderSmokeTest, HeldItemSubmissionsShareTheViewBudgetAcrossScheduledShadow
         EXPECT_EQ(stats.invalid_program_refusals, 0u);
         EXPECT_EQ(stats.held_items.main_triangles, visible);
         EXPECT_EQ(stats.held_items.shadow_triangles, casters);
+        EXPECT_EQ(stats.model_detail.submitted_triangles, visible);
+        ModelDetailStats shadowTotal;
+        for (const auto& cascade : frame.shadow_cascades)
+            shadowTotal.merge(cascade);
+        EXPECT_EQ(shadowTotal.submitted_triangles, casters);
         EXPECT_LE(visible + casters, kHeldItemTriangleBudget);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         return stats.held_items;

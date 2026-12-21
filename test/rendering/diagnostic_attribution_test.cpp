@@ -34,6 +34,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -362,10 +363,12 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
     // Includes the per-instance variation and story inputs and their G-buffer application.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x6675886393adc35full);
+              0xab365e7b838095a6ull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows at low sun.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x1cb794c663e0bbbaull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x10eb1292a31dbee1ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
     // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xad2adafabdb7e93eull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
@@ -999,6 +1002,133 @@ private:
     bool initialized_ = false;
     bool ready_ = false;
 };
+
+TEST(SkinnedMorphGl, BindSpaceDeltasPrecedeJointRotationAndZeroIsBitExact) {
+    AttributionContext context;
+    ASSERT_TRUE(context.ready());
+    MeshPayload payload;
+    payload.jointCount = 1;
+    payload.indices = {0, 1, 2};
+    payload.skinnedVertices.resize(3);
+    for (auto& vertex : payload.skinnedVertices) {
+        vertex.pos = {1, 0, 0};
+        vertex.norm = {0, 0, 1};
+        vertex.uv = {0, 0};
+        vertex.weights[0] = 255;
+    }
+    const auto plain = MeshLoader::Adopt(payload);
+    ASSERT_TRUE(plain);
+    payload.morph.count = 2;
+    payload.morphDeltas.resize(6);
+    payload.morphDeltas[0].position = {0.25f, 0, 0};
+    payload.morphDeltas[0].normal = {1, 0, 0};
+    payload.morphDeltas[3].position = {0, 0, -0.5f};
+    EXPECT_EQ(payload.upload_bytes(), 3 * sizeof(SkinnedVertex) + 12 + 6 * 24);
+    auto coarse = payload;
+    coarse.jointSlots = {0};
+    coarse.morphDeltas[0].position = {0.75f, 0, 0};
+    payload.skinLods.push_back(coarse);
+    const auto shaped = MeshLoader::Adopt(payload);
+    ASSERT_TRUE(shaped);
+    ASSERT_EQ(shaped->skinLods.size(), 1u);
+    EXPECT_EQ(payload.upload_bytes(), 2 * coarse.upload_bytes());
+
+    for (const bool shadow : {false, true}) {
+        SCOPED_TRACE(shadow);
+        auto source =
+            Read(shadow ? "res/shaders/shadow_map.vert" : "res/shaders/skinned_mesh.vert");
+        if (shadow) {
+            const auto firstLine = source.find('\n');
+            ASSERT_NE(firstLine, std::string::npos);
+            source.insert(firstLine + 1,
+                          "#define LUMIN_SHADOW_CASTER\n#define LUMIN_BODY_CASTER\n");
+        }
+        const auto* text = source.c_str();
+        const GLuint program = glCreateProgram();
+        const GLuint vertexShader = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(vertexShader, 1, &text, nullptr);
+        glCompileShader(vertexShader);
+        glAttachShader(program, vertexShader);
+        glDeleteShader(vertexShader);
+        const auto outputs = std::to_array<const char*>(
+            {"gl_Position", "VS_OUT.WorldPos", "VS_OUT.WorldNormal", "VS_OUT.Normal"});
+        glTransformFeedbackVaryings(program,
+                                    shadow ? 1 : static_cast<GLsizei>(outputs.size()),
+                                    outputs.data(),
+                                    GL_INTERLEAVED_ATTRIBS);
+        glLinkProgram(program);
+        GLint linked = GL_FALSE;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        std::array<char, 1024> log{};
+        glGetProgramInfoLog(program, static_cast<GLsizei>(log.size()), nullptr, log.data());
+        ASSERT_EQ(linked, GL_TRUE) << log.data();
+        glUseProgram(program);
+        const glm::mat4 identity(1.0f);
+        const auto setIdentity = [&](const char* name) {
+            const auto location = glGetUniformLocation(program, name);
+            EXPECT_GE(location, 0) << name;
+            glUniformMatrix4fv(location, 1, GL_FALSE, glm::value_ptr(identity));
+        };
+        if (shadow) {
+            setIdentity("u_model");
+            setIdentity("u_lightSpaceMatrix");
+        } else {
+            setIdentity("model");
+            setIdentity("view");
+            setIdentity("projection");
+        }
+        auto joint = identity;
+        joint[0] = {0, 1, 0, 0};
+        joint[1] = {-1, 0, 0, 0};
+        GLuint palette = 0;
+        glCreateBuffers(1, &palette);
+        glNamedBufferData(palette, sizeof(joint), glm::value_ptr(joint), GL_STATIC_DRAW);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, palette);
+        using Feedback = std::array<float, 13>;
+        GLuint feedback = 0;
+        glCreateBuffers(1, &feedback);
+        const auto feedbackBytes =
+            static_cast<GLsizeiptr>(shadow ? 4 * sizeof(float) : sizeof(Feedback));
+        glNamedBufferData(feedback, feedbackBytes, nullptr, GL_STREAM_READ);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, feedback);
+        glEnable(GL_RASTERIZER_DISCARD);
+        const auto sample = [&](const Mesh& mesh, float jaw, float fold) {
+            glBindVertexArray(Rhi::Gl::Resources::mesh_names(mesh.geometry()).vao);
+            glUniform4f(glGetUniformLocation(program, "u_morphWeights"), jaw, fold, 0, 0);
+            glBeginTransformFeedback(GL_POINTS);
+            glDrawArrays(GL_POINTS, 0, 1);
+            glEndTransformFeedback();
+            Feedback data{};
+            glGetNamedBufferSubData(feedback, 0, feedbackBytes, data.data());
+            return data;
+        };
+        const auto base = sample(*plain, 0, 0);
+        const auto full = sample(*shaped, 1, 0);
+        const auto zero = sample(*shaped, 0, 0);
+        EXPECT_EQ(std::memcmp(base.data(), zero.data(), sizeof(base)), 0);
+        EXPECT_FLOAT_EQ(base[1], 1.0f);
+        EXPECT_FLOAT_EQ(sample(*shaped, 0, 1)[2], -0.5f);
+        EXPECT_FLOAT_EQ(full[0], 0.0f);
+        EXPECT_FLOAT_EQ(full[1], 1.25f);
+        EXPECT_FLOAT_EQ(sample(*shaped->skinLods.front(), 1, 0)[1], 1.75f);
+        if (!shadow) {
+            EXPECT_FLOAT_EQ(base[5], 1.0f);
+            EXPECT_FLOAT_EQ(base[9], 1.0f);
+            EXPECT_FLOAT_EQ(full[5] - base[5], 0.25f);
+            EXPECT_NEAR(full[8], std::sqrt(0.5f), 1e-6f);
+            EXPECT_NEAR(full[9], std::sqrt(0.5f), 1e-6f);
+            EXPECT_NEAR(full[11], std::sqrt(0.5f), 1e-6f);
+            EXPECT_FLOAT_EQ(sample(*shaped, 0, 1)[6], -0.5f);
+        }
+        glDisable(GL_RASTERIZER_DISCARD);
+        glBindVertexArray(0);
+        glUseProgram(0);
+        glDeleteBuffers(1, &feedback);
+        glDeleteBuffers(1, &palette);
+        glDeleteProgram(program);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
 
 class DiagnosticAttributionGl : public testing::Test {
 protected:
@@ -4079,8 +4209,8 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(instances, ".generated_mesh = batch.generated_mesh");
     Contains(instances, ".lod = batch.lod");
     Contains(instances, ".pass = DiagnosticPass::Forward");
-    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0x73a5ed960ad648f7ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0xfd9cb455d5de4471ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0xc8e902709bf6be69ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0xa88a2155f65f37dbull);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
                          Body(adapter, "bool Gl::resolve_glass(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);
