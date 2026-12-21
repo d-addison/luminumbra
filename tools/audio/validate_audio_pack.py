@@ -330,7 +330,7 @@ def inspect_wav(path: Path) -> tuple[tuple[int, int, int, int] | None, str]:
         return None, "RIFF chunk size exceeds file length"
 
     try:
-        with wave.open(str(path), "rb") as stream:
+        with wave.open(str(path), mode="rb") as stream:
             channels = stream.getnchannels()
             sample_width = stream.getsampwidth()
             sample_rate = stream.getframerate()

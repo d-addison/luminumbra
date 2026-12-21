@@ -54,7 +54,7 @@ def encode_pcm16_wav_bytes(kind: str, frequency_hz: float, *, sample_rate: int =
 
 def write_wav(path: Path, pcm_bytes: bytes, *, sample_rate: int = SAMPLE_RATE, channels: int = CHANNELS) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(path), "wb") as stream:
+    with wave.open(str(path), mode="wb") as stream:
         stream.setnchannels(channels)
         stream.setsampwidth(SAMPLE_WIDTH)
         stream.setframerate(sample_rate)
