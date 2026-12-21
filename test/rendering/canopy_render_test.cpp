@@ -691,6 +691,31 @@ TEST_F(CanopyRender, SameTreeAndSoundOnBothSidesOfEverySwitch) {
     }
 }
 
+TEST_F(CanopyRender, LiveProjectionMovesAllRolesAndRespectsAtlasAvailability) {
+    Stand stand;
+    ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
+    stand.init();
+    stand.plant({});
+    Camera camera({0, 0, 3.3f});
+    const auto draw = [&](float fov, std::size_t level) {
+        camera.Zoom = fov;
+        stand.ctx.lod_view =
+            LodView::FromProjection(side, camera.GetProjectionMatrix(side, side)[1][1]);
+        const auto counts = stand.draw(camera);
+        EXPECT_EQ(counts.triangles, stand.tree->triangles.at(level));
+        EXPECT_EQ(counts.quads, level == 3 ? 1u : 0u);
+        EXPECT_EQ(
+            stand.pass.canopy_source(camera.Position, stand.input.tree_impostor_enabled).level,
+            level);
+    };
+    draw(60, 2);
+    draw(30, 1);
+    camera.Position.z = 10;
+    draw(60, 3);
+    stand.input.tree_impostor_enabled = false;
+    draw(60, 2);
+}
+
 TEST_F(CanopyRender, SixteenThousandTreesAndPairedFill) {
     namespace dm = Luminumbra::DeterministicMath;
     constexpr std::size_t count = 16000;

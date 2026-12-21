@@ -5778,13 +5778,18 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("const bool impostorsOn = input.tree_impostor_enabled;", draw)
         self.assertIn("if (impostorsOn && authoredTree && lod == 3 && cp.impostorTree)", draw)
         self.assertIn("if (cp.impostorTree && !authoredTree) { lod = std::min(lod, 2); }", draw)
-        # Authored-tree LOD selection goes through tree_level, which keeps the
-        # refusal: without a usable atlas both the legacy config and a bound
-        # canopy clamp to mesh levels.
-        self.assertIn("int lod = tree_level(cp, dist, impostorsOn);", draw)
+        # The measured and fallback paths must both exclude the impostor
+        # when its atlas was refused.
+        self.assertIn("const auto choice = prop_level(cp, dist, impostorsOn, ctx.lod_view);", draw)
+        self.assertIn("int lod = choice.level;", draw)
         level = compact(block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
-                              "int GBufferPass::tree_level("))
-        self.assertIn("return prop.canopy->select(distance, prop.maxScale, atlas);", level)
+                              "LodChoice GBufferPass::prop_level("))
+        self.assertIn("const auto& tree = *prop.canopy;", level)
+        self.assertIn("const auto levels = atlas ? tree.deviation.size() : tree.meshes.size();",
+                      level)
+        self.assertIn("return SelectMeshLod(view, distance, prop.maxScale, "
+                      "std::span(tree.deviation).first(levels), "
+                      "tree.select(distance, prop.maxScale, atlas), prop.previousLod);", level)
         self.assertIn("AuthoredTreeLodConfig(atlas)", level)
         canopy = compact(block(read(CLIENT / "rendering/Canopy.h"), "int select("))
         self.assertIn("return atlas ? level : std::min(level, 2);", canopy)

@@ -1587,6 +1587,8 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
                                    m_taau_jitter_ndc);
+    ctx.lod_view = LodView::FromProjection(
+        static_cast<float>(m_screen_height), m_frame_prepared.projection[1][1], m_lod_policy);
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
@@ -3729,6 +3731,9 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired) {
             RenderContext caster_ctx;
             caster_ctx.camera = &camera;
+            caster_ctx.lod_view = LodView::FromProjection(static_cast<float>(m_screen_height),
+                                                          m_frame_prepared.projection[1][1],
+                                                          m_lod_policy);
             caster_ctx.world_system = m_frame_prepared.world_system;
             m_gbuffer_pass->prepare_shadow_casters(
                 caster_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
@@ -4971,6 +4976,13 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
         });
 }
 
+LodView RenderPipeline::lod_view(const Camera& camera) const {
+    const auto projection = camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
+                                                       static_cast<int>(m_screen_height));
+    return LodView::FromProjection(
+        static_cast<float>(m_screen_height), projection[1][1], m_lod_policy);
+}
+
 bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& resolved) {
     const auto config = GraphicsRuntimeValues(resolved);
     const auto previous = graphics_runtime_config();
@@ -4982,7 +4994,14 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     m_sky_lut.discard_pending_readback();
     m_foliage_pass->set_enabled(config.grass_enabled);
     m_foliage_pass->set_density_scale(config.grass_density);
-    m_foliage_pass->set_fade_distances(config.grass_fade_start_m, config.grass_fade_end_m);
+    // Unselected legacy settings use the neutral bias. Explicit presets
+    // follow the same tier selection as the shadow and grass passes.
+    const bool legacy = resolved.preset_revision == 2 &&
+                        resolved.base_preset == luminumbra::core::GraphicsPreset::Ultra;
+    const auto policy = legacy ? LodPolicy{} : LodPolicy::ForPreset(resolved.base_preset);
+    const bool lodChanged = m_lod_policy.bias != policy.bias;
+    m_lod_policy = policy;
+    m_foliage_pass->set_fade_distances(config.grass_fade_start_m, config.grass_fade_end_m, policy);
     m_farlod->set_horizon(config.far_radius_m, config.far_outer_clip_m);
     set_volumetric_quality(config.volumetric_quality);
     m_bloom_quality = config.bloom_quality;
@@ -4994,7 +5013,7 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     }
     // Scale changes already reset history during target publication. Other presentation
     // changes also invalidate the accumulated image, even with unchanged target extents.
-    if (config != previous && config.render_scale == previous.render_scale) {
+    if ((config != previous || lodChanged) && config.render_scale == previous.render_scale) {
         m_taau_pass->invalidate_history();
     }
     return true;

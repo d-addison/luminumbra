@@ -283,18 +283,30 @@ public:
     }
 
     // --- Distance fade (gate: no foliage beyond the live ring). ---
-    void set_fade_distances(float start_m, float end_m) {
-        if (m_fade_start_m == start_m && m_fade_end_m == end_m)
+    // Store the configured range for settings round trips. Precompute the
+    // biased range once for CPU culling, GPU compaction and the draw shader.
+    void set_fade_distances(float start_m, float end_m, LodPolicy policy = {}) {
+        m_configured_start_m = start_m;
+        m_configured_end_m = end_m;
+        const float start = policy.distance(start_m);
+        const float end = policy.distance(end_m);
+        if (m_fade_start_m == start && m_fade_end_m == end)
             return;
-        m_fade_start_m = start_m;
-        m_fade_end_m = end_m;
+        m_fade_start_m = start;
+        m_fade_end_m = end;
         m_scatter_built = false;
     }
-    float fade_start_m() const {
+    float effective_fade_start_m() const {
         return m_fade_start_m;
     }
-    float fade_end_m() const {
+    float effective_fade_end_m() const {
         return m_fade_end_m;
+    }
+    float fade_start_m() const {
+        return m_configured_start_m;
+    }
+    float fade_end_m() const {
+        return m_configured_end_m;
     }
 
     //  #1b-lush: render-only density multiplier for SHOWCASE/photo scenes (owner:
@@ -654,8 +666,10 @@ private:
     glm::vec2 m_wind_xz{0.0f, 0.0f};
     float m_sway_amplitude = 0.25f;
     float m_sway_speed = 1.6f;
-    float m_fade_start_m = 96.0f;
-    float m_fade_end_m = 160.0f;
+    float m_configured_start_m = 96.0f;
+    float m_configured_end_m = 160.0f;
+    float m_fade_start_m = m_configured_start_m;
+    float m_fade_end_m = m_configured_end_m;
 
     //  scatter cache: rebuild_instances is called EVERY frame, but the instance set
     // only changes when the visible chunk-set, the camera chunk (the coarse per-chunk

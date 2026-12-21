@@ -114,6 +114,12 @@ Json CompilePart(const Payloads& payloads,
                     {"material_glb", glb},
                     {"triangles", measurement.triangles},
                     {"sha256", Authoring::Detail::Sha256(Read(path))}};
+        if (level == 0) {
+            row["detail_role"] = part.held ? "held" : "placed";
+            row["detail_tier"] = part.hero ? "hero" : "default";
+        }
+        if (!generated && part.maxDeviationM.at(level))
+            row["max_deviation_m"] = *part.maxDeviationM.at(level);
         if (generated) {
             row["generator_version"] = 3;
             row["max_deviation_m"] = measurement.maxDeviationM;

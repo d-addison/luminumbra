@@ -18364,6 +18364,90 @@ struct MeshAdoptionCalls {
 };
 } // namespace
 
+TEST(RenderSmokeTest, CompiledHeldPropUsesLiveProjectionAndKeepsHistoryAcrossCacheRebuilds) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("measured-", ".lmesh");
+    ASSERT_TRUE(WritePreparedMesh(temporary.Path()));
+    RenderResourceRegistry resources;
+    GBufferPass pass;
+    pass.init_geometry_shader(SourceRoot());
+    pass.init_instanced_static_mesh(SourceRoot());
+    pass.init_skinned_mesh(SourceRoot());
+    pass.init_gbuffer(resources, 32, 32);
+    struct Cleanup {
+        GBufferPass& pass;
+        RenderResourceRegistry& resources;
+        ~Cleanup() {
+            pass.destroy_instanced_static_mesh();
+            pass.destroy_skinned_mesh();
+            pass.destroy_gbuffer(resources);
+        }
+    } cleanup{pass, resources};
+    Camera camera({0, 0, 0});
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    glm::vec4 planes[6];
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = 32;
+    ctx.screen_height = 32;
+    ctx.isolation = &isolation;
+    ctx.frustum_planes = planes;
+    GBufferPassInput input;
+    input.root_path = temporary.Path().parent_path();
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    input.static_model_tex = [](const std::string&) -> const StaticModelTex* {
+        return nullptr;
+    };
+    entt::registry entities;
+    const auto base = temporary.Path().filename().string();
+    const auto entity = entities.create();
+    entities.emplace<Luminumbra::Components::TransformComponent>(entity);
+    entities.emplace<Luminumbra::Components::StaticMeshComponent>(entity).meshPath = base;
+    nlohmann::json doc{{"schema", "luminumbra.kit_lods.v1"}};
+    auto& rows = doc["parts"][temporary.Path().stem().string()];
+    for (int level = 0; level < kStaticPropLodCount; ++level)
+        rows.push_back({{"level", level}, {"mesh", LodMeshPath(base, level)}});
+    rows.at(0)["detail_role"] = "held";
+    rows.at(1)["max_deviation_m"] = 1.f;
+    std::ofstream(input.root_path / "kit.lods.json") << doc;
+    auto coarse = MeshLoader::CreateFromArrays({{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
+                                                {{1, -1, 0}, {0, 0, 1}, {1, 0}},
+                                                {{0, 1, 0}, {0, 0, 1}, {.5f, 1}}},
+                                               {0, 1, 2, 0, 2, 1});
+    ASSERT_NE(coarse, nullptr);
+    pass.register_cached_mesh(LodMeshPath(base, 1), std::move(coarse));
+    ASSERT_EQ(pass.prepare_static_props(entities), 1u);
+    for (int i = 0; i < kStaticPropLodCount; ++i) {
+        if (!pass.prepare_meshes(entities, input.root_path, UploadPresentation::Settled).pending)
+            break;
+    }
+    ASSERT_TRUE(pass.cached_mesh(base));
+    TreeSubmissionCapture submissions;
+    auto& capture = TreeSubmissionCapture::Current();
+    const auto draw = [&](float distance, float fov, int indices) {
+        camera.Position.z = distance;
+        camera.Zoom = fov;
+        ctx.lod_view = LodView::FromProjection(32, camera.GetProjectionMatrix(32, 32)[1][1]);
+        capture.mesh_draws = 0;
+        EXPECT_EQ(pass.execute(ctx, entities, input).invalid_program_refusals, 0u);
+        ASSERT_EQ(capture.mesh_draws, 1u);
+        EXPECT_EQ(capture.mesh_indices, indices);
+    };
+    // At 90 degrees the held switch is 16 m. A world prop would switch at 8 m.
+    draw(12, 90, 3);
+    draw(17, 90, 3);
+    draw(18, 90, 6);
+    entities.patch<Luminumbra::Components::TransformComponent>(entity);
+    draw(15, 90, 6);
+    draw(15, 45, 3);
+    draw(15, 90, 3);
+}
+
 TEST(RenderSmokeTest, MeshDrawCacheMissesDoNoFileReadsOrMeshUploads) {
     using namespace Luminumbra::Rendering;
     HiddenGlContext context;

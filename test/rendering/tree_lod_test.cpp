@@ -14,11 +14,13 @@
 //   * Visible-triangle BUDGET: a representative scattered grove draws strictly
 //     fewer triangles with LOD on than the all-LOD0 baseline.
 
+#include "luminumbra_client/rendering/MeshLod.h"
 #include "luminumbra_client/rendering/TreeLod.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -170,3 +172,96 @@ TEST(TreeLod, VisibleTriangleBudgetDropsWithLod) {
     // Sanity: meaningful savings (> 25% reduction) on this spread.
     EXPECT_LT(lodTris, baselineTris * 3 / 4);
 }
+
+namespace {
+using namespace Luminumbra::Rendering;
+using luminumbra::core::GraphicsPreset;
+
+TEST(MeshLod, LiveProjectionAndPixelBudgets) {
+    const float halfFov = std::acos(-1.f) / 6.f;
+    const auto view = LodView::FromProjection(1080, 1.f / std::tan(halfFov));
+    const float zoomed = std::atan(std::tan(halfFov) / 2.f);
+    const auto ads = LodView::FromProjection(1080, 1.f / std::tan(zoomed));
+    for (float e : {.005f, .3f, 1.f}) {
+        const float world = view.switch_distance(e, 2);
+        const float held = view.switch_distance(e, 1);
+        EXPECT_NEAR(world, e * 270.f * std::sqrt(3.f), .0001f);
+        EXPECT_NEAR(held, e * 540.f * std::sqrt(3.f), .0002f);
+        EXPECT_FLOAT_EQ(held, 2 * world);
+        EXPECT_NEAR(ads.switch_distance(e, 2), 2 * world, .0003f);
+        EXPECT_NEAR(ads.switch_distance(e, 1), 2 * held, .0006f);
+        const std::array errors{0.f, e};
+        const auto select = [&](float distance, bool inHand) {
+            return SelectMeshLod(view, distance, 1, errors, 0, -1, inHand).level;
+        };
+        EXPECT_EQ(select(.99f * world, false), 0);
+        EXPECT_EQ(select(world, false), 1);
+        EXPECT_EQ(select(.99f * held, true), 0);
+        EXPECT_EQ(select(held, true), 1);
+        EXPECT_EQ(SelectMeshLod(ads, world, 1, errors, 0, 1).level, 0);
+        EXPECT_EQ(SelectMeshLod(view, world, 2, errors, 0, -1).level, 0);
+    }
+}
+
+TEST(MeshLod, CameraSweepHasStrictEdgesAndAFlappingControl) {
+    const auto sweep = [](float band) {
+        const auto view = LodView::FromProjection(400, 1);
+        const std::array errors{0.f, 1.f};
+        std::array<int, 12> trace{};
+        int previous = -1;
+        std::size_t i = 0;
+        for (float d :
+             {80.f, 105.f, 95.f, 105.f, 110.f, 111.f, 95.f, 105.f, 95.f, 90.f, 89.f, 105.f}) {
+            const auto choice = SelectMeshLod(view, d, 1, errors, 0, previous, false, false, band);
+            trace.at(i++) = choice.level;
+            previous = choice.history;
+        }
+        return trace;
+    };
+    const auto stable = sweep(.1f);
+    EXPECT_EQ(stable, (std::array{0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0}));
+    EXPECT_EQ(stable, sweep(.1f));
+    EXPECT_EQ(sweep(0), (std::array{0, 1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 1}));
+}
+
+TEST(MeshLod, BiasAndPlacedHeroShiftDoNotAccumulate) {
+    const auto low = LodPolicy::ForPreset(GraphicsPreset::Low);
+    const auto mid = LodPolicy::ForPreset(GraphicsPreset::Medium);
+    const auto ultra = LodPolicy::ForPreset(GraphicsPreset::Ultra);
+    EXPECT_FLOAT_EQ(LodPolicy{}.bias, 1);
+    EXPECT_FLOAT_EQ(low.bias, 1.3f);
+    EXPECT_TRUE(low.coarsePlacedHeroes);
+    EXPECT_FALSE(mid.coarsePlacedHeroes);
+    EXPECT_FALSE(ultra.coarsePlacedHeroes);
+    EXPECT_FLOAT_EQ(mid.bias, 1);
+    EXPECT_FLOAT_EQ(ultra.bias, .8f);
+    const std::array errors{0.f, 1.f, 2.f, 3.f};
+    for (auto policy : {low, mid, ultra}) {
+        const auto view = LodView::FromProjection(400, 1, policy);
+        EXPECT_FLOAT_EQ(view.switch_distance(1, 2), 100 / policy.bias);
+        EXPECT_FLOAT_EQ(view.switch_distance(2, 1), 400 / policy.bias);
+        const auto d = 250 / policy.bias;
+        const int hero = policy.bias == low.bias ? 2 : 1;
+        EXPECT_EQ(SelectMeshLod(view, 0, 1, errors, 0, -1, false, true).level, hero - 1);
+        const auto first = SelectMeshLod(view, d, 1, errors, 0, -1, false, true);
+        EXPECT_EQ(first.level, hero);
+        EXPECT_EQ(SelectMeshLod(view, d, 1, errors, 0, first.history, false, true).level, hero);
+        EXPECT_EQ(SelectMeshLod(view, d, 1, errors, 0, -1, true, true).level, 1);
+        EXPECT_EQ(SelectMeshLod(view, d, 1, errors, 0, -1).level, 2);
+        EXPECT_EQ(SelectMeshLod(view, 1000, 1, errors, 0, 0, false, true).level, 3);
+    }
+}
+
+TEST(MeshLod, MissingDeviationRetainsInclusiveLegacyBands) {
+    const auto view = LodView::FromProjection(1080, 2, LodPolicy::ForPreset(GraphicsPreset::Low));
+    const std::array unknown{0.f, -1.f, 0.f, 0.f, 0.f};
+    for (float d : {0.f, 139.f, 140.f, 319.f, 320.f, 619.f, 620.f, 959.f, 960.f}) {
+        const auto legacy = SelectStaticPropLod(d);
+        EXPECT_EQ(SelectMeshLod(view, d, 1, {}, legacy, 4).level, legacy);
+        EXPECT_EQ(SelectMeshLod(view, d, 1, unknown, legacy, 0, false, true).level, legacy);
+    }
+    const std::array mixed{0.f, .01f, 0.f, 1.f};
+    EXPECT_EQ(SelectMeshLod(view, 10, 1, mixed, 0, -1).level, 1);
+    EXPECT_EQ(SelectMeshLod(view, 320, 1, mixed, 2, 1).level, 2);
+}
+} // namespace

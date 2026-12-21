@@ -1,4 +1,5 @@
 #pragma once
+#include "MeshLod.h"
 #include "RenderingDefaults.h"
 
 #include "RenderFrameTypes.h" // DirectionalLight/PointLight/WeatherType/Weather/Cloud/Lightning (by value/ptr)
@@ -45,6 +46,7 @@ struct RenderContext {
     u64 frame_index = 0;
     bool frozen_replay = false; // No queries, readbacks or evidence publication.
     const Camera* camera = nullptr;
+    LodView lod_view{};
     // Validated neutral view used verbatim by the static geometry/lighting path.
     const RenderView* render_view = nullptr;
     bool static_studio = false;
