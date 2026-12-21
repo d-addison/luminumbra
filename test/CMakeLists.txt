@@ -1273,7 +1273,6 @@ target_link_libraries(sample_field_effect_test PRIVATE
 )
 luminumbra_configure_first_party_target(sample_field_effect_test)
 luminumbra_pin_fp_determinism(sample_field_effect_test)
-gtest_discover_tests(sample_field_effect_test PROPERTIES LABELS "rendering" TIMEOUT 30)
 
 target_include_directories(foliage_cache_prune_test PRIVATE
 ../src
@@ -1984,7 +1983,6 @@ target_compile_definitions(accessibility_localization_test PRIVATE
 target_include_directories(accessibility_localization_test PRIVATE ../src/luminumbra_client)
 target_link_libraries(accessibility_localization_test PRIVATE gtest_main nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(accessibility_localization_test)
-gtest_discover_tests(accessibility_localization_test PROPERTIES LABELS "ui;tools" TIMEOUT 30)
 
 add_executable(ui_smoke_test
     ui/ui_smoke_test.cpp
@@ -3086,7 +3084,6 @@ target_compile_definitions(ecotope_graph_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${
 target_link_libraries(ecotope_graph_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(ecotope_graph_test)
 luminumbra_pin_fp_determinism(ecotope_graph_test)
-gtest_discover_tests(ecotope_graph_test PROPERTIES LABELS "world;authoring" TIMEOUT 30)
 
 add_executable(sdk_services_test sdk/Services_test.cpp)
 target_link_libraries(sdk_services_test PRIVATE gtest_main Luminumbra::SimulationClock Luminumbra::Fields)
@@ -3188,7 +3185,6 @@ add_executable(effect_budgets_quotas_test rendering/effect_budgets_quotas_test.c
 target_include_directories(effect_budgets_quotas_test PRIVATE ../src)
 target_link_libraries(effect_budgets_quotas_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(effect_budgets_quotas_test)
-gtest_discover_tests(effect_budgets_quotas_test PROPERTIES TIMEOUT 30)
 
 add_executable(menu_presentation_test rendering/menu_presentation_test.cpp)
 target_include_directories(menu_presentation_test PRIVATE ../src)
@@ -3507,6 +3503,10 @@ set(LUMINUMBRA_GTEST_TARGETS
     environmental_audio_model_test
     soundscape_test
     audio_loudness_spectral_regression_test
+    sample_field_effect_test
+    accessibility_localization_test
+    ecotope_graph_test
+    effect_budgets_quotas_test
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).

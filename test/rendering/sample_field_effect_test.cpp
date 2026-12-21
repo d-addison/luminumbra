@@ -292,8 +292,8 @@ bool ReadTextFile(const std::filesystem::path& path, std::string& content) {
 TEST(SampleFieldEffect, RespondsMonotonicallyToFieldIntensityWithinCaps) {
     constexpr std::size_t kWidth = 4u;
     constexpr std::size_t kHeight = 4u;
-    constexpr std::array<std::uint16_t, 8> kLevels = {
-        0u, 64u, 500u, 4000u, 16000u, 32000u, 48000u, 65535u};
+    constexpr auto kLevels =
+        std::to_array<std::uint16_t>({0u, 64u, 500u, 4000u, 16000u, 32000u, 48000u, 65535u});
 
     const HeatShimmerConfig config{
         .enabled = true,
