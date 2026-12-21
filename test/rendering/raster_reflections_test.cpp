@@ -132,8 +132,8 @@ TEST(RasterReflections, WaterUsesPlanarOnHighAndUltraAndSsrFallbackOnLow) {
 }
 
 TEST(RasterReflections, EdgeFadeMaintainsEnergyAndColorContinuityAcrossTiersAndSurfaces) {
-    constexpr std::array<float, 11> kSweepU = {
-        0.50f, 0.80f, 0.85f, 0.89f, 0.92f, 0.94f, 0.96f, 0.975f, 0.985f, 0.99f, 1.00f};
+    constexpr auto kSweepU = std::to_array<float>(
+        {0.50f, 0.80f, 0.85f, 0.89f, 0.92f, 0.94f, 0.96f, 0.975f, 0.985f, 0.99f, 1.00f});
 
     for (const ReflectionQualityTier tier : kAllTiers) {
         for (const ReflectionSurfaceKind surface : kAllSurfaces) {
