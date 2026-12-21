@@ -93,8 +93,7 @@ TEST(SimulatedTraceFieldTest, EmptyFieldProducesZeroPersistenceAndHashContributi
 
     P::AuthorityContributorRegistry registry;
     ASSERT_TRUE(registry.Register(contributor));
-    EXPECT_TRUE(registry.Empty());
-    EXPECT_TRUE(registry.CanonicalSuffix().empty());
+    EXPECT_TRUE(registry.SerializeCanonicalState().empty());
 
     SimulatedTraceField decoded;
     EXPECT_TRUE(decoded.stamp_step({1.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f}, 5));
@@ -475,7 +474,7 @@ TEST(SimulatedTraceFieldTest, ReplicationSyncsLiveClientsLateJoinersAndHandlesLo
     ASSERT_EQ(server.BroadcastTraceDeltas(42, server_field, budgets), 1u);
     {
         std::vector<std::uint8_t> dropped;
-        ASSERT_TRUE(c2->ReceiveFrame(dropped));
+        ASSERT_TRUE(c2->TryReceiveFrame(dropped));
         EXPECT_FALSE(dropped.empty());
     }
     EXPECT_TRUE(late_joiner.trace_mirror().empty());

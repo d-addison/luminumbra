@@ -20,6 +20,7 @@ struct VignetteSite {
     Id seed{}, revision{};
     std::int32_t cellX{}, cellZ{};
     std::uint32_t ordinal{};
+    bool operator==(const VignetteSite&) const = default;
 };
 
 enum class SupportRule {
@@ -124,7 +125,7 @@ private:
                                                       const VignetteSite&,
                                                       std::uint32_t,
                                                       const SupportQuery&,
-                                                      const PlacementContext& context = {}) const;
+                                                      const PlacementContext& context) const;
     [[nodiscard]] std::vector<VignettePiece>
     cosmeticsWithContext(const VignetteSite& site,
                          const SupportQuery& support,
