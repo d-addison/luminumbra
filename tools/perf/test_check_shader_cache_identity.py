@@ -87,12 +87,18 @@ DISABLED = summary(state='disabled', reason='format_count_out_of_range', formats
 
 
 class IdentityTest(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+    @classmethod
+    def setUpClass(cls):
+        cls._temp = tempfile.TemporaryDirectory()
+        cls._base = Path(cls._temp.name)
 
-    def tearDown(self):
-        self.temp.cleanup()
+    @classmethod
+    def tearDownClass(cls):
+        cls._temp.cleanup()
+
+    def setUp(self):
+        self.root = self._base / self._testMethodName
+        self.root.mkdir(parents=True, exist_ok=True)
 
     def build(self, cold=COLD, warm=WARM, corrupt=CORRUPT, images=None, entries=None,
               exit_codes=None, commands=None, done=None, benchmarks=None, workload=None):
@@ -538,15 +544,17 @@ class IdentityTest(unittest.TestCase):
             self.assertEqual(self.cli()[0], 1)
 
     def test_nonregular_and_oversized_disk_entries_fail_closed(self):
+        self.assertEqual(checker.MAX_ENTRY_BYTES, 84 + 32 * 1024 * 1024)
         self.build()
         path = self.root / 'cache' / ENTRY_A
         path.unlink()
         path.mkdir()
         self.assertEqual(self.cli()[0], 1)
         path.rmdir()
-        with path.open('wb') as output:
-            output.truncate(84 + 32 * 1024 * 1024 + 1)
-        self.assertEqual(self.cli()[0], 1)
+        small_limit = 256
+        path.write_bytes(b'\x00' * (small_limit + 1))
+        with mock.patch.object(checker, 'MAX_ENTRY_BYTES', small_limit):
+            self.assertEqual(self.cli()[0], 1)
 
     def test_disk_entries_are_checked_even_when_counters_are_incomplete(self):
         self.build(done=dict(corrupt=False))
