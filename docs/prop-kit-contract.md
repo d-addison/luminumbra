@@ -148,13 +148,51 @@ Validate a sidecar with
 
 ## Ecotope placement {#prop-kit-ecotopes}
 
-A host opts in by passing JSON rule paths to `EcotopeRules::Load`. The files
-follow `docs/schemas/ecotope.v1.schema.json`. Load the complete kit's variation
-sidecar first with `Authoring::LoadVariationSets` on the server or
+A host opts in by passing JSON or `.luau` rule paths to `EcotopeRules::Load`.
+Both produce documents following `docs/schemas/ecotope.v1.schema.json`.
+Load the complete kit's variation sidecar first with
+`Authoring::LoadVariationSets` on the server or
 `WorldContentKit::loadVariationSets` on the client. Each rule names a set ID
 in `pool`. The host classifies the referenced parts from the pinned kit.
 Collision, loot, interaction and persistent parts require a `sim_data` file.
 A `client_cosmetic` file can only select presentation parts.
+
+### Authoring with Luau
+
+Return one table per script. Use the JSON field names and dense lists starting at
+index one. An empty table represents an empty list. `ecotope.file` supplies the
+schema when omitted. `ecotope.rule` supplies empty lists for omitted `requires`,
+`excludes`, `falloff` and `writes`. Both helpers return the table they update.
+
+```luau
+local logs = ecotope.rule {
+    pass = 2, pool = "logs", attempts = 8, density = 0.75,
+    writes = { "near:log" },
+}
+return ecotope.file {
+    id = "deadwood", kit_id = "atlas", tier = "sim_data",
+    ecotopes = {
+        {
+            id = "forest_floor", biome = "woodland", channel = 3,
+            cultures = { "forest" }, rules = { logs },
+        },
+    },
+}
+```
+
+Use numeric `for` loops to generate lists. The sandbox rejects generic iteration
+and all globals except the read-only `ecotope` table. It opens no libraries and
+provides no clock, I/O or gameplay bindings. For a repeatable draw in `[0, 1)`,
+pass two unsigned 32-bit integers to `ecotope.random(seed, index)`. Each file
+gets a fresh VM with a 2 MiB allocation limit and 200,000 instruction steps.
+Source and generated JSON are each limited to 64 KiB per file.
+
+Admission runs each script once and checks the combined rule set, including
+cross-file dependencies. Package the JSON returned by `canonicalFiles()` in
+file ID order. Pass these strings to `EcotopeRules::Compile` to admit a shipped
+pack without executing Luau. Placement retains no script or VM.
+
+### Placement and identity
 
 The host supplies a frozen sampler for the centre of each 2 m square. Use
 the local `BiomeTable` ID, eight byte weights and a culture ID. An ecotope
@@ -162,8 +200,11 @@ matches the named biome and any listed culture. An empty culture list matches
 all cultures. Multiply each rule's density by the selected channel divided by
 255. The scheduler assigns ordinals separately per tier in file ID and array
 order. The world seed, file revision, signed cell and ordinal determine each
-candidate. File revisions include the exact JSON bytes and the ordered
-part IDs and weights of the referenced sets.
+candidate. File revisions include the canonical JSON bytes and the ordered
+part IDs and weights of the referenced sets. Canonical JSON sorts object keys,
+preserves list order, omits whitespace and writes integral densities as `0`
+or `1`. Repacking older files whose original bytes differed from this encoding
+changes their revisions and can change generated sites.
 
 | Pass | Content |
 | --- | --- |

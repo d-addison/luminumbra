@@ -42,6 +42,7 @@ struct EcotopeRules::Program {
         int radius{};
     };
     std::string kit;
+    std::vector<std::string> canonicalFiles;
     std::vector<luminumbra::mods::ModPackage> packages;
     std::vector<Rule> rules;
     std::vector<Mask> masks;
