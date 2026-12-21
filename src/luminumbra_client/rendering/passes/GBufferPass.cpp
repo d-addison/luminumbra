@@ -1117,8 +1117,11 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
 
     // Pass 3: non-instanced skinned meshes (CPU-sampled joint
     // palettes from the fixed-tick animation runtime, GPU skinning).
+    auto* history = ctx.frozen_replay ? nullptr : resources;
+    if (history)
+        history->clear_palette_history();
     if (iso.renders(SH::IsolationLayer::Skinned)) {
-        geometry_pass_skinned_meshes(ctx, input, stage, registry, camera, fp, stats);
+        geometry_pass_skinned_meshes(ctx, input, stage, registry, camera, fp, stats, history);
     }
 
     if (DebugViewPass::geometry_requested() &&
@@ -2120,7 +2123,8 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                                                entt::registry& registry,
                                                const Camera& camera,
                                                const glm::vec4 (&frustum_planes)[6],
-                                               GBufferDrawStats& stats) {
+                                               GBufferDrawStats& stats,
+                                               RenderResourceRegistry* history) {
     PassGl::ScopedDebugGroup group("skinned_mesh");
     Shader* shader = skinned_mesh_shader(input.far_selection.effective).get();
     auto* capture = GBufferDiagnosticCapture::Current();
@@ -2260,6 +2264,8 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                 capture->abort();
             continue;
         }
+        if (history)
+            history->store_palette(static_cast<u32>(entity), plan.palette);
         for (const auto& range : ranges) {
             if (!range.count)
                 continue;

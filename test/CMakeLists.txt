@@ -920,6 +920,7 @@ luminumbra_configure_first_party_target(rendering_defaults_test)
 
 # Render-owned history and reconstruction contracts need no client or graphics device.
 add_executable(motion_history_test
+    support/AllocationScope.cpp
     rendering/render_history_test.cpp
     rendering/motion_vectors_test.cpp
     rendering/motion_fixtures_test.cpp
