@@ -657,34 +657,49 @@ TEST_F(PropKitTest, KeepsDetailMetadataWithTheAuthoredLevels) {
 
 TEST_F(PropKitTest, PropVariationIsBoundedAndRepeatable) {
     using Words = std::array<std::uint32_t, 3>;
-    const auto defaults = Load().parts.at("tin_cup").prop.value().variation;
+    const auto load_variation = [&]() -> std::optional<PropVariationSpec> {
+        const auto prop = Load().parts.at("tin_cup").prop;
+        if (!prop.has_value()) {
+            ADD_FAILURE() << "tin_cup prop metadata missing";
+            return std::nullopt;
+        }
+        return prop->variation;
+    };
+    const auto defaults = load_variation();
+    if (!defaults.has_value())
+        return;
     for (const auto seed : {0u, 3u, 14u})
-        EXPECT_EQ(std::bit_cast<Words>(defaults.Sample(seed)), Words{});
+        EXPECT_EQ(std::bit_cast<Words>(defaults->Sample(seed)), Words{});
 
     auto input = Json::parse(manifest);
     auto& variation = input.at("parts").at(0).at("prop")["variation"];
     variation = {{"tint", .25}, {"dirt", 1}, {"edge_wear", 1}};
     manifest = input.dump();
-    const auto ranges = Load().parts.at("tin_cup").prop.value().variation;
-    const auto reloaded = Load().parts.at("tin_cup").prop.value().variation;
+    const auto ranges = load_variation();
+    const auto reloaded = load_variation();
+    if (!ranges.has_value() || !reloaded.has_value())
+        return;
     // Pin the exact three binary32 words, including dependence on the upper seed bits.
-    EXPECT_EQ(std::bit_cast<Words>(ranges.Sample(0)), (Words{0x3e444152, 0x3edcf13e, 0x3cd88ba0}));
-    EXPECT_EQ(std::bit_cast<Words>(ranges.Sample(1ull << 32)),
+    EXPECT_EQ(std::bit_cast<Words>(ranges->Sample(0)), (Words{0x3e444152, 0x3edcf13e, 0x3cd88ba0}));
+    EXPECT_EQ(std::bit_cast<Words>(ranges->Sample(1ull << 32)),
               (Words{0x3e0858b6, 0x3e5eb57c, 0x3f2f5797}));
     for (std::uint64_t seed = 0; seed < 4096; ++seed) {
-        const auto sample = ranges.Sample(seed);
+        const auto sample = ranges->Sample(seed);
         EXPECT_LT(std::abs(sample.tint), .25f);
         EXPECT_GT(sample.dirt, 0.f);
         EXPECT_LT(sample.dirt, 1.f);
         EXPECT_GT(sample.edgeWear, 0.f);
         EXPECT_LT(sample.edgeWear, 1.f);
-        EXPECT_EQ(std::bit_cast<Words>(sample), std::bit_cast<Words>(reloaded.Sample(seed)));
+        EXPECT_EQ(std::bit_cast<Words>(sample), std::bit_cast<Words>(reloaded->Sample(seed)));
     }
     variation = {{"dirt", .125}};
     manifest = input.dump();
-    const auto small = Load().parts.at("tin_cup").prop.value().variation.Sample(3);
+    const auto small_spec = load_variation();
+    if (!small_spec.has_value())
+        return;
+    const auto small = small_spec->Sample(3);
     EXPECT_EQ(small.tint, 0.f);
-    EXPECT_EQ(small.dirt, ranges.Sample(3).dirt * .125f);
+    EXPECT_EQ(small.dirt, ranges->Sample(3).dirt * .125f);
     EXPECT_EQ(small.edgeWear, 0.f);
 }
 

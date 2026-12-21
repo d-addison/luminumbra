@@ -81,7 +81,7 @@ loader and its refusal messages; a parity test keeps them aligned.
 
 ## Shared variation sets {#prop-kit-variation-sets}
 
-An optional [variation sidecar](schemas/variation-set.v1.schema.json) binds
+An optional variation sidecar (`docs/schemas/variation-set.v1.schema.json`) binds
 names in several consumers to the same ordered pool of kit parts. Load it with
 `WorldContentKit::loadVariationSets` after admitting the complete kit or merging
 its bundles. It works with both asset kit versions. The sidecar is separate

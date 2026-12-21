@@ -90,7 +90,7 @@ TEST(LandmarkVolumes, ExplicitPropExclusionUsesContactFootprintAndIgnoresCosmeti
     EXPECT_TRUE(volumes.allows_prop(prop, {7, 8}, 2));
 }
 
-TEST(LandmarkVolumes, RejectsMalformedRulesWithoutPublishingAPartialResult) {
+TEST(LandmarkVolumes, RejectsMalformedProtectAndFrameRulesWithoutPublishingAPartialResult) {
     LandmarkVolumes volumes;
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
@@ -104,6 +104,13 @@ TEST(LandmarkVolumes, RejectsMalformedRulesWithoutPublishingAPartialResult) {
     EXPECT_THROW(volumes.frame({{0, 0}, {0, inf}, 1}), std::invalid_argument);
     EXPECT_THROW(volumes.frame({{0, 0}, {1, 0}, 0}), std::invalid_argument);
     EXPECT_THROW(volumes.protect_cone({{1, 1}, {1, 1}, 1}, 1), std::invalid_argument);
+    EXPECT_TRUE(volumes.allows({0, 0}, 100, 0));
+}
+
+TEST(LandmarkVolumes, RejectsMalformedAttractRulesWithoutPublishingAPartialResult) {
+    LandmarkVolumes volumes;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
     std::array<glm::vec2, 3> path{{{0, 0}, {1, 1}, {1, 1}}};
     EXPECT_THROW(volumes.attract(path, 1, 1, 0, 1), std::invalid_argument);
     path.back().y = nan;

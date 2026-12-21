@@ -450,8 +450,9 @@ TEST_P(PassLayoutValidation, RealShaderMatchesRegisteredLayoutNonVacuously) {
         GLint type = 0;
         glGetProgramResourceiv(prog, target, index, 1, &property, 1, nullptr, &type);
         EXPECT_EQ(type, static_cast<GLint>(GL_FLOAT_VEC3));
-        if (instanced)
+        if (instanced) {
             EXPECT_EQ(glGetAttribLocation(prog, name), 9);
+        }
     }
     glDeleteProgram(prog);
 }
