@@ -2931,6 +2931,32 @@ target_link_libraries(audio_disabled_test PRIVATE
     glm
 )
 
+# Steady-state callback allocation/lock probe and audio-agnostic simulation digest parity.
+# Runs device-free against ma_backend_null with synthetic temporary fixtures.
+add_executable(audio_determinism_hygiene_test
+    audio/audio_determinism_hygiene_test.cpp
+    support/AllocationScope.cpp
+)
+target_compile_definitions(audio_determinism_hygiene_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(audio_determinism_hygiene_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include
+)
+target_link_libraries(audio_determinism_hygiene_test PRIVATE
+    gtest_main
+    audio_manager_test_support
+    luminumbra_common
+    miniaudio
+    nlohmann_json
+    glm
+)
+luminumbra_configure_first_party_target(audio_determinism_hygiene_test)
+luminumbra_pin_fp_determinism(audio_determinism_hygiene_test)
+
 # Exercise the smoke's manifest reader without linking a renderer or creating a window.
 add_executable(far_horizon_stations_test client/FarHorizonStations_test.cpp
     ../src/luminumbra_client/core/scenarios/FarHorizonStations.cpp)
@@ -3496,6 +3522,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     developer_settings_test
     audio_volume_readback_test
     audio_disabled_test
+    audio_determinism_hygiene_test
     capture_scale_test
     capture_size_policy_test
     far_horizon_stations_test
