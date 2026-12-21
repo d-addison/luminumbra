@@ -1,5 +1,1 @@
-{
-  "schema": 1,
-  "selection": "a5e775931d3eebb155b3452f6d72a085a71156452452598e20aacf70a135847b",
-  "reason": "Integration batch for skinned morph targets (#2751), triangles-per-instance telemetry and 800 quality gate (#2779), and blended glass/emissive kit rendering (#2576) exceeds the 900s full-tree strict-diagnostics budget; the 394 changed compiler-unit pairs are verified on this PR and the remaining tree is swept on devel."
-}
+{"schema": 1, "selection": "bd4854507b093b4cc73c1f33c65bb9f12ce7142ea7239fc2c91b71e82e69144a", "reason": "Integration batch for skinned morph targets (#2751), triangles-per-instance telemetry and 800 quality gate (#2779), and blended glass/emissive kit rendering (#2576) exceeds the 900s full-tree strict-diagnostics budget; the 412 changed compiler-unit pairs are verified on this PR and the remaining tree is swept on devel."}
