@@ -476,12 +476,12 @@ bool ScenarioRunnerImpl::onPreRenderFoliage() {
     auto* world_system = gameSession->GetWorldSystem();
     if (foliage != nullptr && foliage_camera_initialized) {
         if (!foliage_scatter_loaded) {
-            foliage_scatter_loaded = Rendering::LoadWorldFoliage(
-                *foliage,
-                root_dir / "data",
-                *world_system,
-                glm::vec2(gameSession->GetMetadata().spawnPoint.x,
-                          gameSession->GetMetadata().spawnPoint.z));
+            foliage_scatter_loaded =
+                Rendering::LoadWorldFoliage(*foliage,
+                                            root_dir / "data",
+                                            *world_system,
+                                            glm::vec2(gameSession->GetMetadata().spawnPoint.x,
+                                                      gameSession->GetMetadata().spawnPoint.z));
         }
         foliage->set_fade_distances(FoliageVisualProfile::fade_start_m,
                                     FoliageVisualProfile::fade_end_m);

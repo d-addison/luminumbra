@@ -249,8 +249,8 @@ GroundCover GroundCover::Compile(const Json& document,
             if (bindings) {
                 Require(bindings->parts.contains(name), "unmapped cover key " + name);
             }
-            const auto& anchor = bindings ? bindings->parts.at(name)
-                                          : table.cards.at(groups.at(name).first).part;
+            const auto& anchor =
+                bindings ? bindings->parts.at(name) : table.cards.at(groups.at(name).first).part;
             Require(approved.at(index) == anchor && profilesByPart.contains(anchor) &&
                         (!admitted || admitted->scatterParts.at(index) == anchor),
                     "wrong-biome plant " + name + " in " + biome.name);

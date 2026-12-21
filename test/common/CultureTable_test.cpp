@@ -72,9 +72,8 @@ TEST_F(CultureTableTest, OnlyLocalPiecesStampIncludingSocketAttachments) {
     ASSERT_TRUE(terrain.biomes_enabled());
     ASSERT_TRUE(terrain.structures_enabled());
     const auto& pools = terrain.structure_pools();
-    const auto ruin = std::find_if(pools.begin(), pools.end(), [](const auto& pool) {
-        return pool.type == "ruin";
-    });
+    const auto ruin = std::find_if(
+        pools.begin(), pools.end(), [](const auto& pool) { return pool.type == "ruin"; });
     ASSERT_NE(ruin, pools.end());
     EXPECT_FALSE(terrain.LocateStructure("cairn", 0, 0, 8).has_value());
 
@@ -157,9 +156,8 @@ TEST_F(CultureTableTest, SeededScatterUsesNamedBindingsAndReweightsMixedPools) {
     Systems::SHIELD_WorldSystem terrain(nullptr, nullptr, loaded.params, seed);
     std::string bytes;
     ASSERT_TRUE(ReadWorldgenFile(fixtures / "ecotope_pools.json", bytes));
-    const auto pools = Authoring::LoadVariationSets(bytes, "atlas", [](const auto&) {
-        return true;
-    });
+    const auto pools =
+        Authoring::LoadVariationSets(bytes, "atlas", [](const auto&) { return true; });
     Json cover = Json::parse(std::ifstream(fixtures / "ecotope_cover.json"));
     auto& rows = cover.at("ecotopes");
     rows.front()["biome"] = "highland";
@@ -209,10 +207,8 @@ TEST_F(CultureTableTest, AuthorityScattersOnlyTheBoundPropKit) {
     auto cups = sets["sets"].front();
     cups["pool"].front()["part"] = "tin_cup";
     sets["sets"] = Json::array({cups});
-    const auto pools =
-        Authoring::LoadVariationSets(sets.dump(), "salvage_props", [](const auto& id) {
-            return id == "tin_cup";
-        });
+    const auto pools = Authoring::LoadVariationSets(
+        sets.dump(), "salvage_props", [](const auto& id) { return id == "tin_cup"; });
     auto sim = Json::parse(std::ifstream(fixtures / "ecotope.json"));
     sim["kit_id"] = "salvage_props";
     auto& row = sim["ecotopes"].front();
@@ -223,9 +219,8 @@ TEST_F(CultureTableTest, AuthorityScattersOnlyTheBoundPropKit) {
     const auto scatter = [&](const std::string& name, u8 id) {
         row["biome"] = name;
         const std::array files{sim.dump()};
-        const auto rules = EcotopeRules::Compile(files, table, pools, [](const auto&) {
-            return luminumbra::mods::ModTier::SimData;
-        });
+        const auto rules = EcotopeRules::Compile(
+            files, table, pools, [](const auto&) { return luminumbra::mods::ModTier::SimData; });
         return Finish(rules.server(seed, {0, 0, 1, 1}, [id](int, int) {
             EcotopeSample sample;
             sample.biome = id;
@@ -245,9 +240,13 @@ TEST_F(CultureTableTest, AuthorityScattersOnlyTheBoundPropKit) {
 TEST_F(CultureTableTest, InvalidReferencesAndDuplicateBindingsRefuseTheWholePreset) {
     const auto valid = cultures;
     ASSERT_TRUE(load().ok);
-    for (const auto* path : {"/schema", "/cultures/0/props/0", "/cultures/0/items/0",
-                             "/cultures/0/structures/ruin/0", "/bindings/0/culture",
-                             "/bindings/0/biome", "/cultures/0/kit"}) {
+    for (const auto* path : {"/schema",
+                             "/cultures/0/props/0",
+                             "/cultures/0/items/0",
+                             "/cultures/0/structures/ruin/0",
+                             "/bindings/0/culture",
+                             "/bindings/0/biome",
+                             "/cultures/0/kit"}) {
         SCOPED_TRACE(path);
         cultures = valid;
         cultures.at(Json::json_pointer(path)) = "missing";

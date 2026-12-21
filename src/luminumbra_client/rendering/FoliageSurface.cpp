@@ -39,9 +39,8 @@ std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_Wo
         return std::nullopt;
     column.biome_id = world.BiomeIdAt(center_x, center_z);
     if (world.biomes_enabled() && world.biome_table().blend_width_m() > 0) {
-        column.sample_climate(world.biome_table(), [&](float x, float z) {
-            return world.BiomeClimateAt(x, z);
-        });
+        column.sample_climate(world.biome_table(),
+                              [&](float x, float z) { return world.BiomeClimateAt(x, z); });
     } else if (world.biomes_enabled()) {
         column.sample_density([&](float x, float z) {
             return world.biome_table().vegetation_for(world.BiomeIdAt(x, z)).density;

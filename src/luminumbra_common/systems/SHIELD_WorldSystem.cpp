@@ -3065,10 +3065,9 @@ World::BiomeClimate SHIELD_WorldSystem::ComputeClimateSample(float world_x, floa
 
     // Temperature (+8) and humidity (+9) are new 2D climate noises, sampled at
     // the unwarped column so the climate macro-structure is stable.
-    temperature =
-        m_temperature_generator->GenSingle2D(world_x * m_params.temperature_frequency,
-                                             world_z * m_params.temperature_frequency,
-                                             m_seed + 8);
+    temperature = m_temperature_generator->GenSingle2D(world_x * m_params.temperature_frequency,
+                                                       world_z * m_params.temperature_frequency,
+                                                       m_seed + 8);
     humidity = m_humidity_generator->GenSingle2D(
         world_x * m_params.humidity_frequency, world_z * m_params.humidity_frequency, m_seed + 9);
     return climate;

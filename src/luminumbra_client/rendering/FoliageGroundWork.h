@@ -285,8 +285,8 @@ struct FoliagePlacement {
         // Reject against local density before an expensive ground probe. Legacy
         // support queries still visit every slot in the standalone palette.
         const float cutoff = std::clamp(local * density_scale, 0.0f, 1.0f) * kCandidates;
-        const bool rejected = !anchors && (choices->keys.empty() ||
-                                           static_cast<float>(candidate) + 0.5f > cutoff);
+        const bool rejected =
+            !anchors && (choices->keys.empty() || static_cast<float>(candidate) + 0.5f > cutoff);
         if (chunk.climate && rejected) {
             return {};
         }

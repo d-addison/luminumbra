@@ -450,8 +450,8 @@ TEST_F(GroundCoverTest, BlendedBuffersRespectSpawnClearanceAndInvalidateOnClimat
     ScopedPass cpu, gpu;
     for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
         ASSERT_NO_FATAL_FAILURE(Initialize(*pass, pass == &gpu.pass()));
-        ASSERT_TRUE(Luminumbra::Rendering::LoadWorldFoliage(
-            *pass, root / "data", world, glm::vec2(16, 8)));
+        ASSERT_TRUE(
+            Luminumbra::Rendering::LoadWorldFoliage(*pass, root / "data", world, glm::vec2(16, 8)));
         pass->use_rendered_ground();
         pass->set_density_scale(1);
         for (const auto& tile : tiles) {

@@ -162,8 +162,8 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
                 }
             }
             const auto* kit = biomes.culture_for(found->id);
-            const bool matches = kit && kit->kit_id == pools.kitId &&
-                                 (unique.empty() || unique.contains(kit->key));
+            const bool matches =
+                kit && kit->kit_id == pools.kitId && (unique.empty() || unique.contains(kit->key));
             auto& rules = row.at("rules");
             Require(rules.is_array() && !rules.empty(), "expected ecotope rules");
             std::size_t index = 0;
