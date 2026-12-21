@@ -1112,6 +1112,7 @@ add_executable(soundscape_test
     audio/soundscape_test.cpp
     ../src/luminumbra_client/audio/Soundscape.cpp
     ../src/luminumbra_common/authoring/VariationSet.cpp
+    ../src/luminumbra_common/core/FilesystemPath.cpp
 )
 target_compile_definitions(soundscape_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_include_directories(soundscape_test PRIVATE ../include ../src)
