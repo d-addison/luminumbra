@@ -178,7 +178,7 @@ endif()
 # The Linux admission shard already runs under software GL. Share the client
 # library there. Standalone inspection builds can avoid building the game.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING))
-    add_executable(kit_turntable kit/Turntable.cpp)
+    add_executable(kit_turntable kit/Turntable.cpp kit/LodVisual.cpp)
     add_dependencies(kit_turntable asset_processor)
     target_include_directories(kit_turntable PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common ../include)
     if(TARGET luminumbra_render_static)
