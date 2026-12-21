@@ -2468,6 +2468,12 @@ if(BUILD_TESTING)
     set_tests_properties(ReleaseGatesProtectionContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME V1MilestoneGateContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_v1_milestone_gate.py")
+    set_tests_properties(V1MilestoneGateContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 30)
+    add_test(
         NAME CTestHeadroomContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_headroom.py")
     set_tests_properties(CTestHeadroomContract

@@ -198,6 +198,7 @@ PYTHON_TESTS = (
     "tools/release/test_native_smoke.py",
     "tools/release/test_check_binary_identity.py",
     "tools/release/test_validate_release_gates.py",
+    "tools/release/test_v1_milestone_gate.py",
     "tools/assets/test_acquire.py",
     "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
@@ -284,6 +285,7 @@ PYTHON_MODULES = {
     "tools/release/native_smoke.py",
     "tools/release/check_binary_identity.py",
     "tools/release/resolve_release_target.py",
+    "tools/release/v1_milestone_gate.py",
     "tools/assets/acquire.py",
     "tools/assets/validate_prop_container.py",
     "tools/audio/bank_validate.py", "tools/audio/check_audio_hygiene.py", "tools/persistence/save_receipt.py",
@@ -419,6 +421,7 @@ CI_ENTRYPOINTS = (
         "tools/release/native_smoke.py",
         "tools/release/check_binary_identity.py",
         "tools/release/resolve_release_target.py",
+        "tools/release/v1_milestone_gate.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
        if "/tests/" in path or "/extension_tests/" in path or "/test_" in path}

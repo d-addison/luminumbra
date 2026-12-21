@@ -1721,3 +1721,11 @@ CI never updates these pins.
 ```sh
 python3 -B tools/worldgen_goldens.py build/wg/report.json
 ```
+
+## Release-candidate and 1.0 milestone gate
+
+The 1.0 milestone gate, owner-exception waiver schema, release-candidate cadence
+and blocker rules, deterministic release-notes generator, and patch-release
+dry-run procedure are documented in
+[1.0 release-candidate process and milestone gate](v1-release-candidate-process.md)
+and enforced by `tools/release/v1_milestone_gate.py`.
