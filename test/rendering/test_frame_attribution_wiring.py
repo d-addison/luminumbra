@@ -5199,6 +5199,18 @@ class WorldVisualSweepWiring(unittest.TestCase):
         self.assertIn("if(c.produced&&SkyDeckMissed(c.deck,c.storm,c.angle,c.cloud_coverage))"
                       '{failures.push_back("sky_deck_unjudged:"+c.file);}', source)
 
+    def test_model_detail_detector_uses_the_settled_cell_and_fails_the_sweep(self):
+        capture = block(self.sweep, "if (ok && fb_w > 0 && fb_h > 0)")
+        self.assertIn("pipeline->get_last_render_pass_stats()", capture)
+        self.assertIn("cell.model_detail = stats.model_detail;", capture)
+        self.assertIn('{"model_detail", c.model_detail}', self.sweep)
+        for name in ("gbuffer", "glass"):
+            failure = block(self.sweep, f"if (c.produced && c.model_detail.{name}.over_budget())")
+            self.assertIn(f'failures.push_back("triangles_per_visible_instance:{name}:" + c.file)',
+                          failure)
+        self.assertIn("const bool passed = failures.empty() && produced == cells.size();", self.sweep)
+        self.assertIn("return passed && manifest_written;", self.sweep)
+
     def test_sweep_streams_at_camera_until_residency_with_water_initialization(self):
         main = read(CLIENT / "main_client.cpp")
         anchored = main.split("const bool cam_anchored =", 1)[1].split(";", 1)[0]

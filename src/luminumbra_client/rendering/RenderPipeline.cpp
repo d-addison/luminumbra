@@ -266,7 +266,9 @@ RenderPipeline::RenderPipeline()
                  .time_seconds = m_shadow_pass->tree_caster_time(),
                  .cascade = cascade,
                  .static_model_texture_array = static_model_texture_array(),
-                 .static_model_tex = lookup});
+                 .static_model_tex = lookup,
+                 .detail = &m_last_render_pass_stats.model_detail.shadow_cascades.at(
+                     static_cast<std::size_t>(cascade))});
         });
     m_foliage_pass->begin_ground_frame();
     m_render_registry.track_backing_allocation("terrain_pool",
@@ -3762,6 +3764,7 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain) &&
             m_gbuffer_pass->prepare_held_items(shadow_ctx, *m_frame_prepared.registry)) {
             shadow_input.held_items = m_gbuffer_pass.get();
+            shadow_input.cascade_detail = m_last_render_pass_stats.model_detail.shadow_cascades;
             shadow_input.static_model_texture_array = static_model_texture_array();
             shadow_input.static_model_tex = [this](const std::string& path) {
                 return static_model_tex(path);
@@ -3992,6 +3995,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             m_frame_far_selection.refusal = gstats.refusal;
         // Held totals already include every scheduled depth layer.
         m_last_render_pass_stats.held_items = gstats.held_items;
+        m_last_render_pass_stats.model_detail.gbuffer.merge(gstats.model_detail);
         m_last_render_pass_stats.terrain_visible_chunks = gstats.terrain_visible_chunks;
         m_last_render_pass_stats.terrain_draws += gstats.terrain_draws;
         m_last_render_pass_stats.terrain_indices_drawn += gstats.terrain_indices;
@@ -4416,6 +4420,7 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
         reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
     if (m_glass_oit_pass->accumulated()) {
+        m_last_render_pass_stats.model_detail.glass.merge(m_gbuffer_pass->glass_detail());
         m_last_render_pass_stats.held_items.main_triangles +=
             m_gbuffer_pass->held_glass_triangles();
     }
