@@ -350,14 +350,14 @@ class CaptureContract(unittest.TestCase):
         document = capture.read_json(args.output)
         self.assertEqual(document["status"], "complete")
         self.assertEqual(document["run_attempt"], 2)
-        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 1, 1, 1, 1])
+        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 1, 1, 1, 1, 1, 1, 1])
 
     def test_asan_single_shard_rerun_preserves_each_producers_actual_attempt(self):
         args, _, _ = self.write_asan_capture((1, 2, 1, 1, 1))
         document = capture.read_json(args.output)
         self.assertEqual(document["status"], "complete")
         self.assertEqual(document["run_attempt"], 2)
-        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 2, 1, 1, 1])
+        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 2, 1, 1, 1, 1, 1, 1])
 
     def test_asan_manifest_writer_refuses_different_shard_binaries(self):
         args, _, _ = self.write_asan_capture((1, 2, 1))
@@ -408,7 +408,7 @@ class CaptureContract(unittest.TestCase):
         self.assertEqual(document["producers"], producers)
         self.assertEqual(document["binary_sha256"], capture.digest(binary))
         self.assertEqual(document["files"], {"ctest.junit.xml": capture.digest(args.junit)})
-        self.assertEqual(len(document["asan_shards"]), 5)
+        self.assertEqual(len(document["asan_shards"]), 8)
         for state in ("failure", "skipped", "cancelled", ""):
             args.output.unlink()
             with patch.object(capture, "source_identity", return_value=self.asan_binding()), \
