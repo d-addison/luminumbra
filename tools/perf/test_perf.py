@@ -526,6 +526,97 @@ def rebaseline_document(base: dict, candidate: dict, reason: str = "Fixture data
     }
 
 
+class ServerTickTimingTest(unittest.TestCase):
+    @staticmethod
+    def smoke_pass(body_ms):
+        row = dict.fromkeys(perf.TICK_SUBSYSTEMS, 0.0)
+        row.update(body_step=body_ms, terrain=2.0, replay_checkpoint=0.5)
+        return dict(ok=True, ticks_executed=30, chunks_streamed=4, tick_subsystem_ms=row)
+
+    def test_run_skips_warmup_and_averages_both_fresh_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run.json"
+            manifest = Path(directory) / "build.json"
+            evidence = Path(directory) / "smoke.json"
+            write_build_manifest(manifest)
+            observations = iter((99, 1, 3))
+
+            def run(command, **kwargs):
+                value = next(observations)
+                perf.write_json(evidence, dict(
+                    schema="luminumbra.server_tick.v1", passed=True, deterministic=True,
+                    ticks_requested=30, surface_radius=1, collision_radius=1,
+                    seed="1337", preset="default", world_hash="same", world_hash_replay="same",
+                    runs=[self.smoke_pass(value), self.smoke_pass(value + 2)],
+                ))
+                return subprocess.CompletedProcess(command, 0)
+
+            with mock.patch.object(perf, "cpu_description", return_value="fixture"), \
+                    mock.patch.object(perf.subprocess, "run", side_effect=run):
+                status = perf.main([
+                    "run", "--workload", "server-smoke", "--layer", "end-to-end",
+                    "--build-manifest", str(manifest), "--commit", "a" * 40,
+                    "--warmup", "1", "--samples", "2", "--parameter", "ticks=30",
+                    "--parameter", "surface_radius=1", "--parameter", "collision_radius=1",
+                    "--parameter", "seed=1337", "--parameter", "world_preset=default",
+                    "--evidence-contract", "server-smoke", "--evidence", str(evidence),
+                    "--output", str(output), "--", sys.executable,
+                ])
+            self.assertEqual(status, 0)
+            document = perf.load_run(output)
+            table = document["tick_subsystem_ms"]
+            self.assertEqual(table["body_step"], perf.summarize([2, 4], "ms/tick"))
+            self.assertEqual(table["replay_checkpoint"]["p50"], 0.5)
+            self.assertEqual(table["replication"]["p50"], 0)
+            self.assertEqual(set(document["metrics"]), {"wall_time"})
+
+    def test_rejects_partial_and_invalid_rows_but_accepts_historical_pairs(self):
+        self.assertIsNone(perf.smoke_tick_timings([{}, {}]))
+        for bad in (True, -1, "1", None, float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                perf.smoke_tick_timings([self.smoke_pass(0), self.smoke_pass(bad)])
+        with self.assertRaises(ValueError):
+            perf.smoke_tick_timings([self.smoke_pass(1), {}])
+        incomplete = self.smoke_pass(1)
+        del incomplete["tick_subsystem_ms"]["terrain"]
+        with self.assertRaises(ValueError):
+            perf.smoke_tick_timings([incomplete, self.smoke_pass(1)])
+
+    def test_combined_table_uses_all_samples_and_preserves_wall_time_verdict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / f"fragment-{i}.json" for i in range(2)]
+            for i, path in enumerate(paths):
+                fragment = run_document([11.0] * 10)
+                fragment["enforcement"] = "observation"
+                fragment["tick_subsystem_ms"] = {
+                    name: perf.summarize([value] * 10, "ms/tick")
+                    for name, value in self.smoke_pass(2 * i)["tick_subsystem_ms"].items()
+                }
+                perf.write_json(path, fragment)
+            output = Path(directory) / "combined.json"
+            self.assertEqual(perf.main([
+                "combine", "--runs", *map(str, paths), "--output", str(output)
+            ]), 0)
+            head = perf.load_run(output)
+            table = head["tick_subsystem_ms"]
+            self.assertEqual(table["body_step"]["samples"], [0] * 10 + [2] * 10)
+            base = run_document([10.0] * 20)
+            comparison = perf.compare_runs(base, head, 5)
+            self.assertEqual(comparison["verdict"], "regression")
+            self.assertNotIn("largest_tick_increase", comparison)
+            self.assertEqual(comparison["tick_subsystem_ms"]["body_step"],
+                             dict(base_p50=None, candidate_p50=1, delta_ms=None))
+            base["tick_subsystem_ms"] = copy.deepcopy(table)
+            base["tick_subsystem_ms"]["body_step"] = perf.summarize([0] * 20, "ms/tick")
+            paired = perf.compare_runs(base, head, 5)
+            self.assertEqual(paired["metrics"], comparison["metrics"])
+            self.assertEqual(paired["largest_tick_increase"], "body_step")
+            self.assertEqual(paired["tick_subsystem_ms"]["body_step"],
+                             dict(base_p50=0, candidate_p50=1, delta_ms=1))
+            table["body_step"]["p50"] = 9
+            self.assertIn("invalid server tick samples for body_step", perf.validate_run(head))
+
+
 class PerfContractTest(unittest.TestCase):
     def test_reviewed_calibration_matches_relative_policy(self) -> None:
         calibration_path = Path(__file__).with_name("baselines") / "relative-calibration.json"

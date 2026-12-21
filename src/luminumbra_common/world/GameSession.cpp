@@ -2679,7 +2679,34 @@ void GameSession::UpdateRegionalWaterFromSimulation() {
     }
 }
 
-std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_authority) {
+namespace {
+template<typename Fn>
+void MeasureTickSlot(SimulationTickTiming* timing,
+                     double SimulationTickTiming::*slot,
+                     const Fn& run) {
+    if (!timing) {
+        run();
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    run();
+    timing->*slot +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+template<typename Fn>
+void MeasureTickSlotIf(bool enabled,
+                       SimulationTickTiming* timing,
+                       double SimulationTickTiming::*slot,
+                       const Fn& run) {
+    if (enabled)
+        MeasureTickSlot(timing, slot, run);
+}
+} // namespace
+
+std::uint32_t GameSession::TickSimulation(double frame_dt,
+                                          bool defer_water_authority,
+                                          SimulationTickTiming* timing) {
     if (m_regionFault)
         return 0;
     // Queued work belongs to this next tick; only reentrant batches must refuse.
@@ -2736,7 +2763,10 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
             SettleWaterAuthority(defer_water_authority);
             return i; // Retry this unconsumed tick with the same simulation inputs.
         }
-        StepHostPhysics();
+        MeasureTickSlotIf(SimulationHostIntegrationEnabled(),
+                          timing,
+                          &SimulationTickTiming::physics_ms,
+                          [&] { StepHostPhysics(); });
         if (i != 0 && m_foliageStep) {
             // Each fixed simulation update has its own replay allowance, even
             // when several updates share one host frame.
@@ -2969,14 +2999,19 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                     // terrain-resolved position (gravity/collision/slopes) back into the
                     // transform. Gated on a physics system + at least one physics creature, so
                     // the canonical roster (none) keeps world_hash byte-identical.
-                    if (m_physicsSystem) {
-                        StepCreatureControllers(controllers, counts);
-                    }
-                    StepCreaturePhysicsAvatars(creature_admission);
+                    MeasureTickSlot(timing, &SimulationTickTiming::physics_ms, [&] {
+                        if (m_physicsSystem) {
+                            StepCreatureControllers(controllers, counts);
+                        }
+                        StepCreaturePhysicsAvatars(creature_admission);
+                    });
 
                     // The shared body step: the same dispatch the creature-free branch below
                     // runs, here after every wish is blended and before mating resolves.
-                    StepBodyRoster(current_tick, creature_admission);
+                    MeasureTickSlotIf(!m_bodyRoster.empty(),
+                                      timing,
+                                      &SimulationTickTiming::body_step_ms,
+                                      [&] { StepBodyRoster(current_tick, creature_admission); });
 
                     // 2e-mate: SEXUAL reproduction, phase B (after the pair has moved together via
                     // the bridge). Ready adjacent opposite-sex pairs accumulate courtship; once a
@@ -3005,7 +3040,9 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 } else if (!m_bodyRoster.empty()) {
                     // A world with no creatures still steps its bodies: an empty creature
                     // view must not skip the dispatch.
-                    StepBodyRoster(current_tick, creature_admission);
+                    MeasureTickSlot(timing, &SimulationTickTiming::body_step_ms, [&] {
+                        StepBodyRoster(current_tick, creature_admission);
+                    });
                 }
             }
 
@@ -3472,7 +3509,9 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
             if (m_regionFault) {
                 return i + 1;
             }
-            UpdateRegionalWaterFromSimulation();
+            MeasureTickSlotIf(RegionalWaterEnabled(), timing, &SimulationTickTiming::water_ms, [&] {
+                UpdateRegionalWaterFromSimulation();
+            });
             // All tick consumers/callbacks have finished and staged decay is live.
             // Later hash/render consumers build fresh views of the published roster.
             luminumbra::ai::CleanupNewbornCarcasses(m_registry);
@@ -5352,6 +5391,8 @@ bool GameSession::PrepareLegacySimulationCollisions(std::uint64_t tick) {
 struct GameSession::BodyViewSession {
     body::CollisionLease lease{};
     body::MediumView medium{};
+    std::vector<body::OwnerRequest> owners;
+    std::vector<body::BodyKey> eligible;
 };
 
 namespace {
@@ -5663,7 +5704,10 @@ bool GameSession::PrepareBodyRosterView(std::uint64_t tick) {
         return true;
     }
     const auto order = m_bodyRoster.SortedIndices();
-    std::vector<body::OwnerRequest> owners;
+    if (!m_bodyView)
+        m_bodyView = std::make_unique<BodyViewSession>();
+    auto& owners = m_bodyView->owners;
+    owners.clear();
     owners.reserve(order.size());
     for (const std::size_t index : order) {
         const body::BodyState& state = m_bodyRoster.entries()[index].ledger.state();
@@ -5714,7 +5758,9 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
     body::StepHooks hooks;
     // Seal each eligible NPC's final wish once before Read, in the frozen
     // roster's key order. Prediction only needs the resulting commands.
-    std::vector<body::BodyKey> eligible;
+    auto& eligible = m_bodyView->eligible;
+    eligible.clear();
+    eligible.reserve(m_bodyViewOwners.size());
     for (std::size_t index = 0; index < m_bodyViewOwners.size(); ++index) {
         if (index >= view->owner_count || view->owners[index].token != index ||
             view->owners[index].state != body::OwnerState::Covered) {

@@ -37,10 +37,10 @@ def fixture(root):
     wind = []
     for i in range(64):
         sways = i != 63
-        records.append(struct.pack('<5f4B2f2e',20,10,0,.035,.2,20,40,10,255 if sways else 0,0,0,0,0))
-        wind.append(struct.pack('<5f4B2f2e',20,10,0,.035,.2,20,40,10,255 if sways else 0,6 if sways else 0,0,0,0))
-    data = (b''.join(records)*(count//64+1))[:count*36]
-    windy_data = (b''.join(wind)*(count//64+1))[:count*36]
+        records.append(struct.pack('<5f4B2f2ef',20,10,0,.035,.2,20,40,10,255 if sways else 0,0,0,0,0,1))
+        wind.append(struct.pack('<5f4B2f2ef',20,10,0,.035,.2,20,40,10,255 if sways else 0,6 if sways else 0,0,0,0,1))
+    data = (b''.join(records)*(count//64+1))[:count*40]
+    windy_data = (b''.join(wind)*(count//64+1))[:count*40]
     first_hash, windy_hash = fnv(data), fnv(windy_data)
     for name, payload in [('foliage-rebuild-first.bin',data),('foliage-rebuild-second.bin',data),('foliage-windy.bin',windy_data)]:
         (root/name).write_bytes(payload)
@@ -88,7 +88,7 @@ def fixture(root):
         'distance_fade':{'fade_start_m':48,'fade_end_m':92,'instances_beyond_fade':0},
         'render_pass':{'foliage_instances_drawn':count,'foliage_draws':1},
         'determinism':{'completed':True,'output_cleared':True,'byte_equal':True,'first_generation':6,
-            'second_generation':7,'first_frame':70,'second_frame':80,'input_hash':99,'stride_bytes':36,
+            'second_generation':7,'first_frame':70,'second_frame':80,'input_hash':99,'stride_bytes':40,
             'first_count':count,'second_count':count,'first_artifact':'foliage-rebuild-first.bin',
             'second_artifact':'foliage-rebuild-second.bin','first_hash':first_hash,'second_hash':first_hash},
         'rendered_motion':{'format':'world_xyz,height_t,clip_xyzw.float32','rasterizer_discard':False,

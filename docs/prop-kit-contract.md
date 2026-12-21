@@ -1420,7 +1420,26 @@ or by not passing `--bake-wear`. It overrides a class default by naming the key,
 for example `{"finish_class": "painted_worn_metal", "edge_gain": 0.4}`. Unknown keys
 and out-of-range values are refused at load time like every other material key.
 
+## Seasonal foliage colour
+
+Cover archetypes and individual keyed variants in `data/common/foliage/scatter_set.json`
+and leaf materials in `data/models/trees/tree_textures.json` accept an optional
+`season_ramp`. Supply four linear RGB multipliers in spring, summer, autumn and
+winter order. For example, `[[1, 1, 1], [1, 1, 1], [3, 0.75, 0.25], [1, 0.6, 0.5]]`
+turns green leaves gold in autumn. Each component ranges from 0 to 255/64.
+Cards round each component to the nearest 1/64. Omit the field to keep the
+original albedo year round.
+
+The clock starts in summer and interpolates cyclically between keys. Roots in the
+same 8 m square share a date offset of up to 1/16 of a cycle in either direction.
+Wind and camera movement leave the offset unchanged.
+
 ## Surface weather at runtime {#prop-kit-surface-weather}
+
+Snow, surface film and pore water share a 4 by 4 grid around the camera.
+Samples are spaced 3 m apart in world coordinates. Crowns shelter the ground
+below them and hollows collect more precipitation. The local adjustment fades
+back to the surrounding weather beyond the grid.
 
 Author kit textures for a clean, dry surface. Keep intrinsic colour, grain and
 permanent wear. Leave rain, standing water, accumulated dust and living moss to

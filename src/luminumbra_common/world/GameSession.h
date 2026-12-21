@@ -133,6 +133,14 @@ struct WorldStateSaveReport {
     Persistence::SaveWorkCounts work{};
 };
 
+// Caller-owned, additive observations inside TickSimulation. No clock data
+// survives in the session or participates in simulation decisions.
+struct SimulationTickTiming {
+    double physics_ms = 0.0;
+    double body_step_ms = 0.0;
+    double water_ms = 0.0;
+};
+
 struct PersistenceStatus {
     std::size_t parked_count = 0;
     std::size_t parked_bytes = 0;
@@ -981,7 +989,9 @@ public:
     // bus drains every event published for that tick. Returns the number of
     // fixed ticks executed this frame. A host that updates water afterwards defers authority
     // promotion and calls sync_water_authority() once after its final water/streaming update.
-    std::uint32_t TickSimulation(double frame_dt, bool defer_water_authority = false);
+    std::uint32_t TickSimulation(double frame_dt,
+                                 bool defer_water_authority = false,
+                                 SimulationTickTiming* timing = nullptr);
 
     // Opt-in observation; never part of persistent or hashed session state.
     void SetSimBudgetTelemetryEnabled(bool enabled) {

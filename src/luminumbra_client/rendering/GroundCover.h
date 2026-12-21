@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../app/WorldContentKit.h"
+#include "SeasonRamp.h"
 
 #include <glm/glm.hpp>
 #include <nlohmann/json_fwd.hpp>
@@ -35,6 +36,8 @@ struct CoverCard {
     glm::vec2 wetness{0, 1};
     std::string part;
     Client::App::PartSound sound{};
+    std::optional<SeasonRamp> seasonRamp{};
+    float rampIndex = 0; // one-based draw palette index, zero keeps the original tint
 };
 
 // Relative weights are local to their parent. Adding a variant never changes
@@ -78,6 +81,7 @@ struct GroundCover {
     void bindEcotopes(const World::EcotopeResult& result);
 
     std::vector<CoverCard> cards;
+    std::vector<std::uint32_t> packedRamps;
     std::array<CoverRow, 256> rows;
     bool keyed = false;
     std::uint64_t seed = 0;

@@ -8,6 +8,7 @@
 #include "../FoliageSurfaceSlots.h"
 #include "../RenderContext.h"
 #include "../rhi/Compute.h"
+#include "../rhi/DecalDraw.h"
 #include "../rhi/FoliageDraw.h"
 #include "../rhi/Program.h"
 #include "app/FrameAttribution.h"
@@ -116,8 +117,8 @@ public:
     // --- Pinned capacities. ---
     static constexpr std::size_t kMaxInstances =
         Rhi::FoliageBuffers::capacity; // global scatter pool
-    // Instance stride: pos(12) + size(8) + color(4) + sway(8) + phase(2) + facing(2).
-    static constexpr std::size_t kInstanceStride = 36;
+    // Instance stride: pos(12) + size(8) + color(4) + sway(8) + phase(2) + facing(2) + ramp(4).
+    static constexpr std::size_t kInstanceStride = 40;
     // Double-buffer the persistent mapping (CPU writes frame N+1 while the GPU
     // may still read frame N).
     static constexpr std::size_t kRingFrames = Rhi::FoliageBuffers::rings;
@@ -141,7 +142,7 @@ public:
     static_assert(kMaxCandidatesPerChunk == FoliageGroundBuild::kCandidates);
 
     using InstanceRecord = Rhi::FoliageInstance;
-    static_assert(sizeof(InstanceRecord) == kInstanceStride, "foliage instance must be 36 bytes");
+    static_assert(sizeof(InstanceRecord) == kInstanceStride, "foliage instance must be 40 bytes");
 
     using ArchetypeData = CoverCard;
 
@@ -190,7 +191,7 @@ public:
     }
 
     // --- GPU scatter tuning (mirrors the CPU placement constants). ---
-    static constexpr std::size_t kWordsPerBlade = 9; // 36-byte record = 9 u32
+    static constexpr std::size_t kWordsPerBlade = kInstanceStride / sizeof(u32);
     // m_count_ssbo stores one append counter followed by a DrawArraysIndirectCommand.
     static constexpr std::size_t kGrassDrawCommandOffsetBytes = sizeof(u32);
 
@@ -333,6 +334,9 @@ public:
     float density_scale() const {
         return m_density_scale;
     }
+
+    // Traces invalidate compaction only. Surface slots and placement stay cached.
+    void set_traces(Rhi::TraceView traces);
 
     // --- Per-frame wind bridge (one-way). The caller pushes the camera-region
     // wind vector sampled from the  wind field; per-instance sway is the wind
@@ -687,6 +691,7 @@ private:
     // build are reused (execute redraws the same VBO). This removes the per-frame CPU
     // cost that capped scatter density. Determinism-neutral (render-only).
     std::uint64_t m_last_scatter_sig = 0;
+    Rhi::TraceView m_traces;
     bool m_scatter_built = false;
     // denser default foliage (owner: fuller ground cover). GPU-scattered
     // blades are cheap, so a modest lift fills the dusk/low-sun fields without a

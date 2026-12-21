@@ -2,6 +2,7 @@
 #include "../../GBufferTargets.h"
 #include "../../RenderContext.h"
 #include "../../ScentFieldRenderMirror.h"
+#include "../../TraceFieldRenderMirror.h"
 #include "../DrawResources.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
@@ -18,6 +19,7 @@ struct DecalDraw::Storage {
     SceneGeometry triangle;
     RenderResourceRegistry resources;
     TextureHandle scent;
+    TextureHandle traces;
     std::array<SampledTexture, 3> samples{};
 };
 
@@ -34,6 +36,7 @@ void DecalDraw::init_buffers() {
 
 void DecalDraw::destroy_buffers() {
     storage_.reset();
+    traces_active_ = false;
     active_ = false;
 }
 
@@ -75,11 +78,48 @@ void DecalDraw::update_scent(const ScentFieldRenderMirror& mirror) {
     active_ = true;
 }
 
+TraceView DecalDraw::update_traces(const TraceFieldRenderMirror& mirror) {
+    constexpr auto size = TraceFieldRenderMirror::extent;
+    if (!mirror.active()) {
+        if (storage_ && storage_->traces) {
+            storage_->resources.destroy_owned("traces");
+            storage_->traces = {};
+        }
+        traces_active_ = false;
+        return {};
+    }
+    if (!storage_)
+        storage_ = std::make_unique<Storage>();
+    auto& registry = storage_->resources;
+    auto& traces = storage_->traces;
+    const bool initialize = !traces;
+    if (initialize)
+        traces = create_color(registry,
+                              "traces",
+                              {size, size},
+                              ColorFormat::RGBA16,
+                              Sampling::Nearest,
+                              "ground_decal.traces",
+                              ColorUse::Sampled);
+    const auto texture = Gl::Resources::name(registry, traces);
+    traces_active_ = texture != 0;
+    if (!traces_active_)
+        return {};
+    if (initialize)
+        glClearTexImage(texture, 0, GL_RGBA, GL_FLOAT, nullptr);
+    for (const auto& [index, texel] : mirror.updates())
+        glTextureSubImage2D(
+            texture, 0, index % size, index / size, 1, 1, GL_RGBA, GL_FLOAT, &texel.x);
+    return {&mirror, &registry, traces};
+}
+
 std::optional<SceneDraw>
 DecalDraw::prepare(const RenderContext& ctx,
                    ProgramHandle program,
-                   std::optional<GBufferDiagnosticAttachment>& diagnostic_attachment) {
-    if (!active_ || !storage_ || !storage_->triangle.handle() || !Gl::program_name(program))
+                   std::optional<GBufferDiagnosticAttachment>& diagnostic_attachment,
+                   bool traces) {
+    if (!(traces ? traces_active_ : active_) || !storage_ || !storage_->triangle.handle() ||
+        !Gl::program_name(program))
         return {};
     auto& registry = storage_->resources;
     const auto target = Gl::Resources::inherited_target(registry, ctx.registry);
@@ -95,13 +135,14 @@ DecalDraw::prepare(const RenderContext& ctx,
     const auto inputs = draw_inputs(ctx, registry);
     const auto depth = inputs.shared.sampled_depth;
     const bool direct = !ctx.registry;
-    if (!registry.valid(inputs.position) || !registry.valid(storage_->scent) ||
+    const auto field = traces ? storage_->traces : storage_->scent;
+    if (!registry.valid(inputs.position) || !registry.valid(field) ||
         (depth ? !registry.valid(depth) : (!direct || ctx.far_world_ladder)))
         return {};
     // Reflection order differs from the legacy binding order.
     storage_->samples = {{{"gPosition", inputs.position},
                           {"gDepth", depth, ViewDimension::Image2D, !depth, 2},
-                          {"u_scentField", storage_->scent, ViewDimension::Image2D, false, 1}}};
+                          {"u_scentField", field, ViewDimension::Image2D, false, 1}}};
     const Extent extent{ctx.internal_w(), ctx.internal_h()};
     SceneDraw draw{history_class,
                    registry,
@@ -114,7 +155,7 @@ DecalDraw::prepare(const RenderContext& ctx,
                    DepthTest::Disabled,
                    false,
                    Cull::None,
-                   SceneBlend::SourceAlphaAdditive};
+                   traces ? SceneBlend::SourceAlpha : SceneBlend::SourceAlphaAdditive};
     GLint output = 0;
     glGetIntegerv(GL_DRAW_BUFFER0, &output);
     // A direct single-color host may supply a standalone albedo target.

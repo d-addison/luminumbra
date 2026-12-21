@@ -3439,12 +3439,16 @@ void WriteAuthorityField(CanonicalAuthorityWriter<Sink>& writer,
             break;
         case ChunkHashField::heightmap_data:
             writer.value(chunk.heightmap_data, depth);
+            if (work)
+                work->serialized_terrain_elements += chunk.heightmap_data.size();
             break;
         case ChunkHashField::is_water_sleeping:
             writer.value(chunk.is_water_sleeping.load(std::memory_order_acquire));
             break;
         case ChunkHashField::material_data:
             writer.value(chunk.material_data, depth);
+            if (work)
+                work->serialized_terrain_elements += chunk.material_data.size();
             break;
         case ChunkHashField::max_water_delta_last_tick:
             writer.value(chunk.max_water_delta_last_tick);
@@ -3499,6 +3503,8 @@ void WriteAuthorityField(CanonicalAuthorityWriter<Sink>& writer,
             break;
         case ChunkHashField::sdf_data:
             writer.value(chunk.sdf_data, depth);
+            if (work)
+                work->serialized_terrain_elements += chunk.sdf_data.size();
             break;
         case ChunkHashField::state:
             writer.value(ChunkStateName(lifecycle));
@@ -3604,12 +3610,10 @@ std::vector<std::shared_ptr<Chunk>> SortedAuthorityChunks(const WorldStreamingSt
     return chunks;
 }
 
-template<class Sink>
-void WriteAuthorityDocument(Sink& sink,
-                            const std::vector<std::shared_ptr<Chunk>>& chunks,
-                            AuthorityProjection projection,
-                            AuthorityHashWork* work) {
-    CanonicalAuthorityWriter<Sink> writer(sink);
+template<class Sink, class EmitChunk>
+void WriteAuthorityChunks(CanonicalAuthorityWriter<Sink>& writer,
+                          const std::vector<std::shared_ptr<Chunk>>& chunks,
+                          const EmitChunk& emit) {
     writer.bytes("{");
     bool started = false;
     writer.member("chunk_count", 0, started);
@@ -3621,9 +3625,14 @@ void WriteAuthorityDocument(Sink& sink,
         writer.bytes(has_chunks ? ",\n" : "\n");
         has_chunks = true;
         writer.indent(8);
-        WriteAuthorityChunk(writer, *chunk, projection, 8, work);
+        emit(*chunk);
     }
     writer.close(']', 4, has_chunks);
+}
+
+template<class Sink>
+void WriteAuthorityFooter(CanonicalAuthorityWriter<Sink>& writer, AuthorityProjection projection) {
+    bool started = true;
     if (projection == AuthorityProjection::World) {
         writer.member("hash_scope", 0, started);
         writer.literal("sim_truth_no_render_mesh_v1");
@@ -3643,6 +3652,64 @@ void WriteAuthorityDocument(Sink& sink,
     }
     writer.close('}', 0, started);
     writer.bytes("\n");
+}
+
+template<class Sink>
+void WriteAuthorityDocument(Sink& sink,
+                            const std::vector<std::shared_ptr<Chunk>>& chunks,
+                            AuthorityProjection projection,
+                            AuthorityHashWork* work) {
+    CanonicalAuthorityWriter<Sink> writer(sink);
+    WriteAuthorityChunks(writer, chunks, [&](const Chunk& chunk) {
+        WriteAuthorityChunk(writer, chunk, projection, 8, work);
+    });
+    WriteAuthorityFooter(writer, projection);
+}
+
+// Checkpoints share the large SDF, material and height arrays. Format common values
+// once and feed both independent FNV streams, without buffering a chunk's JSON.
+struct CheckpointSinks {
+    Fnv1aOutputAdapter world;
+    Fnv1aOutputAdapter terrain;
+
+    void mix(std::string_view bytes) {
+        for (const char byte : bytes) {
+            world.write_character(byte);
+            terrain.write_character(byte);
+        }
+    }
+};
+
+void WriteCheckpointDocuments(CheckpointSinks& sinks,
+                              const std::vector<std::shared_ptr<Chunk>>& chunks,
+                              AuthorityHashWork* work) {
+    VerifyChunkFieldResidencyCoverage();
+    CanonicalAuthorityWriter both(sinks);
+    CanonicalAuthorityWriter world(sinks.world);
+    CanonicalAuthorityWriter terrain(sinks.terrain);
+    WriteAuthorityChunks(both, chunks, [&](const Chunk& chunk) {
+        const auto lifecycle = chunk.get_state();
+        both.bytes("{");
+        bool world_started = false;
+        bool terrain_started = false;
+        for (std::size_t index = 0; index < kChunkSerializedFields.size(); ++index) {
+            const auto field = static_cast<ChunkHashField>(index);
+            const bool in_world = IncludesAuthorityField(AuthorityProjection::World, field);
+            const bool in_terrain = IncludesAuthorityField(AuthorityProjection::Terrain, field);
+            if (in_world)
+                world.member(ChunkFieldName(field), 8, world_started);
+            if (in_terrain)
+                terrain.member(ChunkFieldName(field), 8, terrain_started);
+            if (in_world && in_terrain)
+                WriteAuthorityField(both, chunk, field, 12, work, lifecycle);
+            else if (in_world || in_terrain)
+                WriteAuthorityField(in_world ? world : terrain, chunk, field, 12, work, lifecycle);
+        }
+        world.close('}', 8, world_started);
+        terrain.close('}', 8, terrain_started);
+    });
+    WriteAuthorityFooter(world, AuthorityProjection::World);
+    WriteAuthorityFooter(terrain, AuthorityProjection::Terrain);
 }
 
 struct AuthorityByteCapture {
@@ -3665,13 +3732,14 @@ std::string ComputeWorldStreamingStateHash(const WorldStreamingState& state,
 WorldStreamingStateSubHashes ComputeWorldStreamingStateSubHashes(const WorldStreamingState& state,
                                                                  std::uint64_t water_sim_cursor,
                                                                  AuthoritySubHashMask requested,
-                                                                 AuthorityHashWork* work) {
+                                                                 AuthorityHashWork* work,
+                                                                 std::string* streamed) {
     if (!IsValidSubHashMask(requested)) {
         throw std::invalid_argument("Unknown authority sub-hash mask");
     }
     const auto chunk_slots =
         AuthoritySubHashMask::Terrain | AuthoritySubHashMask::Mesh | AuthoritySubHashMask::Water;
-    const auto chunks = RequestsSubHash(requested, chunk_slots)
+    const auto chunks = streamed || RequestsSubHash(requested, chunk_slots)
                             ? SortedAuthorityChunks(state)
                             : std::vector<std::shared_ptr<Chunk>>{};
     WorldStreamingStateSubHashes sub;
@@ -3683,7 +3751,20 @@ WorldStreamingStateSubHashes ComputeWorldStreamingStateSubHashes(const WorldStre
                 output = sink.hex();
             }
         };
-    group(AuthoritySubHashMask::Terrain, AuthorityProjection::Terrain, sub.terrain);
+    if (streamed && RequestsSubHash(requested, AuthoritySubHashMask::Terrain)) {
+        CheckpointSinks sinks;
+        WriteCheckpointDocuments(sinks, chunks, work);
+        sinks.world.mix(WaterCursorHashInput(water_sim_cursor));
+        *streamed = sinks.world.hex();
+        sub.terrain = sinks.terrain.hex();
+    } else if (streamed) {
+        Fnv1aOutputAdapter sink;
+        WriteAuthorityDocument(sink, chunks, AuthorityProjection::World, work);
+        sink.mix(WaterCursorHashInput(water_sim_cursor));
+        *streamed = sink.hex();
+    } else {
+        group(AuthoritySubHashMask::Terrain, AuthorityProjection::Terrain, sub.terrain);
+    }
     group(AuthoritySubHashMask::Mesh, AuthorityProjection::Mesh, sub.mesh);
     group(AuthoritySubHashMask::Water, AuthorityProjection::Water, sub.water);
     if (RequestsSubHash(requested, AuthoritySubHashMask::Water) && water_sim_cursor != 0) {

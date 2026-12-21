@@ -5,6 +5,7 @@
 
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/ExposureModel.h"
+#include "luminumbra_client/rendering/LocalPrecipitation.h"
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
 #include "luminumbra_common/systems/SurfaceWeather.h"
@@ -1999,10 +2000,10 @@ void ShaderScene::GrassPrefixParity() {
     const GLuint scatter = Link(Compile(GL_COMPUTE_SHADER, "grass_scatter.comp"));
     ASSERT_NE(scatter, 0u);
     // All 512 columns share one immutable 8192-sample surface slot. Fixed bounds:
-    // 65,536 groups, 128 KiB surfaces, 18 KiB metadata, and a 9 MiB blade pool.
+    // 65,536 groups, 128 KiB surfaces, 18 KiB metadata, and a 10 MiB blade pool.
     constexpr std::size_t GroupCount = 65536;
     constexpr GLuint Cap = 262144;
-    constexpr std::size_t BladeWords = static_cast<std::size_t>(Cap) * 9;
+    constexpr std::size_t BladeWords = static_cast<std::size_t>(Cap) * 10;
     std::array<std::uint32_t, 512 * 9> metadata{};
     for (std::size_t chunk = 0; chunk < 512; ++chunk) {
         metadata[chunk * 8] = static_cast<std::uint32_t>(chunk); // hash basis, low word
@@ -2110,9 +2111,9 @@ void ShaderScene::GrassPrefixParity() {
                                    blades.data());
                 const auto written = std::min(offsets.back() + counts.back(), cap);
                 for (std::size_t blade = 0; blade < written; ++blade) {
-                    ASSERT_EQ(blades[blade * 9 + 1], std::bit_cast<std::uint32_t>(1.f));
+                    ASSERT_EQ(blades[blade * 10 + 1], std::bit_cast<std::uint32_t>(1.f));
                 }
-                ASSERT_TRUE(std::all_of(blades.begin() + static_cast<std::ptrdiff_t>(written * 9),
+                ASSERT_TRUE(std::all_of(blades.begin() + static_cast<std::ptrdiff_t>(written * 10),
                                         blades.end(),
                                         [](std::uint32_t word) { return word == 0xFFFFFFFFu; }));
                 if (variant == 0) {
@@ -2223,6 +2224,123 @@ TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
     for (std::size_t pixel = 0; pixel < PixelCount; ++pixel) {
         EXPECT_EQ(pixels[pixel * 4 + 3], 0) << "fully faded cards must leave no silhouette";
     }
+}
+
+TEST_F(ShaderScene, BirchAndPineTurnByStandAndKeepUnrampedCardsUnchanged) {
+    Kernel(Expand(Source("res/shaders/foliage.vert")),
+           Expand(Source("res/shaders/foliage.frag")),
+           0,
+           GL_RGBA32F);
+    ASSERT_FALSE(HasFailure());
+    glm::mat4 view(1);
+    glUniformMatrix4fv(Uniform("u_projection"), 1, GL_FALSE, &view[0][0]);
+    glUniform1f(Uniform("u_fadeStart"), 10);
+    glUniform1f(Uniform("u_fadeEnd"), 20);
+    glUniform3f(Uniform("u_sunDirection"), 0, -1, 0);
+    glUniform3f(Uniform("u_moonDir"), 0, 1, 0);
+    glUniform3f(Uniform("u_ambientColor"), 1, 1, 1);
+    glVertexAttrib2f(1, .8f, 1.6f);
+    glVertexAttrib4f(2, .2f, .35f, .15f, 0);
+    // Identical summer albedo. Birch triples red and reduces green and blue
+    // in autumn, pine has four neutral keys.
+    constexpr auto ramps = std::to_array<GLuint>(
+        {0x40c04040u, 0x40304040u, 0x40104040u, 0x40404040u, 0x40404040u, 0x40404040u});
+    glUniform3uiv(Uniform("u_seasonRamps[0]"), 2, ramps.data());
+    const auto sample = [&](float ramp, float phase, float x) {
+        view[3].x = -x;
+        glUniformMatrix4fv(Uniform("u_view"), 1, GL_FALSE, &view[0][0]);
+        glUniform3f(Uniform("u_cameraPos"), x, 0, 3);
+        glUniform1f(Uniform("u_seasonPhase"), phase);
+        glVertexAttrib3f(0, x, -.8f, 0);
+        glVertexAttrib1f(6, ramp);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 12, 1);
+        std::array<float, 4> rgba{};
+        glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGBA, GL_FLOAT, rgba.data());
+        EXPECT_GT(rgba.back(), .9f);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return rgba;
+    };
+    const auto birch = sample(1, .25f, 0);
+    const auto pine = sample(2, .25f, 0);
+    EXPECT_GT(birch[0], birch[1]);
+    EXPECT_LT(pine[0], pine[1]);
+    EXPECT_GT(birch[0], 2.f * pine[0]);
+    EXPECT_EQ(pine, sample(2, 0, 0));
+    // Compare neighbouring stands at the same instant on the rising edge.
+    const auto late = sample(1, .125f, 0);
+    const auto early = sample(1, .125f, 8);
+    EXPECT_LT(late[0], late[1]);
+    EXPECT_GT(early[0], early[1]);
+    EXPECT_NEAR(late[0], sample(1, .125f, 4)[0], .00001f);
+    EXPECT_NEAR(late[0], sample(1, 1.125f, 0)[0], .00001f);
+    const auto untinted = sample(0, .25f, 0);
+    EXPECT_EQ(untinted, sample(0, .5f, 0));
+    EXPECT_NEAR(untinted[1], pine[1], .00001f);
+    // The stand at the origin runs one sixteenth of a cycle late. Give
+    // each red key a distinct value to check the order and wrap to spring.
+    glUniform3ui(Uniform("u_seasonRamps[0]"), 0x80402010u, 0x40404040u, 0x40404040u);
+    EXPECT_NEAR(sample(1, .0625f, 0)[0], untinted[0] * .5f, .00001f);
+    EXPECT_NEAR(sample(1, .3125f, 0)[0], untinted[0], .00001f);
+    EXPECT_NEAR(sample(1, .5625f, 0)[0], untinted[0] * 2.f, .00001f);
+    EXPECT_NEAR(sample(1, .8125f, 0)[0], untinted[0] * .25f, .00001f);
+}
+
+TEST_F(ShaderScene, CanopyReducesCoveredSnowTexelsAndHollowsCollectWater) {
+    using Luminumbra::Rendering::LocalPrecipitation;
+    Kernel(R"GLSL(#version 450 core
+out vec2 uv;
+void main() {
+    uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(uv * 2.0 - 1.0, 0, 1);
+}
+)GLSL",
+           "#version 450 core\n" + Source("res/shaders/surface_weather.glsl") + R"GLSL(
+in vec2 uv;
+out vec4 result;
+void main() {
+    vec3 p = vec3((uv.x - 0.5) * 9.0, 0.0, (uv.y - 0.5) * 9.0);
+    vec4 material = vec4(1.0);
+    applySurfaceWeather(material, p, 1.0, 1.0, vec4(1.0, 0.4, -0.2, 0.004), 1.0, true);
+    result = vec4(localSnowCover(0.6, p, 1.0), material.r, material.a, 1.0);
+}
+)GLSL",
+           0,
+           GL_RGBA32F);
+    ASSERT_FALSE(HasFailure());
+    glUniform4f(Uniform("u_surfaceHistory"), .5f, .5f, 0, 0);
+    LocalPrecipitation local;
+    const auto render = [&] {
+        glUniform4fv(Uniform("u_surfaceRoof"), 1, &local.roof.x);
+        glUniformMatrix4fv(Uniform("u_surfaceHeights"), 1, GL_FALSE, &local.heights[0][0]);
+        glUniformMatrix4fv(Uniform("u_surfaceCatchment"), 1, GL_FALSE, &local.catchment[0][0]);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        std::vector<std::array<float, 4>> pixels(PixelCount);
+        glReadPixels(0, 0, Size, Size, GL_RGBA, GL_FLOAT, pixels.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return pixels;
+    };
+    const auto covered = [](const auto& pixels) {
+        return std::count_if(
+            pixels.begin(), pixels.end(), [](const auto& p) { return p[0] > .5f; });
+    };
+    local.Terrain(glm::vec2(0), [](float, float) { return 0.f; });
+    const auto open = render();
+    local.Shelter({0, 3, 0}, 3.f);
+    const auto under = render();
+    EXPECT_EQ(covered(open), PixelCount);
+    EXPECT_LT(covered(under), covered(open) * 3 / 4);
+    EXPECT_GT(covered(under), 0);
+    constexpr auto center = (Size / 2) * Size + Size / 2;
+    EXPECT_GT(under[center][1], open[center][1]);
+    EXPECT_GT(under[center][2], open[center][2]);
+    local.Terrain(glm::vec2(0), [](float x, float z) {
+        return std::max(std::abs(x), std::abs(z)) > 2.f ? 1.f : 0.f;
+    });
+    const auto hollow = render();
+    EXPECT_GT(hollow[center][0], open[center][0]);
+    EXPECT_LT(hollow[center][1], open[center][1]);
+    EXPECT_LT(hollow[center][2], open[center][2]);
 }
 
 TEST_F(ShaderScene, DuskSkyAzimuthContinuity) {
