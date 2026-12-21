@@ -3034,9 +3034,9 @@ void SHIELD_WorldSystem::ComputeShapedHeightGrid(
     }
 }
 
-SHIELD_WorldSystem::ClimateSample SHIELD_WorldSystem::ComputeClimateSample(float world_x,
-                                                                           float world_z) const {
-    ClimateSample climate;
+World::BiomeClimate SHIELD_WorldSystem::ComputeClimateSample(float world_x, float world_z) const {
+    World::BiomeClimate climate{};
+    auto& [continentalness, erosion, peaks_valleys, temperature, humidity] = climate;
 
     // continentalness/erosion REUSE the +3/+4 shaping noises sampled at the
     // unwarped column, and peaks/valleys reuses the +5 ridged noise at the
@@ -3054,22 +3054,22 @@ SHIELD_WorldSystem::ClimateSample SHIELD_WorldSystem::ComputeClimateSample(float
     const float sample_x = world_x + warp_x;
     const float sample_z = world_z + warp_z;
 
-    climate.continentalness =
+    continentalness =
         m_continentalness_generator->GenSingle2D(world_x * m_params.continentalness_frequency,
                                                  world_z * m_params.continentalness_frequency,
                                                  m_seed + 3);
-    climate.erosion = m_erosion_generator->GenSingle2D(
+    erosion = m_erosion_generator->GenSingle2D(
         world_x * m_params.erosion_frequency, world_z * m_params.erosion_frequency, m_seed + 4);
-    climate.peaks_valleys = m_peaks_generator->GenSingle2D(
+    peaks_valleys = m_peaks_generator->GenSingle2D(
         sample_x * m_params.peaks_frequency, sample_z * m_params.peaks_frequency, m_seed + 5);
 
     // Temperature (+8) and humidity (+9) are new 2D climate noises, sampled at
     // the unwarped column so the climate macro-structure is stable.
-    climate.temperature =
+    temperature =
         m_temperature_generator->GenSingle2D(world_x * m_params.temperature_frequency,
                                              world_z * m_params.temperature_frequency,
                                              m_seed + 8);
-    climate.humidity = m_humidity_generator->GenSingle2D(
+    humidity = m_humidity_generator->GenSingle2D(
         world_x * m_params.humidity_frequency, world_z * m_params.humidity_frequency, m_seed + 9);
     return climate;
 }
@@ -3078,12 +3078,40 @@ u8 SHIELD_WorldSystem::BiomeIdAt(float world_x, float world_z) const {
     if (!m_biomes_enabled || m_biome_table.empty()) {
         return World::kNoBiome;
     }
-    const ClimateSample climate = ComputeClimateSample(world_x, world_z);
-    return m_biome_table.lookup(climate.continentalness,
-                                climate.erosion,
-                                climate.peaks_valleys,
-                                climate.temperature,
-                                climate.humidity);
+    const auto c = ComputeClimateSample(world_x, world_z);
+    return m_biome_table.lookup(c[0], c[1], c[2], c[3], c[4]);
+}
+
+World::BiomeClimateSample SHIELD_WorldSystem::BiomeClimateAt(float x, float z) const {
+    if (!m_biomes_enabled || m_biome_table.empty()) {
+        return {};
+    }
+    World::BiomeClimateSample sample;
+    sample.values = ComputeClimateSample(x, z);
+    if (m_biome_table.blend_width_m() > 0) {
+        const auto east = ComputeClimateSample(x + 1, z);
+        const auto north = ComputeClimateSample(x, z + 1);
+        for (std::size_t i = 0; i < sample.values.size(); ++i) {
+            const float dx = east[i] - sample.values[i];
+            const float dz = north[i] - sample.values[i];
+            sample.rates[i] = std::sqrt(dx * dx + dz * dz);
+        }
+    }
+    return sample;
+}
+
+World::BiomeBlend SHIELD_WorldSystem::BiomeBlendAt(float x, float z) const {
+    if (!m_biomes_enabled) {
+        return {};
+    }
+    return m_biome_table.blend(BiomeClimateAt(x, z));
+}
+
+u8 SHIELD_WorldSystem::SurfaceBiomeIdAt(float x, float z) const {
+    if (m_biome_table.blend_width_m() == 0) {
+        return BiomeIdAt(x, z);
+    }
+    return m_biome_table.surface_biome(BiomeBlendAt(x, z), m_seed, x, z);
 }
 
 const World::BiomeReverb& SHIELD_WorldSystem::BiomeReverbAt(float world_x, float world_z) const {
@@ -3183,14 +3211,14 @@ MaterialType SHIELD_WorldSystem::SurfaceVertexMaterial(float world_x,
     //      at depth 0.35 m the surface-capped cave field never carves (cap
     //      blend == 0 below 18 m), so final_density < 0 -> the sample is solid
     //      and sample.material == SurfaceMaterialForColumn(y=terrain_height-0.35,
-    //      final_height, BiomeIdAt, RiverInfluence>0.25). For !rivers_enabled
+    //      final_height, SurfaceBiomeIdAt, RiverInfluence>0.25). For !rivers_enabled
     //      final_height == terrain_height (the cached heightmap value).
     //   2. if that material is not Air/Water, return it.
     //   3. otherwise reclassify at depth 0.1 m:
     //      SurfaceMaterialForColumn(y=terrain_height-0.1, final_height,...).
     // Reproducing those two SurfaceMaterialForColumn calls here skips the
     // redundant shaped-height recompute inside SampleWorldGenLayers.
-    const u8 biome_id = BiomeIdAt(world_x, world_z);
+    const u8 biome_id = SurfaceBiomeIdAt(world_x, world_z);
     const bool river_bank = RiverInfluenceFromNoise(world_x, world_z) > 0.25f;
     const MaterialType solid_material =
         SurfaceMaterialForColumn(terrain_height - 0.35f, terrain_height, biome_id, river_bank);
@@ -3400,7 +3428,8 @@ void SHIELD_WorldSystem::ClassifyVertexMaterials(const Vec3* positions,
     // Climate (temperature +8, humidity +9) for the biome lookup, when biomes
     // are enabled. Sampled at the unwarped column.
     std::vector<float> temperature, humidity;
-    if (m_biomes_enabled && !m_biome_table.empty()) {
+    const bool blend = m_biomes_enabled && m_biome_table.blend_width_m() > 0;
+    if (m_biomes_enabled && !m_biome_table.empty() && !blend) {
         temperature.resize(pad);
         humidity.resize(pad);
         std::vector<float> temp_x(pad), temp_y(pad), hum_x(pad), hum_y(pad);
@@ -3475,7 +3504,10 @@ void SHIELD_WorldSystem::ClassifyVertexMaterials(const Vec3* positions,
 
         // Biome id (batched climate + the reused +3/+4/+5 shaping noises).
         u8 biome_id = World::kNoBiome;
-        if (m_biomes_enabled && !m_biome_table.empty()) {
+        if (blend) {
+            // Share the scalar rate estimate and seeded draw at every mesh resolution.
+            biome_id = SurfaceBiomeIdAt(p.x, p.z);
+        } else if (m_biomes_enabled && !m_biome_table.empty()) {
             biome_id = m_biome_table.lookup(
                 continentalness[i], erosion[i], peaks_noise[i], temperature[i], humidity[i]);
         }
@@ -6735,7 +6767,7 @@ WorldGenLayerSample SHIELD_WorldSystem::SampleWorldGenLayers(const Vec3& world_p
         // biome id is kNoBiome and SurfaceMaterialForColumn reproduces the
         // legacy classifier bit-for-bit. The column biome is resolved from the
         // surface (world_x/world_z), not the sample's depth.
-        const u8 biome_id = BiomeIdAt(world_pos.x, world_pos.z);
+        const u8 biome_id = SurfaceBiomeIdAt(world_pos.x, world_pos.z);
         // River banks: a column under meaningful river influence lays
         // its above-water skin as the biome filler. The threshold keeps the
         // bank a thin rim around the channel rather than the whole valley.

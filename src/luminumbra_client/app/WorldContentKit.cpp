@@ -722,10 +722,24 @@ void LoadParts(WorldContentKit& kit,
     LoadSpecies(kit, manifest, v2 || options.strictVariants);
 }
 
-Json ResolveBiomes(WorldContentKit& kit, const Json& atlas, const Json& bindings) {
+BiomeScatterBindings ScatterBindings(const Json& bindings) {
     Fields(bindings, {"schema", "kit_id", "surface", "scatter"});
     Require(bindings.at("schema") == "luminumbra.biome_content.v1", "unsupported bindings schema");
-    Require(bindings.at("kit_id") == kit.kitId, "kit_id mismatch");
+    BiomeScatterBindings result;
+    result.kitId = Id(bindings, "kit_id");
+    const auto& scatter = bindings.at("scatter");
+    Require(scatter.is_object() && !scatter.empty(), "missing scatter bindings");
+    for (const auto& [key, value] : scatter.items()) {
+        const auto part = value.get<std::string>();
+        Require(Identifier(key) && Identifier(part), "invalid scatter binding " + key);
+        result.parts.emplace(key, part);
+    }
+    return result;
+}
+
+Json ResolveBiomes(WorldContentKit& kit, const Json& atlas, const Json& bindings) {
+    kit.scatterBindings = ScatterBindings(bindings);
+    Require(kit.scatterBindings.kitId == kit.kitId, "kit_id mismatch");
     Require(atlas.at("schema") == "luminumbra.biome_table.v1", "unsupported biome schema");
     const auto& rows = atlas.at("biomes");
     Require(rows.is_array() && !rows.empty(), "expected biome rows");
@@ -736,7 +750,8 @@ Json ResolveBiomes(WorldContentKit& kit, const Json& atlas, const Json& bindings
         const auto& table = bindings.at(kind);
         Require(Identifier(key, std::string_view(kind) == "surface") && table.contains(key),
                 "unmapped biome key " + key);
-        const auto id = table.at(key).get<std::string>();
+        const auto id = std::string_view(kind) == "scatter" ? kit.scatterBindings.parts.at(key)
+                                                            : table.at(key).get<std::string>();
         const auto part = kit.parts.find(id);
         Require(part != kit.parts.end() && part->second.kind == kind,
                 "unresolved " + key + " part " + id);
@@ -785,6 +800,12 @@ Json ResolveBiomes(WorldContentKit& kit, const Json& atlas, const Json& bindings
     return projection;
 }
 } // namespace
+
+BiomeScatterBindings LoadBiomeScatterBindings(std::string_view bindings) try {
+    return ScatterBindings(Parse(bindings));
+} catch (const Json::exception& e) {
+    throw std::invalid_argument(e.what());
+}
 
 const std::string& WorldContentKit::scatterPart(const std::string& anchor,
                                                 std::uint64_t seed) const {

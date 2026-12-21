@@ -10,7 +10,6 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <nlohmann/json.hpp>
 
-#include "core/FoliageDirectory.h"
 #include "core/Log.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
@@ -376,10 +375,7 @@ void WorldgenPreview::rebuild_foliage_if_needed(Rendering::RenderPipeline& pipel
     // common/foliage/. If we never received a data root (pure set_params caller),
     // skip the load — the pass stays disabled and renders no foliage.
     if (m_last_foliage_generation != m_rebuild_generation && !m_data_root.empty()) {
-        foliage->load_scatter_set(ResolveFoliageDirectory(m_data_root.parent_path()) /
-                                      "scatter_set.json",
-                                  m_world->biomes_enabled() ? &m_world->biome_table() : nullptr,
-                                  m_world->get_seed());
+        Rendering::LoadWorldFoliage(*foliage, m_data_root, *m_world);
         m_foliage_loaded = true; // attempt once; on failure the pass stays empty
     }
 

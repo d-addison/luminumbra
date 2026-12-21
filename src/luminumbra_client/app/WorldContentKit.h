@@ -97,6 +97,14 @@ struct BiomeContent {
     std::vector<std::string> scatterParts;           // Atlas order.
 };
 
+// The card renderer needs the same key-to-part join even without installed mesh LODs.
+struct BiomeScatterBindings {
+    std::string kitId;
+    std::map<std::string, std::string> parts;
+};
+
+[[nodiscard]] BiomeScatterBindings LoadBiomeScatterBindings(std::string_view bindings);
+
 struct KitBundle {
     std::uint32_t index = 0;
     std::uint32_t count = 1;
@@ -134,6 +142,7 @@ struct WorldContentKit {
     // Taken from the pinned GLB, independent of any compiled cache receipt.
     std::map<std::string, std::vector<KitLibrarySlot>> librarySlots;
     std::map<std::string, KitPart> parts;
+    BiomeScatterBindings scatterBindings;
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
     std::map<std::string, std::vector<std::string>> speciesVariants;
     std::vector<std::string> warnings;

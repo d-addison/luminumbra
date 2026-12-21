@@ -1458,6 +1458,31 @@ An absent table file warns and selects legacy classification. A malformed file
 fails admission. Revision 6 and unversioned presets retain their historical
 defaults. Explicit switches take precedence.
 
+### Biome borders
+
+Set `"blend_width_m": 16` alongside `biomes` in a biome table for an eight-metre
+transition on each side of a border. The value must be finite and nonnegative.
+Omitting it or setting it to zero preserves the original table hash, surface
+classification and scatter placement. The shipped tables retain this default.
+A positive width changes the terrain cache key.
+
+The first matching row still determines the biome ID, wildlife and reverb.
+For blended surfaces and vegetation, the sampler estimates distance in metres
+by dividing the climate margin by the local rate of change, measured with
+one-metre X and Z probes. It considers entry into higher-priority rows and
+exit from the winning row. The nearest different match gains weight linearly
+from zero at the edge of the band to half at the border. Unmatched columns
+keep their legacy material. A seeded draw per signed metre column selects
+one palette for all depths and mesh resolutions.
+
+Ground cover interpolates the climate and its rates from shared four-metre
+samples at each candidate position. The same weights interpolate vegetation
+density and determine which row supplies the ordered scatter keys. Each key
+maps through `data/common/atlas_content.json` to a scatter part, which selects
+the cover profile by part ID. Keep the ordered part lists in the scatter set
+consistent with these bindings. Both rows share one candidate budget and
+the same ground, spawn clearance and landmark checks.
+
 ### Compatibility
 
 Schema 9 gates sampling revisions 3 and 4. Creation selects 3 for an omitted selector.
