@@ -427,8 +427,8 @@ bool FoliagePass::contributes_to_scatter(const ChunkScatter& chunk,
     if (!m_cover) {
         return false;
     }
-    if (m_cover->ecotopes.has_value()) {
-        if (!m_cover->ecotopes->contains({chunk.chunk_xz.x, chunk.chunk_xz.y})) {
+    if (const auto& ecotopes = m_cover->ecotopes; ecotopes.has_value()) {
+        if (!ecotopes->contains({chunk.chunk_xz.x, chunk.chunk_xz.y})) {
             return false;
         }
     } else if (!(chunk.density > 0.0f) || m_cover->row(chunk.biome_id).keys.empty()) {

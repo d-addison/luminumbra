@@ -797,15 +797,15 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
             sizeof(StaticInstanceSurface),
             reinterpret_cast<const void*>(offsetof(StaticInstanceSurface, variation)));
         glVertexAttribDivisor(9, 1);
-        const auto story_attribute = [](GLuint location, std::size_t offset) {
-            glEnableVertexAttribArray(location);
-            glVertexAttribPointer(location,
+        const auto story_attribute = [](GLuint attr_location, std::size_t field_offset) {
+            glEnableVertexAttribArray(attr_location);
+            glVertexAttribPointer(attr_location,
                                   3,
                                   GL_UNSIGNED_BYTE,
                                   GL_TRUE,
                                   sizeof(StaticInstanceSurface),
-                                  reinterpret_cast<const void*>(offset));
-            glVertexAttribDivisor(location, 1);
+                                  reinterpret_cast<const void*>(field_offset));
+            glVertexAttribDivisor(attr_location, 1);
         };
         constexpr auto story = offsetof(StaticInstanceSurface, story);
         story_attribute(10, story);
