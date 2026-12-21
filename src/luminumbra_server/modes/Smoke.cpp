@@ -78,7 +78,7 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
                              grounded,
                              a0.position.y);
     }
-    runner.ComputeWorldHashAndSubHashes(result.world_hash, result.sub_hashes);
+    runner.ComputeWorldHashAndSubHashes(result.world_hash, result.sub_hashes, &result.ticks.timing);
     result.scent_hash = runner.Session() ? runner.Session()->ComputeScentSubHash() : std::string();
     if (session->ActiveRegionsEnabled()) {
         if (options.sim_budget)

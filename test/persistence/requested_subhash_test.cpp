@@ -336,6 +336,23 @@ TEST(RequestedSubHashes, StreamedChecksumsKeepPinnedWorldAndSubHashes) {
                          : "cc82d12d090176e1|waterSimCursor:v1:c26f1a5c7518d981");
         EXPECT_EQ(sub.entities, P::StableChecksum("entities"));
         EXPECT_EQ(work.serialized_mesh_elements, 222u);
+
+        P::AuthorityHashWork combined_work;
+        const auto result = P::CaptureAuthorityHashes(state,
+                                                      cursor,
+                                                      std::nullopt,
+                                                      "entities",
+                                                      {},
+                                                      P::AuthorityCaptureParts::All,
+                                                      Mask::All,
+                                                      &combined_work);
+        ASSERT_TRUE(result.capture.has_value());
+        EXPECT_EQ(result.capture->streamed, world);
+        EXPECT_EQ(result.capture->chunk, world);
+        ExpectSelected(result.capture->sub, sub, Mask::All);
+        EXPECT_EQ(combined_work.serialized_mesh_elements, work.serialized_mesh_elements);
+        EXPECT_GT(combined_work.serialized_terrain_elements, 0u);
+        EXPECT_EQ(combined_work.serialized_terrain_elements * 2, work.serialized_terrain_elements);
     }
 }
 // All source scalar widths and nested layouts go through the same writer as production.
@@ -429,6 +446,11 @@ TEST(RequestedSubHashes, DirectBytesMatchReferenceTreesForEveryMask) {
                 const auto sub = P::ComputeWorldStreamingStateSubHashes(state, cursor, mask, &work);
                 ExpectSelected(sub, reference_sub, mask);
                 EXPECT_EQ(work.serialized_mesh_elements, reference_work.serialized_mesh_elements);
+                std::string streamed;
+                const auto combined =
+                    P::ComputeWorldStreamingStateSubHashes(state, cursor, mask, nullptr, &streamed);
+                EXPECT_EQ(streamed, reference_world);
+                ExpectSelected(combined, reference_sub, mask);
                 for (const std::string& entities :
                      {std::string(), std::string("entities\n\"\\\xc3\xa9")}) {
                     const auto with_entities =
