@@ -36,6 +36,10 @@ vec2 surfacePrecipitation(vec3 position) {
     return vec2(sky, 1.0 + collection);
 }
 
+float surfaceSky(vec3 position) {
+    return surfacePrecipitation(position).x;
+}
+
 float localSnowCover(float cover, vec3 position, float up) {
     vec2 exposure = surfacePrecipitation(position);
     return clamp(cover * exposure.y, 0.0, 1.0) * exposure.x * clamp(up, 0.0, 1.0);

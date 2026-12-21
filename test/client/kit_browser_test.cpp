@@ -101,6 +101,38 @@ TEST(KitBrowser, PropVariationFollowsTheSeedAcrossLods) {
                  std::invalid_argument);
 }
 
+TEST(KitBrowser, CosmeticStorySurvivesLodChangesAndClearsWithSelection) {
+    Client::App::KitGroundDraws placed;
+    KitBrowser browser([&](const Client::App::KitPlacement& request) {
+        placed.Track(1, request);
+        return true;
+    });
+    Load(browser);
+    const auto story = [&](bool debug) {
+        return browser.Frame(glm::dmat4(1), 0, debug).draws->draws.at(0).story;
+    };
+    browser.SelectCapture(
+        R"({"bundle":"salvage-v1","part":"tin_cup","seed":3,"placement_tick":17})");
+    const auto expected = Rendering::PropAppearance::Cosmetic({}, 3, 17).story;
+    EXPECT_EQ(story(false), expected);
+    EXPECT_EQ(story(true), Props::StoryPlacement{});
+    browser.ForceLod(1);
+    EXPECT_EQ(story(false), expected);
+    EXPECT_THROW(
+        browser.SelectCapture(R"({"bundle":"salvage-v1","part":"tin_cup","placement_tick":-1})"),
+        std::invalid_argument);
+    EXPECT_EQ(story(false), expected);
+    ASSERT_TRUE(browser.Place());
+    world::GroundObjectStore ground;
+    ASSERT_TRUE(ground.insert({.id = 1, .type = 7}));
+    const auto snapshot = placed.Snapshot(&ground);
+    ASSERT_TRUE(snapshot);
+    ASSERT_FALSE(snapshot->draws.empty());
+    EXPECT_EQ(snapshot->draws.front().story, expected);
+    browser.Select("salvage-v1", "tin_cup");
+    EXPECT_EQ(story(false), Props::StoryPlacement{});
+}
+
 TEST(KitBrowser, ForcedLodChangesGeometryWithoutStaleSelection) {
     KitBrowser browser;
     Load(browser);

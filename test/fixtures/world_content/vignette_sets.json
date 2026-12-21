@@ -1,0 +1,40 @@
+{
+  "schema": "luminumbra.variation_set.v1",
+  "kit_id": "camp",
+  "sets": [
+    {
+      "id": "boxes",
+      "pool": [
+        {"part": "crate", "weight": 1},
+        {"part": "bag", "weight": 1},
+        {"part": "basket", "weight": 1}
+      ],
+      "tint_ramp": [[0, 0, 0], [1, 1, 1]], "wear_range": [0, 1],
+      "scale_range": [1, 1], "season_ramp": [1, 1, 1, 1]
+    },
+    {
+      "id": "lights",
+      "pool": [
+        {"part": "lamp", "weight": 1},
+        {"part": "torch", "weight": 1},
+        {"part": "candle", "weight": 1}
+      ],
+      "tint_ramp": [[0, 0, 0], [1, 1, 1]], "wear_range": [0, 1],
+      "scale_range": [1, 1], "season_ramp": [1, 1, 1, 1]
+    },
+    {
+      "id": "debris",
+      "pool": [
+        {"part": "fern", "weight": 1},
+        {"part": "bark", "weight": 1},
+        {"part": "pine", "weight": 1}
+      ],
+      "tint_ramp": [[0, 0, 0], [1, 1, 1]], "wear_range": [0, 1],
+      "scale_range": [1, 1], "season_ramp": [1, 1, 1, 1]
+    }
+  ],
+  "bindings": {
+    "vignette_slots": {"supply": "boxes", "gear": "lights", "litter": "debris"},
+    "loot": {"rations": "boxes"}
+  }
+}

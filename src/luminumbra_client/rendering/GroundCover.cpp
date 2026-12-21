@@ -1,6 +1,8 @@
 #include "GroundCover.h"
 
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/world/BiomeTable.h"
+#include "luminumbra_common/world/Ecotope.h"
 
 #include <nlohmann/json.hpp>
 
@@ -77,6 +79,35 @@ std::array<std::uint32_t, 3> SeasonRamp::Pack() const {
         }
     }
     return packed;
+}
+
+void GroundCover::bindEcotopes(const World::EcotopeResult& result) {
+    if (!result.replacesCover) {
+        ecotopes.reset();
+        return;
+    }
+    Require(keyed, "ecotope cover requires a biome palette");
+    std::map<std::string, std::vector<std::size_t>> variants;
+    for (std::size_t i = 0; i < cards.size(); ++i) {
+        variants[cards[i].part].push_back(i);
+    }
+    Columns columns;
+    for (const auto& site : result.cosmetic) {
+        if (site.pass != World::EcotopePass::GroundCover) {
+            continue;
+        }
+        const auto found = variants.find(site.part);
+        Require(found != variants.end(), "missing ecotope cover part " + site.part);
+        const auto& choices = found->second;
+        const auto card = choices[Client::App::SpeciesVariantIndex(site.seed, choices.size())];
+        auto& column =
+            columns[{Core::FloorDiv(site.x, CHUNK_SIZE_X), Core::FloorDiv(site.z, CHUNK_SIZE_Z)}];
+        Require(column.size() <
+                    static_cast<std::size_t>(World::EcotopePlacement::candidatesPerCell),
+                "ecotope cover column exceeds candidate limit");
+        column.push_back({static_cast<float>(site.x), static_cast<float>(site.z), card});
+    }
+    ecotopes = std::move(columns);
 }
 
 GroundCover GroundCover::Compile(const Json& document,

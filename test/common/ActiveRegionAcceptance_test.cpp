@@ -2,9 +2,11 @@
 #include "luminumbra_client/app/TraceEvents.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/net/ReplicationProtocol.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/simulation/RegionObservation.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
+#include "luminumbra_common/world/WorldClock.h"
 #include <luminumbra/rendering/PropVariation.h>
 
 #include <gtest/gtest.h>
@@ -405,13 +407,33 @@ TEST(ActiveRegionAcceptance, PropVariationLeavesAuthorityAndSaveBytesUnchanged) 
         const auto row = ranges.Sample(seed);
         ASSERT_NE(row, previous);
         previous = row;
-        registry.emplace_or_replace<PropAppearance>(prop, PropAppearance{ranges, seed});
-        for (auto* session : {&control, &varied})
+        const auto appearance = PropAppearance::Cosmetic(ranges, seed, 43);
+        registry.emplace_or_replace<PropAppearance>(prop, appearance);
+        const auto& story = registry.get<PropAppearance>(prop).story;
+        const auto other_client = PropAppearance::Cosmetic(ranges, seed, 43).story;
+        Luminumbra::world::WorldClock first(43), second(43);
+        const auto fresh = story.At(first.tick());
+        EXPECT_EQ(fresh, other_client.At(second.tick()));
+        first.set_tick(43 + 1800);
+        EXPECT_EQ(story.At(first.tick()).neglect, fresh.neglect + 1);
+        first.set_tick(43 + 5400);
+        second.set_tick(43 + 5400);
+        const auto aged = story.At(first.tick());
+        EXPECT_EQ(aged.age, fresh.age + 1);
+        EXPECT_EQ(aged.neglect, fresh.neglect + 3);
+        EXPECT_EQ(aged, other_client.At(second.tick()));
+        EXPECT_EQ(story.base, fresh);
+        for (auto* session : {&control, &varied}) {
             ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+        }
         const auto states = Luminumbra::World::BuildEntityReplStates(control.GetRegistry());
         ASSERT_TRUE(
             std::ranges::any_of(states, [](const auto& state) { return state.entity_id == 17; }));
-        EXPECT_EQ(Luminumbra::World::BuildEntityReplStates(registry), states);
+        const auto projected = Luminumbra::World::BuildEntityReplStates(registry);
+        EXPECT_EQ(projected, states);
+        const auto frame = Luminumbra::Net::EncodeSnapshot({}, states);
+        ASSERT_FALSE(frame.empty());
+        EXPECT_EQ(Luminumbra::Net::EncodeSnapshot({}, projected), frame);
         const auto baseline =
             control.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
         const auto actual = varied.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);

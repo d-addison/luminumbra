@@ -44,6 +44,7 @@ struct RenderContext {
     const SurfaceWeatherFrame* surface_weather = nullptr;
     // Frame / camera / time.
     u64 frame_index = 0;
+    u64 world_tick = 0;         // Absolute world clock for client-side prop finishes.
     bool frozen_replay = false; // No queries, readbacks or evidence publication.
     const Camera* camera = nullptr;
     LodView lod_view{};

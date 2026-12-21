@@ -1130,6 +1130,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             // Established above; mesh subpasses only change bindings/culling.
             auto authored_caller = Rhi::authored_caller(m_gbuffer);
             authored_caller.surface_weather = ctx.surface_weather;
+            authored_caller.world_tick = ctx.world_tick;
             authored_caller.specular_aa = m_specular_aa;
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
@@ -1510,8 +1511,11 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
             tint = glm::vec3(0.82f + 0.32f * h, 0.78f + 0.22f * h, 0.72f + 0.20f * h);
         }
         cp.surface.tint = tint;
-        if (const auto* appearance = registry.try_get<PropAppearance>(entity))
+        if (const auto* appearance = registry.try_get<PropAppearance>(entity)) {
             cp.surface.variation = appearance->Sample();
+            cp.surface.story = appearance->story.base;
+            cp.placement_tick = appearance->story.placement_tick;
+        }
         //  impostor classification (once here; the per-frame loop must not string-search the far
         //  field).
         cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");
@@ -1919,6 +1923,12 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             batch.surfaces.resize(batch.selection.size() - 1);
             batch.mats.push_back(cp.model);
             batch.surfaces.push_back(cp.surface);
+        }
+        // Selection can reuse an unchanged prefix. Resolve from the cached base
+        // even then, so advancing or rewinding the clock never compounds wear.
+        if (cp.surface.story.flags & Props::StoryState::decay) {
+            batch.surfaces[batch.selection.size() - 1].story =
+                Props::CosmeticDecay(cp.placement_tick, ctx.world_tick, cp.surface.story);
         }
     }
     release_anchor_chunks();

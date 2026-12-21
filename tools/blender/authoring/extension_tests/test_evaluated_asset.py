@@ -145,6 +145,21 @@ class LoadedSnapshotContracts(unittest.TestCase):
             finally:
                 sys.path[:] = old_path
 
+    def test_only_slot_empties_receive_collection_settings(self):
+        class Block(dict):
+            pass
+
+        collection = Block(vignette_kit="camp", vignette_row_step=18, unrelated="skip")
+        slot, parent, mesh = Block(), Block(), Block()
+        slot.type, slot.name = "EMPTY", "slot:supply"
+        parent.type, parent.name = "EMPTY", "Root"
+        mesh.type, mesh.name = "MESH", "Gear"
+        collection.all_objects = [slot, parent, mesh]
+        self.worker.export_slot_settings(collection)
+        self.assertEqual(slot, {"vignette_kit": "camp", "vignette_row_step": 18})
+        self.assertFalse(parent)
+        self.assertFalse(mesh)
+
     def test_loaded_prefab_is_revalidated(self):
         request = {"profile": "static", "build_profile": "glb-static-prefab-v1"}
         self.assertEqual(self.worker.validate_snapshot(self.scene, self.collection, request),

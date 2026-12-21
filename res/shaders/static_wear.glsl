@@ -35,7 +35,7 @@ float wearNoise(vec3 x) {
                mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
 }
 
-void applyStaticWear(vec3 worldPos, inout vec3 albedo, inout float roughness,
+void applyStaticWear(vec3 worldPos, vec3 variation, inout vec3 albedo, inout float roughness,
                      inout float metallic, inout float ao) {
     float convex = wearData.x;
     float concave = wearData.y;
@@ -44,7 +44,7 @@ void applyStaticWear(vec3 worldPos, inout vec3 albedo, inout float roughness,
 
     // Layer two (exposed material) covers convex edges, height blended so raised
     // areas wear through first and the contrast sharpens the border.
-    float edgeGain = u_wearEdge.x + u_propVariation.z;
+    float edgeGain = u_wearEdge.x + variation.z;
     float edgeMask = clamp(edgeGain * smoothstep(u_wearEdge.y, 1.0, convex), 0.0, 1.0);
     float coverage = edgeMask * (1.0 + u_wearLayer.y * (height - 0.5));
     float layer = clamp((coverage - 0.5) * u_wearLayer.x + 0.5, 0.0, 1.0);
@@ -54,7 +54,7 @@ void applyStaticWear(vec3 worldPos, inout vec3 albedo, inout float roughness,
 
     // Crevice grime sits in concave seams and closed cavities, never on the exposed layer.
     float closed = max(concave, 1.0 - cavity);
-    float grimeGain = u_wearEdge.z + u_propVariation.y;
+    float grimeGain = u_wearEdge.z + variation.y;
     float grime = clamp(grimeGain * smoothstep(u_wearEdge.w, 1.0, closed), 0.0, 1.0)
                 * (1.0 - layer);
     albedo = mix(albedo, albedo * u_wearGrimeColor, grime);

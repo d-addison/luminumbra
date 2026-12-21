@@ -8,14 +8,17 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::World {
 class BiomeTable;
-}
+struct EcotopeResult;
+} // namespace Luminumbra::World
 
 namespace Luminumbra::Rendering {
 
@@ -69,6 +72,14 @@ struct CoverRow {
 };
 
 struct GroundCover {
+    struct Anchor {
+        float x{}, z{};
+        std::size_t card{};
+    };
+    using Columns = std::map<std::pair<int, int>, std::vector<Anchor>>;
+    std::optional<Columns> ecotopes;
+    void bindEcotopes(const World::EcotopeResult& result);
+
     std::vector<CoverCard> cards;
     std::vector<std::uint32_t> packedRamps;
     std::array<CoverRow, 256> rows;

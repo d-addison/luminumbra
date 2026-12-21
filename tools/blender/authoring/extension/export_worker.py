@@ -33,6 +33,14 @@ def validate_snapshot(scene, collection, request):
     return profile, build_profile
 
 
+def export_slot_settings(collection):
+    for obj in collection.all_objects:
+        if obj.type == "EMPTY" and obj.name.startswith("slot:"):
+            for field in ("vignette_kit", "vignette_id", "vignette_row_step"):
+                if field in collection:
+                    obj[field] = collection[field]
+
+
 def main():
     request = read_json(Path(sys.argv[sys.argv.index("--") + 1]))
     if bpy.app.version != (5, 2, 5):
@@ -86,6 +94,9 @@ def main():
         if not path.is_relative_to(project):
             raise RuntimeError("Unpacked image dependencies must stay inside the project")
         dependencies[path.relative_to(project).as_posix()] = file_hash(path)
+    # Copy collection settings onto exported empties in this private snapshot only.
+    if build_profile == "glb-static-prefab-v1":
+        export_slot_settings(collection)
     output = snapshot.parent / "asset.glb"
     settings = {"export_format": "GLB", "export_yup": True, "export_extras": True,
                 "export_normals": True, "export_texcoords": True, "export_gn_mesh": False,
