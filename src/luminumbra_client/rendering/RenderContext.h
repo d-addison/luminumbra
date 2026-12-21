@@ -55,6 +55,7 @@ struct RenderContext {
     glm::vec3 studio_background{0.02f, 0.025f, 0.03f};
     TextureHandle authored_surface{}; // RGB emission, A authored-material selector
 
+    float season_phase = 0.0f;
     float delta_time = 0.0f;
     glm::mat4 view = glm::mat4(1.0f);
     glm::mat4 projection = glm::mat4(1.0f);

@@ -249,9 +249,10 @@ public:
     }
 
     void ComputeWorldHashAndSubHashes(std::string& hash,
-                                      Persistence::WorldStreamingStateSubHashes& sub) {
+                                      Persistence::WorldStreamingStateSubHashes& sub,
+                                      ServerTickTiming* timing = nullptr) {
         ++HostObservation()->hash_captures;
-        ServerWorldRunner::ComputeWorldHashAndSubHashes(hash, sub);
+        ServerWorldRunner::ComputeWorldHashAndSubHashes(hash, sub, timing);
     }
 
     std::size_t SaveFullSnapshot() {

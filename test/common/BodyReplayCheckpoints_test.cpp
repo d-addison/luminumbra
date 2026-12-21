@@ -1,5 +1,6 @@
 #include "../support/GameSessionTestWorld.h"
 #include "core/EngineVersion.h"
+#include "luminumbra_common/body/BodyCodec.h"
 #include "luminumbra_common/body/BodyStep.h"
 #include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/replay/RegionScheduleTrace.h"
@@ -16,6 +17,7 @@
 #include <fstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 // Explicit fixture entry points. Ordinary CLI modes still select empty inputs.
 int RunRecord(const ServerCliOptions&, const Luminumbra::Replay::BodyRecording*);
@@ -258,6 +260,53 @@ TEST(BodyReplayCheckpoints, Consumed) {
 
 TEST(BodyReplayCheckpoints, ConsumedRegional) {
     CheckConsumed(true);
+}
+
+TEST(BodyReplayCheckpoints, TimedPublicationsMatchLedgerBytesAndIndependentHashes) {
+    const support::HeadlessRoot root;
+    const auto options = Options(root, false);
+    auto config = RunnerConfigFrom(options);
+    config.world_id.clear();
+    Luminumbra::Server::ServerWorldRunner runner(config, {.owner_continuation = true});
+    ASSERT_TRUE(runner.Boot());
+    auto& session = *runner.Session();
+    const auto rules = session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision();
+    const auto boot = replay::MakeBodyReplayBoot(rules, Roster().roster);
+    ASSERT_TRUE(replay::InstallBodyReplay(session, boot, true));
+    EXPECT_EQ(runner.RunFixedTicks(0).timing.ticks, 0u);
+    for (std::uint64_t tick = 1; tick <= 4; ++tick) {
+        SCOPED_TRACE(tick);
+        auto input = Requests(tick);
+        std::string error;
+        Luminumbra::Server::ServerTickReport report;
+        const auto advance = [&] {
+            report = runner.RunFixedTicks(1);
+            return report.ticks_executed == 1 && !report.region_fault;
+        };
+        ASSERT_EQ(replay::ConsumeBodyTick(session, input, advance, error),
+                  replay::BodyTickStatus::Consumed)
+            << error;
+        EXPECT_EQ(report.timing.ticks, 1u);
+        const auto& publications = session.LastBodyStep().published;
+        ASSERT_EQ(publications.size(), 3u);
+        for (const auto& publication : publications) {
+            const auto* entry = session.BodyRoster().Find(publication.key);
+            ASSERT_NE(entry, nullptr);
+            std::vector<std::uint8_t> bytes;
+            ASSERT_TRUE(body::EncodeState(entry->ledger.state(), bytes).ok());
+            EXPECT_EQ(publication.state, entry->ledger.state());
+            EXPECT_EQ(publication.state_hash, body::HashBytes(bytes));
+        }
+        const auto world = runner.ComputeWorldHash();
+        const auto sub = runner.ComputeWorldSubHashes();
+        std::string combined;
+        Luminumbra::Persistence::WorldStreamingStateSubHashes checkpoint;
+        runner.ComputeWorldHashAndSubHashes(combined, checkpoint, &report.timing);
+        EXPECT_EQ(combined, world);
+        EXPECT_EQ(checkpoint.terrain, sub.terrain);
+        EXPECT_EQ(checkpoint.water, sub.water);
+        EXPECT_EQ(checkpoint.entities, sub.entities);
+    }
 }
 
 TEST(BodyReplayCheckpoints, RetryAndProjection) {
