@@ -6,6 +6,7 @@ import hashlib
 from .contracts import ID, MAX_DOCUMENT, MAX_OUTPUT, MAX_SNAPSHOT, PREFAB_PROFILE, canonical, digest, require
 from .formats import FINISH_EXTENSIONS, FINISH_KEY, LEGACY_FINISHES, has_kit_finishes, validate_glb
 from . import kit_finish_glass as glass
+from .vignette import compile_vignette
 
 EMISSION_FIELDS = ("emissiveStrength", "emissiveFactor", "emissiveTexture")
 PROFILE = PREFAB_PROFILE
@@ -121,6 +122,8 @@ class PrefabPlan:
         require(json_size <= MAX_DOCUMENT, "prefab.document_budget", "Prefab JSON exceeds 1 MiB.")
         self.binary = data[28 + json_size:]
         buffers = document.get("buffers", [])
+        if not buffers and not self.binary and not document.get("meshes"):
+            buffers = [{"byteLength": 0}]
         require(len(buffers) == 1 and type(buffers[0].get("byteLength")) is int
                 and 0 <= len(self.binary) - buffers[0]["byteLength"] <= 3,
                 "prefab.buffer", "Expected one embedded binary buffer.")
@@ -174,9 +177,11 @@ class PrefabPlan:
         self.texture_bytes = 0
         self.texture_inputs = 0
         self.asset_id = asset_id
-        nodes = self.nodes()
-        require(self.meshes and len(nodes) <= 4096 and len(self.tasks) <= 128,
-                "prefab.budget", "Prefab needs geometry and must fit node/draw/texture budgets.")
+        markers = []
+        nodes = self.nodes(markers)
+        self.vignette = compile_vignette(asset_id, markers)
+        require((self.meshes or self.vignette) and len(nodes) <= 4096 and len(self.tasks) <= 128,
+                "prefab.budget", "Prefab needs geometry or slots and must fit output budgets.")
         self.description = {"schema": SCHEMA, "asset_id": asset_id, "coordinates": "gltf-rh-y-up-meters",
                             "nodes": sorted(nodes, key=lambda n: n["id"]),
                             "meshes": dict(sorted(self.meshes.items())),
@@ -415,7 +420,7 @@ class PrefabPlan:
         self.mesh_cache[index] = key
         return key
 
-    def nodes(self):
+    def nodes(self, markers):
         document = self.document
         scenes = document.get("scenes", [])
         require(isinstance(scenes, list) and ("scene" in document or len(scenes) == 1),
@@ -444,6 +449,8 @@ class PrefabPlan:
             record = {"id": key, "label": node.get("name", ""), "parent": parent, "local_matrix": local,
                       "reverse_front_face": world_det < 0}
             require(isinstance(record["label"], str), "prefab.label", "Node labels must be strings.")
+            if record["label"].startswith("slot:"):
+                markers.append((node, key, world))
             if "mesh" in node:
                 record["mesh"] = self.mesh(node["mesh"])
             result.append(record)

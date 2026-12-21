@@ -7,7 +7,7 @@
 namespace Luminumbra::Props {
 namespace {
 using namespace Codec;
-constexpr std::uint32_t tags = static_cast<std::uint32_t>(Tag::Cursor);
+constexpr std::uint32_t tags = static_cast<std::uint32_t>(Tag::Story);
 constexpr std::uint32_t all = (1u << tags) - 1;
 constexpr std::size_t max_roots = 128 * kPageCount;
 constexpr std::size_t max_solver = Systems::PropIsland::kMaxBytes;
@@ -15,9 +15,9 @@ constexpr Id limit = Id{1} << 63;
 constexpr std::size_t max_pending = 4096, window = 256;
 constexpr std::uint16_t section_version = 1;
 constexpr std::array<unsigned, tags> widths{
-    16, 5, 4, 11, 5, 5, 5, 4, 6, 10, 6, 6, 7, 2, 4, 2, 5, 3};
+    16, 5, 4, 11, 5, 5, 5, 4, 6, 10, 6, 6, 7, 2, 4, 2, 5, 3, 1};
 constexpr std::array<unsigned, tags> rows{
-    8, 8, 128, 7, 8, 128, 64, 1, 8, 8, 1, 1, 8, 32, 1, 8, 16, 1};
+    8, 8, 128, 7, 8, 128, 64, 1, 8, 8, 1, 1, 8, 32, 1, 8, 16, 1, 1};
 std::uint32_t Bit(Tag tag) {
     const auto i = static_cast<unsigned>(tag);
     // A direct throw keeps the bound visible to the static analyzer at any call depth.
@@ -38,9 +38,11 @@ void Pair(Writer& w, Region value) {
 Region Pair(Reader& r) {
     return {r.get<std::int64_t>(), r.get<std::int64_t>()};
 }
-void Versions(Writer& w) {
-    w.put<std::uint16_t>(tags);
-    for (unsigned i = 1; i <= tags; ++i) {
+void Versions(Writer& w, const Identity& identity) {
+    const auto last = (identity.capabilities & kStoryCapability) ? Tag::Story : Tag::Cursor;
+    const auto count = static_cast<std::uint16_t>(last);
+    w.put(count);
+    for (unsigned i = 1; i <= count; ++i) {
         w.put(static_cast<std::uint16_t>(i));
         w.put(section_version);
     }
@@ -65,11 +67,14 @@ std::string Header(const Identity& identity) {
     w.put(static_cast<std::uint8_t>(identity.policy.cut));
     w.put(static_cast<std::uint8_t>(identity.policy.salvage));
     w.put(static_cast<std::uint8_t>(identity.policy.adoption));
-    Versions(w);
+    Versions(w, identity);
     return std::move(w.bytes);
 }
 
 void CheckRow(Tag tag, const Row& row) {
+    if (tag == Tag::Story) {
+        Require(row.front() < (Id{1} << 40));
+    }
     if (tag == Tag::Motion) {
         float q = 0;
         for (std::size_t i = 3; i < row.size(); ++i) {
@@ -102,6 +107,9 @@ void Sections(Writer& out, const Components& components) {
         const auto index = static_cast<unsigned>(tag) - 1;
         Writer payload;
         Require(!section.empty());
+        if (tag == Tag::Story) {
+            Require(section.begin()->first == 0);
+        }
         payload.count(section.size(), rows[index]);
         for (const auto& [key, row] : section) {
             Require(row.size() == widths[index]);
@@ -321,6 +329,8 @@ Order Validate(const State& s) {
     std::set<std::tuple<Source, Region, Id>> origins;
     std::set<Id> occupants;
     for (const auto& rec : s.roots) {
+        Require(!rec.components.contains(Tag::Story) ||
+                (s.identity.capabilities & kStoryCapability));
         Require(rec.creation.birth_tick <= s.tick && rec.id < s.allocator &&
                 ids.emplace(rec.id, &rec).second);
         Require(origins.emplace(rec.creation.source, rec.creation.origin_cell, rec.creation.site)
@@ -554,8 +564,15 @@ std::string EncodeDelta(const Delta& d) {
         w.put(d.tick);
         w.put(d.allocator);
         std::map<Id, const Change*> sorted;
-        for (const auto& c : d.changes)
+        for (const auto& c : d.changes) {
+            if (!(d.identity.capabilities & kStoryCapability)) {
+                Require(!(c.reset & Bit(Tag::Story)) && !c.values.contains(Tag::Story));
+                if (c.creation.has_value()) {
+                    Require(!c.creation->components.contains(Tag::Story));
+                }
+            }
             Require(sorted.emplace(c.id, &c).second);
+        }
         w.count(sorted.size(), 64);
         for (const auto& entry : sorted)
             WriteChange(w, *entry.second);

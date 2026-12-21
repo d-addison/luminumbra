@@ -1821,6 +1821,20 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 1271,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/vignette.json",
+      "sha256": "0d21957dc75d45f26071b8740e9ae926ef94a2cef6c9fe2d4176fc7cd08b4811",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1115,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/vignette_sets.json",
+      "sha256": "691d1e40a0c03072906899e94ada087a45b8d3bbe3dbe260d8c8481557cdfe88",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 2890,
       "license": "MIT",
       "path": "test/fixtures/worldgen/default-rev8.json",

@@ -199,6 +199,54 @@ active cover pass replaces scatter for the supplied snapshot, even when
 it emits no sites. Empty rule lists leave existing scatter and identity
 unchanged.
 
+## Story vignettes {#prop-kit-vignettes}
+
+The static prefab service turns `slot:<pool>` empties into a
+`luminumbra.vignette.v1` sidecar. See `tools/blender/authoring/service/PREFABS.md`
+for Blender settings and `docs/schemas/vignette.v1.schema.json` for fields.
+Use `Content::LoadVariationSets` with the server's kit part lookup or
+`WorldContentKit::variations` on a client. Pass the resulting sets, the same
+culture tags and the sidecar bytes from `PrefabAsset::vignette_json()` to
+`Props::Vignette::Load`. Omit the call for prefabs without a sidecar.
+
+Each slot names a weighted `vignette_slots` binding. Optional `part_cultures`
+maps part IDs to lists of eligible tags. An untagged part is universal.
+For example, `{"basket":["hill","coast"]}` permits a basket in either culture.
+Admission removes ineligible and zero-weight parts, then normalizes the
+remaining weights. Every slot must retain at least two choices. Slot IDs
+must be unique. Supply either an inclusive `count` range or a `probability`
+of placing one piece. The sum of maximum counts must fit one 64-piece delta.
+
+A site names a world seed, nonzero rule revision, signed 32 m cell and
+candidate ordinal. Position is relative to the cell centre. Supply a frozen
+support query in world millimetres. Ground and surface queries receive the
+jittered horizontal position. A socket query uses the slot ID to resolve
+the authored anchor before jitter. An absent anchor skips that copy.
+Each piece carries its trace stamps, optional loot binding and five normalized
+story values packed as bytes. Story defaults and jitter radii start at zero.
+Jitter is symmetric and the result is clamped to the unit interval.
+
+For the opt-in prop profile, negotiate `kStoryCapability` and include authority
+recipes in the placement baseline. On the server, `place` applies generated
+roots to `Props::State` and returns the delta for `Props::Apply` on replicas.
+Use `Compact` and `Resolve` for saves and late joins. Read the live pieces
+with `authority`. Each copy retains its original site and persistent ID
+after movement. Terminal site records prevent respawn. All interactive
+and loot slots must use `authority`. Each client calls `cosmetics` locally
+with the same immutable content and site. Cosmetic pieces never allocate
+persistent IDs or contribute to the delta or checkpoint.
+
+Equal-weight slots can opt into a spatial cycle. Set `vignette_row_step`
+on the collection and `cycle_stride` on each participating empty. The
+cycle uses the cell's X coordinate plus `row_step` times Z, a common seeded
+offset, and a separate rotation per slot. The quotient by each stride
+selects a digit modulo its pool size. The camp in
+`test/fixtures/world_content/vignette.json` uses strides 1, 3, 9, 27 and
+81 for 243 combinations. With row step 18 the closest repeated combination
+is separated by 9 cells on one axis and 13 on the other, over 500 m.
+This spacing applies to the declared pools at a fixed candidate ordinal.
+Ordinary weighted draws have no minimum repeat distance.
+
 ## Static prop LODs {#prop-kit-generated-lods}
 
 A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
