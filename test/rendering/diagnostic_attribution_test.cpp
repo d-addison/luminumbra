@@ -362,7 +362,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
     // Includes the per-instance variation and story inputs and their G-buffer application.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x0089f6827b1fa245ull);
+              0x6675886393adc35full);
     // Foliage separates diffuse sky attenuation from direct cloud shadows at low sun.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x1cb794c663e0bbbaull);

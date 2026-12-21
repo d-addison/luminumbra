@@ -611,6 +611,11 @@ void diagnosticQueryMips() {
 void main()
 {
     vec3 worldDx = dFdx(fs_in.WorldPos), worldDy = dFdy(fs_in.WorldPos);
+    // The draw-uniform terrain gate keeps derivatives before any discard.
+    vec3 surfaceN = vec3(0.0);
+    if (u_macroRockOverlay == 1) {
+        surfaceN = terrain_surface_normal(fs_in.FragPos, normalize(fs_in.WorldNormal));
+    }
     float debugMip = 0.0;
     if (u_mipDebug) {
         if (u_skinnedAlbedoLayer >= 0) {
@@ -621,11 +626,6 @@ void main()
             debugMip = diagnosticTerrainMip(fs_in.WorldPos, 1.0 / tile)
                        + log2(1024.0 / float(textureSize(u_terrainTextures, 0).x));
         }
-    }
-    // The draw-uniform terrain gate keeps derivatives before any discard.
-    vec3 surfaceN = vec3(0.0);
-    if (u_macroRockOverlay == 1) {
-        surfaceN = terrain_surface_normal(fs_in.FragPos, normalize(fs_in.WorldNormal));
     }
 #ifdef LUMIN_DIAG_SURFACE
     if (u_surfaceMode == 30) {

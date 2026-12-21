@@ -2024,44 +2024,44 @@ glm::mat4 SelectStaticMeshProjection(const RenderContext& ctx,
     return proj;
 }
 
-void UploadStaticFrameUniforms(Shader& shader,
+void UploadStaticFrameUniforms(Shader* shader,
                                const RenderContext& ctx,
                                const GBufferPassInput& input,
                                const glm::mat4& static_proj,
                                const glm::mat4& static_view,
                                const glm::vec2& static_taau_jit,
                                const SpecularAntialiasing& specular_aa) {
-    shader.setMat4("projection", static_proj);
-    shader.setMat4("view", static_view);
-    shader.setMat4("u_prev_view_proj",
-                   ctx.prev_view_proj); //  TAAU motion vectors
-    shader.setVec2("u_inv_screen_size",
-                   glm::vec2(1.0f / (float)ctx.screen_width, 1.0f / (float)ctx.screen_height));
-    shader.setVec2("u_jitter_ndc", static_taau_jit);
-    shader.setBool("u_mipDebug", input.texture_pool.debug);
-    shader.setFloat("u_lodBias", //  render-scale mip bias
-                    ctx.screen_width > 0u
-                        ? std::log2((float)ctx.internal_w() / (float)ctx.screen_width)
-                        : 0.0f);
-    shader.setMat3("u_normalViewMatrix", glm::mat3(static_view));
-    UploadSurfaceWeather(shader, ctx.surface_weather, "matte_dielectric");
-    shader.setFloat("u_seasonPhase", ctx.season_phase);
-    shader.setInt("u_skinnedAlbedoLayer", -1);
-    shader.setInt("u_skinnedNormalLayer", -1);
-    shader.setInt("u_alphaTest", 0); // Overridden per group below.
+    shader->setMat4("projection", static_proj);
+    shader->setMat4("view", static_view);
+    shader->setMat4("u_prev_view_proj",
+                    ctx.prev_view_proj); //  TAAU motion vectors
+    shader->setVec2("u_inv_screen_size",
+                    glm::vec2(1.0f / (float)ctx.screen_width, 1.0f / (float)ctx.screen_height));
+    shader->setVec2("u_jitter_ndc", static_taau_jit);
+    shader->setBool("u_mipDebug", input.texture_pool.debug);
+    shader->setFloat("u_lodBias", //  render-scale mip bias
+                     ctx.screen_width > 0u
+                         ? std::log2((float)ctx.internal_w() / (float)ctx.screen_width)
+                         : 0.0f);
+    shader->setMat3("u_normalViewMatrix", glm::mat3(static_view));
+    UploadSurfaceWeather(*shader, ctx.surface_weather, "matte_dielectric");
+    shader->setFloat("u_seasonPhase", ctx.season_phase);
+    shader->setInt("u_skinnedAlbedoLayer", -1);
+    shader->setInt("u_skinnedNormalLayer", -1);
+    shader->setInt("u_alphaTest", 0); // Overridden per group below.
     // instanced foliage/props skip the terrain-only macro rock overlay (a per-fragment
     // vnoise + up to 3 triplanar samples) — a leaf/bark/bush card never wants rock texturing,
     // and the forest's heavy overdraw made this branch a top G-buffer cost. Terrain keeps it.
-    shader.setInt("u_macroRockOverlay", 0);
-    shader.setFloat("u_time",
-                    ctx.time_seconds); //  wind (per-frame snapshot)
+    shader->setInt("u_macroRockOverlay", 0);
+    shader->setFloat("u_time",
+                     ctx.time_seconds); //  wind (per-frame snapshot)
     //  TAAU: prev-frame wind clock so the vert reconstructs each swayed vertex's PREVIOUS world
     // position -> the G-buffer motion vector tracks wind sway, not just camera motion (no tree-top
     // ghost).
-    shader.setFloat("u_prevTime", ctx.prev_time);
-    shader.setFloat("u_windStrength", 0.0f); // per-group override below
-    shader.setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
-    SetSpecularAntialiasing(shader, specular_aa);
+    shader->setFloat("u_prevTime", ctx.prev_time);
+    shader->setFloat("u_windStrength", 0.0f); // per-group override below
+    shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
+    SetSpecularAntialiasing(*shader, specular_aa);
 }
 
 template<class CachedProp, class ResolveMesh>
@@ -2457,7 +2457,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     }
     uniforms.Reset();
     UploadStaticFrameUniforms(
-        *shader, ctx, input, static_proj, static_view, static_taau_jit, m_specular_aa);
+        shader, ctx, input, static_proj, static_view, static_taau_jit, m_specular_aa);
     if (auto* probe = PerfLeverProbe::current) {
         probe->prop_population = m_staticPropCache.size();
         probe->prop_candidates = candidates.size();

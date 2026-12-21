@@ -133,7 +133,12 @@ public:
         draw.DrawCount = range.capacity;
         draw.Flags = DRAW_FLAG_VERIFY_ALL;
         draw.AttribsBufferStateTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-        if (caps.CapFlags & DRAW_COMMAND_CAP_FLAG_DRAW_INDIRECT_COUNTER_BUFFER) {
+        const auto& info = device.GetDeviceInfo();
+        const bool gl_supports_indirect_count =
+            !info.IsGLDevice() || info.APIVersion.Major > 4 ||
+            (info.APIVersion.Major == 4 && info.APIVersion.Minor >= 6);
+        if (gl_supports_indirect_count &&
+            (caps.CapFlags & DRAW_COMMAND_CAP_FLAG_DRAW_INDIRECT_COUNTER_BUFFER)) {
             draw.pCounterBuffer = counts;
             draw.CounterOffset = sizeof(CullCounters) + bin * sizeof(Uint32);
             draw.CounterBufferStateTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
