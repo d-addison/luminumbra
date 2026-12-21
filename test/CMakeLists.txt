@@ -3099,6 +3099,12 @@ target_include_directories(upload_budget_test PRIVATE ../src)
 target_link_libraries(upload_budget_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(upload_budget_test)
 
+add_executable(effect_budgets_quotas_test rendering/effect_budgets_quotas_test.cpp)
+target_include_directories(effect_budgets_quotas_test PRIVATE ../src)
+target_link_libraries(effect_budgets_quotas_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(effect_budgets_quotas_test)
+gtest_discover_tests(effect_budgets_quotas_test PROPERTIES TIMEOUT 30)
+
 add_executable(menu_presentation_test rendering/menu_presentation_test.cpp)
 target_include_directories(menu_presentation_test PRIVATE ../src)
 target_link_libraries(menu_presentation_test PRIVATE frame_attribution_test_support
