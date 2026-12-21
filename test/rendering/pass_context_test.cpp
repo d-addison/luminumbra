@@ -6182,7 +6182,7 @@ std::array<GLuint, 4> HistoryResourceIds(const Luminumbra::Rendering::RenderPipe
 void VerifyHistoryStorageExtent(Luminumbra::Rendering::RenderPipeline& pipeline,
                                 entt::registry& entities,
                                 Luminumbra::Systems::SHIELD_WorldSystem& world,
-                                Camera& camera,
+                                Luminumbra::Rendering::Camera& camera,
                                 const std::array<GLuint, 4>& original,
                                 Luminumbra::u32 cap,
                                 const HistoryStorageExtent& size) {
