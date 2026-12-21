@@ -48,7 +48,6 @@ using Luminumbra::Client::Audio::VoiceBudgetConfig;
 using Luminumbra::Client::Audio::VoiceManager;
 using Luminumbra::Client::Audio::VoiceMixTelemetry;
 using Luminumbra::Client::Audio::VoiceOutcome;
-using Luminumbra::Client::Audio::VoiceRequest;
 using Luminumbra::Client::Audio::VoiceRequestResult;
 
 namespace VoicePriority = Luminumbra::Client::Audio::VoicePriority;

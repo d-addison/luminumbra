@@ -399,7 +399,7 @@ bool IsIdentStart(char ch) {
 std::string ToLowerNormalizedPath(std::string_view input) {
     std::string out;
     out.reserve(input.size());
-    for (char ch : input) {
+    for (const char ch : input) {
         if (ch == '\\') {
             out.push_back('/');
         } else {
