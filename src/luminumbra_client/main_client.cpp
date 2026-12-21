@@ -2841,6 +2841,8 @@ int main(int argc, char* argv[]) {
 
     render_pipeline_owner = std::make_unique<Luminumbra::Rendering::RenderPipeline>();
     auto& renderPipeline = *render_pipeline_owner;
+    renderPipeline.set_texture_memory(inputs.dedicatedVideoMemoryBytes.value_or(0),
+                                      g_app.hardwareInfo.value().nvxMemoryInfoAdvertised);
     renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);
     // Arm before any world render can advance the far renderer, including loading.
     std::unique_ptr<Measurement::FarBudgetMeasurement> budget_measurement;
@@ -3849,6 +3851,11 @@ int main(int argc, char* argv[]) {
         // Wire the RML Settings screen (settings.rml) to the SystemConfig user settings.
         // Live-apply mirrors the  ImGui panel; Save persists the per-user overlay.
         Luminumbra::Client::SettingsBridge sb;
+        sb.TexturePoolText = [&](bool overlay) {
+            if (overlay && !resolved_graphics.values.texture_overlay)
+                return std::string{};
+            return renderPipeline.texture_pool_meter().text();
+        };
         sb.GetGraphics = [&] {
             auto display = graphics_state.Display();
             display.effective.frame_pacing = {.vsync = g_systemConfig.user().vsync,

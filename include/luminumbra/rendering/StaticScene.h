@@ -191,6 +191,7 @@ struct StaticDraw {
     PropVariation variation{};
     Props::StoryPlacement story{};
     double story_origin_y = 0; // Shared across all nodes of the placement.
+    bool hero_held = false;
 };
 struct StaticDrawSnapshot {
     std::uint64_t revision = 0;

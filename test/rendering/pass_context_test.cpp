@@ -2807,6 +2807,57 @@ TEST(PassContext, AuthoredStaticDrawsRespectTerrainIsolation) {
     EXPECT_EQ(render(), enabled);
     EXPECT_EQ(terrain_submissions, 2u);
 
+    // The top level is black and the 2K level is white. Magnify a tiny UV
+    // patch to prove the uploaded base changes on the same immutable snapshot.
+    auto map = std::make_shared<StaticTexture>();
+    map->identity = "held-albedo";
+    std::size_t full_bytes = 0;
+    for (unsigned edge = 4096; edge > 0; edge /= 2) {
+        const auto bytes = edge * edge * 4;
+        full_bytes += bytes;
+        map->mips.push_back(
+            {edge, edge, std::vector<std::uint8_t>(bytes, edge == 4096 ? 0 : 255)});
+    }
+    auto hero = std::make_shared<StaticMaterial>();
+    hero->identity = "held-material";
+    hero->textures.front().texture = map;
+    hero->textures.front().scale = {0.0001, 0.0001};
+    auto held = std::make_shared<StaticDrawSnapshot>(*snapshot);
+    held->draws.front().hero_held = true;
+    held->draws.front().material = hero;
+    input.authored_draws = held;
+    const auto sample = [&] {
+        render();
+        std::vector<float> pixels(extent * extent * 4);
+        EXPECT_TRUE(Rhi::Gl::read_texture_rgba32f(pass.gbuffer().albedo_texture, pixels));
+        return pixels[4 * (extent / 2 * extent + extent / 2)];
+    };
+    input.texture_pool = TexturePoolFor(6144 * kTextureMiB, 0, 512);
+    EXPECT_GT(sample(), 0.9f);
+    EXPECT_EQ(pass.texture_residency().bytes, full_bytes - 4096u * 4096u * 4u);
+    EXPECT_EQ(pass.texture_residency().textures, 1u);
+    EXPECT_EQ(pass.texture_residency().dropped, 1u);
+    input.texture_pool.debug = true;
+    EXPECT_NEAR(sample(), 0.125f, 0.01f);
+    input.texture_pool = TexturePoolFor(8192 * kTextureMiB, 0, 512);
+    EXPECT_LT(sample(), 0.1f);
+    EXPECT_EQ(pass.texture_residency().bytes, full_bytes);
+    input.texture_pool.budget = 4 * kTextureMiB;
+    render();
+    EXPECT_GT(pass.texture_residency().dropped, 1u);
+    EXPECT_EQ(pass.texture_residency().bias, 0u);
+    render();
+    EXPECT_GT(pass.texture_residency().bias, 0u);
+    input.texture_pool = {};
+    EXPECT_LT(sample(), 0.1f);
+    EXPECT_EQ(pass.texture_residency().bias, 0u);
+    EXPECT_EQ(pass.texture_residency().bytes, full_bytes);
+    EXPECT_EQ(pass.texture_residency().textures, 1u);
+    input.authored_draws = snapshot;
+    render();
+    EXPECT_EQ(pass.texture_residency().textures, 0u);
+    EXPECT_EQ(pass.texture_residency().bytes, 0u);
+
     // Exercise both StaticDrawPass boundaries against the same actual draws.
     // The pipeline already knows depth/target; an installed host may not.
     StaticDrawPass direct(LUMINUMBRA_SOURCE_ROOT);

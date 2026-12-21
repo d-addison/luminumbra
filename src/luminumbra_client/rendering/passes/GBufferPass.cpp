@@ -978,6 +978,7 @@ void GBufferPass::reset_shaders() {
     m_static_glass = {};
     m_runtime_glass.clear();
     m_authored_pass.reset();
+    m_texture_residency = {};
     // Detach the generation observers before destroying their Shader owners.
     m_geometry_far_uniforms.Cache(nullptr);
     m_static_far_uniforms.Cache(nullptr);
@@ -1075,6 +1076,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     } else if (!ctx.frozen_replay) {
         // Closing the kit browser must release the last snapshot and its GPU resources.
         m_authored_pass.reset();
+        m_texture_residency = {};
     }
     // An authored view can create the first target on entry.
     if (!m_gbuffer.fbo_id)
@@ -1141,9 +1143,12 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             authored_caller.surface_weather = ctx.surface_weather;
             authored_caller.world_tick = ctx.world_tick;
             authored_caller.specular_aa = m_specular_aa;
+            authored_caller.texture_pool = input.texture_pool;
+            authored_caller.replay = ctx.frozen_replay;
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
             m_static_glass = authored_stats.glass;
+            m_texture_residency = authored_stats.residency;
             stats.authored_draws += authored_stats.draws;
             stats.authored_indices += authored_stats.indices;
         }
@@ -1251,6 +1256,7 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     // LOD mip bias = log2(render_scale) so material textures stay sharp when
     // the scene renders at a reduced internal resolution. internal_w==screen_width at
     // render_scale 1.0 -> exactly log2(1.0)==0.0 -> the shader takes its unbiased path.
+    shader->setBool("u_mipDebug", input.texture_pool.debug);
     shader->setFloat("u_lodBias",
                      ctx.screen_width > 0u
                          ? std::log2((float)ctx.internal_w() / (float)ctx.screen_width)
@@ -1922,6 +1928,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     shader->setVec2("u_inv_screen_size",
                     glm::vec2(1.0f / (float)ctx.screen_width, 1.0f / (float)ctx.screen_height));
     shader->setVec2("u_jitter_ndc", static_taau_jit);
+    shader->setBool("u_mipDebug", input.texture_pool.debug);
     shader->setFloat("u_lodBias", //  render-scale mip bias
                      ctx.screen_width > 0u
                          ? std::log2((float)ctx.internal_w() / (float)ctx.screen_width)
@@ -2397,6 +2404,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
     shader->setVec2("u_inv_screen_size",
                     glm::vec2(1.0f / (float)ctx.screen_width, 1.0f / (float)ctx.screen_height));
     shader->setVec2("u_jitter_ndc", skinned_taau_jit);
+    shader->setBool("u_mipDebug", input.texture_pool.debug);
     shader->setFloat("u_lodBias", //  render-scale mip bias
                      ctx.screen_width > 0u
                          ? std::log2((float)ctx.internal_w() / (float)ctx.screen_width)

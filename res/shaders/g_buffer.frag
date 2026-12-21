@@ -82,6 +82,7 @@ uniform int u_terrainRoughnessValid;
 // UV arrays use sampleBias; terrain uses explicit gradients so mixed-material
 // branches retain defined sampling. The material LUT is not mipmapped.
 uniform float u_lodBias = 0.0;
+uniform bool u_mipDebug = false;
 vec4 sampleBias(sampler2DArray s, vec3 uvw) {
 #ifdef LUMIN_DIAG_SURFACE
     // Same UV derivatives and bias as the production implicit sample below.
@@ -571,7 +572,6 @@ void terrainSurface(uint materialId, vec3 worldPos, vec3 dx, vec3 dy, vec3 surfa
     roughness = baseRoughness;
 }
 
-#ifdef LUMIN_DIAG_SURFACE
 float diagnosticProjectionMip(sampler2DArray image, vec3 projected) {
     // Query the actual sampler, including anisotropy and mip clamps. The uniform
     // bias scales the same projection derivatives used by textureGrad/sampleBias.
@@ -587,6 +587,7 @@ float diagnosticTerrainMip(vec3 position, float scale) {
         lod = max(lod, diagnosticProjectionMip(u_terrainRoughness, projected));
     return lod;
 }
+#ifdef LUMIN_DIAG_SURFACE
 void diagnosticQueryMips() {
     // Six bounded material slots, three projections and at most three arrays per
     // slot, plus sand detail and three UV arrays: <=66 LOD queries + seven LUT fetches.
@@ -609,6 +610,17 @@ void diagnosticQueryMips() {
 void main()
 {
     vec3 worldDx = dFdx(fs_in.WorldPos), worldDy = dFdy(fs_in.WorldPos);
+    float debugMip = 0.0;
+    if (u_mipDebug) {
+        if (u_skinnedAlbedoLayer >= 0) {
+            debugMip = textureQueryLod(u_skinnedTextures, fs_in.UV * exp2(u_lodBias)).x;
+        } else if (u_macroRockOverlay == 1) {
+            vec2 coord = vec2(float(fs_in.MaterialID) / 255.0, lutRowV(1));
+            float tile = max(texture(u_materialLUT, coord).b * 64.0, 0.0625);
+            debugMip = diagnosticTerrainMip(fs_in.WorldPos, 1.0 / tile)
+                       + log2(1024.0 / float(textureSize(u_terrainTextures, 0).x));
+        }
+    }
     // The draw-uniform terrain gate keeps derivatives before any discard.
     vec3 surfaceN = vec3(0.0);
     if (u_macroRockOverlay == 1) {
@@ -932,6 +944,10 @@ void main()
         applySurfaceWeather(gAlbedoRoughness, fs_in.WorldPos, side * normalize(fs_in.WorldNormal).y,
                             ao, naturalCoverage ? u_surfaceGround * (weights / coverage) : u_surfaceResponse,
                             retentionMask, naturalCoverage);
+    }
+    if (u_mipDebug) {
+        float t = clamp(floor(debugMip) / 8.0, 0.0, 1.0);
+        gAlbedoRoughness.rgb = vec3(t, 1.0 - abs(2.0 * t - 1.0), 1.0 - t);
     }
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

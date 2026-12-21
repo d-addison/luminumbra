@@ -13,6 +13,7 @@
 #include "HeldItemBudget.h"
 #include "StaticModelTex.h"        // namespace-scope StaticModelTex (the lookup return)
 #include "TerrainSubmit.h"         // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TexturePool.h"
 #include "luminumbra/core/Types.h" // u32
 
 #include <cstddef>     // std::size_t
@@ -45,6 +46,7 @@ struct GBufferPassInput {
     std::shared_ptr<const StaticDrawSnapshot> authored_draws;
     const RenderView* authored_view = nullptr;
     bool authored_temporal_enabled = false;
+    TexturePoolConfig texture_pool{};
     // Live-terrain submit seam: wraps CullHierarchical + draw_chunks_mdi and
     // returns counts (NOT mutated inside the seam). The pass copies
     // ctx.frustum_planes into a local glm::vec4 fp[6] before calling this

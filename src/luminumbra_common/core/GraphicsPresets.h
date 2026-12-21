@@ -84,6 +84,9 @@ struct GraphicsValues {
     // Saved preference for the main-menu preview; no render path consumes it yet.
     // Capture manifests report this as a preference, not as live state.
     bool live_menu_preview = true;
+    int texture_pool_mib = 0; // Zero follows the startup driver budget.
+    bool texture_overlay = false;
+    bool mip_debug = false;
     bool terrain_near_refinement = false;
 };
 

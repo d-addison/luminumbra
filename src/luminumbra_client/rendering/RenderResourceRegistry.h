@@ -134,6 +134,7 @@ public:
     void record_buffer_allocation(u32 gl_id, std::size_t bytes);
     void forget_buffer_allocation(u32 gl_id);
     std::size_t allocated_bytes() const;
+    std::size_t tracked_texture_bytes() const;
     // Render-thread diagnostic snapshot; adopted aliases never add storage.
     // Owned targets follow successful storage allocation, including History and replay.
     std::vector<AllocationRecord> allocation_ledger() const;

@@ -227,6 +227,10 @@ public:
     // Read-only diagnostic; the pointer remains valid until the next cache rebuild.
     const glm::mat4* cached_static_prop_model(entt::entity entity) const;
 
+    const TextureResidency& texture_residency() const {
+        return m_texture_residency;
+    }
+
     // Graphics settings for every G-buffer program that filters roughness,
     // including the authored static pass.
     void set_specular_antialiasing(const SpecularAntialiasing& settings) {
@@ -271,6 +275,7 @@ private:
         m_skinned_ladder_uniforms;
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
+    TextureResidency m_texture_residency;
     Rhi::StaticGlass m_static_glass;
     std::vector<Rhi::RuntimeGlassBatch> m_runtime_glass;
     SpecularAntialiasing m_specular_aa{};
