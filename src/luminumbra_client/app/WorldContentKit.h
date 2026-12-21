@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -115,6 +116,13 @@ using Authoring::VariationSets;
 
 struct KitLibrarySlot {
     std::string name, pin, id, strip, finish;
+    bool macroTint = false;
+};
+
+enum class KitAdmission {
+    Mod,
+    FirstParty,
+    OfficialServerList
 };
 
 struct WorldContentKit {
@@ -129,6 +137,8 @@ struct WorldContentKit {
     std::map<std::string, KitPart> parts;
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
     std::map<std::string, std::vector<std::string>> speciesVariants;
+    std::set<std::string> treeSpecies;
+    KitAdmission admission = KitAdmission::Mod;
     std::vector<std::string> warnings;
     VariationSets variations;
     [[nodiscard]] const std::string& scatterPart(const std::string& anchor,
@@ -163,8 +173,14 @@ struct KitLoadOptions {
     // Resolves a physical material ID against the registry. Required when a v2 kit has props;
     // the loader never guesses, so a missing resolver refuses every prop part.
     std::function<bool(std::string_view)> hasPhysicalMaterial;
-    bool strictVariants = false; // Also refuse single-part vegetation in legacy kits.
+    bool strictVariants = false; // Refuse undersized species independently of admission policy.
+    KitAdmission admission = KitAdmission::Mod;
+    // Resolve against the independently pinned library. Unknown tint counts as disabled.
+    std::function<bool(const KitLibrarySlot&)> hasMacroTint{};
 };
+
+// Recheck complete kits, including their current sidecars, before listing a mod set.
+void ValidateOfficialModSet(std::span<const WorldContentKit> kits);
 
 [[nodiscard]] WorldContentKit LoadWorldContentKit(std::string_view atlas,
                                                   std::string_view bindings,

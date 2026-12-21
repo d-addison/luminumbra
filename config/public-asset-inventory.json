@@ -15,6 +15,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 2137,
+      "license": "MIT",
+      "path": "data/audio/soundscape.json",
+      "sha256": "2fd016207e86cab16d796e77bac2513e24c4c8abf19c3034c0aac4756349c561",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 5427,
       "license": "MIT",
       "path": "data/common/albedo_calibration_reference.json",
@@ -1786,6 +1793,20 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 527,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope.luau",
+      "sha256": "bb96b4f82bbdc719281eaa1578dad78a6c8ed382411bdc85907ddbc8bb5fcb61",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 112,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope_biomes.json",
+      "sha256": "de194b93dae50ec5a2e9aed20a2a35813d1f56b718b49729b1d1dfb5a27605fe",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 424,
       "license": "MIT",
       "path": "test/fixtures/world_content/ecotope_cover.json",
@@ -1797,6 +1818,13 @@
       "license": "MIT",
       "path": "test/fixtures/world_content/ecotope_pools.json",
       "sha256": "0c894167c763d973621a9890367cadb17f024b2de41808372ab16c507b4602ce",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 386,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope_preview.json",
+      "sha256": "c9149b1fda94893137f564cbff61d8cf29a40f799e6736ff81a0a34fec1005fd",
       "source": "Luminumbra test fixtures"
     },
     {
