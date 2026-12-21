@@ -28,7 +28,7 @@ inline constexpr std::string_view kDefaultDynamicBodyMaterialId = "dynamic_body"
 inline constexpr std::size_t kMaxAcousticMaterialBytes = 1024u * 1024u;
 inline constexpr std::size_t kMaxAcousticMaterials = 4096u;
 
-inline constexpr std::array<std::string_view, 8> kRequiredAcousticMaterialIds = {
+inline constexpr auto kRequiredAcousticMaterialIds = std::to_array<std::string_view>({
     "dynamic_body",
     "foliage",
     "glass",
@@ -37,7 +37,7 @@ inline constexpr std::array<std::string_view, 8> kRequiredAcousticMaterialIds = 
     "stone",
     "water",
     "wood",
-};
+});
 
 struct AcousticBands {
     float low = 0.0f;
