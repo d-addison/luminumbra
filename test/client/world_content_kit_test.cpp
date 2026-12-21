@@ -1162,7 +1162,7 @@ TEST_F(SplitKitTest, ChecksMaterialSharingAcrossTheWholeKit) {
     for (std::uint32_t index = 0; index < 5; ++index) {
         const auto id = "cup_" + std::to_string(index);
         auto bundle = LoadBundle(index, 5, id.c_str());
-        bundle.librarySlots["readback.glb"].push_back(
+        bundle.librarySlots["synthetic_wall.glb"].push_back(
             {"handle", "pin", "wood", "", "matte_dielectric"});
         bundles.push_back(std::move(bundle));
     }
