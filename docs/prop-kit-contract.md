@@ -782,9 +782,25 @@ refuse both keys. A [rig sidecar](@ref prop-check-rig) describes one part
 and uses the same keys at its root. A shared GLB must fit every use.
 
 All held items in one view share a budget of **150,000 submitted triangles**,
-including every shadow pass. Held items cast shadows from LOD2. A held item
-that is dropped or placed in the world uses the placed rules and switch
-distances from then on.
+including every shadow pass. Each scheduled cascade that sees the item uses
+LOD2, falling back to the coarsest resident level if LOD2 is missing.
+The renderer counts triangles per instance from resident index buffers.
+When over budget it steps through cheaper shadow levels first, starting
+with the farthest cascade, then through cheaper main-view levels. Within
+each pass, instances take one step per round in entity order.
+
+The Low preset substitutes LOD1 only when a held hero would draw LOD0.
+Aiming down sights in the local body view takes priority over this
+substitution and pins the main view to LOD0. If the available levels still
+exceed the cap, the renderer omits shadow draws before main-view draws.
+These choices leave the distance history unchanged. A dropped item uses
+the placed rules and switch distances.
+
+In `RenderPassFrameStats::held_items`, `main_triangles` and `shadow_triangles`
+count submitted triangles. `main_trimmed` and `shadow_trimmed` count
+triangles saved by budget enforcement, including any `omitted_draws`.
+Runtime snapshots expose the same counters under `render_pass.held_items`
+along with the budget and submitted total.
 
 ### Characters and creatures {#prop-kit-character-budgets}
 
