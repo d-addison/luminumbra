@@ -43,6 +43,8 @@ layout(std430, binding = 7) readonly buffer SurfaceSlots {
     uint surface_slots[];
 };
 uniform bool u_emit;
+uniform bool u_traces;
+uniform sampler2D u_traceField;
 shared uint accepted_prefix[64];
 
 uniform int   u_chunk_count;
@@ -84,6 +86,21 @@ uint encode_f16(float value) {
     return sign | (uint(exponent) << 10) | (mantissa >> 13);
 }
 
+// Same tagged metre grid and stable thinning threshold as TraceFieldRenderMirror.
+float traceScale(vec3 anchor) {
+    ivec2 size = textureSize(u_traceField, 0);
+    ivec2 slot = ivec2(floor(anchor.xz)) & (size - 1);
+    vec4 cell = texelFetch(u_traceField, slot, 0);
+    if (cell.xy != floor(anchor.xz / vec2(size)) || abs(cell.w - anchor.y) > 1.5)
+        return 1.0;
+    uint flags = uint(cell.z);
+    if ((flags & 8u) != 0u) return 0.0;
+    uint wear = flags & 7u;
+    uint h = floatBitsToUint(anchor.x) * 0x9e3779b9u;
+    h ^= floatBitsToUint(anchor.z) * 0x85ebca6bu;
+    return (h >> 28u) < 3u * wear ? 0.0 : 1.0 - float(wear) * 0.1875;
+}
+
 bool candidate(uint cand, uint c, out uint record[9]) {
     if (int(c) >= u_chunk_count) return false;
 
@@ -98,6 +115,9 @@ bool candidate(uint cand, uint c, out uint record[9]) {
     precise vec2 delta = surface.xz - u_camera_xz;
     precise float squared = delta.x * delta.x + delta.y * delta.y;
     if (sqrt(squared) > u_fade_end_m) return false;
+    // Count and emit must reject exactly the same candidates.
+    float heightScale = u_traces ? traceScale(surface.xyz) : 1.0;
+    if (heightScale == 0.0) return false;
     if (!u_emit) return true;
 
     uint64_t h0 = sm64(packUint2x32(ch.basis) ^ (uint64_t(cand) * 0xA24BAED4963EE407UL));
@@ -122,7 +142,7 @@ bool candidate(uint cand, uint c, out uint record[9]) {
     record[1u] = floatBitsToUint(surface.y);
     record[2u] = floatBitsToUint(surface.z);
     record[3u] = floatBitsToUint(ahw * size_jit);
-    record[4u] = floatBitsToUint(aht * size_jit);
+    record[4u] = floatBitsToUint(aht * size_jit * heightScale);
     record[5u] = pack_unorm8(vec4(cr, cg, cb, sway_scale));
     record[6u] = floatBitsToUint(sway.x);
     record[7u] = floatBitsToUint(sway.y);

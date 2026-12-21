@@ -7147,7 +7147,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
         import hashlib
         for name, expected in (
                 ("plant_procgen", "928d599df7e233bd8382ab41b4349145b89574b671c84a4d37d30f71eecff172"),
-                ("scent_decal", "00536af5f2a9d77d493e4ebbe4accfd3bf0301d9882e9c36a5cba1a75d4d755e")):
+                ("scent_decal", "9e009e1033839c634a2bdaa6547a4d6844e884bcb823370ccbfc743f9b7d9df4")):
             path = f"res/shaders/{name}.frag"
             source = read(ROOT / path)
             self.assertEqual(hashlib.sha256(self.without_diagnostics(source).encode()).hexdigest(),
@@ -7158,7 +7158,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
     def test_disabled_submissions_preserve_original_uniforms_and_draw_arguments(self):
         # Pin the entire immediate writer, including both diagnostic and ordinary paths.
         for name, expected in (("PlantProcgenPass", 0x64a031196ac79a17),
-                               ("GroundDecalPass", 0x89f53aa5090b2348)):
+                               ("GroundDecalPass", 0x60310e8c103e3c5c)):
             source = read(CLIENT / f"rendering/passes/{name}.cpp")
             draw = "{" + block(source, f"void {name}::execute(") + "}"
             digest = 14695981039346656037

@@ -3745,9 +3745,9 @@ TEST(DiagnosticAttribution, ScentDecalAttributesOnlyContributingFragmentsSeparat
     Contains(draw, ".generated_mesh = \"scent-decal/fullscreen-triangle\"");
     EXPECT_LT(draw.find("capture->write_current("), draw.find("draw_scene(*draw)"));
     EXPECT_EQ(Count(draw, "draw_scene(*draw)"), 1u);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x89f53aa5090b2348ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x60310e8c103e3c5cull);
     const auto shader = Read("res/shaders/scent_decal.frag");
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 6)), 0xa4287f15e67f0f16ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 6)), 0xf20076eac3d6845eull);
     EXPECT_EQ(Count(shader, "discard;"), 4u);
     Contains(shader, "layout (location = 6) out uvec4 gDiagnosticIds;");
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds = u_diagnosticIds;"));

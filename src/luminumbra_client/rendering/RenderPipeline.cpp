@@ -349,6 +349,11 @@ void RenderPipeline::UpdateScentDecals(const ScentFieldRenderMirror& mirror) {
         m_ground_decal_pass->update_scent(mirror);
 }
 
+void RenderPipeline::UpdateGroundTraces(const TraceFieldRenderMirror& mirror) {
+    if (m_ground_decal_pass && m_foliage_pass)
+        m_foliage_pass->set_traces(m_ground_decal_pass->update_traces(mirror));
+}
+
 // Box decals: render-only, derived from retained part state each frame (docs/decals.md).
 void RenderPipeline::SetDecalInstances(std::vector<DecalWorldInstance> instances) {
     if (m_decal_box_pass)
@@ -4043,12 +4048,8 @@ void RenderPipeline::finish_gbuffer_stage() {
 
 void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
     PassGl::ScopedDebugGroup group("ground_decals");
-    // 2c. PHEROMONE GROUND DECALS (, render-only sim->render mirror).
-    // Additively tint the ALBEDO attachment where forager food/home scent trails
-    // exist, AFTER the G-buffer is fully populated but BEFORE SSAO + lighting, so the
-    // trails are AO-darkened and lit as ground detail. Determinism-neutral: reads the
-    // one-way ScentFieldRenderMirror, never the sim. No-op (zero draws) until a valid,
-    // non-empty mirror is uploaded (default-OFF), so the render stays byte-identical.
+    // Blend ground traces into albedo before the additive pheromone trails.
+    // Both mirrors are client-only and share the G-buffer projection.
     record_frame_stage("ground_decals");
     if (m_ground_decal_pass && m_ground_decal_pass->active()) {
         glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
@@ -4063,8 +4064,12 @@ void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
         glDepthMask(GL_FALSE);
         glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE); // additive trail tint
         RenderContext decal_ctx = make_ground_decal_context(camera);
+        if (m_ground_decal_pass->traces_active()) {
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+            m_ground_decal_pass->execute(decal_ctx, true);
+        }
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE); // additive trail tint
         m_ground_decal_pass->execute(decal_ctx);
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);

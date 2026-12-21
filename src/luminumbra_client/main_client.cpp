@@ -42,6 +42,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/RuntimeRoot.h"
 #include "app/RuntimeStateRecorder.h"
 #include "app/SessionExit.h"
+#include "app/TraceEvents.h"
 #include "app/TraversalSoak.h"
 #include "app/WindowModeControls.h"
 #include "audio/AudioManagerFactory.h"
@@ -3294,6 +3295,9 @@ int main(int argc, char* argv[]) {
     bool entry_water_prepared = false;
     bool timelapse_mode_prepared = false;
     bool timelapse_presentation_ready = false;
+    Luminumbra::Client::TraceEvents trace_events;
+    const bool traces_enabled =
+        Luminumbra::Core::ReadEnvironment("LUMIN_TRACE_FIELDS").value_or("1") != "0";
     auto finish_world_entry = [&](bool staged_entry = false) {
         entry_presentation_gate = {};
         timelapse_presentation_gate = {};
@@ -3309,6 +3313,23 @@ int main(int argc, char* argv[]) {
         g_procgen.live.load(FoliageDirectory(root_dir) / "scatter_set.json");
         g_app.worldDressing = {};
         g_app.foragers = {};
+        trace_events = {};
+        renderPipeline.UpdateGroundTraces(trace_events.mirror);
+        const auto& world_type = gameSession->GetMetadata().worldType;
+        if (traces_enabled && !world_type.empty() &&
+            world_type.find_first_of("/\\:") == std::string::npos &&
+            world_type.find("..") == std::string::npos) {
+            nlohmann::json ecotope;
+            bool missing = false;
+            if (Luminumbra::Persistence::ReadSavedJson(
+                    root_dir / "worlds/atlas/ecotopes" / (world_type + ".json"),
+                    Luminumbra::Persistence::SavedInputLimits::kPresetBytes,
+                    ecotope,
+                    missing,
+                    false) &&
+                !missing)
+                trace_events.seed(ecotope);
+        }
         g_app.weather = {};
         // Thunder and the flash from the previous world must not carry over.
         g_app.audio.Reset(audioManager.get());
@@ -7286,6 +7307,20 @@ int main(int argc, char* argv[]) {
                                 root_dir / "data/common/particles", g_camera->Position, 0.0f, 0.0f);
                             particles->set_wind(glm::vec3(0.0f));
                         }
+                    }
+                    // Snapshot completed simulation events once, before scatter and decals.
+                    if (traces_enabled) {
+                        const auto tick = gameSession->GetSimulationTickCount();
+                        std::optional<Luminumbra::Vec3> feet;
+                        if (g_playerController &&
+                            g_playerController->GetMovementMode() ==
+                                Luminumbra::Client::MovementMode::Walking &&
+                            gameSession->GetPhysicsSystem() &&
+                            gameSession->GetPhysicsSystem()->is_player_grounded())
+                            feet = g_playerController->GetPosition();
+                        trace_events.observe(gameSession->GetRegistry(), tick, feet);
+                        trace_events.mirror.publish(tick);
+                        renderPipeline.UpdateGroundTraces(trace_events.mirror);
                     }
                     // Apply functional foliage QA after all camera/time overrides.
                     // Normal play, other scenarios and --play-paths retain the common path.

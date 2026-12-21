@@ -700,8 +700,8 @@ TEST_F(FoliageRebuildTest, ComputeRecreationRefreshesUniformsAndScratchStorage) 
         RebuildGlCalls calls;
         pass.init_compute(LUMINUMBRA_SOURCE_ROOT);
         ASSERT_TRUE(pass.gpu_scatter_active());
-        // Includes the parallel prefix scan's u_pass lookup.
-        EXPECT_EQ(calls.uniform_queries(), 13u);
+        // Eleven scatter constants, the trace sampler and three prefix constants.
+        EXPECT_EQ(calls.uniform_queries(), 15u);
         calls.reset_scratch_allocations();
         calls.uploaded_bytes = 0;
         Attribution::FoliageFrameScope frame(true);
@@ -712,7 +712,7 @@ TEST_F(FoliageRebuildTest, ComputeRecreationRefreshesUniformsAndScratchStorage) 
             nullptr,
             kCamera); // Cached exact surface inputs must be reused.
         EXPECT_EQ(calls.scratch_allocations(), 3u);
-        EXPECT_EQ(calls.uniform_queries(), 13u);
+        EXPECT_EQ(calls.uniform_queries(), 15u);
         EXPECT_EQ(calls.surface_uploads, 2u);
         EXPECT_EQ(frame.snapshot().rebuild.surface_misses, 0u);
         EXPECT_EQ(frame.snapshot().rebuild.dirty_columns, 2u);
