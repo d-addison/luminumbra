@@ -3015,6 +3015,13 @@ target_compile_definitions(prop_foundations_test PRIVATE
 luminumbra_configure_first_party_target(prop_foundations_test)
 luminumbra_pin_fp_determinism(prop_foundations_test)
 
+add_executable(ecotope_graph_test common/EcotopeGraph_test.cpp)
+target_compile_definitions(ecotope_graph_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(ecotope_graph_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(ecotope_graph_test)
+luminumbra_pin_fp_determinism(ecotope_graph_test)
+gtest_discover_tests(ecotope_graph_test PROPERTIES LABELS "world;authoring" TIMEOUT 30)
+
 add_executable(sdk_services_test sdk/Services_test.cpp)
 target_link_libraries(sdk_services_test PRIVATE gtest_main Luminumbra::SimulationClock Luminumbra::Fields)
 luminumbra_configure_first_party_target(sdk_services_test)
