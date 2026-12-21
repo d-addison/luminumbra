@@ -1,0 +1,39 @@
+{
+  "schema": "luminumbra.decal_stamps.v1",
+  "summary": "A repaired panel with overlapping damage stamps in reverse submission order.",
+  "classes": ["metal"],
+  "atlas": {"cell_px": 16, "columns": 2},
+  "stamps": [
+    {
+      "id": "crack", "kind": "crack", "layer": "damage", "receivers": ["metal"],
+      "size_m": [0.3, 0.3], "depth_m": 0.1, "tint": [0.05, 0.05, 0.05],
+      "opacity": 0.8, "normal_strength": 1.5, "roughness_delta": 0.1,
+      "angle_fade_deg": [50, 70], "edge_fade": 0.2
+    },
+    {
+      "id": "patch", "kind": "repair", "layer": "repair", "receivers": ["metal"],
+      "size_m": [0.2, 0.2], "depth_m": 0.1, "tint": [0.72, 0.62, 0.46],
+      "opacity": 1.0, "normal_strength": 0.8, "roughness_delta": 0.15,
+      "angle_fade_deg": [50, 70], "edge_fade": 0.2
+    },
+    {
+      "id": "soot", "kind": "scorch", "layer": "damage", "receivers": ["metal"],
+      "size_m": [0.5, 0.5], "depth_m": 0.1, "tint": [0.02, 0.02, 0.02],
+      "opacity": 0.9, "normal_strength": 0.3, "roughness_delta": 0.3,
+      "angle_fade_deg": [50, 70], "edge_fade": 0.2
+    }
+  ],
+  "rules": [
+    {
+      "role": "panel",
+      "slots": [
+        {"id": "patch", "stamps": ["patch"], "anchor": [0, 0, 0], "normal": [0, 0, 1],
+         "jitter_m": [0, 0], "roll_deg": [0, 0], "chance_milli": 1000, "state": "repaired"},
+        {"id": "soot", "stamps": ["soot"], "anchor": [0, 0, 0], "normal": [0, 0, 1],
+         "jitter_m": [0, 0], "roll_deg": [0, 0], "chance_milli": 1000, "state": "worn"},
+        {"id": "crack", "stamps": ["crack"], "anchor": [0, 0, 0], "normal": [0, 0, 1],
+         "jitter_m": [0, 0], "roll_deg": [0, 0], "chance_milli": 1000, "state": "worn"}
+      ]
+    }
+  ]
+}

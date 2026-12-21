@@ -8,7 +8,10 @@ target_include_directories(luminumbra_static_scene PUBLIC
     "$<INSTALL_INTERFACE:include>")
 target_link_libraries(luminumbra_static_scene PRIVATE luminumbra_prefab_runtime)
 install(TARGETS luminumbra_static_scene luminumbra_prefab_runtime ARCHIVE DESTINATION lib COMPONENT StaticScene)
+install(FILES "${STATIC_SCENE_SOURCE_ROOT}/include/luminumbra/PropStory.h"
+    DESTINATION include/luminumbra COMPONENT StaticScene)
 install(FILES "${STATIC_SCENE_SOURCE_ROOT}/include/luminumbra/rendering/StaticScene.h"
+    "${STATIC_SCENE_SOURCE_ROOT}/include/luminumbra/rendering/PropVariation.h"
     DESTINATION include/luminumbra/rendering COMPONENT StaticScene)
 if(BUILD_TESTING)
     add_executable(static_scene_test "${STATIC_SCENE_SOURCE_ROOT}/test/static_scene/static_scene_test.cpp")

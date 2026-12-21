@@ -212,6 +212,8 @@ std::shared_ptr<const StaticDrawSnapshot> PlaceStaticDraws(const StaticDrawSnaps
                                     {box.maximum[0], box.maximum[1], box.maximum[2]}},
                                    model);
         draw.variation = variation;
+        draw.story = appearance.story;
+        draw.story_origin_y = transform[3].y;
     }
     return snapshot;
 }
@@ -360,6 +362,7 @@ struct StaticScene::Impl {
         glm::dmat4 placement{1};
         std::map<std::string, glm::dmat4> local_overrides;
         PropVariation variation{};
+        Props::StoryPlacement story{};
     };
     using Instances = std::map<std::string, Instance>;
     struct State {
@@ -435,7 +438,9 @@ struct StaticScene::Impl {
                                                normal,
                                                component.reverse_front_face,
                                                bounds,
-                                               instance.variation});
+                                               instance.variation,
+                                               instance.story,
+                                               instance.placement[3].y});
                 }
             }
         }
@@ -458,7 +463,8 @@ void StaticScene::Replace(const std::string& instance_id,
     Require(Authoring::Detail::Identifier(instance_id) && prefab != nullptr,
             "Invalid static scene instance");
     auto instances = m_impl->state->instances;
-    instances[instance_id] = {std::move(prefab), Matrix(placement), {}, appearance.Sample()};
+    instances[instance_id] = {
+        std::move(prefab), Matrix(placement), {}, appearance.Sample(), appearance.story};
     m_impl->Commit(std::move(instances));
 }
 void StaticScene::UpdateLocalMatrices(std::span<const StaticLocalMatrixUpdate> updates,
@@ -499,8 +505,11 @@ void StaticScene::ReplaceAll(std::span<const StaticInstanceDescription> descript
                 "Invalid complete static instance");
         const auto& nodes = description.prefab->m_impl->asset->nodes();
         Require(description.locals.size() == nodes.size(), "Incomplete static node set");
-        Impl::Instance instance{
-            description.prefab, Matrix(description.placement), {}, description.appearance.Sample()};
+        Impl::Instance instance{description.prefab,
+                                Matrix(description.placement),
+                                {},
+                                description.appearance.Sample(),
+                                description.appearance.story};
         for (const auto& local : description.locals)
             Require(instance.local_overrides.emplace(local.node_id, Matrix(local.local)).second,
                     "Duplicate complete static node");

@@ -4746,6 +4746,13 @@ class TerrainMaterialWiring(unittest.TestCase):
                 self.assertIn("flat vec3 PropVariation;", fragment_interface)
                 variation = "aPropVariation" if name == "instanced_mesh.vert" else "vec3(0.0)"
                 self.assertIn(f"vs_out.PropVariation = {variation};", source)
+                self.assertIn("flat vec3 PropStory;", fragment_interface)
+                self.assertIn("flat vec4 PropMarks;", fragment_interface)
+                instanced = name == "instanced_mesh.vert"
+                story = "aPropStory" if instanced else "vec3(0.0)"
+                marks = "vec4(aPropMarks, aInstanceMatrix[3].y)" if instanced else "vec4(0.0)"
+                self.assertIn(f"vs_out.PropStory = {story};", source)
+                self.assertIn(f"vs_out.PropMarks = {marks};", source)
                 self.assertIn("vec4 GroundWeights;", fragment_interface)
                 self.assertIn("float DeepslateWeight;", fragment_interface)
                 if name != "g_buffer.vert":
@@ -6689,7 +6696,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0x98e492079f167773)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x1720e483fb807c07)
+                         0xbeafb6ab11ca64e8)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")

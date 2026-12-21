@@ -146,6 +146,107 @@ moss. The offline mirror exposes `load_variation_sets` and `select_variation`.
 Validate a sidecar with
 `python3 -B tools/assets/asset_kit.py MANIFEST.json --variations SETS.json`.
 
+## Ecotope placement {#prop-kit-ecotopes}
+
+A host opts in by passing JSON rule paths to `EcotopeRules::Load`. The files
+follow `docs/schemas/ecotope.v1.schema.json`. Load the complete kit's variation
+sidecar first with `Authoring::LoadVariationSets` on the server or
+`WorldContentKit::loadVariationSets` on the client. Each rule names a set ID
+in `pool`. The host classifies the referenced parts from the pinned kit.
+Collision, loot, interaction and persistent parts require a `sim_data` file.
+A `client_cosmetic` file can only select presentation parts.
+
+The host supplies a frozen sampler for the centre of each 2 m square. Use
+the local `BiomeTable` ID, eight byte weights and a culture ID. An ecotope
+matches the named biome and any listed culture. An empty culture list matches
+all cultures. Multiply each rule's density by the selected channel divided by
+255. The scheduler assigns ordinals separately per tier in file ID and array
+order. The world seed, file revision, signed cell and ordinal determine each
+candidate. File revisions include the exact JSON bytes and the ordered
+part IDs and weights of the referenced sets.
+
+| Pass | Content |
+| --- | --- |
+| 0 | Authored landmark or scene at the specified XZ sample centre |
+| 1 | Structures, roads and rivers |
+| 2 | Trees and logs |
+| 3 | Vignettes |
+| 4 | Dependents such as mushrooms and trash |
+| 5 | Client ground cover |
+
+Each accepted site stamps its `writes` for later passes. A `requires` entry
+needs a source within the radius. An `excludes` entry rejects that proximity.
+Use a pool reference for exact tests up to the 32 m halo. Use a field for
+longer distances or for linear `falloff` multipliers. Missing sources give
+zero falloff weight and fail requirements. For example, see the log and
+mushroom rules in `test/fixtures/world_content/ecotope.json`.
+
+The five R8 channels share a 4 m grid (312,500 bytes per square kilometre).
+Each texel stores a nearby source offset or a rounded distance. Reads take
+constant time. Conservative bounds can reject borderline sites. Direct
+pool tests use up to eight bits per 2 m sample. Schedule windows of at most
+64 by 64 cells including dependency padding. All files together get 64
+attempts per 32 m cell. Call `step()` until `done()` for at most eight cell
+visits and 512 attempts per call.
+
+Use `authorityIdentity` with the host's base mod packages. Only simulation
+files enter the solver. The server stages accepted sites into prop deltas
+with `EcotopeAuthoritySite::stage` after resolving support height. Pass
+frozen server sites covering `clientSourceWindow` to `client` when cosmetic
+rules depend on them. Send the finished client result to
+`FoliagePass::load_scatter_set` for shared CPU and compute placement. An
+active cover pass replaces scatter for the supplied snapshot, even when
+it emits no sites. Empty rule lists leave existing scatter and identity
+unchanged.
+
+## Story vignettes {#prop-kit-vignettes}
+
+The static prefab service turns `slot:<pool>` empties into a
+`luminumbra.vignette.v1` sidecar. See `tools/blender/authoring/service/PREFABS.md`
+for Blender settings and `docs/schemas/vignette.v1.schema.json` for fields.
+Use `Content::LoadVariationSets` with the server's kit part lookup or
+`WorldContentKit::variations` on a client. Pass the resulting sets, the same
+culture tags and the sidecar bytes from `PrefabAsset::vignette_json()` to
+`Props::Vignette::Load`. Omit the call for prefabs without a sidecar.
+
+Each slot names a weighted `vignette_slots` binding. Optional `part_cultures`
+maps part IDs to lists of eligible tags. An untagged part is universal.
+For example, `{"basket":["hill","coast"]}` permits a basket in either culture.
+Admission removes ineligible and zero-weight parts, then normalizes the
+remaining weights. Every slot must retain at least two choices. Slot IDs
+must be unique. Supply either an inclusive `count` range or a `probability`
+of placing one piece. The sum of maximum counts must fit one 64-piece delta.
+
+A site names a world seed, nonzero rule revision, signed 32 m cell and
+candidate ordinal. Position is relative to the cell centre. Supply a frozen
+support query in world millimetres. Ground and surface queries receive the
+jittered horizontal position. A socket query uses the slot ID to resolve
+the authored anchor before jitter. An absent anchor skips that copy.
+Each piece carries its trace stamps, optional loot binding and five normalized
+story values packed as bytes. Story defaults and jitter radii start at zero.
+Jitter is symmetric and the result is clamped to the unit interval.
+
+For the opt-in prop profile, negotiate `kStoryCapability` and include authority
+recipes in the placement baseline. On the server, `place` applies generated
+roots to `Props::State` and returns the delta for `Props::Apply` on replicas.
+Use `Compact` and `Resolve` for saves and late joins. Read the live pieces
+with `authority`. Each copy retains its original site and persistent ID
+after movement. Terminal site records prevent respawn. All interactive
+and loot slots must use `authority`. Each client calls `cosmetics` locally
+with the same immutable content and site. Cosmetic pieces never allocate
+persistent IDs or contribute to the delta or checkpoint.
+
+Equal-weight slots can opt into a spatial cycle. Set `vignette_row_step`
+on the collection and `cycle_stride` on each participating empty. The
+cycle uses the cell's X coordinate plus `row_step` times Z, a common seeded
+offset, and a separate rotation per slot. The quotient by each stride
+selects a digit modulo its pool size. The camp in
+`test/fixtures/world_content/vignette.json` uses strides 1, 3, 9, 27 and
+81 for 243 combinations. With row step 18 the closest repeated combination
+is separated by 9 cells on one axis and 13 on the other, over 500 m.
+This spacing applies to the declared pools at a fixed candidate ordinal.
+Ordinary weighted draws have no minimum repeat distance.
+
 ## Static prop LODs {#prop-kit-generated-lods}
 
 A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
@@ -1058,8 +1159,8 @@ only the selected part's LOD.
   high word and Z in the low word. Terrain height changes preserve the choice.
 - Props vary tint, dirt and edge wear deterministically from the instance seed
   without changing authority state.
-- Clump-coherent grass and variance or ecotope maps are approved. Their
-  rules belong to the world variety work and add no producer rule yet.
+- Clump-coherent grass and variance maps remain optional. See
+  [ecotope placement](@ref prop-kit-ecotopes) for the rule sidecar.
 
 ## What the renderer draws today {#prop-kit-renderer-status}
 
@@ -1245,6 +1346,35 @@ baked convexity and cavity masks when present. On unbaked meshes, occlusion
 increases dirt coverage and the difference between the smooth normal and the
 face normal identifies bevels. Flat faces with matching normals get no edge
 highlight. The forward glass pass is unchanged.
+
+### Prop story and cosmetic decay
+
+Each `Props::StoryState` uses eight bytes. Age, neglect, burn, flood line
+and damage each use one linear byte from 0 to 255. The next byte holds
+`decay` and `repaired` flags. The final two bytes must be zero. An absent
+story and an all-zero story preserve the original finish indefinitely.
+
+For an authority prop, pass `root.Placement()` as the third field of
+`Rendering::PropAppearance`. The root retains its birth tick and nonzero
+base story across saves. Only explicit edits change those bytes. For a
+cosmetic prop use `PropAppearance::Cosmetic(ranges, seed, placement_tick)`.
+The stable seed gives initial age and neglect in the range 0 to 31.
+Browser capture opts a prop into this mode with an unsigned `placement_tick`
+alongside the seed. Switching LOD preserves the story. The finish debug
+view hides it.
+
+With `decay` enabled, the client adds one age step per 5,400 elapsed world
+ticks and one neglect step per 1,800, saturating at 255. Sampling uses the
+absolute clock and the original base even after reload or rewind. No decay
+updates enter saves, replication, physics or loot.
+
+Opaque and masked draws apply damage, scorch and repair stamps after tint.
+Wear and crevice grime follow, then silt, exposed top dust and moss, metal
+rust and char, before surface weather. A nonzero flood line maps linearly
+to a horizontal stain up to two metres above the placement origin. For
+projected role stamps pass the sampled story to `AppendPartDecals`.
+Damage weights cracks and repairs, and `FractureWeight()` exposes the
+same fraction to visual fracture or morph consumers.
 
 ## Edge wear, grime and layering {#prop-kit-wear}
 

@@ -35,6 +35,7 @@ struct StaticCallerState {
     // Only a caller with resolved graphics settings supplies these; without a
     // caller the static preview host keeps the defaults.
     SpecularAntialiasing specular_aa{};
+    std::uint64_t world_tick = 0;
 };
 
 // Production material-aware static geometry stage. Draws into the existing

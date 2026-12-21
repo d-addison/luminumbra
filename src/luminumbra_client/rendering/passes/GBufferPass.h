@@ -311,6 +311,7 @@ private:
         glm::mat4 model;    // precomputed translate * rotate * scale
         glm::vec3 position; // transform.position (distance + sphere center)
         StaticInstanceSurface surface;
+        std::uint64_t placement_tick = 0;
         float maxScale = 1.0f;          // largest model basis length for the cull radius
         std::uint64_t baseMeshHash = 0; // fnv64(meshPath) — resolve memo / group key seed
         std::uint32_t pathIndex = 0;    // index into m_propMeshPaths (stable storage)
