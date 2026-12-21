@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "selection": "0c032f32af46fe918005297fb208ea3c136d8b3cbc8656d0a3bbf970de093572",
+  "reason": "The second December 20 integration batch merges four verified prop-kit and world-variety features (#2763, #2774, #2794, #2796). Together they touch shared static-scene, prop-variation, kit-manifest, foliage and G-buffer headers, selecting 304 GCC and Clang compiler-unit pairs above the 40-pair inline budget. All 561 Clang and GCC scan units completed with zero errors locally in deferral-check, and the required GCC, Clang, clang-tidy and ASan CI jobs compile and test the merged tree."
+}

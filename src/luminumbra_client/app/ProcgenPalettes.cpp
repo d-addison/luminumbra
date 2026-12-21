@@ -541,6 +541,7 @@ void BuildProcgenRockPalette(ProcgenPlantState& state, Luminumbra::Rendering::Re
             idx.push_back(k + 1);
             idx.push_back(k + 2);
         }
+        state.rockTops.push_back(hi.y);
         const std::string base = "procgen://rock_" + std::to_string(p);
         rp.register_procgen_mesh(base,
                                  Luminumbra::Rendering::MeshLoader::CreateFromArrays(verts, idx));
@@ -630,6 +631,7 @@ void BuildProcgenBushPalette(ProcgenPlantState& state, Luminumbra::Rendering::Re
                 }
             }
         }
+        state.bushTops.push_back(hi.y);
         const std::string base = "procgen://bush_" + std::to_string(p);
         rp.register_procgen_mesh(base,
                                  Luminumbra::Rendering::MeshLoader::CreateFromArrays(verts, idx));

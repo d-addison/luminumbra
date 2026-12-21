@@ -14,7 +14,10 @@ class KitBrowserPanel {
 public:
     KitBrowserPanel(std::filesystem::path root, KitBrowser::Placement place);
     DeveloperWidgetService Widget(Debug::AvailabilityFn available);
-    void BeginFrame(Rendering::RenderPipeline& renderer, bool visible, bool sceneCapture);
+    void BeginFrame(Rendering::RenderPipeline& renderer,
+                    bool visible,
+                    bool sceneCapture,
+                    std::shared_ptr<const Rendering::StaticDrawSnapshot> placed);
     void Submit(Rendering::RenderPipeline& renderer, const Rendering::Camera& camera);
 
 private:
@@ -25,6 +28,7 @@ private:
 
     std::filesystem::path root;
     KitBrowser browser;
+    std::shared_ptr<const Rendering::StaticDrawSnapshot> ground;
     std::string kit, part, message;
     std::size_t level = 0;
     float yaw = 0;

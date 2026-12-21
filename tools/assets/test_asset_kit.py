@@ -77,6 +77,13 @@ P = "/parts/0/prop"
 # (pointer, replacement or REMOVE, expected refusal text). Every reason is also required to
 # appear in the engine loader test so the two validators cannot drift apart silently.
 REFUSALS = [
+    (f"{P}/variation", [], "unexpected kit fields"),
+    (f"{P}/variation", {"seed": 1}, "unexpected kit fields"),
+    (f"{P}/variation", {"tint": 0.251}, "tint out of range"),
+    (f"{P}/variation", {"dirt": -0.1}, "dirt out of range"),
+    (f"{P}/variation", {"edge_wear": 1.01}, "edge_wear out of range"),
+    (f"{P}/variation", {"dirt": True}, "dirt must be a number"),
+    (f"{P}/variation", {"edge_wear": "1"}, "edge_wear must be a number"),
     (f"{P}/material_id", "no_such_material", "unknown physical material"),
     (f"{P}/material_id", "Steel", "invalid material_id"),
     (f"{P}/material_id", 7, "material_id must be a string"),
@@ -151,6 +158,17 @@ class ShippedFixtureTests(unittest.TestCase):
         summary = ak.load_manifest(prop_manifest(), materials=self.materials)
         self.assertEqual(summary["schema"], 2)
         self.assertEqual(list(summary["parts"]), ["tin_cup"])
+
+    def test_prop_variation(self) -> None:
+        manifest = prop_manifest()
+        prop = manifest["parts"][0]["prop"]
+        for ranges in ({}, {"dirt": 0}, {"tint": 0.25, "dirt": 1, "edge_wear": 0.5}):
+            prop["variation"] = ranges
+            ak.load_manifest(manifest, materials=self.materials)
+        for invalid in (math.nan, math.inf, -math.inf):
+            prop["variation"] = {"tint": invalid}
+            with self.assertRaisesRegex(ak.KitError, "tint out of range"):
+                ak.load_manifest(manifest, materials=self.materials)
 
     def test_version_one_kit_validates_unchanged(self) -> None:
         manifest = json.loads(ATLAS_KIT.read_text(encoding="utf-8"))
@@ -395,6 +413,46 @@ class SpeciesVariantTests(unittest.TestCase):
             ak.load_manifest(kit)
 
 
+class VariationSetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.kit = ak.load_manifest(json.loads(ATLAS_KIT.read_text(encoding="utf-8")))
+        self.document = (FIXTURES / "variation_sets.json").read_text(encoding="utf-8")
+        self.cases = json.loads((FIXTURES / "variation_cases.json").read_text(encoding="utf-8"))
+
+    def test_shared_pool_and_seed_vectors(self) -> None:
+        variations = ak.load_variation_sets(self.kit, self.document)
+        pool = variations["cover"]["fern"]
+        for group, key in (("canopy", "fixture_oak"), ("vignette_slots", "bank_edge"),
+                           ("loot", "forage"), ("soundscape", "forest")):
+            self.assertIs(variations[group][key], pool)
+        self.assertEqual(pool, json.loads(self.document)["sets"][0])
+        for seed, part in self.cases["picks"]:
+            self.assertEqual(ak.select_variation(pool, seed), part)
+            self.assertEqual(ak.select_variation(variations["loot"]["special"], seed), "fern")
+
+    def test_matches_engine_refusals_exactly(self) -> None:
+        def refuses(text, reason):
+            with self.assertRaises(ak.KitError) as caught:
+                ak.load_variation_sets(self.kit, text)
+            self.assertEqual(str(caught.exception), reason)
+
+        for pointer, value, reason in self.cases["refusals"]:
+            with self.subTest(pointer=pointer, value=value):
+                data = json.loads(self.document)
+                pointer_set(data, pointer, value)
+                refuses(json.dumps(data), reason)
+        for raw in self.cases["raw_weights"]:
+            refuses(self.document.replace("0.5", raw, 1), "invalid variation JSON")
+        refuses('{"sets":[],"sets":[]}', "duplicate JSON key sets")
+
+    def test_cli_checks_the_sidecar_against_the_admitted_kit(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-B", str(HERE / "asset_kit.py"), str(ATLAS_KIT),
+             "--variations", str(FIXTURES / "variation_sets.json")],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class SchemaTests(unittest.TestCase):
     """The structural schema and the validator share one set of limits."""
 
@@ -435,6 +493,12 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(prop["footprint"]["maxItems"], ak.MAX_FOOTPRINT_VERTICES)
         self.assertEqual(prop["mass_g"]["maximum"], ak.MAX_MASS_GRAMS)
         self.assertEqual(prop["material_slots"]["maxProperties"], ak.MAX_MATERIAL_SLOTS)
+        variation = prop["variation"]
+        self.assertFalse(variation["additionalProperties"])
+        self.assertEqual(variation["properties"], {
+            key: {"type": "number", "minimum": 0, "maximum": maximum, "default": 0}
+            for key, maximum in ak.VARIATION_LIMITS.items()
+        })
         hull = self.defs["proxy"]["oneOf"][3]["properties"]["points"]
         self.assertEqual(hull["maxItems"], ak.MAX_HULL_POINTS)
         self.assertEqual(self.schema["properties"]["bundle"]["properties"]["count"]["maximum"], ak.MAX_BUNDLES)

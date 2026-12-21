@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
@@ -353,8 +354,20 @@ KitProp LoadProp(const Json& value, const KitLoadOptions& options, const Names& 
                     "material_id",
                     "proxies",
                     "sockets"},
-                   {"material_slots", "fracture", "container", "morph"});
+                   {"material_slots", "fracture", "container", "morph", "variation"});
     KitProp prop;
+    if (value.contains("variation")) {
+        const auto& ranges = value.at("variation");
+        FieldsOptional(ranges, {}, {"tint", "dirt", "edge_wear"});
+        const auto limit = [&](const char* key, double maximum) {
+            return ranges.contains(key)
+                       ? static_cast<float>(Number(ranges.at(key), 0, maximum, key))
+                       : 0.f;
+        };
+        prop.variation = {limit("tint", Rendering::PropVariationRanges::maxTint),
+                          limit("dirt", 1),
+                          limit("edge_wear", 1)};
+    }
     const auto& bench = value.at("bench_frame");
     Fields(bench, {"origin", "axes"});
     prop.bench = Frame(bench, "bench_frame");
@@ -410,6 +423,49 @@ KitProp LoadProp(const Json& value, const KitLoadOptions& options, const Names& 
         prop.morph = value.at("morph").get<bool>();
     }
     return prop;
+}
+
+std::array<double, 2> VariationRange(const Json& row, const char* key, double lo, double hi) {
+    const auto& range = row.at(key);
+    Require(range.is_array() && range.size() == 2, std::string(key) + " needs 2 numbers");
+    const auto low = Number(range.front(), lo, hi, key);
+    const auto high = Number(range.back(), lo, hi, key);
+    Require(low <= high, std::string(key) + " is reversed");
+    return {low, high};
+}
+
+VariationSet LoadVariation(const WorldContentKit& kit, const Json& row) {
+    VariationSet set;
+    const auto& pool = row.at("pool");
+    Require(pool.is_array() && !pool.empty(), "expected variation pool");
+    Names seen;
+    for (const auto& entry : pool) {
+        Fields(entry, {"part", "weight"});
+        Require(entry.at("part").is_string(), "invalid part");
+        const auto part = Id(entry, "part");
+        Require(kit.parts.contains(part), "unknown variation part " + part);
+        Require(seen.insert(part).second, "duplicate variation part " + part);
+        const auto weight =
+            Number(entry.at("weight"), 0, std::numeric_limits<double>::max(), "variation weight");
+        set.totalWeight += weight;
+        Require(std::isfinite(set.totalWeight), "variation weight overflow");
+        set.pool.push_back({part, weight, set.totalWeight});
+    }
+    Require(set.totalWeight > 0, "zero variation weight total");
+    for (auto& member : set.pool)
+        member.upperBound /= set.totalWeight;
+
+    const auto& tint = row.at("tint_ramp");
+    Require(tint.is_array() && tint.size() == 2, "tint_ramp needs 2 colors");
+    set.tintRamp = {Vec3(tint.front(), 0, 1, "tint_ramp"), Vec3(tint.back(), 0, 1, "tint_ramp")};
+    set.wearRange = VariationRange(row, "wear_range", 0, 1);
+    set.scaleRange = VariationRange(row, "scale_range", 0.01, 10);
+    const auto& season = row.at("season_ramp");
+    Require(season.is_array() && season.size() == set.seasonRamp.size(),
+            "season_ramp needs 4 numbers");
+    for (std::size_t i = 0; i < set.seasonRamp.size(); ++i)
+        set.seasonRamp[i] = Number(season.at(i), 0, 1, "season_ramp");
+    return set;
 }
 
 constexpr std::string_view kSchemaV1 = "luminumbra.asset_kit.v1";
@@ -595,6 +651,47 @@ void LoadSpecies(WorldContentKit& kit, const Json& manifest, bool strict) {
     }
 }
 
+std::vector<KitLibrarySlot> LibrarySlots(std::span<const std::uint8_t> bytes) {
+    // Opaque inventory members have no GLB material table. Geometry and scene
+    // validation remain with the kit profile and the native importer.
+    const std::string_view glb(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    if (!glb.starts_with("glTF"))
+        return {};
+    Require(bytes.size() >= 20 && glb.substr(16, 4) == "JSON", "matlib.glb");
+    std::uint32_t length = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        length |= static_cast<std::uint32_t>(bytes[12 + i]) << (8 * i);
+    Require(length <= bytes.size() - 20, "matlib.glb");
+    auto text = glb.substr(20, length);
+    while (text.ends_with('\0'))
+        text.remove_suffix(1);
+    const auto document = Parse(text);
+    if (!document.contains("materials"))
+        return {};
+    const auto& rows = document.at("materials");
+    if (std::none_of(rows.begin(), rows.end(), [](const Json& row) {
+            return row.contains("extras") && row.at("extras").contains("luminumbra_matlib");
+        }))
+        return {};
+    std::vector<KitLibrarySlot> result;
+    for (const auto& row : rows) {
+        Require(row.contains("extras") && row.at("extras").contains("luminumbra_matlib"),
+                "matlib.material");
+        const auto& extras = row.at("extras");
+        const auto& ref = extras.at("luminumbra_matlib");
+        Require(ref.contains("id") && ref.at("id").is_string(), "matlib.id");
+        Require(ref.contains("sha256") && ref.at("sha256").is_string(), "matlib.pin");
+        Require(!ref.contains("strip") || (ref.at("strip").is_string() && ref.at("strip") != ""),
+                "matlib.strip");
+        result.push_back({row.at("name").get<std::string>(),
+                          ref.at("sha256").get<std::string>(),
+                          ref.at("id").get<std::string>(),
+                          ref.value("strip", ""),
+                          extras.at("luminumbra_material_class").get<std::string>()});
+    }
+    return result;
+}
+
 void LoadParts(WorldContentKit& kit,
                const Json& manifest,
                const KitGlbs* glbs,
@@ -636,6 +733,9 @@ void LoadParts(WorldContentKit& kit,
             const auto it = glbs->find(name);
             Require(it != glbs->end() && !it->second.empty() && digest == Sha256(it->second),
                     "GLB digest mismatch " + name);
+            auto slots = LibrarySlots(it->second);
+            if (!slots.empty())
+                kit.librarySlots.emplace(name, std::move(slots));
         } else {
             Require(digest.is_string() && digest.get_ref<const std::string&>().size() == 64 &&
                         digest.get_ref<const std::string&>().find_first_not_of(
@@ -883,6 +983,7 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
             Require(inserted || it->second == digest, "bundle GLB digest conflict " + name);
         }
         merged.speciesVariants.insert(bundle.speciesVariants.begin(), bundle.speciesVariants.end());
+        merged.librarySlots.insert(bundle.librarySlots.begin(), bundle.librarySlots.end());
         for (const auto& [id, part] : bundle.parts) {
             Require(merged.parts.emplace(id, part).second, "duplicate part " + id);
             if (!part.soundId.empty())
@@ -892,6 +993,51 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
     Require(indices.size() == first.bundle.count && *indices.rbegin() + 1 == first.bundle.count,
             "missing bundle index");
     return merged;
+}
+
+void WorldContentKit::loadVariationSets(std::string_view sidecar) try {
+    Require(bundle.count == 1, "merge bundles before variation binding");
+    const auto data = Parse(sidecar);
+    Fields(data, {"schema", "kit_id", "sets", "bindings"});
+    Require(data.at("schema") == "luminumbra.variation_set.v1", "unsupported variation schema");
+    Require(data.at("kit_id") == kitId, "variation kit_id mismatch");
+    const auto& rows = data.at("sets");
+    Require(rows.is_array() && !rows.empty(), "expected variation sets");
+    VariationSets candidate;
+    for (const auto& row : rows) {
+        Fields(row, {"id", "pool", "tint_ramp", "wear_range", "scale_range", "season_ramp"});
+        Require(row.at("id").is_string(), "invalid id");
+        const auto id = Id(row, "id");
+        Require(!candidate.sets.contains(id), "duplicate variation set " + id);
+        candidate.sets.emplace(id, std::make_shared<const VariationSet>(LoadVariation(*this, row)));
+    }
+
+    const auto& bindings = data.at("bindings");
+    FieldsOptional(bindings, {}, {"cover", "canopy", "vignette_slots", "loot", "soundscape"});
+    const auto bind = [&](const char* group, VariationPools& output) {
+        if (!bindings.contains(group))
+            return;
+        const auto& refs = bindings.at(group);
+        Require(refs.is_object(), "expected variation bindings");
+        for (const auto& [key, ref] : refs.items()) {
+            Require(Identifier(key), "invalid variation binding");
+            Require(ref.is_string() && Identifier(ref.get_ref<const std::string&>()),
+                    "invalid variation set reference");
+            const auto& id = ref.get_ref<const std::string&>();
+            const auto found = candidate.sets.find(id);
+            Require(found != candidate.sets.end(), "unknown variation set " + id);
+            output.emplace(key, found->second);
+        }
+    };
+    bind("cover", candidate.cover);
+    bind("canopy", candidate.canopy);
+    bind("vignette_slots", candidate.vignetteSlots);
+    bind("loot", candidate.loot);
+    bind("soundscape", candidate.soundscape);
+    variations = std::move(candidate);
+} catch (const Json::exception&) {
+    // Includes invalid tokens such as NaN and numbers outside binary64.
+    throw std::invalid_argument("invalid variation JSON");
 }
 
 PartSounds

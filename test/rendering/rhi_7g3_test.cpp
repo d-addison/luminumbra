@@ -8,6 +8,9 @@
 #include "rendering/rhi/gl/Resources.h"
 #include "rhi_7g_fixture.h"
 
+#include <cstddef>
+#include <cstdint>
+
 namespace {
 using namespace Luminumbra;
 using namespace Luminumbra::Rendering;
@@ -58,8 +61,21 @@ struct BatchProbe {
         EXPECT_EQ(wind, layer == -1 ? .85f : canopy_wind);
         const auto n = static_cast<unsigned>(count);
         stream(3, base, n, sizeof(glm::mat4), "mat4");
-        if (!shadow)
-            stream(7, base, n, sizeof(glm::vec3), "tint");
+        if (!shadow) {
+            stream(7, base, n, sizeof(StaticInstanceSurface), "surface");
+            GLint tint = 0, variation = 0, step = 0, divisor = 0;
+            glGetVertexAttribiv(7, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &tint);
+            glGetVertexAttribiv(9, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &variation);
+            glGetVertexAttribiv(9, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &step);
+            glGetVertexAttribiv(9, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, &divisor);
+            void* offset = nullptr;
+            glGetVertexAttribPointerv(9, GL_VERTEX_ATTRIB_ARRAY_POINTER, &offset);
+            EXPECT_EQ(variation, tint);
+            EXPECT_EQ(static_cast<unsigned>(step), sizeof(StaticInstanceSurface));
+            EXPECT_EQ(divisor, 1);
+            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(offset),
+                      offsetof(StaticInstanceSurface, variation));
+        }
         instances += n;
         ++draws;
     }

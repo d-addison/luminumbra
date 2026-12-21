@@ -976,9 +976,9 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     EXPECT_EQ(Hash(CaptureOff(lighting)), 0x98e492079f167773ULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
-    // ground material blend cap and the specular AA roughness widening of mapped normals.
+    // ground material blend cap, specular AA and per-instance variation.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0x63ed5c52112bfb96ULL);
+              0x1720e483fb807c07ULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {

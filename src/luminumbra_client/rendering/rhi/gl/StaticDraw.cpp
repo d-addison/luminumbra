@@ -102,17 +102,19 @@ bool valid_program(GLuint program, bool diagnostic) {
             return false;
     if (glGetFragDataLocation(program, "gDiagnosticIds") != (diagnostic ? 6 : -1))
         return false;
-    for (const auto* name : sampler_names) {
+    const auto matches = [&](const char* name, GLint expected) {
         const auto index = glGetProgramResourceIndex(program, GL_UNIFORM, name);
         if (index == GL_INVALID_INDEX)
             return false;
         constexpr GLenum property = GL_TYPE;
         GLint type = 0;
         glGetProgramResourceiv(program, GL_UNIFORM, index, 1, &property, 1, nullptr, &type);
-        if (type != GL_SAMPLER_2D)
+        return type == expected;
+    };
+    for (const auto* name : sampler_names)
+        if (!matches(name, GL_SAMPLER_2D))
             return false;
-    }
-    return true;
+    return matches("u_propVariation", GL_FLOAT_VEC3) && matches("u_hasWearBake", GL_BOOL);
 }
 
 constexpr GLuint base_unit = 5, data_unit = 6;
@@ -588,8 +590,11 @@ void submit(const auto& batch, const StaticDraw& draw, const Prepared& prepared)
                     prepared.library ? static_cast<int>(material.library_entry) + 1 : 0);
         if (prepared.library)
             set_uniform(program, "u_matlibStrip", material.strip_v[0], material.strip_v[1]);
-        // Wear runs only for baked meshes with an enabled material; otherwise the
-        // shader returns before touching any value.
+        const auto& variation = draw.variation;
+        set_uniform(program,
+                    "u_propVariation",
+                    glm::vec3(variation.tint, variation.dirt, variation.edgeWear));
+        set_uniform(program, "u_hasWearBake", prepared.mesh->has_wear ? 1 : 0);
         const auto& wear = material.wear;
         set_uniform(program, "u_wearActive", prepared.mesh->has_wear && wear.enabled ? 1 : 0);
         if (prepared.mesh->has_wear && wear.enabled) {

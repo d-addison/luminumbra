@@ -285,7 +285,7 @@ private:
     const Mesh* m_bodyCaster = nullptr;
     std::unique_ptr<Shader> m_bodyShader;
 
-    // Cached static-prop instance data. Model matrix + albedo tint + base-mesh hash
+    // Cached static-prop instance data. Model matrix, surface and base-mesh hash
     // are rebuilt on relevant component signals instead of for ALL ~84k instances every frame
     // (the measured CPU-submit bottleneck: lines that built translate*rotate*scale
     // + the leaf/bark tint hash per instance per frame). Per frame we only do
@@ -295,9 +295,9 @@ private:
     // is also the upload-once source 's GPU compute cull will consume.
     struct CachedStaticProp {
         entt::entity entity = entt::null;
-        glm::mat4 model;                // precomputed translate * rotate * scale
-        glm::vec3 position;             // transform.position (distance + sphere center)
-        glm::vec3 tint;                 // precomputed per-instance albedo tint
+        glm::mat4 model;    // precomputed translate * rotate * scale
+        glm::vec3 position; // transform.position (distance + sphere center)
+        StaticInstanceSurface surface;
         float maxScale = 1.0f;          // largest model basis length for the cull radius
         std::uint64_t baseMeshHash = 0; // fnv64(meshPath) — resolve memo / group key seed
         std::uint32_t pathIndex = 0;    // index into m_propMeshPaths (stable storage)
@@ -357,14 +357,14 @@ private:
 
     // Reused across frames (avoid per-frame unordered_map / vector reallocation).
     // A group's mesh / drawPath / basePath / material are fixed by its key, so we
-    // keep the metadata and only clear the per-frame mats/tints vectors.
+    // keep the metadata and only clear the per-frame matrix and surface vectors.
     struct InstanceBatchCached {
         Mesh* mesh = nullptr;
         std::string drawPath;
         std::string basePath;
         std::uint32_t materialId = 0;
         std::vector<glm::mat4> mats;
-        std::vector<glm::vec3> tints;
+        std::vector<StaticInstanceSurface> surfaces;
         StaticPropStreamSelection selection;
         bool active = false;    // appeared this frame
         float windStrength = 1; // authored material lane, shared with shadows

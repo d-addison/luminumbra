@@ -66,17 +66,25 @@ Canopy Canopy::Compile(std::string_view document,
     for (const auto* version : {"material_version", "acoustic_version"})
         Require(data.at(version).is_number_unsigned() && data.at(version) == 1, "version");
     tree.part = Id(data.at("part"));
-    const auto soundPart = Id(data.at("sound_part"));
-    Require(kit.parts.contains(soundPart) && sounds.contains(soundPart), "missing sound");
-    tree.sound = sounds.at(soundPart);
-    Require(tree.sound.soundId == Id(data.at("sound_id")) &&
-                tree.sound.soundId == kit.parts.at(soundPart).soundId &&
-                tree.sound.acousticClass == Client::App::AcousticClass::Rustle &&
-                !tree.sound.event.empty(),
-            "sound binding");
-    // The loop is shared by the three mesh levels and the atlas, regardless
-    // of the number of visual levels on the donor of the recording.
-    tree.sound.lodCount = kTreeLodCount;
+    const auto donor = [&](const std::string& part) {
+        Require(kit.parts.contains(part) && sounds.contains(part), "missing sound");
+        auto sound = sounds.at(part);
+        Require(sound.soundId == kit.parts.at(part).soundId &&
+                    sound.acousticClass == Client::App::AcousticClass::Rustle &&
+                    !sound.event.empty(),
+                "sound binding");
+        // The loop spans the three mesh levels and atlas regardless of the donor's LOD count.
+        sound.lodCount = kTreeLodCount;
+        return sound;
+    };
+    tree.sound = donor(Id(data.at("sound_part")));
+    Require(tree.sound.soundId == Id(data.at("sound_id")), "sound binding");
+    const auto& pools = kit.variations.canopy;
+    if (const auto found = pools.find(tree.part); found != pools.end()) {
+        tree.variation = found->second;
+        for (const auto& member : tree.variation->pool)
+            tree.variationSounds.push_back(donor(member.part));
+    }
     const auto& atlas = data.at("atlas");
     Require(atlas.size() == 5 && atlas.at("grid").is_number_unsigned() && atlas.at("grid") >= 2 &&
                 atlas.at("grid") <= kImpostorMaxGrid && atlas.at("tile_px").is_number_unsigned() &&

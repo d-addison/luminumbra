@@ -236,7 +236,8 @@ def validate(artifact_dir, request_path, expectations_path):
     resources = {'static_asset.vert','static_asset.frag','lighting_pass.vert','lighting_pass.frag','surface_weather.glsl','config_constants.gen.glsl',
         'far_world_position.glsl', 'gbuffer_finish.glsl', 'specular_aa.glsl', 'ssao.vert', 'post.frag'}
     if glass:
-        resources.update(('glass_oit.vert', 'glass_oit.frag', 'volumetric_lighting.vert', 'glass_oit_resolve.frag'))
+        resources.update(('glass_oit.vert', 'glass_oit.frag', 'volumetric_lighting.vert', 'glass_oit_resolve.frag',
+                          'prop_variation.glsl', 'static_wear.glsl'))
     require(set(capture['resources']) == set(expectations['resources']) == resources, 'resource set')
     for name in resources:
         require(capture['resources'][name] == digest(expectations['resources'][name]), 'external resource hash mismatch')

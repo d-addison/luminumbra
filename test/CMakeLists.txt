@@ -1104,7 +1104,7 @@ target_link_libraries(world_dressing_test_support PUBLIC luminumbra_common)
 luminumbra_configure_first_party_target(world_dressing_test_support)
 luminumbra_pin_fp_determinism(world_dressing_test_support)
 
-add_executable(world_dressing_test client/world_dressing_test.cpp)
+add_executable(world_dressing_test client/world_dressing_test.cpp client/landmark_volumes_test.cpp)
 
 target_include_directories(world_dressing_test PRIVATE
 ../src

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -35,13 +36,30 @@ struct CoverCard {
 
 // Relative weights are local to their parent. Adding a variant never changes
 // a key's share of the biome, or the number of candidates attempted.
-struct CoverKey {
+struct CoverVariants {
     std::size_t first = 0;
     std::size_t count = 0;
-    float weight = 1;
     float variant_weight = 0;
     bool meshVariants = false;
 };
+
+struct CoverKey : CoverVariants {
+    float weight = 1;
+    std::shared_ptr<const Client::App::VariationSet> variation{};
+    std::vector<CoverVariants> members{};
+
+    CoverKey() = default;
+    CoverKey(std::size_t start, std::size_t length, float keyWeight, float variantWeight)
+        : CoverVariants{start, length, variantWeight}
+        , weight(keyWeight) {}
+
+    const CoverVariants& variants(std::uint64_t seed) const {
+        if (variation)
+            return members.at(variation->selectIndex(seed));
+        return *this;
+    }
+};
+
 struct CoverRow {
     std::vector<CoverKey> keys;
     float total = 0;

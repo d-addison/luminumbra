@@ -1,0 +1,29 @@
+{
+  "schema": "luminumbra.variation_set.v1",
+  "kit_id": "atlas",
+  "sets": [
+    {
+      "id": "understory",
+      "pool": [{"part": "fern", "weight": 0.5}, {"part": "moss", "weight": 1.5}],
+      "tint_ramp": [[0, 0.35, 0.15], [0.75, 1, 0.5]],
+      "wear_range": [0, 1],
+      "scale_range": [0.8, 1.2],
+      "season_ramp": [0.5, 1, 0.75, 0]
+    },
+    {
+      "id": "rare",
+      "pool": [{"part": "moss", "weight": 0}, {"part": "fern", "weight": 1}],
+      "tint_ramp": [[1, 1, 1], [1, 1, 1]],
+      "wear_range": [0, 0],
+      "scale_range": [1, 1],
+      "season_ramp": [1, 1, 1, 1]
+    }
+  ],
+  "bindings": {
+    "cover": {"fern": "understory"},
+    "canopy": {"fixture_oak": "understory"},
+    "vignette_slots": {"bank_edge": "understory"},
+    "loot": {"forage": "understory", "special": "rare"},
+    "soundscape": {"forest": "understory"}
+  }
+}

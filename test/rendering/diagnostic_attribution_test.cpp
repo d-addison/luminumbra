@@ -38,6 +38,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -358,14 +359,13 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
-    // Re-pinned for the four-contributor cap on packed ground material lanes and the specular AA
-    // roughness widening of mapped normals.
+    // Includes the per-instance variation input and its G-buffer application.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x8c86478f8097bda3ull);
+              0xc3554c65090533e0ull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows at low sun.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x1cb794c663e0bbbaull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0x2015d83e71d7d11full);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe48965911b372ea3ull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");
@@ -2079,6 +2079,128 @@ TEST_F(DiagnosticAttributionGl, AuthoredUpgradeRestoresLiveCallerFramebuffers) {
     }
 }
 
+TEST_F(DiagnosticAttributionGl, PropVariationReachesBakedAndInstancedSurfaces) {
+    using namespace Luminumbra::Components;
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glViewport(0, 0, 32, 32);
+    glDisable(GL_DITHER);
+    glDisable(GL_BLEND);
+    GLuint lut = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &lut);
+    glTextureStorage2D(lut, 1, GL_RGBA8, 1, 4);
+    constexpr std::array<unsigned char, 4> flat{0, 128, 192, 0};
+    glTextureParameteri(lut, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(lut, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glClearTexImage(lut, 0, GL_RGBA, GL_UNSIGNED_BYTE, flat.data());
+    ctx_.material_lut = {lut};
+
+    RenderViewDescription description;
+    description.width = description.height = 32;
+    description.revision = 1;
+    const auto projection = glm::perspectiveRH_ZO(
+        glm::radians(45.0), 1.0, description.far_plane, description.near_plane);
+    std::copy_n(glm::value_ptr(projection), 16, description.projection.begin());
+    const auto view = RenderView::Validate(description);
+    auto mesh = std::make_shared<StaticMesh>();
+    mesh->identity = "variation-triangle";
+    mesh->vertices = {{{-1, -1, -5}, {0, 0, 1}, {0, 0}},
+                      {{1, -1, -5}, {0, 0, 1}, {1, 0}},
+                      {{0, 1, -5}, {0, 0, 1}, {.5f, 1}}};
+    mesh->indices = {0, 1, 2};
+    mesh->wear.assign(3, {255, 255, 128, 128});
+    auto material = std::make_shared<StaticMaterial>();
+    material->identity = "variation-paint";
+    material->base_color = {.5, .5, .5, 1};
+    material->roughness = .5;
+    material->metallic = 0;
+    material->wear.enabled = true;
+    material->wear.layer_roughness = .2;
+    material->wear.grime_color = {.4, .4, .4};
+    material->wear.grime_roughness = .3;
+
+    constexpr std::array seeds{3u, 14u};
+    constexpr std::array offsets{-1.f, 1.f};
+    const std::array entities{entities_.create(), entities_.create()};
+    using Pixel = std::array<unsigned char, 4>;
+    for (const bool baked : {true, false}) {
+        SCOPED_TRACE(baked);
+        auto input = input_;
+        if (baked) {
+            input.authored_view = &view;
+        } else {
+            // A bevel with smooth normals deviating from the geometric face normal.
+            constexpr auto path = "test/variation";
+            pass_.register_cached_mesh(
+                path,
+                MeshLoader::CreateFromArrays({{{-1, -1, -5}, {.8f, 0, .6f}, {0, 0}},
+                                              {{1, -1, -5}, {.8f, 0, .6f}, {1, 0}},
+                                              {{0, 1, -5}, {.8f, 0, .6f}, {.5f, 1}}},
+                                             {0, 1, 2}));
+            for (std::size_t i = 0; i < entities.size(); ++i) {
+                entities_.emplace<TransformComponent>(entities[i]).position = {offsets[i], 0, 0};
+                auto& part = entities_.emplace<StaticMeshComponent>(entities[i]);
+                part.meshPath = path;
+                part.materialId = 23; // Untextured, outside the terrain macro tint band.
+            }
+        }
+        const auto render = [&](PropVariationRanges ranges, bool diagnostic = false) {
+            auto snapshot = std::make_shared<StaticDrawSnapshot>();
+            for (std::size_t i = 0; i < seeds.size(); ++i) {
+                if (baked) {
+                    StaticDraw draw;
+                    draw.key = {std::to_string(i), "face", 0};
+                    draw.mesh = mesh;
+                    draw.material = material;
+                    draw.normal = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+                    draw.model[12] = offsets[i];
+                    draw.variation = ranges.Sample(seeds[i]);
+                    snapshot->draws.push_back(draw);
+                } else {
+                    entities_.emplace_or_replace<PropAppearance>(entities[i],
+                                                                 PropAppearance{ranges, seeds[i]});
+                }
+            }
+            if (baked)
+                input.authored_draws = snapshot;
+            table_.clear();
+            std::optional<GBufferDiagnosticCapture> capture;
+            if (diagnostic)
+                capture.emplace(targets_, table_);
+            const auto stats = pass_.execute(ctx_, entities_, input);
+            EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+            EXPECT_EQ(stats.authored_draws, baked ? 2u : 0u);
+            if (capture) {
+                EXPECT_TRUE(capture->complete());
+                EXPECT_NE(table_.resolve(2), nullptr);
+            }
+            std::array<Pixel, 2> pair{};
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, pass_.gbuffer().fbo_id);
+            glReadBuffer(GL_COLOR_ATTACHMENT2);
+            glReadPixels(8, 15, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pair[0].data());
+            glReadPixels(23, 15, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pair[1].data());
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            EXPECT_EQ(glGetError(), GL_NO_ERROR);
+            return pair;
+        };
+        const auto plain = render({});
+        EXPECT_EQ(plain[0], plain[1]);
+        EXPECT_GT(plain[0][0], 100);
+        const auto tint = render({.tint = .25f});
+        EXPECT_GT(tint[1][0] - tint[0][0], 10);
+        EXPECT_GT(tint[0][2] - tint[1][2], 10);
+        EXPECT_EQ(tint[0][3], tint[1][3]);
+        const auto dirt = render({.dirt = 1});
+        EXPECT_GT(dirt[1][1] - dirt[0][1], 10);
+        EXPECT_GT(dirt[0][3] - dirt[1][3], 10);
+        const auto edges = render({.edgeWear = 1});
+        EXPECT_GT(edges[0][1] - edges[1][1], 10);
+        EXPECT_GT(edges[1][3] - edges[0][3], 10);
+        EXPECT_EQ(render({.edgeWear = 1}, true), edges);
+        EXPECT_EQ(render({}), plain);
+    }
+    glDeleteTextures(1, &lut);
+}
+
 TEST_F(DiagnosticAttributionGl, SuccessfulInstancesRecordDistinctIdentitiesAndResolvedLods) {
     const std::string base = "test/diagnostic_leaf.lmesh";
     ASSERT_NE(AddMesh(base), nullptr);
@@ -3080,8 +3202,9 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Before(submit, "batch.write_identity(draw)", "glDrawElements,");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
-    // Includes the brushed finish's isotropic fallback at UV poles.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0xf7ea0ed6fe79285full);
+    // Includes specular AA roughness widening, finish glow bloom threshold, authored variation
+    // uniform, baked wear path, and the brushed finish isotropic fallback at UV poles.
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x8b401fa291800ae0ull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");

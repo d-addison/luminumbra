@@ -2,11 +2,14 @@
 
 #include "luminumbra_common/core/DeterministicRng.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <luminumbra/rendering/PropVariation.h>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -66,7 +69,8 @@ struct KitProp {
     std::vector<KitSocket> sockets;
     std::string fractureGlb;   // Fragment GLB key, empty if absent.
     std::string containerJson; // Reserved free object, canonical dump.
-    bool morph = false;        // GLBs are validated with the morph profile and may carry targets.
+    Rendering::PropVariationRanges variation{};
+    bool morph = false; // GLBs are validated with the morph profile and may carry targets.
 };
 
 struct KitPart {
@@ -103,6 +107,52 @@ inline std::size_t SpeciesVariantIndex(std::uint64_t seed, std::size_t count) {
                      : 0;
 }
 
+struct VariationPart {
+    std::string part;
+    double weight;
+    double upperBound; // Exclusive cumulative probability, computed once at admission.
+};
+
+struct VariationSet {
+    std::vector<VariationPart> pool;
+    double totalWeight = 0;
+    std::array<KitVec3, 2> tintRamp{};
+    std::array<double, 2> wearRange{};
+    std::array<double, 2> scaleRange{};
+    std::array<double, 4> seasonRamp{};
+
+    // The ordinal also indexes consumer data compiled in pool order.
+    [[nodiscard]] std::size_t selectIndex(std::uint64_t seed) const {
+        const auto bits = luminumbra::core::DeterministicRng::mix(seed);
+        const double draw = static_cast<double>(bits >> 11) * 0x1p-53;
+        // The last bound is exactly one. Equal adjacent bounds skip zero-weight parts.
+        const auto found = std::upper_bound(
+            pool.begin(), pool.end(), draw, [](double value, const VariationPart& entry) {
+                return value < entry.upperBound;
+            });
+        return static_cast<std::size_t>(found - pool.begin());
+    }
+
+    [[nodiscard]] const VariationPart& select(std::uint64_t seed) const {
+        return pool.at(selectIndex(seed));
+    }
+};
+
+// Each binding retains the admitted set even when a worker outlives the kit.
+using VariationPools = std::map<std::string, std::shared_ptr<const VariationSet>>;
+struct VariationSets {
+    VariationPools sets;
+    VariationPools cover;
+    VariationPools canopy;
+    VariationPools vignetteSlots;
+    VariationPools loot;
+    VariationPools soundscape;
+};
+
+struct KitLibrarySlot {
+    std::string name, pin, id, strip, finish;
+};
+
 struct WorldContentKit {
     static constexpr int materialVersion = 1;
     static constexpr int acousticVersion = 1;
@@ -110,12 +160,18 @@ struct WorldContentKit {
     std::string kitId;
     KitBundle bundle;                              // {0,1} unless a v2 kit is split.
     std::map<std::string, std::string> glbDigests; // GLB key to sha256, for bundle merging.
+    // Taken from the pinned GLB, independent of any compiled cache receipt.
+    std::map<std::string, std::vector<KitLibrarySlot>> librarySlots;
     std::map<std::string, KitPart> parts;
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
     std::map<std::string, std::vector<std::string>> speciesVariants;
     std::vector<std::string> warnings;
+    VariationSets variations;
     [[nodiscard]] const std::string& scatterPart(const std::string& anchor,
                                                  std::uint64_t seed) const;
+
+    // Load after kit admission or bundle merge. A failed replacement leaves all bindings intact.
+    void loadVariationSets(std::string_view sidecar);
 };
 
 enum class AcousticClass {

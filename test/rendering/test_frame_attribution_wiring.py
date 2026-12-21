@@ -620,7 +620,7 @@ class NamedPassWiring(unittest.TestCase):
         self.assertTrue(impostors.strip().startswith('PassGl::ScopedDebugGroup impostor_group("tree_impostors")'))
         adapter = read(CLIENT / 'rendering/rhi/gl/GBufferDraw.cpp')
         self.assertIn('m_instances.create()', block(geometry, 'void GBufferPass::init_instanced_static_mesh('))
-        for label in ('static_mesh.instance_matrices', 'static_mesh.instance_tints',
+        for label in ('static_mesh.instance_matrices', 'static_mesh.instance_surfaces',
                       'tree_impostors.instances', 'tree_impostors.vao'):
             self.assertIn(f'"{label}"', block(adapter, 'void InstanceStreams::create('))
         for call in ("glDrawElementsInstanced", "glDrawElementsInstancedBaseInstance",
@@ -1650,7 +1650,7 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertIn("m_authored_draws =", block(source, "void set_authored_static_draws("))
         panel = mask_cpp(read(ROOT / panel_file))
         # Feeding happens in Submit only; Restore clears the draws again.
-        self.assertIn("renderer.set_authored_static_draws(frame.draws);",
+        self.assertIn("renderer.set_authored_static_draws(std::move(draws));",
                       block(panel, "void KitBrowserPanel::Submit("))
         self.assertIn("renderer.set_authored_static_draws({});",
                       block(panel, "void KitBrowserPanel::Restore("))
@@ -1660,9 +1660,11 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertIn('Core::ReadEnvironment("LUMIN_KIT_PREVIEW")', read(ROOT / panel_file))
         main = compact(read(CLIENT / "main_client.cpp"))
         self.assertEqual(main.count("kitBrowser.BeginFrame("), 1)
-        self.assertIn("kitBrowser.BeginFrame(renderPipeline, currentState == GameState::IN_GAME && "
+        self.assertIn("kitBrowser.BeginFrame( renderPipeline, currentState == GameState::IN_GAME && "
                       "DeveloperUiAllowed(g_app) && developerConsole.Widgets().Visible(\"assets.kits\"), "
-                      "currentState == GameState::IN_GAME && g_app.capture.scene_active);", main)
+                      "currentState == GameState::IN_GAME && g_app.capture.scene_active, "
+                      "kitGround.Snapshot(currentState == GameState::IN_GAME && gameSession ? "
+                      "&gameSession->GetGroundObjects() : nullptr));", main)
 
     def test_scanner_masks_literals_and_attributes_lambdas_and_constructor_members(self):
         source = r'''// std::make_unique<Shader>(ignored);
@@ -4741,6 +4743,9 @@ class TerrainMaterialWiring(unittest.TestCase):
                 interface = lambda value: compact(re.sub(r"//[^\n]*", "", value))
                 self.assertEqual(interface(block(source, "out VS_OUT")),
                                  interface(block(self.fragment, "in VS_OUT")))
+                self.assertIn("flat vec3 PropVariation;", fragment_interface)
+                variation = "aPropVariation" if name == "instanced_mesh.vert" else "vec3(0.0)"
+                self.assertIn(f"vs_out.PropVariation = {variation};", source)
                 self.assertIn("vec4 GroundWeights;", fragment_interface)
                 self.assertIn("float DeepslateWeight;", fragment_interface)
                 if name != "g_buffer.vert":
@@ -6684,7 +6689,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0x98e492079f167773)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x63ed5c52112bfb96)
+                         0x1720e483fb807c07)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
