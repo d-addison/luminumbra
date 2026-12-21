@@ -61,16 +61,23 @@ def capture(indexed=False):
 
 
 class RegionFixtureRegeneratorTests(unittest.TestCase):
-    def test_indexed_fixtures_bind_current_authority_revisions(self):
+    def test_plant_codec_is_independent_of_authority_rules(self):
+        # A byte comparison alone cannot detect coupling while both revisions coincide.
+        codec = (ROOT / "src/luminumbra_common/game/PlantSnapshot.h").read_text(encoding="utf-8")
+        self.assertNotIn("kAuthorityRulesRevision", codec)
+        self.assertIn("kPlantEnvelopeRevision = 24;", codec)
+
+    def test_indexed_fixtures_bind_world_and_plant_revisions(self):
+        revisions = ((REGEN.MANIFEST, "authorityRulesRevision", 24),
+                     (REGEN.PLANTS, "authority_revision", 24))
         for scenario in REGEN.SCENARIOS:
             with self.subTest(scenario=scenario):
                 root = ROOT / "test/fixtures/active-regions" / scenario / "v2"
                 index = json.loads((root / "snapshot.json").read_bytes())
-                for member, field in ((REGEN.MANIFEST, "authorityRulesRevision"),
-                                      (REGEN.PLANTS, "authority_revision")):
+                for member, field, expected in revisions:
                     data = (root / Path(member).name).read_bytes()
                     record, = (item for item in index["members"] if item["path"] == member)
-                    self.assertEqual(json.loads(data)[field], 24)
+                    self.assertEqual(json.loads(data)[field], expected)
                     self.assertEqual(record["bytes"], len(data))
                     self.assertEqual(record["fnv64"], REGEN.fnv64(data))
 

@@ -14,6 +14,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <vector>
 
 namespace {
 namespace C = Luminumbra::Components;
@@ -115,6 +117,67 @@ TEST(PlantV2, MandatoryEnvelopeAndStrictTransactionalDecode) {
     refuse("{\"next_id\":3," + bytes.substr(1));
     std::filesystem::remove(path);
     EXPECT_FALSE(Service::load_plant_entities(admitted, save));
+}
+
+TEST(PlantV2, FrozenEnvelopeLoadsAcrossAuthorityRulesRevisions) {
+    namespace F = luminumbra::foliage;
+    T::HeadlessRoot root;
+    const auto save = root.path() / "plant-revisions";
+    const auto fixture = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                         "test/fixtures/active-regions/devel-off-plant-edit";
+    const auto bytes = T::ExpectedRegionMember(fixture, "plant-entities.json");
+    ASSERT_EQ(nlohmann::json::parse(bytes).at("authority_revision"), 24u);
+
+    Session writer;
+    writer.SetActiveRegionsEnabled(false);
+    T::ClockTestPlant(writer.GetRegistry(), {8, 20, 8});
+    const auto original = F::BuildPlantEntitySnapshot(writer.GetRegistry());
+    ASSERT_TRUE(Service::save_plant_entities(original, save));
+    ASSERT_EQ(T::ReadClockTestFile(Service::plant_entities_path(save)), bytes);
+
+    Session reader;
+    reader.SetActiveRegionsEnabled(true);
+    ASSERT_NE(writer.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(),
+              reader.EffectiveIdentityValues().EffectiveAuthorityRulesRevision());
+    Snapshot decoded;
+    std::string error;
+    ASSERT_TRUE(F::DecodePlantSnapshot(bytes, decoded, error)) << error;
+    ASSERT_EQ(decoded.entities.size(), 1u);
+    Snapshot loaded;
+    ASSERT_TRUE(Service::load_plant_entities(loaded, save));
+    ASSERT_TRUE(F::ApplyPlantEntitySnapshot(reader.GetRegistry(), loaded));
+    EXPECT_EQ(reader.ComputePlantSubHash(), writer.ComputePlantSubHash());
+}
+
+TEST(PlantV2, UnsupportedEnvelopeRevisionsRefuseBeforeAdoption) {
+    namespace F = luminumbra::foliage;
+    T::HeadlessRoot root;
+    const auto save = root.path() / "plant-refusal";
+    Snapshot original;
+    original.next_id = 7;
+    ASSERT_TRUE(Service::save_plant_entities(original, save));
+    const auto path = Service::plant_entities_path(save);
+    auto document = nlohmann::json::parse(T::ReadClockTestFile(path));
+    // The last value would look current if narrowed to 32 bits before comparison.
+    for (const auto revision : {0ULL, 23ULL, 25ULL, (1ULL << 32) + 24ULL}) {
+        SCOPED_TRACE(revision);
+        document["authority_revision"] = revision;
+        const auto bytes = document.dump();
+        Snapshot retained;
+        retained.next_id = 42;
+        std::string error;
+        EXPECT_FALSE(F::DecodePlantSnapshot(bytes, retained, error));
+        EXPECT_NE(error.find("unsupported plant envelope revision"), std::string::npos) << error;
+        EXPECT_EQ(retained.next_id, 42u);
+
+        // Refresh the index so only the envelope revision can explain the refusal.
+        ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(save, Service::kPlantPath, bytes));
+        std::vector<std::string> errors;
+        EXPECT_FALSE(Service::load_plant_entities(retained, save, &errors));
+        ASSERT_EQ(errors.size(), 1u);
+        EXPECT_EQ(errors.front(), error);
+        EXPECT_EQ(retained.next_id, 42u);
+    }
 }
 
 TEST(PlantV2, StateAndConsumedCursorEnterTheCheckpoint) {

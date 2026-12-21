@@ -546,6 +546,10 @@ Species IDs, network client IDs, chunk coordinates, rendering handles and replic
 One mandatory `luminumbra.plants.v2` envelope replaces the v1 plant payload, identity sidecar and legacy selection lane entirely, including an empty roster with the consumed shared cursor.
 Existing saves with v1, a sidecar, an unknown version or no v2 envelope refuse before publication with an unsupported-format diagnostic; no converter exists, while a genuinely absent world remains a clean bootstrap.
 The envelope declares schema/order identifiers, authority revision, next-ID cursor, counts and ascending-ID records with fixed versioned component tags and explicit absence; any saved ledger allocator TLV must equal the envelope cursor.
+The historical JSON key `authority_revision` stores `kPlantEnvelopeRevision` (24).
+Change it only when the plant snapshot layout or semantics change. The decoder
+requires an unsigned integer equal to that revision and refuses every other value.
+An unrelated change to `kAuthorityRulesRevision` leaves the plant bytes unchanged.
 Admission retains the 256 MiB file, 1 MiB component and 128 MiB aggregate component limits and JSON depth admission, with at most `2^20` plant records and 17 component kinds per record; exact fields, unsigned representations, duplicates, finite/domain values, ownership, stamps and aggregate sizes are checked before proportional allocation or conversion.
 In v2, mixed owned/unowned plants are valid, full opening validates detached saved state without comparing runtime handles to unrelated residents, and in-session adoption replaces even an empty roster while preserving unrelated residents, checking collisions and retaining the greater live/saved cursor.
 Both region modes publish the index after validating the staged plant, ground, creature and ledger members. A refusal preserves live state, prior committed bytes and dirty acknowledgements.
