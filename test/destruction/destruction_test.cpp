@@ -1092,12 +1092,26 @@ TEST_F(DestructionWorld, BreakCarvesPreviouslyUnloadedTerrainAndPersistsTheEdit)
     system.register_fracture(set);
     auto& registry = session.GetRegistry();
     auto& wall = registry.emplace<Comp::DestructibleComponent>(registry.create());
+    // Choose a distant unloaded column inside region (0, 0), 4 m below the surface
+    // (above the 18 m cave cap so the target lattice point is guaranteed solid).
+    constexpr int target_x = 200;
+    constexpr int target_z = 200;
+    const int target_y = static_cast<int>(std::floor(session.GetWorldSystem()->GetTerrainHeightAt(
+                             static_cast<float>(target_x), static_cast<float>(target_z)))) -
+                         4;
     const Sys::DestructibleSpec spec{
-        .stable_id = 11, .origin_mm = {8000, -120000, 8000}, .ground_y_mm = -120000};
+        .stable_id = 11,
+        .origin_mm = {target_x * 1000, target_y * 1000, target_z * 1000},
+        .ground_y_mm = target_y * 1000};
     ASSERT_TRUE(Sys::initialise_destructible(wall, *set, spec));
-    const Luminumbra::IVec3 coords(0, -8, 0);
+    const Luminumbra::IVec3 coords = Luminumbra::Systems::SHIELD_WorldSystem::world_to_chunk_coords(
+        Luminumbra::Vec3(static_cast<float>(target_x),
+                         static_cast<float>(target_y),
+                         static_cast<float>(target_z)));
     ASSERT_FALSE(session.GetWorldSystem()->find_streamed_chunk(coords));
-    system.queue_damage({.stable_id = 11, .amount = 500, .hit_mm = {8000, -119250, 8000}});
+    system.queue_damage({.stable_id = 11,
+                         .amount = 500,
+                         .hit_mm = {target_x * 1000, target_y * 1000 + 750, target_z * 1000}});
     ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
     ASSERT_EQ(wall.carve_applied_mask, 1u);
     EXPECT_EQ(wall.carve_state, static_cast<std::uint8_t>(Comp::CarveState::Applied));
@@ -1107,7 +1121,12 @@ TEST_F(DestructionWorld, BreakCarvesPreviouslyUnloadedTerrainAndPersistsTheEdit)
     EXPECT_EQ(records.at({0, 0}).last_edit, session.GetWorldClock().tick());
     const auto chunk = session.GetWorldSystem()->find_streamed_chunk(coords);
     ASSERT_TRUE(chunk);
-    constexpr std::size_t centre = 8 + 17 * (8 + 17 * 8);
+    const int lx = target_x - coords.x * Luminumbra::CHUNK_SIZE_X;
+    const int ly = target_y - coords.y * Luminumbra::CHUNK_SIZE_Y;
+    const int lz = target_z - coords.z * Luminumbra::CHUNK_SIZE_Z;
+    const std::size_t centre =
+        static_cast<std::size_t>(lx) +
+        17u * (static_cast<std::size_t>(ly) + 17u * static_cast<std::size_t>(lz));
     ASSERT_GT(chunk->sdf_data.size(), centre);
     EXPECT_NEAR(chunk->sdf_data.at(centre), 0.6f, 0.001f);
     ASSERT_TRUE(session.SaveWorldState());
