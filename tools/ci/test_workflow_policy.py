@@ -1130,7 +1130,7 @@ def windows_condition(expression):
 def guarded_jobs(workflows):
     for filename, (job_id, check_name) in GUARDED.items():
         yield filename, job_id, check_name, jobs(workflows[filename])[job_id]
-    yield ("asan.yml", "asan-shard", "Linux / GCC ASan shard ${{ matrix.shard }}/5",
+    yield ("asan.yml", "asan-shard", "Linux / GCC ASan shard ${{ matrix.shard }}/8",
            jobs(workflows["asan.yml"])["asan-shard"])
     ci = jobs(workflows["ci.yml"])
     for job_id in ("linux", "python-contracts"):
