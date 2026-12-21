@@ -2549,6 +2549,12 @@ if(BUILD_TESTING)
     set_tests_properties(ReleaseGatesCliContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME ReleaseGatesCliRepositoryContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliRepositoryTests)
+    set_tests_properties(ReleaseGatesCliRepositoryContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
         NAME ReleaseGatesProvenanceContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" ProvenanceTests)

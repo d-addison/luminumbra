@@ -4112,6 +4112,7 @@ class CliTests(_GitFixture, unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(b"survey.json", result.stderr)
 
+class CliRepositoryTests(_GitFixture, unittest.TestCase):
     def test_cli_requires_repository_and_refuses_foreign_links(self):
         rules_path = self.root / "rules.json"
         first = [{"ruleset_id": index, "type": "required_signatures"} for index in range(1, 101)]
@@ -4448,6 +4449,7 @@ class WiringTests(unittest.TestCase):
             "ReleaseGatesGitContract": "GitTests",
             "ReleaseGatesGitHistoryContract": "GitHistoryTests",
             "ReleaseGatesCliContract": "CliTests",
+            "ReleaseGatesCliRepositoryContract": "CliRepositoryTests",
             "ReleaseGatesProvenanceContract": "ProvenanceTests",
             "ReleaseGatesProtectionContract": "ProtectionTests",
         }
