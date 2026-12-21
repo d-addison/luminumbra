@@ -3198,13 +3198,13 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         blocks = jobs(workflow)
         self.assertEqual(set(blocks), {"changes", "fast-lane", "asan-shard", "asan"})
         shard, aggregate = blocks["asan-shard"], blocks["asan"]
-        self.assertEqual(value(shard, "name", 4), "Linux / GCC ASan shard ${{ matrix.shard }}/5")
+        self.assertEqual(value(shard, "name", 4), "Linux / GCC ASan shard ${{ matrix.shard }}/8")
         self.assertEqual(value(shard, "needs", 4), "[changes, fast-lane]")
         self.assertEqual(value(shard, "if", 4), "${{ (" + ASAN_ADMISSION + ") && (!cancelled() && ((github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) != 'false') || needs.changes.outputs.needs_cpp != 'false') && (github.event_name != 'pull_request' || toJSON(github.event.pull_request.draft) != 'false' || needs.fast-lane.result == 'success')) }}")
         self.assertEqual(value(shard, "runs-on", 4), "ubuntu-24.04")
         self.assertEqual(value(shard, "timeout-minutes", 4), "90")
         self.assertEqual(value(shard, "fail-fast", 6), "false")
-        self.assertEqual(value(shard, "shard", 8), "[1, 2, 3, 4, 5]")
+        self.assertEqual(value(shard, "shard", 8), "[1, 2, 3, 4, 5, 6, 7, 8]")
         self.assertIsNone(value(shard, "continue-on-error", 4))
         self.assertEqual(steps(shard)[0], steps(aggregate)[0])
         self.assertEqual(value(aggregate, "timeout-minutes", 4), "5")
@@ -3287,8 +3287,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         spec.loader.exec_module(planner)
         block = jobs(self.workflows["asan.yml"])["asan-shard"]
         self.assertEqual(value(block, "shard", 8), str(list(planner.shard_ids("asan"))))
-        for old, new in (("shard: [1, 2, 3, 4, 5]", "shard: [1, 2, 3]"),
-                         ("matrix.shard }}/5", "matrix.shard }}/3")):
+        for old, new in (("shard: [1, 2, 3, 4, 5, 6, 7, 8]", "shard: [1, 2, 3]"),
+                         ("matrix.shard }}/8", "matrix.shard }}/3")):
             case = type(self)("test_asan_matrix_and_aggregate_preserve_limits_coverage_and_evidence")
             case.workflows = {**self.workflows, "asan.yml": self.workflows["asan.yml"].replace(old, new)}
             result = unittest.TestResult()
