@@ -29,6 +29,7 @@ struct LodPrimitive {
 
 struct LodMeasurement {
     std::size_t triangles = 0;
+    double maxDeviationM = 0;
     std::uint32_t errorPpm = 0;
     std::vector<LodPrimitive> draws;
 };
@@ -39,8 +40,17 @@ struct LodBuild {
     bool authoredWind = false;
     bool windStream = false;
     std::size_t firstGenerated = 1;
+    unsigned pixelLimit = 2;
+    double authoredDeviationM = 0;
     std::array<LodMeasurement, Authoring::kStaticPropLodCount> levels{};
 };
+
+std::array<float, 4> StaticMeshSphere(std::span<const LodVertex> vertices,
+                                      std::span<const std::uint32_t> indices = {});
+
+double MeasureDeviation(std::span<const LodVertex> vertices,
+                        std::span<const std::uint32_t> previous,
+                        std::span<const std::uint32_t> simplified);
 
 bool WriteStaticMesh(const std::string& path,
                      std::span<const LodVertex> vertices,

@@ -95,8 +95,10 @@ only, in order from zero. This example shows the field for a single bake.
 
 For an authored LOD1 append `{"level": 1, "glb": "parts/cup/lod1.glb"}`.
 Levels must stay contiguous. An entry always wins, including its own UVs,
-materials and atlases. The compiler only fills the remaining suffix, always
-from LOD0. Four entries generate just LOD4. Five entries disable generation.
+materials and atlases. The compiler fills the remaining suffix on
+the LOD0 atlas. Its first generated level comes from LOD0 and each subsequent
+level comes from the previous generated mesh. Four entries generate just
+LOD4. Five entries disable generation.
 An authored LOD4 must contain 1 to 600 indexed triangles in the selected
 scene, counting each instance of a mesh. A missing, unpinned or invalid
 authored file fails admission. Never list placeholder files or generated
@@ -108,7 +110,7 @@ pins unless another part uses them. Re-pin the changed manifest and archive.
 | Triangle count and budget | Keep the measured count and approved budget | Omit both. Admission measures compiled indices and applies the table below |
 | UV atlas, resolution and measured texel density | Keep the level's own maps and measurements | Omit the bake, atlas and density fields. Sample the LOD0 material and atlas mip chain |
 | Finish class and limits | Keep each material's `extras.luminumbra_material_class` and the level's finish checks | Omit per-level finish records. Inherit the validated LOD0 material |
-| Geometric error and generator version | No generator fields | The engine writes `error_ppm` and `generator_version` |
+| Geometric error and generator version | Optional `max_deviation_m` | The engine writes `max_deviation_m`, `error_ppm` and `generator_version` |
 
 These measurements in the producer's bake report stay outside the closed
 `luminumbra.asset_kit.v2` input. Each LOD row requires `level` and `glb` and
@@ -117,34 +119,44 @@ may include [`max_deviation_m`](@ref prop-kit-lod-error). This leaves
 The [finish limits](@ref prop-kit-finish) still apply to the retained bake,
 including the per-image pixel cap. See the [export steps](@ref parts-static-lods).
 
-### Generator version 2
+### Generator version 3
 
-| Generated level | Triangle limit per part | Maximum relative object-space error | Protected edges |
-| --- | --- | --- | --- |
-| 1 | 60% | 5,000 ppm (0.5%) | All borders, UV seams and material boundaries |
-| 2 | 35% | 10,000 ppm (1%) | Same |
-| 3 | 20% | 20,000 ppm (2%) | Same |
-| 4 | 600 triangles | 20,000 ppm (2%) | Same |
+| Generated level | Triangle limit per part | Projected diameter at nominal switch |
+| --- | --- | --- |
+| 1 | 60% | 200 px |
+| 2 | 35% | 100 px |
+| 3 | 20% | 50 px |
+| 4 | 600 triangles | 25 px |
 
 Count indexed triangles over the selected scene including repeated instances.
 Percentages refer to LOD0. Round down with a minimum of one triangle.
-LOD4 targets the smaller of 20% of LOD0 and 600 triangles. The compiler
-divides the 600 triangles among draws in proportion to their LOD0 counts
-using integer arithmetic. If the combined count exceeds 600, the compiler
-retries a multi-draw tail once from LOD0, reserving the measured counts of
-later draws. It refuses any result still above the cap. For small parts
-the generated LOD3 and LOD4 can have identical bytes.
+The limits apply to the sum of all draws. A locked island can use triangles
+that another draw saves. Adjacent levels can be identical.
 
-Simplify each primitive independently in baked object space. The error is
-meshoptimizer 0.22's geometric quadric error relative to the largest
-referenced axis extent of that primitive. Record the worst primitive value
-rounded **up** to parts per million. This metric estimates geometric error and gives no
-screen-space guarantee. Split indexed vertices at UV seams. The compiler
-locks both endpoints of each unpaired edge before simplification and checks
-the directed boundary edges again afterward, separately for every draw. It
-retains original positions, normals, selected UVs and wind bytes. An empty draw, changed
-boundary, excessive error or excess triangle count refuses the chain. If
-locks or curvature prevent reduction, adjust the topology or supply the
+Let `D` be twice the bounding sphere radius in the LOD0 mesh header, in
+metres. At a projected diameter of `S` pixels, one pixel corresponds to
+`D / S` metres. Simplify to that cumulative error target, keeping at least
+one triangle per draw. If the triangle limit or a declared deviation
+prevents a one-pixel result, ordinary placed props may retry up to
+`2 × D / S`. Held items and hero props have a hard one-pixel limit.
+Single-file preview assumes an ordinary placed prop.
+
+Weld identical positions, normals, selected UVs and wind bytes per draw
+before finding boundaries. Split indexed vertices at UV seams. The compiler
+locks open borders and both endpoints of every unpaired directed edge,
+including UV and material seams. It verifies the directed edges after
+simplification and retains the original vertex attributes. The pinned
+meshoptimizer 0.22 simplifier uses absolute error with weights of 1 for
+normal components and 10 for UV components.
+
+Measure geometric deviation separately from the weighted collapse cost.
+For each draw, sample vertices, edge midpoints and face centres against
+the nearest point on the other surface in both directions. Sum the maximum
+sample distance of each accepted step along that draw's chain. The part
+records the largest cumulative draw error, with the last declared authored
+deviation as a lower bound. Sampling estimates the maximum surface distance
+and can miss extrema between samples. A changed boundary, excess error or
+excess triangle count refuses the chain. Adjust the topology or supply the
 affected levels as authored GLBs.
 
 ### Compiled kit manifest
@@ -155,8 +167,10 @@ source inventory. Its fields are `schema` (`luminumbra.kit_lods.v1`),
 `parts`, a map from part ID to five ordered rows. Every row contains
 `level`, `mesh`, `sha256` of the compiled bytes, `triangles`, `generated`
 (boolean) and `material_glb` (the original GLB key for the level's material
-and atlas). A generated row always references the LOD0 GLB and adds integer
-`generator_version` (2), integer `error_ppm` and ordered `draws`. Each draw
+and atlas). An authored row copies `max_deviation_m` when declared.
+A generated row references the LOD0 GLB and adds integer `generator_version`
+(3), nonnegative `max_deviation_m`, integer `error_ppm` (the deviation divided
+by `D` and rounded up to parts per million) and ordered `draws`. Each draw
 gives its LOD0 `material` index (−1 for the default) and exclusive cumulative
 `index_end` in the compiled index buffer. No generator fields appear on an
 authored row.
@@ -676,8 +690,8 @@ inventory.
 
 ### Triangle budgets {#prop-kit-triangle-budgets}
 
-LOD1 to LOD3 follow the 60 / 35 / 20 percent chain of LOD0, the same ratios
-the engine generator uses. Every static chain ends in a LOD4 of at most 600
+LOD1 to LOD3 have upper bounds of 60 / 35 / 20 percent of the LOD0 budget.
+Every static chain ends in a LOD4 of at most 600
 triangles (see the [far tail](@ref prop-kit-far-tail)).
 
 | Role | Tier | LOD0 / LOD1 / LOD2 / LOD3 | LOD4 | GTX 1060 tier |
@@ -763,7 +777,8 @@ distance. Held items stay at LOD0 while aiming down sights.
 A part may declare the deviation for each authored LOD as an optional
 `max_deviation_m` on its v2 LOD row. Values are finite, positive and
 non-decreasing by level, comparing declared values across omitted ones.
-A generated level records its own error, which the engine converts to metres.
+A generated level records its cumulative deviation directly in metres.
+An unchanged surface can have zero generated deviation.
 A LOD without a known deviation keeps today's distance selection.
 
 The generator targets about 1 px of error at each switch distance, with the

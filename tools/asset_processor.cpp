@@ -1933,28 +1933,9 @@ static bool WriteStaticMeshFile(const std::string& output_path,
         return ImportError("textures.stale",
                            "Choose an output without old kit texture companions.");
     const size_t unique_vertex_count = optimized_vertices.size();
-    float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
-    float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-
-    for (const auto& v : optimized_vertices) {
-        min_ext[0] = std::min(min_ext[0], v.pos[0]);
-        min_ext[1] = std::min(min_ext[1], v.pos[1]);
-        min_ext[2] = std::min(min_ext[2], v.pos[2]);
-        max_ext[0] = std::max(max_ext[0], v.pos[0]);
-        max_ext[1] = std::max(max_ext[1], v.pos[1]);
-        max_ext[2] = std::max(max_ext[2], v.pos[2]);
-    }
-
-    float sphere[4];
-    sphere[0] = (min_ext[0] + max_ext[0]) / 2.0f;
-    sphere[1] = (min_ext[1] + max_ext[1]) / 2.0f;
-    sphere[2] = (min_ext[2] + max_ext[2]) / 2.0f;
-
-    float dx = max_ext[0] - sphere[0];
-    float dy = max_ext[1] - sphere[1];
-    float dz = max_ext[2] - sphere[2];
-    sphere[3] = sqrtf(dx * dx + dy * dy + dz * dz);
-
+    if (optimized_vertices.empty())
+        return ImportError("mesh.bounds", "Cannot bound an empty mesh.");
+    const auto sphere = Luminumbra::Kit::StaticMeshSphere(optimized_vertices);
     if (!std::all_of(
             std::begin(sphere), std::end(sphere), [](float v) { return std::isfinite(v); })) {
         return ImportError("mesh.bounds",
@@ -2000,7 +1981,7 @@ static bool WriteStaticMeshFile(const std::string& output_path,
                                   : Luminumbra::Authoring::kLMeshLegacyMagic;
     header.vertexCount = (uint32_t)unique_vertex_count;
     header.indexCount = (uint32_t)optimized_indices.size();
-    memcpy(header.boundingSphere, sphere, sizeof(sphere));
+    std::copy(sphere.begin(), sphere.end(), header.boundingSphere);
 
     outFile.write(reinterpret_cast<const char*>(&header), sizeof(LMeshHeader));
     static_assert(offsetof(Vertex, wind) == 32);

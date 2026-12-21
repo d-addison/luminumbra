@@ -78,6 +78,10 @@ struct KitPart {
     bool hero = false;
     std::vector<std::optional<double>> maxDeviationM; // Parallel to lodGlbs.
 
+    [[nodiscard]] unsigned LodPixelLimit() const {
+        return held || hero ? 1U : 2U;
+    }
+
     [[nodiscard]] std::size_t TriangleLimit(std::size_t level) const;
 };
 

@@ -317,6 +317,16 @@ class DetailTests(unittest.TestCase):
             with self.assertRaisesRegex(ak.KitError, "invalid max_deviation_m"):
                 ak.load_manifest(self.doc, materials={"steel", "wood_dry"})
 
+    def test_generated_metadata_stays_out_of_source(self):
+        self.level(0, 1)
+        lod = self.part["lods"][0]
+        lod["max_deviation_m"] = 0.005
+        self.check()
+        for key, value in (("generator_version", 3), ("error_ppm", 5000)):
+            lod[key] = value
+            self.check("unexpected kit fields")
+            del lod[key]
+
     def test_closed_fields(self):
         self.level(0, 1)
         for key, value in (("detail_tier", "high"), ("detail_tier", True), ("detail_role", "mob")):
