@@ -111,12 +111,17 @@ def variant_warnings(doc, strict=False):
     scatter = {part["id"] for part in doc["parts"] if part["kind"] == "scatter"}
     groups = doc.get("species_variants", {})
     require(isinstance(groups, dict), "kit.variants", reason="expected species_variants object")
+    trees = doc.get("tree_species", list(groups))
+    require(isinstance(trees, list) and all(isinstance(key, str) and key in groups for key in trees)
+            and len(set(trees)) == len(trees), "kit.variants", reason="invalid tree_species")
+    trees = set(trees)
     used = set()
-    for anchor, ids in groups.items():
+    warnings = []
+    for anchor, ids in sorted(groups.items()):
         require(isinstance(anchor, str) and ID.fullmatch(anchor), "kit.variants",
                 reason="invalid variant anchor")
-        require(isinstance(ids, list) and 3 <= len(ids) <= 5, "kit.variants", part=anchor,
-                reason=f"species {anchor} needs 3 to 5 variants")
+        require(isinstance(ids, list) and 1 <= len(ids) <= 5, "kit.variants", part=anchor,
+                reason=f"species {anchor} needs 1 to 5 variants")
         require(ids[0] == anchor, "kit.variants", part=anchor,
                 reason=f"first variant must be {anchor}")
         for part in ids:
@@ -124,12 +129,17 @@ def variant_warnings(doc, strict=False):
                     reason=f"unresolved scatter variant {part}")
             require(part not in used, "kit.variants", part=anchor, reason=f"duplicate variant {part}")
             used.add(part)
-    warnings = []
+        if anchor in trees and len(ids) < 3:
+            warnings.append(f"species {anchor} needs 3 to 5 variants, found {len(ids)}")
+        elif len(ids) < 2:
+            warnings.append(f"scatter {anchor} needs at least 2 variants")
     for part in sorted(scatter - used):
         problem = f"species {part} has one part and needs 3 to 5 variants"
-        require(not strict and doc["schema"] == "luminumbra.asset_kit.v1",
+        require(doc["schema"] == "luminumbra.asset_kit.v1",
                 "kit.variants", part=part, reason=problem)
         warnings.append(problem)
+    if strict and warnings:
+        raise Refusal("kit.variants", reason="\n".join(warnings))
     return warnings
 
 
@@ -139,6 +149,8 @@ def manifest(doc):
     keys = "schema kit_id material_version acoustic_version glbs parts"
     if doc["schema"] == "luminumbra.asset_kit.v2" and "species_variants" in doc:
         keys += " species_variants"
+    if doc["schema"] == "luminumbra.asset_kit.v2" and "tree_species" in doc:
+        keys += " tree_species"
     fields(doc, keys, "kit.fields")
     identifier(doc["kit_id"], "kit.id")
     for key in ("material_version", "acoustic_version"):

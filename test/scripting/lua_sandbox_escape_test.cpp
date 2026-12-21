@@ -96,6 +96,10 @@ TEST(LuaSandboxEscape, ProposedGameplayOperationsAreNotInstalled) {
     }
 }
 
+TEST(LuaSandboxEscape, EcotopeAuthoringIsUnavailableToTheSampler) {
+    ExpectUnavailable({"", "ecotope"});
+}
+
 TEST(LuaSandboxEscape, EveryAdvertisedEntryIsCallable) {
     const LuaState lua;
     const auto& manifest = LuaState::api_manifest();

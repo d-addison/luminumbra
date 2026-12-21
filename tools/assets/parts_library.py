@@ -338,8 +338,11 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
     manifest = parse_json((directory / MANIFEST).read_bytes())
     # Only apply the migration gate to the requested bundle. A legacy kit
     # elsewhere in the reviewed catalog must not block a strict v2 import.
-    if strict and manifest["schema"] == asset_kit.SCHEMA_V1:
-        asset_kit.load_manifest(manifest, strict=True)
+    if strict:
+        materials = None
+        if manifest["schema"] == asset_kit.SCHEMA_V2:
+            materials = asset_kit.material_ids(ROOT / "data/common/physical_materials.json")
+        asset_kit.load_manifest(manifest, strict=True, materials=materials)
     library = None
     options = []
     if library_args:
@@ -463,7 +466,7 @@ def main():
         command.add_argument("--archive", type=Path, help="verify a local ZIP even on cache hits")
         command.add_argument("--offline", action="store_true")
         if action == "admit":
-            command.add_argument("--strict", action="store_true", help="reject legacy single-part species")
+            command.add_argument("--strict", action="store_true", help="reject small species groups")
             command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
             command.add_argument("--checker", type=Path, help="world_content_kit_test binary, required for Atlas")
             command.add_argument("--renderer", type=Path, help="gate static LOD chains with kit_turntable")

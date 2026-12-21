@@ -10,9 +10,12 @@ target_include_directories(luminumbra_prefab_runtime PUBLIC
     "${PREFAB_SOURCE_ROOT}/src/luminumbra_common")
 target_link_libraries(luminumbra_prefab_runtime PUBLIC entt glm nlohmann_json)
 add_executable(luminumbra_prefab_inspect main.cpp)
-target_link_libraries(luminumbra_prefab_inspect PRIVATE luminumbra_prefab_runtime)
+target_link_libraries(luminumbra_prefab_inspect PRIVATE luminumbra_prefab_runtime luminumbra_common)
 install(TARGETS luminumbra_prefab_inspect RUNTIME DESTINATION bin COMPONENT PrefabRuntime)
 if(BUILD_TESTING)
+    add_test(NAME EcotopePreviewInspector COMMAND luminumbra_prefab_inspect
+        --ecotope "${PREFAB_SOURCE_ROOT}/test/fixtures/world_content/ecotope_preview.json" --seed 17)
+    set_tests_properties(EcotopePreviewInspector PROPERTIES PASS_REGULAR_EXPRESSION "forest_floor")
     add_executable(prefab_runtime_test "${PREFAB_SOURCE_ROOT}/test/authoring/prefab_runtime_test.cpp")
     target_link_libraries(prefab_runtime_test PRIVATE luminumbra_prefab_runtime gtest_main)
     include(GoogleTest)

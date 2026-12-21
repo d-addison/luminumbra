@@ -237,7 +237,8 @@ class OfflineKitParity(unittest.TestCase):
         self.root = self.tmp / "export"
         self.root.mkdir()
 
-    def check(self, rule=None, *, source=None, profile="auto", pins=None, world=None, strict=False):
+    def check(self, rule=None, *, source=None, profile="auto", pins=None, world=None, strict=False,
+              admission="mod", matlib=None):
         args = argparse.Namespace(
             input=source or self.root,
             profile=profile,
@@ -247,6 +248,8 @@ class OfflineKitParity(unittest.TestCase):
             capabilities=False,
             world=world,
             strict=strict,
+            admission=admission,
+            matlib=matlib,
         )
         status, result = run(args)
         if self.native:
@@ -267,12 +270,78 @@ class OfflineKitParity(unittest.TestCase):
         self.check("kit.variants", strict=True)
         doc["schema"] = "luminumbra.asset_kit.v2"
         fern = next(part for part in doc["parts"] if part["id"] == "fern")
-        for count in (1, 6, 4):
+        for count in (1, 2, 6, 4):
             names = ["fern"] + [f"fern_{i}" for i in range(1, count)]
             doc["parts"] = [dict(fern, id=name, sound_id=f"sound_{name}") for name in names]
             doc["species_variants"] = {"fern": names}
             write(self.root / "kit.json", doc)
-            self.check(None if count == 4 else "kit.variants")
+            result = self.check("kit.variants" if count == 6 else None)
+            if count < 3:
+                self.assertIn("fern", result["warnings"][0])
+                self.check("kit.variety", admission="first-party")
+
+    def test_official_list_refuses_one_unbalanced_mod(self):
+        doc = atlas(self.root)
+        doc["schema"] = "luminumbra.asset_kit.v2"
+        doc["parts"] = doc["parts"][:5]
+        doc["parts"][0]["lods"].append(dict(level=1, glb="far.glb"))
+        write(self.root / "kit.json", doc)
+        good = self.tmp / "balanced"
+        good.mkdir()
+        for path in self.root.iterdir():
+            (good / path.name).write_bytes(path.read_bytes())
+        sidecar = json.loads((HERE.parents[1] / "test/fixtures/world_content/variation_sets.json")
+                             .read_bytes())
+        sidecar["sets"] = sidecar["sets"][:1]
+        row = sidecar["sets"][0]
+        row.update(id="rocks", pool=[dict(part="stone", weight=8), dict(part="sand", weight=2)])
+        sidecar["bindings"] = {"cover": {"forest": "rocks"}}
+        write(self.root / "variation_sets.json", sidecar)
+        reason = "pool rocks part stone exceeds 60% of total weight (about 80%)"
+        self.assertEqual(self.check()["warnings"], [reason])
+        for policy in ("first-party", "official-server-list"):
+            result = self.check("kit.variety", admission=policy)
+            self.assertEqual(result["findings"][0]["location"]["reason"], reason)
+        command = [sys.executable, "-I", "-B", HERE / "kit_check.py", "--input", good,
+                   self.root, "--admission", "official-server-list"]
+        result = subprocess.run(command, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        first, second = json.loads(result.stdout)["kits"]
+        self.assertEqual(first["findings"], [])
+        self.assertEqual(second["findings"][0]["location"]["reason"], reason)
+        row["pool"][0]["weight"] = 3
+        write(self.root / "variation_sets.json", sidecar)
+        result = subprocess.run(command, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        sidecar["bindings"] = {"vignette_slots": {"bank": "rocks", "beach": "rocks"}}
+        row["pool"].pop()
+        write(self.root / "variation_sets.json", sidecar)
+        result = self.check("kit.variety", admission="official-server-list")
+        self.assertEqual([item["location"]["reason"] for item in result["findings"]], [
+            "vignette_slots bank needs at least 2 positive weights",
+            "vignette_slots beach needs at least 2 positive weights",
+            "pool rocks part stone exceeds 60% of total weight (about 100%)",
+        ])
+
+    def test_packaged_library_variety(self):
+        import make_matlib_seed
+        import test_matlib
+
+        library = self.tmp / "library"
+        pin = make_matlib_seed.generate(library)
+        options = [library, pin, test_matlib.REGISTRY]
+        doc = atlas(self.root)
+        doc["schema"] = "luminumbra.asset_kit.v2"
+        doc["parts"] = doc["parts"][:5]
+        doc["parts"][0]["lods"].append(dict(level=1, glb="far.glb"))
+        test_matlib.write_part(self.root / "near.glb", [test_matlib.surface(pin)])
+        doc["glbs"]["near.glb"] = signature(self.root / "near.glb")
+        write(self.root / "kit.json", doc)
+        report = self.check(matlib=options)
+        reason = "material wood_raw shared by 5 parts needs macro tint"
+        self.assertEqual(report["warnings"], [reason])
+        self.copied(report, "--matlib", *options)
+        self.check("kit.variety", admission="first-party", matlib=options)
 
     def test_legacy(self):
         doc = atlas(self.root)
