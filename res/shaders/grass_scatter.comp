@@ -3,11 +3,11 @@
 
 // The immutable surface slot already carries the exact triangle anchor
 // and biome-approved card. Compute culls, shades and stably compacts this
-// same stream into the CPU fallback's 36-byte record format.
+// same stream into the CPU fallback's 40-byte record format.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-const uint  kWordsPerBlade = 9u;       // 36-byte InstanceRecord = 9 uint words
+const uint  kWordsPerBlade = 10u;      // 40-byte InstanceRecord = 10 uint words
 struct GpuChunk {
     uvec2 basis;
     uint count;
@@ -32,7 +32,7 @@ layout(std430, binding = 3) buffer BladeCount {
 };
 // Archetype palette (parallel arrays packed as vec4 for std430 cleanliness):
 //   pal0 = (color.r, color.g, color.b, density_weight)
-//   pal1 = (half_width, height, tip weight, 0)
+//   pal1 = (half_width, height, tip weight, ramp index)
 layout(std430, binding = 4) readonly buffer Archetypes { vec4 pal[]; };
 
 layout(std430, binding = 5) buffer GroupCounts { uint group_counts[]; };
@@ -101,7 +101,7 @@ float traceScale(vec3 anchor) {
     return (h >> 28u) < 3u * wear ? 0.0 : 1.0 - float(wear) * 0.1875;
 }
 
-bool candidate(uint cand, uint c, out uint record[9]) {
+bool candidate(uint cand, uint c, out uint record[kWordsPerBlade]) {
     if (int(c) >= u_chunk_count) return false;
 
     GpuChunk ch = chunks[c];
@@ -149,11 +149,12 @@ bool candidate(uint cand, uint c, out uint record[9]) {
     uint phase  = encode_f16(hash_unit(h1) * 6.2831853);
     uint facing = encode_f16(hash_unit(h0) * 6.2831853);
     record[8u] = phase | (facing << 16);
+    record[9u] = floatBitsToUint(pal[arch * 2 + 1].w);
     return true;
 }
 
 void main() {
-    uint record[9];
+    uint record[kWordsPerBlade];
     uint lane = gl_LocalInvocationID.x;
     bool accepted = candidate(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y, record);
     accepted_prefix[lane] = accepted ? 1u : 0u;

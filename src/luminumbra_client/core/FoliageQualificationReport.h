@@ -36,7 +36,7 @@ inline nlohmann::json BuildFoliageQualification(const Rendering::FoliageQualific
         {"completed", r.completed},
         {"first_artifact", "foliage-rebuild-first.bin"},
         {"second_artifact", "foliage-rebuild-second.bin"},
-        {"stride_bytes", 36},
+        {"stride_bytes", 40},
         {"global_rng", false},
         {"world_hash_written", false}};
     nlohmann::json phases = nlohmann::json::array();
