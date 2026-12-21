@@ -1042,6 +1042,16 @@ if(LUMINUMBRA_ENABLE_ASAN AND NOT MSVC)
     "$<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:GNU>>:-Wno-error=maybe-uninitialized>")
 endif()
 
+# GL-free clustered forward-plus local light assignment and reference shading.
+add_executable(clustered_lights_test
+    rendering/clustered_lights_test.cpp
+    ../src/luminumbra_client/rendering/ClusteredLights.cpp
+)
+target_include_directories(clustered_lights_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(clustered_lights_test PRIVATE gtest_main glm::glm)
+luminumbra_configure_first_party_target(clustered_lights_test)
+luminumbra_pin_fp_determinism(clustered_lights_test)
+
 #  far-field impostors: the hemi-octahedral view<->tile mapping math (GL-free,
 # the shared source of truth for the atlas bake + the impostor shader).
 add_executable(octa_impostor_test
@@ -3435,6 +3445,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     frame_health_test
     diagnostic_bundle_test
     capture_feature_profile_test
+    clustered_lights_test
     temporal_sweep_test
     # the hemi-octa mapping test was built but never
     # registered — the atlas-bake/shader shared source of truth had zero
