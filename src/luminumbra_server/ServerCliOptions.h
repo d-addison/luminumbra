@@ -166,6 +166,8 @@ struct ServerCliOptions {
     //  heavy-mode oracle: tick N, save, load into a fresh session,
     // resimulate heavy_resim ticks on BOTH, compare full + sub hashes.
     bool heavy = false;
+    // --edited-terrain runs the heavy oracle with a fixed cross-chunk edit roster.
+    bool edited_terrain = false;
     std::uint64_t heavy_resim = 30;
     //  session replay (LREC1):
     //   --record <path>  record every tick (inputs + 30-tick hash checkpoints).

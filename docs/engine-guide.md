@@ -915,6 +915,36 @@ Avatar state contributes to the `entities` sub-hash. Opt-in creature and plant
 rosters exercise simulation and persistence through separate ecology and plant
 sub-hashes in the composite world hash.
 
+### Edited terrain {#edited-terrain}
+
+Use `--edited-terrain` to run the heavy save and reload comparison with
+a fixed voxel roster. From the repository root, capture the short fixture with
+
+```sh
+build/debug/bin/luminumbra_server_app --root . --edited-terrain \
+  --preset default --seed 424242 --radius 1 --collision-radius 1 \
+  --test-streaming-radius-cap 2 --ticks 2 --heavy-resim 1 \
+  --artifact build/edited-terrain.json
+```
+
+At tick zero the runner digs a 3 m sphere across the west face of the spawn
+chunk, fills the inner 1.5 m and paints the solid core stone. Each stage
+records six lattice samples in increasing X order. The middle two are the
+shared node read from each chunk. The outer samples stay air after the fill.
+After `--ticks` steps the server saves a full snapshot, reopens it in another
+runner and advances both worlds by `--heavy-resim` steps. Each count must
+be an integer from 1 through 54,000.
+
+The `luminumbra.server_tick_heavy.v1` artifact adds `edited_terrain.center`
+and four stages under `edited_terrain` named `initial`, `dig`, `fill` and
+`material`. Pin `world_hash` and `sub_hashes.terrain` at each stage and at
+the top-level checkpoints `original_at_save`, `loaded_at_load`,
+`original_final` and `loaded_final`. Ignore the throwaway `world_id`.
+Each checkpoint also reports the observed `sdf` and `materials` arrays.
+Exit 0 requires matching saved and continued state. A failed edit, capture,
+comparison or artifact write returns 1. Missing output paths, invalid tick
+counts, conflicting modes and existing world IDs return 2.
+
 ### Smoke budget profiles {#smoke-budget-profiles}
 
 `--sim-budget-profile <path>` enables paired smoke and telemetry. Supply a
@@ -1197,6 +1227,11 @@ the unversioned case and revisions 6 through 9. On a mismatch, inspect the
 reported JSON changes against the intended compatibility decision. Refresh
 only the affected fixture and rerun both hosts. The field fixture also pins
 the canonical projection and `EFS1` record across a page seam.
+
+For [edited terrain](#edited-terrain), `EditedTerrainContract` compares two
+independent server processes. The `ExtractionCompatibility` material test
+changes stone to soil while retaining the same geometry and requires distinct
+terrain hashes after painting, saving, loading and continuing.
 
 ## Embed the common engine
 

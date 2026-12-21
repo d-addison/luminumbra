@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "RegionalCadenceWorkload.h"
+#include "TerrainEditRoster.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
@@ -312,6 +313,9 @@ public:
     // only. It never publishes a new simulation owner.
     ServerTickReport RunFixedTicks(std::uint64_t tick_count,
                                    std::optional<Vec3> station = std::nullopt);
+
+    // Fresh heavy workload only. Capture each edit at the same counted boundary.
+    [[nodiscard]] TerrainEditRoster ApplyTerrainEdits(MaterialType material = MaterialType::Stone);
 
     // Deterministic hash over the in-memory streamed-chunk snapshot and water cursor
     // (WorldSaveService::world_hash; format-independent persistence hash).
