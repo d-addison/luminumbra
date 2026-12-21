@@ -1091,6 +1091,57 @@ and builds both consumers. It runs each executable twice from an empty directory
 after removing the installation. The graphical check uses `xvfb-run` for
 window creation and pixel readback.
 
+### Host a headless game session {#sdk-session-host}
+
+The full engine build adds `Luminumbra::SessionHost` to the SDK. From a configured
+Release engine build, install the shared library, public header and default
+simulation content together.
+
+```sh
+cmake --build build --config Release --target luminumbra_session_host --parallel 1
+cmake --install build --config Release --prefix "$PWD/build/prefix" --component SDK
+```
+
+Set `CMAKE_PREFIX_PATH` to that prefix in the game project. Use a matching C++20
+toolchain and runtime. On Windows, deploy the installed DLL beside the executable.
+
+```cmake
+find_package(Luminumbra CONFIG REQUIRED COMPONENTS SessionHost)
+target_link_libraries(game PRIVATE Luminumbra::SessionHost)
+enable_testing()
+add_test(NAME GameSessionSmoke COMMAND game "${Luminumbra_SESSION_ROOT}")
+```
+
+Pass the content directory from `Luminumbra_SESSION_ROOT` and a writable save root
+to the host. The latter contains `worlds/saves/<id>/`. Use a nonempty seed for
+repeatable creation. The engine assigns a separate ID to each new world.
+
+```cpp
+#include <luminumbra/session/SessionHost.h>
+
+bool RoundTrip(const std::filesystem::path& content_root, const std::filesystem::path& save_root) {
+    using namespace luminumbra::session;
+    const SessionPaths paths{content_root, save_root};
+    WorldId id;
+    std::string hash;
+    {
+        SessionHost game(paths, NewWorld{"Example", "1337"});
+        id = game.world_id();
+        game.tick();
+        hash = game.world_hash();
+        game.save();
+    }
+    SessionHost resumed(paths, id);
+    return resumed.tick_count() == 1 && resumed.world_hash() == hash;
+}
+```
+
+Each call to `tick()` runs one fixed simulation step. The host owns the ECS,
+world and persistence services. It leaves rendering, player input and networking
+to the game. Use it on one thread and save explicitly. Failed operations throw.
+The independent project in `test/sdk/session_consumer/` exercises reload,
+continuation and corrupt save refusal against a relocated installation.
+
 ### Register simulation services {#sdk-simulation-services}
 
 The headless example in `test/sdk/runtime_hosts/headless.cpp` binds a machine

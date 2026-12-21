@@ -3123,6 +3123,9 @@ set_target_properties(installed_sdk_abi_compile PROPERTIES C_STANDARD 11 C_STAND
 add_library(installed_sdk_modules_compile OBJECT EXCLUDE_FROM_ALL sdk/installed_consumer/main.cpp)
 target_link_libraries(installed_sdk_modules_compile PRIVATE Luminumbra::ModuleContracts)
 luminumbra_configure_first_party_target(installed_sdk_modules_compile)
+add_library(installed_sdk_session_compile OBJECT EXCLUDE_FROM_ALL sdk/session_consumer/main.cpp)
+target_link_libraries(installed_sdk_session_compile PRIVATE Luminumbra::SessionHost)
+luminumbra_configure_first_party_target(installed_sdk_session_compile)
 # Keep independent Python cases below the existing loaded-runner deadline.
 add_test(NAME InstalledSdkPackageContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 0)
@@ -3178,6 +3181,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME InstalledSdkConsumer COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --consume)
     set_tests_properties(InstalledSdkConsumer PROPERTIES TIMEOUT 30)
+    add_test(NAME InstalledSdkSession COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --session
+        "${CMAKE_BINARY_DIR}" "${CMAKE_CXX_COMPILER}" "$<CONFIG>")
+    set_tests_properties(InstalledSdkSession PROPERTIES TIMEOUT 300)
     add_test(NAME InstalledSdkRuntimePackage COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --prepare-runtime)
     set_tests_properties(InstalledSdkRuntimePackage PROPERTIES TIMEOUT 30 FIXTURES_SETUP SdkRuntimePackage)
