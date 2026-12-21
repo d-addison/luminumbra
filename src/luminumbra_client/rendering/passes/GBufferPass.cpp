@@ -627,6 +627,30 @@ LodChoice GBufferPass::prop_level(const CachedStaticProp& prop,
                          chain.hero);
 }
 
+void GBufferPass::shelter_ground(LocalPrecipitation& local, glm::vec4 fallbackSphere) const {
+    const float mid = 1.5f * LocalPrecipitation::step;
+    m_treeCasterIndex->Visit({local.roof.x + mid, local.roof.y + mid},
+                             32.f,
+                             kTreeCasterCandidateBudget,
+                             [&](std::size_t index) {
+                                 const auto& cp = m_staticPropCache[index];
+                                 if (!cp.impostorLeaf)
+                                     return true;
+                                 glm::vec4 sphere = fallbackSphere;
+                                 if (cp.canopy) {
+                                     sphere = {cp.canopy->center, cp.canopy->radius};
+                                 } else {
+                                     const auto mesh =
+                                         m_meshCache.find(m_propLodPaths[cp.pathIndex].front());
+                                     if (mesh != m_meshCache.end() && mesh->second)
+                                         sphere = mesh->second->boundingSphere;
+                                 }
+                                 const glm::vec3 center(cp.model * glm::vec4(glm::vec3(sphere), 1));
+                                 local.Shelter(center, sphere.w * cp.maxScale);
+                                 return true;
+                             });
+}
+
 CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) const {
     CanopySource result;
     if (m_canopies.empty())
@@ -1851,6 +1875,70 @@ bool sphere_culled_by_frustum(const glm::vec3& center, float radius, const glm::
     }
     return false;
 }
+
+void UploadStaticSeasonAndWeather(Shader& shader,
+                                  const RenderContext& ctx,
+                                  const GBufferPassInput& input,
+                                  const StaticModelTex* material,
+                                  const StaticModelTex* texture,
+                                  const std::string& base_path,
+                                  bool leaf) {
+    // Procedural leaves can share the packed tree's palette without changing
+    // their existing texture bindings or cutout policy.
+    const auto* seasonal = material;
+    if (!seasonal && leaf && base_path.starts_with("procgen://tree") && input.static_model_tex) {
+        seasonal = input.static_model_tex(Canopy::Key(2));
+    }
+    shader.setMat4("u_leafRamp",
+                   seasonal && seasonal->seasonRamp ? seasonal->seasonRamp->keys : glm::mat4(0));
+    if (const auto* frame = ctx.surface_weather) {
+        const std::string_view fallback = leaf ? "fibre" : "matte_dielectric";
+        shader.setVec4(
+            "u_surfaceResponse",
+            frame->Profile(material ? std::string_view(material->physicalMaterial) : fallback));
+        shader.setInt("u_retentionMask", texture && texture->retentionMask ? 1 : 0);
+    }
+}
+
+void UploadImpostorParameters(Shader& impostor_program,
+                              const RenderContext& ctx,
+                              const GBufferPassInput& input,
+                              const Canopy* canopy,
+                              const glm::mat4& static_view,
+                              const glm::vec2& static_taau_jit,
+                              const glm::vec3& camera_pos,
+                              int grid,
+                              int material) {
+    impostor_program.setMat4("u_view", static_view);
+    UploadSurfaceWeather(impostor_program, ctx.surface_weather, "fibre");
+    const auto* leaves = input.static_model_tex ? input.static_model_tex(Canopy::Key(2)) : nullptr;
+    impostor_program.setFloat("u_seasonPhase", ctx.season_phase);
+    impostor_program.setMat4(
+        "u_leafRamp", leaves && leaves->seasonRamp ? leaves->seasonRamp->keys : glm::mat4(0));
+    impostor_program.setMat4("u_prev_view_proj", ctx.prev_view_proj);
+    impostor_program.setVec2("u_jitter_ndc",
+                             ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
+    impostor_program.setVec2("u_quadExtent", canopy ? canopy->quadExtent : glm::vec2(1));
+    impostor_program.setVec3("u_cameraPos", camera_pos);
+    impostor_program.setFloat("u_radius", canopy ? canopy->radius : input.tree_impostor_radius);
+    impostor_program.setVec3("u_center", canopy ? canopy->center : input.tree_impostor_center);
+    impostor_program.setFloat("u_grid", static_cast<float>(grid));
+    impostor_program.setFloat("u_materialId", static_cast<float>(material) / 255.0f);
+    impostor_program.setInt("u_albedo", 0);
+    impostor_program.setInt("u_normal", 1);
+}
+
+std::uint64_t CountHeldGlassTriangles(const std::vector<glm::mat4>& matrices,
+                                      std::uint32_t index_count) {
+    std::uint64_t total = 0;
+    for (const auto& model : matrices) {
+        const auto determinant = glm::determinant(glm::mat3(model));
+        if (std::isfinite(determinant) && determinant != 0) {
+            total += index_count / 3u;
+        }
+    }
+    return total;
+}
 } // namespace
 
 void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
@@ -1928,6 +2016,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                          : 0.0f);
     shader->setMat3("u_normalViewMatrix", glm::mat3(static_view));
     UploadSurfaceWeather(*shader, ctx.surface_weather, "matte_dielectric");
+    shader->setFloat("u_seasonPhase", ctx.season_phase);
     shader->setInt("u_skinnedAlbedoLayer", -1);
     shader->setInt("u_skinnedNormalLayer", -1);
     shader->setInt("u_alphaTest", 0); // Overridden per group below.
@@ -2106,26 +2195,17 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         }
         // Look up the base material even on a coarser mesh. Procedural cards
         // and distant shrub hulls keep distinct wind and reflectance policies.
-        const auto* texture = input.static_model_tex && pipeline.models.albedo
-                                  ? input.static_model_tex(batch.basePath)
-                                  : nullptr;
+        const auto* material =
+            input.static_model_tex ? input.static_model_tex(batch.basePath) : nullptr;
+        const auto* texture = pipeline.models.albedo ? material : nullptr;
         const bool leaf = batch.basePath.ends_with("_leaf");
+        UploadStaticSeasonAndWeather(*shader, ctx, input, material, texture, batch.basePath, leaf);
         const bool bush = batch.basePath.starts_with("procgen://bush_");
         const bool distant = batch.drawPath.find(".lod") != std::string::npos;
         const bool cards = leaf || (bush && !distant);
         const bool two_sided = texture ? texture->doubleSided : cards;
         const float wind = texture || mesh->hasWind ? batch.windStrength : (cards ? .85f : 0.f);
         const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);
-
-        if (const auto* frame = ctx.surface_weather) {
-            const auto* material =
-                input.static_model_tex ? input.static_model_tex(batch.basePath) : nullptr;
-            const std::string_view fallback = leaf ? "fibre" : "matte_dielectric";
-            shader->setVec4(
-                "u_surfaceResponse",
-                frame->Profile(material ? std::string_view(material->physicalMaterial) : fallback));
-            shader->setInt("u_retentionMask", texture && texture->retentionMask ? 1 : 0);
-        }
 
         DiagnosticSubmission submission{};
         std::string generated_key;
@@ -2164,12 +2244,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             // would both hide the background and reject the later glass draw.
             if (batch.held) {
                 // The forward glass encoder skips singular normal transforms.
-                for (const auto& model : matrices) {
-                    const auto determinant = glm::determinant(glm::mat3(model));
-                    if (std::isfinite(determinant) && determinant != 0) {
-                        m_heldGlassTriangles += mesh->indexCount / 3u;
-                    }
-                }
+                m_heldGlassTriangles += CountHeldGlassTriangles(matrices, mesh->indexCount);
             }
             m_runtime_glass.push_back({mesh->geometry(),
                                        mesh->indexCount,
@@ -2237,24 +2312,16 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             const auto grid = canopy ? canopy->grid.gridResolution : input.tree_impostor_grid;
             const auto images = i ? input.tree_variant_images[i - 1] : input.tree_impostor_images;
             const auto parameters = [&](Rhi::ProgramHandle) {
-                impostor_program->setMat4("u_view", static_view);
-                UploadSurfaceWeather(*impostor_program, ctx.surface_weather, "fibre");
                 impostor_program->setMat4("u_proj", static_proj);
-                impostor_program->setMat4("u_prev_view_proj", ctx.prev_view_proj);
-                impostor_program->setVec2(
-                    "u_jitter_ndc", ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
-                impostor_program->setVec2("u_quadExtent",
-                                          canopy ? canopy->quadExtent : glm::vec2(1));
-                impostor_program->setVec3("u_cameraPos", cameraPos);
-                impostor_program->setFloat("u_radius",
-                                           canopy ? canopy->radius : input.tree_impostor_radius);
-                impostor_program->setVec3("u_center",
-                                          canopy ? canopy->center : input.tree_impostor_center);
-                impostor_program->setFloat("u_grid", static_cast<float>(grid));
-                impostor_program->setFloat("u_materialId",
-                                           static_cast<float>(atlas.material) / 255.0f);
-                impostor_program->setInt("u_albedo", 0);
-                impostor_program->setInt("u_normal", 1);
+                UploadImpostorParameters(*impostor_program,
+                                         ctx,
+                                         input,
+                                         canopy,
+                                         static_view,
+                                         static_taau_jit,
+                                         cameraPos,
+                                         grid,
+                                         atlas.material);
             };
             if (!encoder.draw_impostors({stage,
                                          impostor_program->handle(),

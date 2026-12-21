@@ -14,12 +14,18 @@ namespace Luminumbra::Server {
 template<typename Clock = std::chrono::steady_clock>
 class ServerStreamingBudget {
 public:
-    explicit ServerStreamingBudget(luminumbra::simulation::SimBudgetTelemetry& budget)
-        : budget_(budget) {}
+    explicit ServerStreamingBudget(luminumbra::simulation::SimBudgetTelemetry& budget,
+                                   bool measure_tick = false)
+        : budget_(budget)
+        , measure_tick_(measure_tick) {}
+
+    [[nodiscard]] double UpdateMs() const {
+        return update_ms_;
+    }
 
     template<typename Update>
     void MeasureUpdate(Update&& update) {
-        if (!budget_.Enabled()) {
+        if (!measure_tick_ && !budget_.Enabled()) {
             update();
             return;
         }
@@ -59,6 +65,7 @@ public:
 
 private:
     luminumbra::simulation::SimBudgetTelemetry& budget_;
+    bool measure_tick_;
     double update_ms_ = 0.0;
 };
 
