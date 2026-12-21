@@ -764,6 +764,7 @@ add_test(NAME SurfaceWeather COMMAND surface_weather_test)
 # Use the same static geometry and lighting passes as the live developer panel.
 set(_browser_fixture "${CMAKE_CURRENT_BINARY_DIR}/kit-browser")
 add_executable(kit_browser_test client/kit_browser_test.cpp
+    rendering/cluster_lod_test.cpp
     ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
 target_include_directories(kit_browser_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(kit_browser_test PRIVATE
@@ -776,6 +777,7 @@ add_test(NAME KitBrowserFixture COMMAND "${Python3_EXECUTABLE}" -I -B
     "${_browser_fixture}" "$<TARGET_FILE:asset_processor>")
 set_tests_properties(KitBrowserFixture PROPERTIES FIXTURES_SETUP kit_browser)
 add_test(NAME KitBrowserModel COMMAND kit_browser_test --gtest_filter=KitBrowser.*)
+add_test(NAME ClusterLod COMMAND kit_browser_test --gtest_filter=ClusterLod.*)
 set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser)
 if(UNIX AND NOT APPLE)
     find_program(KIT_BROWSER_XVFB_RUN xvfb-run)
