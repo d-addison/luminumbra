@@ -1,9 +1,13 @@
+#include "materials/DecalStamps.h"
 #include "props/PropCodec.h"
 #include "props/Vignette.h"
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -330,5 +334,454 @@ TEST_F(StoryVignette, RefusesInvalidOptionsAndAtomicPlacementFailure) {
     cache.erase("probability");
     cache["pool"] = "missing";
     EXPECT_THROW(load(), std::invalid_argument);
+}
+
+std::vector<Json> StorylineFixtureJson() {
+    Json camp = {
+        {"schema", "luminumbra.vignette.v1"},
+        {"kit_id", "camp"},
+        {"id", "burnt_camp"},
+        {"storyline",
+         {{"story_seed", "convoy_raid"},
+          {"order", 0},
+          {"next", "drag_site"},
+          {"trace_stamps", {"drag", "scorch"}},
+          {"story", {{"burn", 0.85}, {"damage", 0.7}}},
+          {"story_jitter", {{"burn", 0.1}}}}},
+        {"slots",
+         {{{"id", "cache"},
+           {"pool", "supply"},
+           {"class", "authority"},
+           {"support", "ground"},
+           {"count", {1, 1}},
+           {"position", {1, 0, 0}},
+           {"loot_hook", "rations"},
+           {"story", {{"age", 0.4}, {"burn", 0.0}}}},
+          {{"id", "leaves"},
+           {"pool", "litter"},
+           {"class", "cosmetic"},
+           {"support", "ground"},
+           {"count", {1, 1}},
+           {"position", {-1, 0, 0}},
+           {"story", {{"burn", 0.0}}}}}},
+    };
+    Json dragSite = {
+        {"schema", "luminumbra.vignette.v1"},
+        {"kit_id", "camp"},
+        {"id", "drag_site"},
+        {"storyline",
+         {{"story_seed", "convoy_raid"},
+          {"order", 1},
+          {"previous", "burnt_camp"},
+          {"next", "burnt_wreck"},
+          {"trace_stamps", {"drag", "scorch"}}}},
+        {"slots",
+         {{{"id", "debris"},
+           {"pool", "litter"},
+           {"class", "cosmetic"},
+           {"support", "ground"},
+           {"count", {1, 1}},
+           {"position", {0, 0, 0}}}}},
+    };
+    Json wreck = {
+        {"schema", "luminumbra.vignette.v1"},
+        {"kit_id", "camp"},
+        {"id", "burnt_wreck"},
+        {"storyline", {{"story_seed", "convoy_raid"}, {"order", 2}, {"previous", "drag_site"}}},
+        {"slots",
+         {{{"id", "strongbox"},
+           {"pool", "supply"},
+           {"class", "authority"},
+           {"support", "ground"},
+           {"count", {1, 1}},
+           {"position", {0.5, 0, 0}},
+           {"loot_hook", "rations"},
+           {"story", {{"age", 0.2}, {"burn", 0.0}}}},
+          {{"id", "lantern"},
+           {"pool", "gear"},
+           {"class", "authority"},
+           {"support", "socket"},
+           {"probability", 1},
+           {"position", {-0.5, 1, 0}}},
+          {{"id", "shards"},
+           {"pool", "litter"},
+           {"class", "cosmetic"},
+           {"support", "ground"},
+           {"count", {1, 1}},
+           {"position", {0, 0, 1}}}}},
+    };
+    return {std::move(camp), std::move(dragSite), std::move(wreck)};
+}
+
+TEST_F(StoryVignette, LinkedStorylinePlacesInOrderAlongSplineWithTracesAndConsistentState) {
+    const auto sets = LoadVariationSets(variations.dump(), "camp", [&](const auto& part) {
+        return defaults.parts.contains({"camp", part}) || part == "fern" || part == "bark" ||
+               part == "pine";
+    });
+    const auto docs = StorylineFixtureJson();
+    // Pass in non-sorted order to prove canonical progression ordering by storyline.order.
+    const auto storyline = Storyline::Link({Vignette::Load(docs[2].dump(), sets),
+                                            Vignette::Load(docs[0].dump(), sets),
+                                            Vignette::Load(docs[1].dump(), sets)});
+    EXPECT_EQ(storyline.kitId(), "camp");
+    EXPECT_EQ(storyline.storySeed(), "convoy_raid");
+    ASSERT_EQ(storyline.vignettes().size(), 3u);
+    EXPECT_EQ(storyline.vignettes()[0].id(), "burnt_camp");
+    EXPECT_EQ(storyline.vignettes()[1].id(), "drag_site");
+    EXPECT_EQ(storyline.vignettes()[2].id(), "burnt_wreck");
+
+    const std::array<glm::dvec2, 3> spline{{{0.0, 0.0}, {40.0, 0.0}, {64.0, 32.0}}};
+    const StorylineSite chainSite{812, 3, 5};
+    const auto planned = storyline.plan(chainSite, spline);
+    ASSERT_EQ(planned.size(), 3u);
+    EXPECT_EQ(planned, storyline.plan(chainSite, spline));
+    EXPECT_EQ(planned[0].vignetteId, "burnt_camp");
+    EXPECT_EQ(planned[1].vignetteId, "drag_site");
+    EXPECT_EQ(planned[2].vignetteId, "burnt_wreck");
+    EXPECT_DOUBLE_EQ(planned[0].arcLengthM, 0.0);
+    EXPECT_DOUBLE_EQ(planned[1].arcLengthM, 40.0);
+    EXPECT_DOUBLE_EQ(planned[2].arcLengthM, 80.0);
+    EXPECT_LT(planned[0].arcLengthM, planned[1].arcLengthM);
+    EXPECT_LT(planned[1].arcLengthM, planned[2].arcLengthM);
+    EXPECT_EQ(planned[0].anchor, (PositionMm{0, 0, 0}));
+    EXPECT_EQ(planned[1].anchor, (PositionMm{40'000, 0, 0}));
+    EXPECT_EQ(planned[2].anchor, (PositionMm{64'000, 0, 32'000}));
+
+    const auto flatGround =
+        [](SupportRule rule, std::string_view, PositionMm anchor) -> std::optional<PositionMm> {
+        anchor[1] = rule == SupportRule::Socket ? 1250 : 500;
+        return anchor;
+    };
+    const auto stamps = storyline.traceStamps(chainSite, spline, flatGround, 10.0);
+    EXPECT_EQ(stamps, storyline.traceStamps(chainSite, spline, flatGround, 10.0));
+    ASSERT_EQ(stamps.size(), 16u);
+    double previousArc = -1.0;
+    int firstLegCount = 0;
+    int secondLegCount = 0;
+    const auto expectedStory = storyline.storyState(chainSite);
+    EXPECT_GE(expectedStory[2], 191u);
+    EXPECT_LE(expectedStory[2], 243u);
+    EXPECT_EQ(expectedStory[4], 179u);
+    for (const auto& stamp : stamps) {
+        EXPECT_GE(stamp.arcLengthM, previousArc);
+        previousArc = stamp.arcLengthM;
+        EXPECT_EQ(stamp.story, expectedStory);
+        EXPECT_EQ(stamp.position[1], 500);
+        if (stamp.fromOrder == 0u) {
+            EXPECT_EQ(stamp.toOrder, 1u);
+            EXPECT_GT(stamp.arcLengthM, planned[0].arcLengthM);
+            EXPECT_LT(stamp.arcLengthM, planned[1].arcLengthM);
+            EXPECT_NEAR(stamp.direction[0], 1.0f, 1e-5f);
+            EXPECT_NEAR(stamp.direction[1], 0.0f, 1e-5f);
+            ++firstLegCount;
+        } else {
+            EXPECT_EQ(stamp.fromOrder, 1u);
+            EXPECT_EQ(stamp.toOrder, 2u);
+            EXPECT_GT(stamp.arcLengthM, planned[1].arcLengthM);
+            EXPECT_LT(stamp.arcLengthM, planned[2].arcLengthM);
+            EXPECT_NEAR(stamp.direction[0], 0.6f, 1e-5f);
+            EXPECT_NEAR(stamp.direction[1], 0.8f, 1e-5f);
+            ++secondLegCount;
+        }
+    }
+    EXPECT_EQ(firstLegCount, 8);
+    EXPECT_EQ(secondLegCount, 8);
+
+    // Every authority and cosmetic piece across the linked chain shares the exact realized
+    // burn and damage state, and DecalStamps derives matching damage decals on both ends.
+    auto server = Server();
+    const auto deltas = storyline.place(server, defaults, chainSite, spline, flatGround);
+    ASSERT_EQ(deltas.size(), 2u);
+    const auto authNodes = storyline.authority(server, chainSite, spline);
+    const auto cosNodes = storyline.cosmetics(chainSite, spline, flatGround);
+    ASSERT_EQ(authNodes.size(), 3u);
+    ASSERT_EQ(cosNodes.size(), 3u);
+    ASSERT_EQ(authNodes[0].pieces.size(), 1u);
+    EXPECT_TRUE(authNodes[1].pieces.empty());
+    ASSERT_EQ(authNodes[2].pieces.size(), 2u);
+    for (const auto& resolved : authNodes) {
+        for (const auto& piece : resolved.pieces) {
+            EXPECT_EQ(piece.story[2], expectedStory[2]);
+            EXPECT_EQ(piece.story[4], expectedStory[4]);
+        }
+    }
+    for (const auto& resolved : cosNodes) {
+        ASSERT_FALSE(resolved.pieces.empty());
+        for (const auto& piece : resolved.pieces) {
+            EXPECT_EQ(piece.story[2], expectedStory[2]);
+            EXPECT_EQ(piece.story[4], expectedStory[4]);
+        }
+    }
+    const auto decals = Luminumbra::Materials::DecalManifest::LoadFile(
+        (std::filesystem::path(VIGNETTE_FIXTURES) / "story_stamps.json").string());
+    const auto campDecals = Luminumbra::Materials::PlaceStamps(
+        decals, "panel", 99, {}, ToStoryState(authNodes[0].pieces[0].story));
+    const auto wreckDecals = Luminumbra::Materials::PlaceStamps(
+        decals, "panel", 99, {}, ToStoryState(authNodes[2].pieces[0].story));
+    ASSERT_EQ(campDecals.size(), 2u);
+    ASSERT_EQ(wreckDecals.size(), campDecals.size());
+    for (std::size_t i = 0; i < campDecals.size(); ++i) {
+        EXPECT_EQ(campDecals[i].stampIndex, wreckDecals[i].stampIndex);
+        EXPECT_EQ(campDecals[i].slotIndex, wreckDecals[i].slotIndex);
+        EXPECT_EQ(campDecals[i].layer, wreckDecals[i].layer);
+        EXPECT_FLOAT_EQ(campDecals[i].weight, wreckDecals[i].weight);
+    }
+
+    // Explicit story override propagates uniformly across camp, drag_site, wreck, and traces.
+    StorylineSite floodedSite = chainSite;
+    floodedSite.ordinal = 6;
+    floodedSite.storyOverride = {0, 0, 0, 220, 0};
+    floodedSite.storyOverrideMask = {false, false, true, true, false};
+    auto floodedServer = Server();
+    ASSERT_EQ(storyline.place(floodedServer, defaults, floodedSite, spline, flatGround).size(), 2u);
+    const auto floodedAuth = storyline.authority(floodedServer, floodedSite, spline);
+    ASSERT_EQ(floodedAuth.size(), 3u);
+    ASSERT_EQ(floodedAuth[0].pieces.size(), 1u);
+    ASSERT_EQ(floodedAuth[2].pieces.size(), 2u);
+    EXPECT_EQ(floodedAuth[0].pieces[0].story[2], 0u);
+    EXPECT_EQ(floodedAuth[0].pieces[0].story[3], 220u);
+    EXPECT_EQ(floodedAuth[2].pieces[0].story[2], 0u);
+    EXPECT_EQ(floodedAuth[2].pieces[0].story[3], 220u);
+}
+
+TEST_F(StoryVignette, LinkedStorylineAuthorityReplicatesPersistsAndExcludesCosmetics) {
+    const auto sets = LoadVariationSets(variations.dump(), "camp", [&](const auto& part) {
+        return defaults.parts.contains({"camp", part}) || part == "fern" || part == "bark" ||
+               part == "pine";
+    });
+    auto docs = StorylineFixtureJson();
+    const auto loadChain = [&](const std::vector<Json>& list) {
+        std::vector<Vignette> items;
+        items.reserve(list.size());
+        for (const auto& doc : list) {
+            items.push_back(Vignette::Load(doc.dump(), sets));
+        }
+        return Storyline::Link(std::move(items));
+    };
+    const auto storyline = loadChain(docs);
+    const std::array<glm::dvec2, 2> spline{{{0.0, 0.0}, {60.0, 0.0}}};
+    const StorylineSite chainSite{812, 3, 9};
+    const auto supportFn =
+        [](SupportRule rule, std::string_view, PositionMm anchor) -> std::optional<PositionMm> {
+        anchor[1] = rule == SupportRule::Socket ? 1250 : 0;
+        return anchor;
+    };
+
+    auto server = Server();
+    const auto deltas = storyline.place(server, defaults, chainSite, spline, supportFn);
+    ASSERT_EQ(deltas.size(), 2u);
+    const auto live = storyline.authority(server, chainSite, spline);
+    const auto local = storyline.cosmetics(chainSite, spline, supportFn);
+
+    auto first = Server();
+    auto second = Server();
+    for (const auto& wire : deltas) {
+        ASSERT_TRUE(Apply(first, wire, defaults));
+        ASSERT_TRUE(Apply(second, wire, defaults));
+    }
+    Checkpoint saved;
+    ASSERT_TRUE(Compact(server, defaults, saved));
+    State late;
+    ASSERT_TRUE(Resolve(saved, defaults, server.identity, late));
+    for (const auto* replica : {&first, &second, &late}) {
+        EXPECT_EQ(replica->roots.size(), 3u);
+        EXPECT_EQ(storyline.authority(*replica, chainSite, spline), live);
+        EXPECT_EQ(Canonical(*replica), Canonical(server));
+    }
+
+    // Consumed wreck loot never respawns and support is not queried again.
+    ASSERT_EQ(live[2].pieces.size(), 2u);
+    const Id consumedId = live[2].pieces.front().persistentId;
+    const auto consumedIt =
+        std::ranges::find_if(late.roots, [&](const Record& rec) { return rec.id == consumedId; });
+    ASSERT_NE(consumedIt, late.roots.end());
+    consumedIt->decision = Decision::Consumed;
+    consumedIt->reason = 1;
+    consumedIt->components.clear();
+    Checkpoint afterLoot;
+    ASSERT_TRUE(Compact(late, defaults, afterLoot));
+    State reopened;
+    ASSERT_TRUE(Resolve(afterLoot, defaults, server.identity, reopened));
+    EXPECT_TRUE(storyline.place(reopened, defaults, chainSite, spline, {}).empty());
+    const auto remaining = storyline.authority(reopened, chainSite, spline);
+    ASSERT_EQ(remaining.size(), 3u);
+    EXPECT_EQ(remaining[0].pieces.size(), 1u);
+    EXPECT_EQ(remaining[2].pieces.size(), 1u);
+    EXPECT_NE(remaining[2].pieces.front().persistentId, consumedId);
+
+    // Stripping cosmetic slots from authority vignettes leaves wire deltas and checkpoint
+    // identical.
+    docs[0]["slots"].erase(docs[0]["slots"].begin() + 1);
+    docs[2]["slots"].erase(docs[2]["slots"].begin() + 2);
+    const auto strippedChain = loadChain(docs);
+    auto control = Server();
+    const auto strippedDeltas =
+        strippedChain.place(control, defaults, chainSite, spline, supportFn);
+    EXPECT_EQ(strippedDeltas, deltas);
+    Checkpoint strippedSaved;
+    ASSERT_TRUE(Compact(control, defaults, strippedSaved));
+    EXPECT_EQ(saved.index, strippedSaved.index);
+    EXPECT_EQ(saved.pages, strippedSaved.pages);
+    EXPECT_EQ(storyline.cosmetics(chainSite, spline, supportFn), local);
+
+    // Atomic placement failure: missing defaults for wreck's lantern leaves server untouched.
+    auto brokenDefaults = defaults;
+    for (const auto* part : {"lamp", "torch", "candle"}) {
+        brokenDefaults.parts.erase({"camp", part});
+    }
+    auto untouched = Server();
+    EXPECT_THROW((void)storyline.place(untouched, brokenDefaults, chainSite, spline, supportFn),
+                 std::invalid_argument);
+    EXPECT_EQ(Canonical(untouched), Canonical(Server()));
+}
+
+TEST_F(StoryVignette, LinkedStorylineRefusesBrokenLinksInvalidSchemaAndMalformedSplines) {
+    const auto sets = LoadVariationSets(variations.dump(), "camp", [&](const auto& part) {
+        return defaults.parts.contains({"camp", part}) || part == "fern" || part == "bark" ||
+               part == "pine";
+    });
+    const auto loadOne = [&](const Json& doc) {
+        return Vignette::Load(doc.dump(), sets);
+    };
+    const auto linkAll = [&](const std::vector<Json>& list) {
+        std::vector<Vignette> items;
+        items.reserve(list.size());
+        for (const auto& doc : list) {
+            items.push_back(loadOne(doc));
+        }
+        return Storyline::Link(std::move(items));
+    };
+
+    // Single-vignette closed schema negative controls.
+    {
+        auto bad = StorylineFixtureJson()[0];
+        bad["unexpected_root"] = 1;
+        EXPECT_THROW((void)loadOne(bad), std::invalid_argument);
+    }
+    {
+        auto bad = StorylineFixtureJson()[0];
+        bad["storyline"]["unknown_field"] = true;
+        EXPECT_THROW((void)loadOne(bad), std::invalid_argument);
+    }
+    {
+        auto bad = StorylineFixtureJson()[0];
+        bad["storyline"].erase("story_seed");
+        EXPECT_THROW((void)loadOne(bad), std::invalid_argument);
+    }
+    {
+        auto bad = StorylineFixtureJson()[0];
+        bad["storyline"]["order"] = true;
+        EXPECT_THROW((void)loadOne(bad), std::invalid_argument);
+    }
+    {
+        auto bad = StorylineFixtureJson()[0];
+        bad["storyline"]["order"] = 64;
+        EXPECT_THROW((void)loadOne(bad), std::invalid_argument);
+    }
+    {
+        auto bad = StorylineFixtureJson()[0];
+        bad["storyline"]["previous"] = "other";
+        EXPECT_THROW((void)loadOne(bad), std::invalid_argument);
+    }
+    {
+        auto bad = StorylineFixtureJson()[0];
+        bad["storyline"]["next"] = "burnt_camp";
+        EXPECT_THROW((void)loadOne(bad), std::invalid_argument);
+    }
+    {
+        auto bad = StorylineFixtureJson()[1];
+        bad["storyline"]["next"] = "burnt_camp";
+        EXPECT_THROW((void)loadOne(bad), std::invalid_argument);
+    }
+    {
+        auto bad = StorylineFixtureJson()[0];
+        bad["storyline"]["trace_stamps"] = {"drag", "drag"};
+        EXPECT_THROW((void)loadOne(bad), std::invalid_argument);
+    }
+    {
+        auto bad = StorylineFixtureJson()[0];
+        bad["storyline"]["story"]["burn"] = 1.5;
+        EXPECT_THROW((void)loadOne(bad), std::invalid_argument);
+    }
+
+    // Storyline linking negative controls.
+    {
+        const auto docs = StorylineFixtureJson();
+        EXPECT_THROW((void)linkAll({docs[0]}), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[1].erase("storyline");
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["storyline"]["story_seed"] = "other_raid";
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["id"] = "burnt_camp";
+        docs[2]["storyline"]["previous"] = "drag_site";
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["storyline"]["order"] = 3;
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[0]["storyline"]["next"] = "unknown_node";
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["storyline"]["previous"] = "unknown_node";
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[0]["storyline"]["next"] = "burnt_wreck";
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["storyline"]["next"] = "burnt_camp";
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["storyline"]["trace_stamps"] = {"drag"};
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["storyline"]["story"] = {{"burn", 0.1}};
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["storyline"]["story_jitter"] = {{"burn", 0.5}};
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+
+    // Spline and site validation negative controls.
+    const auto validChain = linkAll(StorylineFixtureJson());
+    const StorylineSite chainSite{812, 3, 1};
+    const std::array<glm::dvec2, 1> tooShort{{{0.0, 0.0}}};
+    const std::array<glm::dvec2, 2> coincident{{{5.0, 5.0}, {5.0, 5.0}}};
+    const std::array<glm::dvec2, 2> nonFinite{
+        {{0.0, 0.0}, {std::numeric_limits<double>::quiet_NaN(), 10.0}}};
+    const std::array<glm::dvec2, 2> goodSpline{{{0.0, 0.0}, {20.0, 0.0}}};
+    EXPECT_THROW((void)validChain.plan(chainSite, tooShort), std::invalid_argument);
+    EXPECT_THROW((void)validChain.plan(chainSite, coincident), std::invalid_argument);
+    EXPECT_THROW((void)validChain.plan(chainSite, nonFinite), std::invalid_argument);
+    EXPECT_THROW((void)validChain.plan(StorylineSite{812, 0, 1}, goodSpline),
+                 std::invalid_argument);
+    EXPECT_THROW((void)validChain.traceStamps(chainSite, goodSpline, Support, 0.0),
+                 std::invalid_argument);
+    EXPECT_THROW((void)validChain.traceStamps(chainSite, goodSpline, Support, 100.0),
+                 std::invalid_argument);
 }
 } // namespace
