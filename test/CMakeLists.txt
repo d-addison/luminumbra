@@ -1120,6 +1120,15 @@ target_include_directories(soundscape_test PRIVATE ../include ../src)
 target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
 
+# Deterministic offline/real-time HRTF binaural spatializer (CPU-only, GL-free, no audio device).
+add_executable(hrtf_spatializer_test
+    audio/hrtf_spatializer_test.cpp
+    ../src/luminumbra_client/audio/HrtfSpatializer.cpp
+)
+target_include_directories(hrtf_spatializer_test PRIVATE ../include ../src)
+target_link_libraries(hrtf_spatializer_test PRIVATE gtest_main glm::glm)
+luminumbra_configure_first_party_target(hrtf_spatializer_test)
+
 # world-dressing placement determinism. Compiles the
 # extracted client-side WorldDressing.cpp directly (it depends only on
 # luminumbra_common's DeterministicRng / plant-genome / creature-build headers +
@@ -3427,6 +3436,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
     soundscape_test
+    hrtf_spatializer_test
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).
