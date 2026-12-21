@@ -9,7 +9,9 @@
 
 #include "authoring/KitJson.h"
 #include "authoring/PrefabDigest.h"
+#include "core/FilesystemPath.h"
 #include "core/IntegerPrimitives.h"
+#include "persistence/PublicationFilesystem.h"
 
 namespace Luminumbra::Persistence {
 
@@ -634,12 +636,13 @@ bool pin_valid(std::string_view pin) {
 }
 
 std::string read_bounded_kit_file(const std::filesystem::path& path, std::size_t limit) {
-    if (std::filesystem::is_symlink(path) || !std::filesystem::is_regular_file(path) ||
-        std::filesystem::file_size(path) > limit) {
+    const auto status = PublicationFilesystem::symlink_status(path);
+    if (PublicationFilesystem::is_symlink(status) ||
+        !PublicationFilesystem::is_regular_file(status)) {
         throw std::invalid_argument("missing, linked, nonregular or oversized " +
                                     path.filename().string());
     }
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(Luminumbra::Filesystem::NativeFilePath(path), std::ios::binary);
     std::string bytes(limit + 1, '\0');
     input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     bytes.resize(static_cast<std::size_t>(input.gcount()));
@@ -674,10 +677,11 @@ bool load_installed_fractures(const std::filesystem::path& root,
                 throw std::invalid_argument("invalid kit identity");
             }
             const auto directory = installed / key / digest;
-            if (!fs::exists(directory)) {
+            if (!PublicationFilesystem::exists(directory)) {
                 continue;
             }
-            if (fs::is_symlink(installed / key) || fs::is_symlink(directory)) {
+            if (PublicationFilesystem::is_symlink(installed / key) ||
+                PublicationFilesystem::is_symlink(directory)) {
                 throw std::invalid_argument("linked kit directory");
             }
             const auto read = [&](const std::string& name, std::size_t limit) {
@@ -689,7 +693,7 @@ bool load_installed_fractures(const std::filesystem::path& root,
                 }
                 for (const auto& part : fs::path(name)) {
                     path /= part;
-                    if (part == ".." || part == "." || fs::is_symlink(path)) {
+                    if (part == ".." || part == "." || PublicationFilesystem::is_symlink(path)) {
                         throw std::invalid_argument("invalid kit member path");
                     }
                 }
