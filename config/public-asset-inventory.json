@@ -1,6 +1,13 @@
 {
   "files": [
     {
+      "bytes": 3593,
+      "license": "MIT",
+      "path": "data/audio/acoustic_materials.json",
+      "sha256": "899386ff5bd0b370e80421c9973f6fe7a528473ca82e5b1796f8d087e3f52f94",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 547,
       "license": "MIT",
       "path": "data/audio/music.bank.json",
