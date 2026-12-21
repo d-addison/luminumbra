@@ -1331,6 +1331,7 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
 - [Performance measurement](performance.md) for relative regression gates.
 - [Visual regression](visual-regression.md) for capture evidence.
 - [SHIELD SDF contract](shield/sdf-contract.md) for terrain invariants.
+- [Support and crash reporting](support-and-crash-reporting.md) for the crash report flow, local diagnostic log bundle layout, privacy guarantees, and `1.x` support/EOL policy.
 
 ## Shipping defaults
 

@@ -2110,6 +2110,12 @@ if(BUILD_TESTING)
     set_tests_properties(DocumentationLinkValidatorContract
         PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
     add_test(
+        NAME SupportFlowContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_support_flow_contract.py")
+    set_tests_properties(SupportFlowContract
+        PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
+    add_test(
         NAME ClientHiddenWindowLintContract
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_client_hidden_window.py")

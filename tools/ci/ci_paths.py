@@ -114,6 +114,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_acceptance_matrix.py",
     "tools/ci/test_check_v03_receipt.py",
     "tools/ci/test_check_docs.py",
+    "tools/ci/test_support_flow_contract.py",
     "tools/ci/test_check_client_hidden_window.py",
     "tools/ci/test_check_workflow_trusted_checkout.py",
     "tools/ci/test_changed_tus.py",
