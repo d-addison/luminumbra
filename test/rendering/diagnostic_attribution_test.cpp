@@ -2303,9 +2303,9 @@ TEST_F(DiagnosticAttributionGl, StoryCoverageFollowsExposureAndWorldHeight) {
     }
     SurfaceWeatherFrame shelter;
     shelter.profiles["matte_dielectric"] = glm::vec4(0);
-    shelter.roof = {-1, -6, 1, 1};
+    shelter.local.roof = {-1, -6, 1, 1};
     for (int i = 0; i < 4; ++i) {
-        shelter.heights[i] = glm::vec4(4);
+        shelter.local.heights[i] = glm::vec4(4);
     }
     ctx_.surface_weather = &shelter;
     EXPECT_EQ(render({.age = 255}), plain);

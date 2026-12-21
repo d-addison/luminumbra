@@ -347,7 +347,9 @@ TEST(RequestedSubHashes, StreamedChecksumsKeepPinnedWorldAndSubHashes) {
                                                       Mask::All,
                                                       &combined_work);
         ASSERT_TRUE(result.capture.has_value());
-        const auto& capture = result.capture.value();
+        if (!result.capture)
+            return;
+        const auto& capture = *result.capture;
         EXPECT_EQ(capture.streamed, world);
         EXPECT_EQ(capture.chunk, world);
         ExpectSelected(capture.sub, sub, Mask::All);
