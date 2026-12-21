@@ -64,6 +64,12 @@ Malformed and future values also fail admission before chunk decoding or
 replacement. No migration is available. The snapshot index, LMR1 payloads,
 water debt and scheduler cursor encodings stay unchanged.
 
+The `luminumbra.plants.v2` member in `chunks/region/plant-entities.json` has its
+own revision. Its `authority_revision` field must equal `kPlantEnvelopeRevision`
+(24) in both region modes. This revision changes only when the plant snapshot
+layout or semantics change. The loader still checks world metadata and the
+manifest before loading plants.
+
 ### Terrain presets and metadata
 
 `generation_params.terrain.shaping.enabled` and
