@@ -39,6 +39,8 @@ struct Policy {
     Adoption adoption = Adoption::NewOnly;
     bool operator==(const Policy&) const = default;
 };
+// Opt in to the extra section descriptor without changing existing checkpoint headers.
+inline constexpr std::uint32_t kStoryCapability = 1u << 31;
 struct Identity {
     std::string authority, baseline, simulation, scripts;
     std::uint32_t capabilities{};
@@ -91,7 +93,8 @@ enum class Tag : std::uint16_t {
     Behaviour,  // stream, RNG counter, disabled reason, last consumed sequence
     Timer,      // due, event
     Pending,    // due, event, sequence, actor, argument
-    Cursor      // transaction, event, work
+    Cursor,     // transaction, event, work
+    Story       // packed UNORM8 age, neglect, burn, flood line, damage (low byte first)
 };
 using Row = std::vector<std::uint64_t>;
 using Section = std::map<std::uint32_t, Row>;

@@ -1,0 +1,32 @@
+{
+  "schema": "luminumbra.vignette.v1",
+  "kit_id": "camp",
+  "id": "abandoned_camp",
+  "row_step": 18,
+  "slots": [
+    {
+      "id": "cache", "pool": "supply", "class": "authority", "support": "ground",
+      "count": [1, 1], "cycle_stride": 1, "position": [1, 0, 0], "yaw": 0,
+      "position_jitter": [0.25, 0, 0.25], "yaw_jitter": 20,
+      "story": {"age": 0.5, "neglect": 1, "burn": 0, "flood_line": 0.2, "damage": 0.6},
+      "story_jitter": {"age": 0.1}, "trace_stamps": ["drag"], "loot_hook": "rations"
+    },
+    {
+      "id": "lantern", "pool": "gear", "class": "authority", "support": "socket",
+      "probability": 1, "cycle_stride": 3, "position": [2, 1, 0], "yaw": 0
+    },
+    {
+      "id": "leaves", "pool": "litter", "class": "cosmetic", "support": "ground",
+      "count": [1, 1], "cycle_stride": 9, "position": [-1, 0, 0], "yaw": 0,
+      "position_jitter": [0.5, 0, 0.5], "trace_stamps": ["dirt"]
+    },
+    {
+      "id": "moss", "pool": "litter", "class": "cosmetic", "support": "surface",
+      "count": [1, 1], "cycle_stride": 27, "position": [0, 1, 1], "yaw": 0
+    },
+    {
+      "id": "stones", "pool": "litter", "class": "cosmetic", "support": "ground",
+      "count": [1, 1], "cycle_stride": 81, "position": [0, 0, -1], "yaw": 0
+    }
+  ]
+}

@@ -2972,9 +2972,12 @@ target_link_libraries(eventbus_order_gate_test PRIVATE
 add_executable(prop_foundations_test
     common/PropIslandFoundation_test.cpp
     common/PropStateFoundation_test.cpp
+    common/Vignette_test.cpp
     common/PropModFoundation_test.cpp
 )
 target_link_libraries(prop_foundations_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(prop_foundations_test PRIVATE
+    VIGNETTE_FIXTURES="${CMAKE_SOURCE_DIR}/test/fixtures/world_content")
 luminumbra_configure_first_party_target(prop_foundations_test)
 luminumbra_pin_fp_determinism(prop_foundations_test)
 
