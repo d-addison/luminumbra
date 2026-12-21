@@ -174,6 +174,42 @@ needs no installed bundle. Admission without a parts library refuses every
 render reference. The developer [kit browser](@ref developer-kit-browser)
 uses the same join to place a selected prop.
 
+## Session kit residency {#parts-kit-residency}
+
+The client kit browser admits up to **16 kits**, **512 MiB per kit** and
+**1 GiB total**. All three limits are inclusive. This leaves seven slots
+after one culture kit for each of nine biomes, subject to the byte limits.
+Each installed bundle key occupies one slot, including each independently
+selectable bundle of a split kit. Missing installations consume no slots.
+
+On a scan, `KitBrowser::Load` considers installed keys in ascending lexical
+order. A kit that would exceed any limit gets a refusal naming the key, kit
+ID and limit. It consumes no space, so a later, smaller kit may still fit.
+There is no automatic eviction. Selecting a refused key leaves the displayed
+part intact. An explicit reload replaces the list and clears the preview
+only after a complete scan. Invalid pins abort the refresh and preserve the
+previous list. Every scan rechecks member sizes and SHA-256 digests, including
+the manifest and each GLB. Reinstalling the same pins requires identical bytes.
+
+The reservation covers the following payloads before preview selection.
+
+- Count the exact stored bytes of each GLB member once, including fracture
+  meshes and every LOD. Several parts can reference the same member.
+- Add four bytes per texel for every embedded PNG or KTX2 image at every
+  mip through 1×1. Halve each dimension independently, rounding down with a
+  minimum of one. This budgets the RGBA8 fallback even for compressed maps.
+- For each distinct material library SHA-256 in the kit, add the full
+  pinned array size, 12 bytes per texel per entry for the three RGBA layers.
+  Sharing across kits earns no discount.
+
+The [kit browser](@ref developer-kit-browser) reports attempted, loaded and
+refused kits and bytes for the last completed scan. Peak kits and peak bytes
+are independent high marks across scans in the session. Select a bundle for
+its GLB and texture breakdown. These are admission reservations. They exclude
+temporary validation buffers, metadata, driver allocations and draws retained
+by the host after placement. The `KitBrowserModel` test exercises the
+seventeenth request, byte boundaries and reload with identical pins.
+
 ## Fetch and test
 
 From the checkout with a configured release tree, run

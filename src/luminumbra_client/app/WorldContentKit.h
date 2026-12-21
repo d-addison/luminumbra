@@ -117,6 +117,12 @@ struct KitLibrarySlot {
     std::string name, pin, id, strip, finish;
 };
 
+struct KitGlbUsage {
+    std::uint64_t glbBytes = 0;
+    std::uint64_t textureBytes = 0; // Embedded images, charged as complete RGBA8 mip chains.
+    std::uint32_t textureEdge = 0;
+};
+
 struct WorldContentKit {
     static constexpr int materialVersion = 1;
     static constexpr int acousticVersion = 1;
@@ -124,6 +130,7 @@ struct WorldContentKit {
     std::string kitId;
     KitBundle bundle;                              // {0,1} unless a v2 kit is split.
     std::map<std::string, std::string> glbDigests; // GLB key to sha256, for bundle merging.
+    std::map<std::string, KitGlbUsage> glbUsage;   // Once per member, including fracture meshes.
     // Taken from the pinned GLB, independent of any compiled cache receipt.
     std::map<std::string, std::vector<KitLibrarySlot>> librarySlots;
     std::map<std::string, KitPart> parts;

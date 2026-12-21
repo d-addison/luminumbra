@@ -178,14 +178,11 @@ struct Maps {
                 "matlib.albedo");
     }
 };
-} // namespace
 
-MaterialLibrary MaterialLibrary::Load(const Path& directory,
-                                      const std::string& manifest_sha256,
-                                      const Path& physical_registry) {
+Json ReadManifest(const Path& directory, const std::string& manifest_sha256) {
     const auto raw = Read(directory / "matlib.json", 1 << 20, "matlib.pin");
     Require(Sha256(raw) == manifest_sha256, "matlib.pin");
-    const auto doc = Document(raw);
+    auto doc = Document(raw);
     Fields(doc, {"schema", "version", "edge", "materials"});
     Require(doc.at("schema") == "luminumbra.matlib.v1" && doc.at("version").is_string() &&
                 Version(doc.at("version").get_ref<const std::string&>()),
@@ -198,6 +195,25 @@ MaterialLibrary MaterialLibrary::Load(const Path& directory,
     Require(std::has_single_bit(edge) && rows.is_array() && !rows.empty() && rows.size() <= 63 &&
                 rows.size() * pixels <= (1u << 24),
             "matlib.extent");
+    return doc;
+}
+} // namespace
+
+std::uint64_t MaterialLibrary::TextureBytes(const Path& directory,
+                                            const std::string& manifest_sha256) {
+    const auto doc = ReadManifest(directory, manifest_sha256);
+    const auto edge = doc.at("edge").get<std::uint64_t>();
+    // One base colour layer and two data layers per entry in StaticTextureArray.
+    return 12 * edge * edge * doc.at("materials").size();
+}
+
+MaterialLibrary MaterialLibrary::Load(const Path& directory,
+                                      const std::string& manifest_sha256,
+                                      const Path& physical_registry) {
+    const auto doc = ReadManifest(directory, manifest_sha256);
+    const auto edge = doc.at("edge").get<std::uint32_t>();
+    const std::size_t pixels = edge * edge;
+    const auto& rows = doc.at("materials");
     const auto registry = Materials::PhysicalMaterialRegistry::Parse(
         Text(Read(physical_registry, Materials::kMaxPhysicalMaterialBytes, "matlib.physical")));
     const auto classes = Json::parse(Kit::kFinishTable).at("classes");

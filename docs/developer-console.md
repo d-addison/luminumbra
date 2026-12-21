@@ -200,7 +200,9 @@ when selected. Glass needs a transparent mesh draw to preserve its blending.
 
 In a loaded world, open F1 and enter `widget show assets.kits`. Choose a
 bundle and a part, for example **atlas-fixture-v1** and **fern**.
-**Reload pinned kits** rescans the cache. Select an LOD to force it at any
+**Reload pinned kits** rescans the cache. The [session limits](@ref parts-kit-residency)
+apply before selection. The panel lists refused keys and shows the selected
+bundle's GLB and texture bytes. Select an LOD to force it at any
 distance. Drag **Rotation** to turn the part in front of the camera under
 the current lighting. **Finish classes** colours material slots to match the
 legend. **Bounds and pivot** draws a cyan world-space box and an orange

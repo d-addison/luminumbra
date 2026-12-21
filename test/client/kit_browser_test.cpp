@@ -16,6 +16,7 @@
 namespace {
 using namespace Luminumbra;
 using Client::App::KitBrowser;
+using Client::App::KitResidency;
 namespace fs = std::filesystem;
 const fs::path fixture = KIT_BROWSER_FIXTURE;
 
@@ -37,6 +38,9 @@ TEST(KitBrowser, ListsPinnedManifestsAndPerLodFinishes) {
     ASSERT_EQ(browser.Kits().size(), 2u);
     const auto& atlas = browser.Kits().at("atlas-fixture-v1");
     EXPECT_EQ(atlas.manifest.kitId, "atlas");
+    // Fourteen parts share the same pair of pinned GLBs.
+    EXPECT_EQ(atlas.glbBytes, 932u + 896u);
+    EXPECT_EQ(atlas.textureBytes, 0u);
     EXPECT_EQ(atlas.manifest.parts.size(), 14u);
     EXPECT_EQ(atlas.manifest.parts.at("fern").lodGlbs,
               (std::vector<std::string>{"near.glb", "far.glb"}));
@@ -48,6 +52,91 @@ TEST(KitBrowser, ListsPinnedManifestsAndPerLodFinishes) {
     EXPECT_THROW(browser.Select("salvage-v1", "glass_cup"), std::invalid_argument);
     EXPECT_THROW(browser.Select("atlas-fixture-v1", "tin_cup"), std::out_of_range);
     EXPECT_FALSE(browser.Active());
+}
+
+TEST(KitBrowser, RefusesTheFirstKitBeyondCapacityAndKeepsThePreview) {
+    const auto root = fixture / "residency";
+    const auto pins = nlohmann::json::parse(std::ifstream(root / "pins.json"));
+    ASSERT_EQ(pins.size(), KitResidency::maxKits + 1);
+    const auto& members = pins.at("culture-00-v1").at("members");
+    std::uint64_t glbBytes = 0;
+    for (const auto& [name, member] : members.items()) {
+        if (name.ends_with(".glb"))
+            glbBytes += member.at("size").get<std::uint64_t>();
+    }
+    // The fracture map has three mip levels, 4x2, 2x1 and 1x1.
+    constexpr auto textureBytes = 4u * (8 + 2 + 1);
+    const auto bytes = glbBytes + textureBytes;
+    KitBrowser browser;
+    const auto scan = [&] {
+        browser.Load(root,
+                     root / "installed",
+                     fixture / "cache",
+                     fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common");
+    };
+    scan();
+    ASSERT_EQ(browser.Kits().size(), KitResidency::maxKits);
+    EXPECT_FALSE(browser.Kits().contains("culture-16-v1"));
+    const auto& first = browser.Kits().at("culture-00-v1");
+    EXPECT_EQ(first.glbBytes, glbBytes);
+    EXPECT_EQ(first.textureBytes, textureBytes);
+    const auto pin = first.pin;
+    const auto digests = first.manifest.glbDigests;
+    const auto& report = browser.Residency();
+    EXPECT_EQ(report.attempted.kits, pins.size());
+    EXPECT_EQ(report.attempted.bytes, pins.size() * bytes);
+    EXPECT_EQ(report.loaded.kits, KitResidency::maxKits);
+    EXPECT_EQ(report.loaded.bytes, KitResidency::maxKits * bytes);
+    EXPECT_EQ(report.refused.kits, 1u);
+    EXPECT_EQ(report.refused.bytes, bytes);
+    EXPECT_EQ(report.peak.kits, KitResidency::maxKits);
+    EXPECT_EQ(report.peak.bytes, KitResidency::maxKits * bytes);
+    const auto& reason = report.diagnostics.at("culture-16-v1");
+    EXPECT_NE(reason.find("culture_16"), std::string::npos);
+    EXPECT_NE(reason.find("kit count limit"), std::string::npos);
+    browser.Select("culture-00-v1", "tin_cup");
+    const auto preview = browser.Frame(glm::dmat4(1), 0, false);
+    EXPECT_THROW(browser.Select("culture-16-v1", "tin_cup"), std::invalid_argument);
+    EXPECT_EQ(browser.Frame(glm::dmat4(1), 0, false).draws, preview.draws);
+
+    Load(browser);
+    EXPECT_EQ(browser.Residency().loaded.kits, 2u);
+    EXPECT_EQ(browser.Residency().refused.kits, 0u);
+    EXPECT_EQ(browser.Residency().peak.kits, KitResidency::maxKits);
+    EXPECT_EQ(browser.Residency().peak.bytes, KitResidency::maxKits * bytes);
+    scan();
+    const auto& reloaded = browser.Kits().at("culture-00-v1");
+    EXPECT_EQ(reloaded.pin, pin);
+    EXPECT_EQ(reloaded.manifest.glbDigests, digests);
+    EXPECT_EQ(browser.Residency().loaded.bytes, KitResidency::maxKits * bytes);
+}
+
+TEST(KitBrowser, ChecksBothByteLimitsBeforeReservingSpace) {
+    KitResidency report;
+    Client::App::BrowserKit kit;
+    kit.manifest.kitId = "coast";
+    kit.glbBytes = 1;
+    kit.textureBytes = KitResidency::maxKitBytes;
+    EXPECT_FALSE(report.Admit("oversized", kit));
+    EXPECT_NE(report.diagnostics.at("oversized").find("per-kit byte limit"), std::string::npos);
+    EXPECT_EQ(report.loaded.kits, 0u);
+    EXPECT_EQ(report.peak.bytes, 0u);
+    --kit.textureBytes;
+    ASSERT_TRUE(report.Admit("east", kit));
+    ASSERT_TRUE(report.Admit("west", kit));
+    EXPECT_EQ(report.loaded.bytes, KitResidency::maxBytes);
+    kit.textureBytes = 0;
+    EXPECT_FALSE(report.Admit("south", kit));
+    EXPECT_NE(report.diagnostics.at("south").find("session byte limit"), std::string::npos);
+    EXPECT_EQ(report.attempted.kits, 4u);
+    EXPECT_EQ(report.loaded.kits, 2u);
+    EXPECT_EQ(report.refused.kits, 2u);
+    EXPECT_EQ(report.refused.bytes, KitResidency::maxKitBytes + 2);
+    EXPECT_EQ(report.peak.bytes, KitResidency::maxBytes);
+    kit.textureBytes = UINT64_MAX;
+    EXPECT_FALSE(report.Admit("overflow", kit));
+    EXPECT_EQ(report.loaded.bytes, KitResidency::maxBytes);
+    EXPECT_EQ(report.attempted.bytes, UINT64_MAX);
 }
 
 TEST(KitBrowser, RejectsAlteredPinsAndMismatchedGenerations) {
@@ -64,6 +153,17 @@ TEST(KitBrowser, RejectsAlteredPinsAndMismatchedGenerations) {
     EXPECT_THROW(browser.Load(invalid, fixture / "installed", fixture / "cache", data),
                  std::invalid_argument);
     EXPECT_TRUE(browser.Kits().empty());
+    Load(browser);
+    browser.Select("salvage-v1", "tin_cup");
+    const auto original = browser.Frame(glm::dmat4(1), 0, false);
+    const auto loadedBytes = browser.Residency().loaded.bytes;
+    auto stale = nlohmann::json::parse(std::ifstream(fixture / "library/pins.json"));
+    stale.at("salvage-v1").at("members").at("near.glb").at("sha256") = std::string(64, '0');
+    std::ofstream(invalid / "pins.json") << stale;
+    EXPECT_THROW(browser.Load(invalid, fixture / "installed", fixture / "cache", data),
+                 std::invalid_argument);
+    EXPECT_EQ(browser.Residency().loaded.bytes, loadedBytes);
+    EXPECT_EQ(browser.Frame(glm::dmat4(1), 0, false).draws, original.draws);
     auto index = nlohmann::json::parse(std::ifstream(fixture / "cache/index.json"));
     const auto& members = pins.at("salvage-v1").at("members");
     auto& nearEntry = index.at(members.at("near.glb").at("sha256").get<std::string>());
@@ -377,6 +477,8 @@ void LoadTrim(KitBrowser& browser, const fs::path& cache) {
 TEST(KitBrowser, LibraryLodsSharePixelsAndFinishOverlayIsTemporary) {
     KitBrowser browser;
     LoadTrim(browser, materials / "cache");
+    // Rail and bead share one pack with two 8x8 entries and three RGBA layers per entry.
+    EXPECT_EQ(browser.Kits().at("trim-kit-v1").textureBytes, 2u * 8 * 8 * 12);
     browser.Select("trim-kit-v1", "trim");
     const auto rail = browser.Frame(glm::dmat4(1), 30, false);
     ASSERT_EQ(rail.draws->draws.size(), 1u);
