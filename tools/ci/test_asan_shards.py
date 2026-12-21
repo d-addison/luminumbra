@@ -84,7 +84,7 @@ class AsanShardTests(unittest.TestCase):
 
     def test_live_width_covers_exactly_once_colocates_suites_and_merges_every_shard(self):
         shards._shared.SHARD_COUNTS["asan"] = LIVE_ASAN_SHARDS
-        self.assertEqual(LIVE_ASAN_SHARDS, 5)
+        self.assertEqual(LIVE_ASAN_SHARDS, 8)
         self.names += ["AmbientDeterminismReceipt.First", "AmbientDeterminismReceipt.Second",
                        *(f"ordinary-{index}" for index in range(12))]
         self.tests = [test(name) for name in self.names]
