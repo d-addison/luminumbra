@@ -1120,6 +1120,15 @@ target_include_directories(soundscape_test PRIVATE ../include ../src)
 target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
 
+# Truthful audio settings and device-change recovery without a client or audio device.
+add_executable(audio_device_recovery_test
+    audio/audio_device_recovery_test.cpp
+    ../src/luminumbra_client/audio/AudioDeviceRecovery.cpp
+)
+target_include_directories(audio_device_recovery_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(audio_device_recovery_test PRIVATE gtest_main nlohmann_json)
+luminumbra_configure_first_party_target(audio_device_recovery_test)
+
 # world-dressing placement determinism. Compiles the
 # extracted client-side WorldDressing.cpp directly (it depends only on
 # luminumbra_common's DeterministicRng / plant-genome / creature-build headers +
@@ -3427,6 +3436,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
     soundscape_test
+    audio_device_recovery_test
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).
