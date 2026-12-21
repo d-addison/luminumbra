@@ -493,19 +493,37 @@ index counts after simplification and requires `base_color_space` to be
 `"srgb"` (existing v1 companions use the same implicit sRGB convention as
 the pinned source maps). Library LODs require an unmodified reference mesh,
 so omit `--max-tris` and `--bake-wear`. Use a fresh output directory and
-publish only a successful conversion. Load one
-`Rendering::MaterialLibrary` per pinned generation with `Load(directory,
-manifest_sha256, physical_registry)`. Call `LoadPart(mesh, instance)` to
-obtain identity-placed static draws and retain those draws for reuse.
-Apply placement, bounds and inverse transpose as for any static snapshot.
-`Resolve(id, strip)` exposes the shared material, finish and physical ID.
-No file access takes place during draw submission. The first use uploads
-two arrays per generation. Base colour retains its original sRGB bytes in
-`GL_SRGB8_ALPHA8` so sampling decodes RGB to linear light before filtering.
-Normal and ORM occupy consecutive `GL_RGBA8` layers with linear height in
-normal alpha. Subsequent snapshots reuse both arrays while resident.
-The placement system remains responsible for submitting the snapshot.
-Kit placement does not route parts through the library yet.
+publish only a successful conversion.
+
+For installed kits that use shared materials, supply the reviewed directory
+and SHA-256 of its `matlib.json` when preparing the browser cache.
+
+```sh
+python3 -B tools/assets/prepare_kit_browser.py --processor build/release/bin/asset_processor \
+  --matlib "$lib" "$pin"
+```
+
+One preparation run accepts one library generation alongside ordinary LODs.
+The tool validates the physical slots against `data/common/physical_materials.json`
+and stages the pack once under `matlib/<pin>` in the cache. Each linked LOD
+keeps the native compiler's `part.lmesh` and `part.lmesh.matlib.json` together
+under `parts/<GLB digest>/<companion digest>`. The companion binds the mesh
+digest and ordered index ranges to material IDs and optional strips.
+
+The browser reads the expected slots from the installed, pinned GLB. At
+selection it loads the pack once per pin with `MaterialLibrary::Load` and
+resolves the range draws with `LoadPart`. A missing receipt, stale companion,
+unknown entry, invalid strip or physical mismatch refuses selection before
+the host can spawn anything. A `matlib.*` diagnostic identifies the failed
+check. Restore the reviewed inputs, prepare a fresh cache and reload the kits.
+
+Preview and placement share immutable meshes and materials. `Resolve(id, strip)`
+exposes the shared material, finish and physical ID. Draw submission does no
+file I/O. The first use uploads two arrays per generation. Base colour retains
+its original sRGB bytes in `GL_SRGB8_ALPHA8` so sampling decodes RGB to linear
+light before filtering. Normal and ORM occupy consecutive `GL_RGBA8` layers
+with linear height in normal alpha. Later draws reuse both resident arrays, and
+a generation switch can require a new binding.
 
 To reproduce offline with synthetic content, use a clean working directory
 under `build` and the fixture-only pin in the `fixtures` section.
@@ -521,5 +539,10 @@ With testing and `LUMINUMBRA_ENABLE_STATIC_PREVIEW` enabled on Linux, build
 The test compiles a generated GLB, counts the driver's array uploads and
 bindings for 16 parts and reads mean linear colour and roughness from the
 production G-buffer under llvmpipe. A dark gradient checks linear sampling
-precision directly from the bound array before G-buffer quantization.
-Repeat the producer and appearance checks on real art before promotion.
+precision directly from the bound array before G-buffer quantization. With Xvfb
+available, build `kit_browser_test` and run `KitBrowserModel` and
+`KitBrowserCapture` for the placement path. The capture compares a placed trim
+strip against the same geometry with ordinary PBR factors. Coverage must match
+exactly. Each covered pixel allows one 8-bit step for linear albedo and
+roughness and two steps for display RGB. Repeat the producer and appearance
+checks on real art before promotion.

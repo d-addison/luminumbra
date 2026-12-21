@@ -221,6 +221,8 @@ int main(int argc, char** argv) {
                                  "glass_oit.frag",
                                  "volumetric_lighting.vert",
                                  "glass_oit_resolve.frag",
+                                 "prop_variation.glsl",
+                                 "static_wear.glsl",
                                  "surface_weather.glsl",
                                  "far_world_position.glsl",
                                  "gbuffer_finish.glsl",

@@ -2011,6 +2011,7 @@ public:
     void set_canopy_variants(const Client::App::WorldContentKit& kit,
                              const std::string& anchor,
                              std::vector<Canopy> trees);
+    float tree_height_bound() const;
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
         return m_treeImpostorsEnabled && m_treeImpostorCoverage.usable();

@@ -57,6 +57,8 @@ comes from the material) and is exempt from biome binding. `prop` carries:
 - `mass_g`: integer grams, 1 to 10 000 000.
 - `material_id`, plus optional `material_slots` mapping GLB material names to
   material IDs (1 to 16 slots).
+- Optional `variation` sets [per-instance appearance ranges](@ref prop-kit-variation)
+  for the whole part, across its material slots and LODs.
 - `proxies`: 1 to 8 collision proxies (box, sphere, capsule or convex hull). The cap
   matches the body controller's 8 structural shapes per body; with 16 held-volume
   casts that is at most 128 candidate pairs per held item. A hull has 4 to 32
@@ -76,6 +78,73 @@ same `kit_id`; `LoadAssetKit` loads one and `MergeKitBundles` joins them.
 binding needs every part. The loader takes a `KitLoadOptions` resolver for material
 IDs, so a prop with no resolver is refused. `tools/assets/asset_kit.py` mirrors the
 loader and its refusal messages; a parity test keeps them aligned.
+
+## Shared variation sets {#prop-kit-variation-sets}
+
+An optional variation sidecar (`docs/schemas/variation-set.v1.schema.json`) binds
+names in several consumers to the same ordered pool of kit parts. Load it with
+`WorldContentKit::loadVariationSets` after admitting the complete kit or merging
+its bundles. It works with both asset kit versions. The sidecar is separate
+from the manifest and its digest. Kits without it keep their existing choices.
+A failed reload leaves the previous bindings intact.
+
+```json
+{
+  "schema": "luminumbra.variation_set.v1",
+  "kit_id": "atlas",
+  "sets": [{
+    "id": "understory",
+    "pool": [{"part": "fern", "weight": 0.5}, {"part": "moss", "weight": 1.5}],
+    "tint_ramp": [[0, 0.35, 0.15], [0.75, 1, 0.5]],
+    "wear_range": [0, 1],
+    "scale_range": [0.8, 1.2],
+    "season_ramp": [0.5, 1, 0.75, 0]
+  }],
+  "bindings": {
+    "cover": {"fern": "understory"},
+    "canopy": {"fixture_oak": "understory"},
+    "vignette_slots": {"bank_edge": "understory"},
+    "loot": {"forage": "understory"},
+    "soundscape": {"forest": "understory"}
+  }
+}
+```
+
+All four top-level keys and all fields of each set and pool entry are required.
+Only the five binding groups shown above are allowed, each optional. All names
+use the kit ID syntax. The kit ID must match. Duplicate JSON keys, extra fields,
+unknown references and non-finite numbers fail admission.
+
+| Field | Contract |
+| --- | --- |
+| `sets` | One or more sets with unique IDs |
+| `pool` | One or more distinct kit part IDs in selection order. Relative weights are nonnegative with a finite, positive sum. Zero keeps the part in the pool but disables selection. |
+| `tint_ramp` | Two linear RGB endpoints with channels in [0, 1] |
+| `wear_range` | Minimum and maximum wear in [0, 1], in ascending order or equal |
+| `scale_range` | Minimum and maximum scale multipliers in [0.01, 10], in ascending order or equal |
+| `season_ramp` | Four intensity samples in [0, 1] in spring, summer, autumn, winter order |
+
+Each binding maps a consumer key to a set ID. For example,
+`kit.variations.vignetteSlots.at("bank_edge")`, `kit.variations.loot.at("forage")`
+and `kit.variations.soundscape.at("forest")` share one immutable set.
+Use `pool->select(seed).part` to resolve a part and look up its event in
+`PartSounds` for a soundscape. Ramps are presentation metadata. Cosmetic picks
+never consume simulation RNG, change inventory or enter authority hashes.
+
+Pass the kit to `GroundCover::Compile` or `FoliagePass::load_scatter_set` to
+bind cover profile keys. Each member needs a matching scatter profile and
+approval in every biome that uses the key. The key keeps its density share.
+The selected part supplies its own card variants, LOD count and rustle.
+Canopy bindings use the tree's part name. They choose a rustle donor by site
+across all LODs while retaining the tree's pinned meshes and impostor.
+
+For a 64-bit seed take the high 53 bits of one SplitMix64 step, including
+the initial increment, and divide by 2^53. Select the first cumulative weight
+divided by the total that strictly exceeds this draw. Accumulate in file
+order using binary64. In the example, seed 3 selects fern and seed 4 selects
+moss. The offline mirror exposes `load_variation_sets` and `select_variation`.
+Validate a sidecar with
+`python3 -B tools/assets/asset_kit.py MANIFEST.json --variations SETS.json`.
 
 ## Static prop LODs {#prop-kit-generated-lods}
 
@@ -1034,15 +1103,50 @@ weights and world generation unchanged.
 | `soil_sand` | Sand 4 / 3 | 2.5 | 0.75 | `sand`, whose 0.30–0.45 band holds dry sand above the soil limit of 0.25 |
 | `soil_deepslate` | Deepslate 5 / 4 | 4 | 0.95 | `stone` |
 
+## Per-instance appearance {#prop-kit-variation}
+
+Set `prop.variation` to an object such as
+`{"tint": 0.08, "dirt": 0.35, "edge_wear": 0.2}`. Each field is an optional
+finite number. Missing fields and an omitted object give zero variation.
+Unknown fields, booleans and values outside these inclusive limits are errors.
+
+| Field | Maximum allowed | Effect |
+| --- | ---: | --- |
+| `tint` | 0.25 | A signed shift `t` multiplies linear RGB by `(1 + t, 1, 1 - t)`. |
+| `dirt` | 1 | Adds up to this much grime gain in crevices. |
+| `edge_wear` | 1 | Adds up to this much edge gain on convex surfaces. |
+
+The minimum for every amplitude is zero. The client takes the first three
+SplitMix64 outputs from the unsigned 64-bit instance seed in table order.
+For each output, its upper 23 bits select a bin with midpoint
+`u = (2 * bin + 1) / 2^24`. Multiply the amplitude by `2u - 1` for tint
+and by `u` for dirt and wear. Disabling a channel leaves the others unchanged.
+The sample stays fixed as the prop moves or changes LOD.
+
+Use `Rendering::PropAppearance{prop.variation, seed}` with `StaticScene::Replace`
+or `StaticInstanceDescription::appearance`. For instanced meshes, add or
+replace that component alongside the client's `StaticMeshComponent`. Browser
+capture accepts an optional unsigned `seed` (default zero). The finish debug
+view suppresses variation. The manifest digest covers the declared amplitudes.
+The seed and sampled values stay out of placement requests, server authority,
+save files and replication.
+
+Opaque and masked draws apply tint before wear. With enabled authored wear,
+the extra gains use the existing masks and layer controls below. Otherwise,
+the shader uses a light, smooth exposed layer and dark, rough dirt. It uses
+baked convexity and cavity masks when present. On unbaked meshes, occlusion
+increases dirt coverage and the difference between the smooth normal and the
+face normal identifies bevels. Flat faces with matching normals get no edge
+highlight. The forward glass pass is unchanged.
+
 ## Edge wear, grime and layering {#prop-kit-wear}
 
 Kit props can draw procedural wear from the baked channel described in
 [Baked wear channel](@ref static-mesh-wear). The compiled static prefab path
 reads LMS3 meshes and applies the shared include `res/shaders/static_wear.glsl`
 once, just before the G-buffer write in `static_asset.frag`. The effect needs both
-a mesh with bake data and a material whose `wear` object is enabled. A mesh without
-bake data, or a material without a `wear` object (or with `"enabled": false`),
-draws exactly as before: the shader leaves the base values untouched.
+a mesh with bake data and a material whose `wear` object is enabled. Without
+both, the base values stay unchanged unless the part opts into variation.
 
 The include does four things to the base albedo, roughness, metallic and occlusion:
 

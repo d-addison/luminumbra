@@ -410,6 +410,17 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
     m_canopies = std::move(ordered);
 }
 
+float RenderPipeline::tree_height_bound() const {
+    float bound = 0.0f;
+    for (const auto& canopy : m_canopies) {
+        if (canopy)
+            bound = std::max(bound, canopy->center.y + canopy->radius);
+    }
+    if (bound > 0.0f)
+        return bound;
+    return m_treeImpostorRadius > 0 ? m_treeImpostorCenter.y + m_treeImpostorRadius : 0;
+}
+
 CanopySource RenderPipeline::canopy_source(const glm::vec3& camera) const {
     return m_gbuffer_pass->canopy_source(camera, tree_impostor_enabled());
 }

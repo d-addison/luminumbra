@@ -400,14 +400,14 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("const bool authoredTree = cp.authoredTree;", collect)
         self.assertNotIn("starts_with", collect)
         self.assertNotIn("kv.second.mats.clear()", draw)
-        self.assertNotIn("kv.second.tints.clear()", draw)
+        self.assertNotIn("kv.second.surfaces.clear()", draw)
         mesh_append = body(collect, "if (batch.selection.Select(propIndex))")
         self.assertIn("batch.mats.push_back(cp.model);", mesh_append)
-        self.assertIn("batch.tints.push_back(cp.tint);", mesh_append)
+        self.assertIn("batch.surfaces.push_back(cp.surface);", mesh_append)
         self.assertIn("auto& atlas = m_impostorBatches[cp.variant];", collect)
         self.assertIn("auto& impostorInstances = atlas.instances;", collect)
         atlas_append = body(collect, "if (atlas.selection.Select(propIndex))")
-        self.assertIn("impostorInstances.push_back({cp.model, glm::vec4(cp.tint, 1.0f)});", atlas_append)
+        self.assertIn("impostorInstances.push_back({cp.model, glm::vec4(cp.surface.tint, 1.0f)});", atlas_append)
         self.assertIn("kv.second.selection.Begin();", draw)
         self.assertIn("kv.second.selection.Finish()", draw)
         self.assertIn("atlas.selection.Begin();", draw)
@@ -1313,7 +1313,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("m_resolveMemo", memo)
         for retained in ("cp.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.0f)",
                          "batch.materialId = cp.materialId", "batch.mats.push_back(cp.model)",
-                         "batch.tints.push_back(cp.tint)"):
+                         "batch.surfaces.push_back(cp.surface)"):
             self.assertIn(retained, collect)
         tests = read(ROOT / "test/rendering/render_smoke_test.cpp")
         regression = body(tests, "TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods)")
