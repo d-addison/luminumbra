@@ -3,6 +3,7 @@
 #include "../FoliageGroundMesh.h"
 #include "../FoliageGroundWork.h"
 #include "../SurfaceWeatherFrame.h"
+#include "../TraceFieldRenderMirror.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/rhi/DebugGroups.h"
@@ -215,6 +216,7 @@ void FoliagePass::init_buffers() {
 }
 
 void FoliagePass::destroy_buffers() {
+    m_traces = {};
     clear_ground_meshes();
     m_draw.reset();
     m_instances.clear();
@@ -483,7 +485,8 @@ void FoliagePass::init_compute(const std::filesystem::path& root_path) {
     // Bindings 0 and 7 intentionally read different parts of the same metadata.
     if (!Rhi::prepare_compute(
             m_compute_prog.handle(),
-            {.buffers = {{0, Access::Read, sizeof(GpuMetadata)},
+            {.samples = {{"u_traceField", Rhi::ViewDimension::Image2D, true}},
+             .buffers = {{0, Access::Read, sizeof(GpuMetadata)},
                          {1, Access::Read, kMaxCandidatesPerChunk * sizeof(glm::vec4)},
                          {2, Access::Write, blade_bytes},
                          {3, Access::Read, command_bytes},
@@ -500,7 +503,8 @@ void FoliagePass::init_compute(const std::filesystem::path& root_path) {
                            {"u_camera_xz", ValueType::Float2},
                            {"u_fade_end_m", ValueType::Float},
                            {"u_wind_xz", ValueType::Float2},
-                           {"u_emit", ValueType::Int}}}) ||
+                           {"u_emit", ValueType::Int},
+                           {"u_traces", ValueType::Int}}}) ||
         !Rhi::prepare_compute(m_prefix_prog.handle(),
                               {.buffers = {{3, Access::Write, command_bytes},
                                            {5, Access::Read, sizeof(u32)},
@@ -960,6 +964,13 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
                 continue;
             }
             InstanceRecord rec = src;
+            if (m_traces.mirror) {
+                const float scale =
+                    m_traces.mirror->grass_scale({src.pos[0], src.pos[1], src.pos[2]});
+                if (scale == 0)
+                    continue;
+                rec.size[1] *= scale;
+            }
             // Alpha carries the tip weight. Only the live wind words are refreshed.
             if (rec.color[3] != 0) {
                 rec.sway[0] = m_wind_xz.x;
@@ -1586,6 +1597,12 @@ void FoliagePass::collect_input_hash() {
     m_uploaded_input_hash = hash;
 }
 
+void FoliagePass::set_traces(Rhi::TraceView traces) {
+    if (traces.mirror != m_traces.mirror || (traces.mirror && !traces.mirror->updates().empty()))
+        m_scatter_built = false;
+    m_traces = traces;
+}
+
 bool FoliagePass::dispatch_scatter() {
     Rhi::ScopedDebugGroup scatter_group("foliage");
     using Rhi::NextUse;
@@ -1604,7 +1621,9 @@ bool FoliagePass::dispatch_scatter() {
                                           glm::vec2(camera_x, camera_z),
                                           fade_end,
                                           m_uploaded_wind,
-                                          0};
+                                          0,
+                                          m_traces.texture ? 1 : 0};
+    const Rhi::SampleView samples[]{{m_traces.texture}};
     // Both modes share a layout. Keep its writable buffers visible to storage
     // even when the selected branch only writes one of them.
     Rhi::BufferView scatter[]{{m_chunk_ssbo.handle()},
@@ -1622,6 +1641,8 @@ bool FoliagePass::dispatch_scatter() {
         submitted = encoder.dispatch({.program = m_compute_prog.handle(),
                                       .x = groups_x,
                                       .y = chunks,
+                                      .resources = m_traces.resources,
+                                      .samples = samples,
                                       .buffers = scatter,
                                       .constants = scatter_constants});
         m_scatter_gpu_timers[0].end();
@@ -1659,6 +1680,8 @@ bool FoliagePass::dispatch_scatter() {
         submitted = encoder.dispatch({.program = m_compute_prog.handle(),
                                       .x = groups_x,
                                       .y = chunks,
+                                      .resources = m_traces.resources,
+                                      .samples = samples,
                                       .buffers = scatter,
                                       .constants = scatter_constants});
         m_scatter_gpu_timers[2].end();

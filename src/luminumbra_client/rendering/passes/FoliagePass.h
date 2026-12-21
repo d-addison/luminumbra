@@ -8,6 +8,7 @@
 #include "../FoliageSurfaceSlots.h"
 #include "../RenderContext.h"
 #include "../rhi/Compute.h"
+#include "../rhi/DecalDraw.h"
 #include "../rhi/FoliageDraw.h"
 #include "../rhi/Program.h"
 #include "app/FrameAttribution.h"
@@ -332,6 +333,9 @@ public:
     float density_scale() const {
         return m_density_scale;
     }
+
+    // Traces invalidate compaction only. Surface slots and placement stay cached.
+    void set_traces(Rhi::TraceView traces);
 
     // --- Per-frame wind bridge (one-way). The caller pushes the camera-region
     // wind vector sampled from the  wind field; per-instance sway is the wind
@@ -686,6 +690,7 @@ private:
     // build are reused (execute redraws the same VBO). This removes the per-frame CPU
     // cost that capped scatter density. Determinism-neutral (render-only).
     std::uint64_t m_last_scatter_sig = 0;
+    Rhi::TraceView m_traces;
     bool m_scatter_built = false;
     // denser default foliage (owner: fuller ground cover). GPU-scattered
     // blades are cheap, so a modest lift fills the dusk/low-sun fields without a

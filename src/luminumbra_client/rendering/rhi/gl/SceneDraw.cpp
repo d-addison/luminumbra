@@ -294,13 +294,16 @@ bool stage_raster(const SceneDraw& draw) {
         return true;
     if (glIsEnabled(GL_CULL_FACE))
         return false;
-    if (draw.raster.blend == SceneBlend::SourceAlphaAdditive) {
+    if (draw.raster.blend == SceneBlend::SourceAlphaAdditive ||
+        draw.raster.blend == SceneBlend::SourceAlpha) {
+        const GLint destination =
+            draw.raster.blend == SceneBlend::SourceAlpha ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE;
         GLint src = 0, dst = 0, equation = 0;
         glGetIntegerv(GL_BLEND_SRC_RGB, &src);
         glGetIntegerv(GL_BLEND_DST_RGB, &dst);
         glGetIntegerv(GL_BLEND_EQUATION_RGB, &equation);
         return !glIsEnabled(GL_DEPTH_TEST) && glIsEnabled(GL_BLEND) && equation == GL_FUNC_ADD &&
-               src == GL_SRC_ALPHA && dst == GL_ONE;
+               src == GL_SRC_ALPHA && dst == destination;
     }
     if (glIsEnabled(GL_BLEND))
         return false;
