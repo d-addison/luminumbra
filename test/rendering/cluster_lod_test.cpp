@@ -237,7 +237,9 @@ TEST(ClusterLod, GroundEditsReplaceTheVeryNextDistantDraw) {
         if (item.id == 2) {
             item.y_mm = 3000;
             item.flags = world::GroundObject::kSettled;
+            return true;
         }
+        return false;
     });
     check();
     ASSERT_TRUE(ground.erase(3));
