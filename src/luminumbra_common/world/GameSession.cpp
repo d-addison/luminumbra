@@ -7618,6 +7618,35 @@ bool PublishFarEdits(const std::filesystem::path& save_dir,
     return facts && facts->far_edits().publish(save_dir, world, errors);
 }
 
+bool ProtectEntityMembers(const std::filesystem::path& save_dir,
+                          bool remove_creatures,
+                          const std::string& creature_bytes,
+                          bool remove_containers,
+                          const std::string& container_bytes,
+                          bool remove_traces,
+                          const std::string& trace_bytes,
+                          bool remove_pending,
+                          const std::string& pending_bytes,
+                          std::vector<std::string>* errors) {
+    return ProtectCreatureMember(save_dir, remove_creatures, creature_bytes, errors) &&
+           ProtectContainerMember(save_dir, remove_containers, container_bytes, errors) &&
+           ProtectTraceFieldMember(save_dir, remove_traces, trace_bytes, errors) &&
+           PublishPendingMember(save_dir, remove_pending, pending_bytes, errors);
+}
+
+bool PublishEntityMembers(const std::filesystem::path& save_dir,
+                          bool remove_creatures,
+                          const std::string& creature_bytes,
+                          bool remove_containers,
+                          const std::string& container_bytes,
+                          bool remove_traces,
+                          const std::string& trace_bytes,
+                          std::vector<std::string>* errors) {
+    return PublishCreatureMember(save_dir, remove_creatures, creature_bytes, errors) &&
+           PublishContainerMember(save_dir, remove_containers, container_bytes, errors) &&
+           PublishTraceFieldMember(save_dir, remove_traces, trace_bytes, errors);
+}
+
 } // namespace
 
 bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
@@ -7917,13 +7946,16 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                 transaction && !transaction->protect({"aether_state.efs"}, &errors))
                 return false;
         }
-        if (!ProtectCreatureMember(save_dir, remove_creatures, creature_bytes, &errors))
-            return false;
-        if (!ProtectContainerMember(save_dir, remove_containers, container_bytes, &errors))
-            return false;
-        if (!ProtectTraceFieldMember(save_dir, remove_traces, trace_bytes, &errors))
-            return false;
-        if (!PublishPendingMember(save_dir, remove_pending, pending_bytes, &errors))
+        if (!ProtectEntityMembers(save_dir,
+                                  remove_creatures,
+                                  creature_bytes,
+                                  remove_containers,
+                                  container_bytes,
+                                  remove_traces,
+                                  trace_bytes,
+                                  remove_pending,
+                                  pending_bytes,
+                                  &errors))
             return false;
         bool ok = true;
         if (write_chunks)
@@ -7941,11 +7973,14 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         if (ok)
             ok = prepared_plants.publish(save_dir, &errors);
         if (ok)
-            ok = PublishCreatureMember(save_dir, remove_creatures, creature_bytes, &errors);
-        if (ok)
-            ok = PublishContainerMember(save_dir, remove_containers, container_bytes, &errors);
-        if (ok)
-            ok = PublishTraceFieldMember(save_dir, remove_traces, trace_bytes, &errors);
+            ok = PublishEntityMembers(save_dir,
+                                      remove_creatures,
+                                      creature_bytes,
+                                      remove_containers,
+                                      container_bytes,
+                                      remove_traces,
+                                      trace_bytes,
+                                      &errors);
         if (ok && write_fields)
             ok = prepared_fields.publish(save_dir, &errors);
         if (ok && prepared_energy.state.has_value()) {

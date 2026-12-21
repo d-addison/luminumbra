@@ -10594,6 +10594,26 @@ bool WorldSaveService::validate_plant_commit(const std::filesystem::path& save_d
     return true;
 }
 
+bool ValidateTraceFieldMember(const std::filesystem::path& save_dir,
+                              const std::stop_token& stop,
+                              std::string& error) {
+    const SavedInputFile trace_input(save_dir / kTraceFieldStatePath);
+    if (trace_input.missing())
+        return true;
+    std::string trace_bytes;
+    if (!trace_input.read(trace_bytes, kMaxTraceFieldBytes, stop)) {
+        error = stop.stop_requested() ? "Saved-world validation cancelled."
+                                      : "Corrupt trace field: unreadable or oversized member.";
+        return false;
+    }
+    std::string trace_error;
+    if (!ValidateTraceFieldMemberFraming(trace_bytes, trace_error)) {
+        error = "Corrupt trace field: " + trace_error;
+        return false;
+    }
+    return true;
+}
+
 bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        const std::filesystem::path& save_dir,
                                        std::vector<std::string>& errors,
@@ -10921,19 +10941,9 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                 !validate_field_pages(save_dir, ledger, &errors, stop) ||
                 !ValidateRegionalEnergy(save_dir, ledger, &errors, stop))
                 return reject("");
-            if (const SavedInputFile trace_input(save_dir / kTraceFieldStatePath);
-                !trace_input.missing()) {
-                std::string trace_bytes;
-                std::string trace_error;
-                if (!trace_input.read(trace_bytes, kMaxTraceFieldBytes, stop)) {
-                    return reject(stop.stop_requested()
-                                      ? "Saved-world validation cancelled."
-                                      : "Corrupt trace field: unreadable or oversized member.");
-                }
-                if (!ValidateTraceFieldMemberFraming(trace_bytes, trace_error)) {
-                    return reject("Corrupt trace field: " + trace_error);
-                }
-            }
+            std::string trace_error;
+            if (!ValidateTraceFieldMember(save_dir, stop, trace_error))
+                return reject(trace_error);
             const SavedInputFile creature_input(save_dir / luminumbra::ai::kCreaturePath);
             const SavedInputFile container_input(save_dir / Containers::kContainerStatePath);
             // Only a regional world draws container ids from the ledger's allocator.
