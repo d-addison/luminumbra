@@ -4,6 +4,8 @@
 // owns culling and bucket order. The caller owns the active target, shader,
 // clip and depth state, and folds the returned counts into its pass statistics.
 
+#include "DrawHistory.h"
+
 #include <array>
 #include <cstddef> // std::size_t
 #include <cstdint>
@@ -15,6 +17,8 @@ namespace Luminumbra::Rendering {
 class GBufferDiagnosticCapture;
 
 struct DiagnosticTerrainDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Rigid;
+
     std::array<std::int32_t, 3> chunk{};
     int lod = -1;
     std::uint32_t mesh_version = 0;

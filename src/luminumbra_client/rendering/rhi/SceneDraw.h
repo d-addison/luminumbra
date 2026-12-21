@@ -151,6 +151,7 @@ struct SceneRaster {
 // The immediate encoder leaves the target, raster state and program bound.
 // The VAO and any used indirect buffer exit unbound. Texture units follow binding_exit.
 struct SceneDraw {
+    HistoryClass history_class;
     const RenderResourceRegistry& resources;
     ProgramHandle program;
     GeometryHandle geometry;

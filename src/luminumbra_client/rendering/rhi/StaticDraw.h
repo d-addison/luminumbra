@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../DrawHistory.h"
 #include "../RenderResourceHandles.h"
 
 #include <memory>
@@ -13,6 +14,9 @@ struct StaticDrawSnapshot;
 struct StaticDrawStats;
 
 namespace Rhi {
+
+// Authored snapshots can contain opaque, masked and blended primitives together.
+HistoryClass history_class(const StaticDraw& draw);
 
 struct StaticBatch;
 struct StaticGlass;
@@ -44,6 +48,8 @@ private:
 // References only the original pass and prepared generation. A resize or
 // replacement can retire both without keeping any GL resources alive.
 struct StaticGlass {
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
     std::weak_ptr<const StaticResources::Storage> resources;
     std::weak_ptr<const StaticDrawSnapshot> snapshot;
     std::size_t draws = 0, indices = 0;
@@ -73,6 +79,8 @@ private:
 };
 
 struct StaticBatch {
+    static constexpr HistoryClass history_class = HistoryClass::Rigid;
+
     StaticResources& resources;
     ProgramHandle program;
     bool diagnostic;

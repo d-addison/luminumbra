@@ -930,6 +930,8 @@ target_include_directories(motion_history_test PRIVATE ../src)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(motion_history_test)
+add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
 add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_motion_thresholds.py")
 
@@ -1407,6 +1409,7 @@ endif()
 # default-OFF, so a headless flip is vacuous — this is the non-vacuous proof).
 add_executable(pass_context_test
     rendering/pass_context_test.cpp
+    rendering/draw_history_test.cpp
     rendering/rhi_fullscreen_test.cpp
     rendering/rhi_compute_test.cpp
     rendering/rhi_draw_test.cpp

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DrawHistory.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
@@ -24,6 +25,8 @@ struct ChunkInstanceData {
 
 class WorldLoadingVisualizer {
 public:
+    static constexpr Rendering::HistoryClass history_class = Rendering::HistoryClass::Other;
+
     WorldLoadingVisualizer();
     ~WorldLoadingVisualizer();
 

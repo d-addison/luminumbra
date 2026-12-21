@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../DiagnosticCapture.h"
+#include "../DrawHistory.h"
 
 #include <cmath>
 #include <filesystem>
@@ -59,6 +60,8 @@ struct GBuffer;
 // so the normal render stays byte-identical).
 class DebugViewPass {
 public:
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
     // Keep these in lockstep with debug_view.frag's u_mode switch.
     enum Mode {
         None = 0,     // pass is a no-op; caller skips it
