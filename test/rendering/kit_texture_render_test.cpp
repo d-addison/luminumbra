@@ -1,5 +1,6 @@
 // The same indexed part, production shaders and camera for every texture path.
 
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <luminumbra/rendering/StaticRenderer.h>
@@ -28,11 +29,23 @@ std::shared_ptr<StaticMesh> Triangle(const fs::path& path) {
     auto mesh = std::make_shared<StaticMesh>();
     mesh->identity = path.string();
     std::ifstream file(path, std::ios::binary);
-    file.seekg(28); // Fixed three-vertex LMSH fixture.
+    namespace A = Luminumbra::Authoring;
+    A::LMeshHeader header{};
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    Check(file.good() && header.vertexCount == 3 && header.indexCount == 3, "Bad triangle");
     mesh->vertices.resize(3);
     mesh->indices.resize(3);
     file.read(reinterpret_cast<char*>(mesh->vertices.data()), 3 * sizeof(StaticVertex));
     file.read(reinterpret_cast<char*>(mesh->indices.data()), 3 * sizeof(std::uint32_t));
+    A::LMeshMaterial material;
+    Check(A::ReadLMeshMaterial(file, header.magic, material), "Bad fixture material");
+    if (header.magic == A::kLMeshMagic) {
+        A::LMeshMaps maps;
+        file.read(reinterpret_cast<char*>(&maps), sizeof(maps));
+        Check(maps.valid() && maps.material == 0 && maps.generated_level == 0 &&
+                  maps.roles == (A::LMeshMaps::kBase | A::LMeshMaps::kEmissive),
+              "Bad fixture maps");
+    }
     Check(file.good() && file.peek() == std::char_traits<char>::eof(), "Bad fixture geometry");
     return mesh;
 }

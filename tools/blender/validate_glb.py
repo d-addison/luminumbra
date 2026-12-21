@@ -29,7 +29,8 @@ WEIGHT_SUM_TOLERANCE = 1.0e-4
 # Validation profiles. "ordinary" is the asset processor's mesh profile.
 # "kit" adds the prop-kit material rules (glass, emission, finish). "morph" is "kit" plus the
 # bounded static morph target subset documented in docs/static-morph-assets.md.
-PROFILES = ("ordinary", "kit", "morph")
+PROFILES = ("ordinary", "kit", "morph", "skinned_morph")
+MAX_SKIN_MORPHS = 4
 MAX_MORPH_TARGETS = 64
 MORPH_TARGET_ATTRIBUTES = ("POSITION", "NORMAL")
 MORPH_BASE_ATTRIBUTES = ("POSITION", "NORMAL", "TEXCOORD_0")
@@ -115,6 +116,8 @@ class Validator:
         self._decoded_accessors: dict[int, list[tuple[float | int, ...]]] = {}
         self._accessor_failures: set[int] = set()
         self.has_wind = False
+        self.morph_node: int | None = None
+        self.morph_count = 0
         self.body_role = None
         self.body_levels = {}
         self.body_triangles = []
@@ -194,11 +197,15 @@ class Validator:
                 self._check_body_chain()
         elif self.profile != "morph":
             self._validate_static_scene()
+        if self.profile == "skinned_morph":
+            self._validate_skinned_morph(skins)
         self._validate_animations(skinned, skins)
         if not skinned or self.profile in ("kit", "morph"):
             self._validate_materials()
         if self.profile == "morph":
             self._validate_morph_document(skinned)
+        if self.profile == "skinned_morph":
+            return "skinned_morph"
         return "skinned" if skinned else "static"
 
     def _body_profile(self, skinned: bool) -> None:
@@ -470,7 +477,7 @@ class Validator:
                 "only triangle-list primitives are supported",
                 **context,
             )
-        if "targets" in primitive and not morph and self.profile != "morph":
+        if "targets" in primitive and not morph and self.profile not in ("morph", "skinned_morph"):
             self.add(
                 "primitive.morph_targets",
                 "morph targets are not converted by the asset processor",
@@ -481,7 +488,7 @@ class Validator:
         if not isinstance(attributes, dict):
             self.add("primitive.attributes", "primitive attributes must be an object", **context)
             return
-        if self.profile == "morph":
+        if self.profile in ("morph", "skinned_morph"):
             self._validate_morph_primitive(primitive, attributes, mesh_index, primitive_index)
 
         position = self._required_attribute(attributes, "POSITION", mesh_index, primitive_index)
@@ -505,7 +512,7 @@ class Validator:
 
         indices = primitive.get("indices")
         index_accessor = None
-        if not isinstance(indices, int):
+        if type(indices) is not int:
             self.add("primitive.indexed", "primitive must have an index accessor", **context)
         else:
             index_accessor = self._accessor(indices, mesh_index, primitive_index, "INDICES")
@@ -719,7 +726,112 @@ class Validator:
         record["emissiveStrength"] = strength
         return record
 
-    # ----- static morph subset ("morph" profile) -----------------------------------------------
+    def _validate_skinned_morph(self, skins: Any) -> None:
+        meshes = self.document.get("meshes")
+        nodes = self.document.get("nodes")
+        if (not isinstance(meshes, list) or not meshes
+                or (self.body_role is None and len(meshes) != 1)
+                or [m for m, _, _ in self.mesh_primitives] != list(range(len(meshes)))
+                or not isinstance(nodes, list) or not isinstance(skins, list) or len(skins) != 1
+                or not isinstance(skins[0], dict) or type(skins[0].get("inverseBindMatrices")) is not int):
+            self.add("morph.profile", "expected one primitive per level and one skin with inverse binds")
+            return
+        self._validate_static_scene()
+        levels = {}
+        for index, node in enumerate(nodes):
+            if not isinstance(node, dict) or not node.keys() & {"mesh", "skin", "weights"}:
+                continue
+            mesh = node.get("mesh")
+            if (type(mesh) is not int or not 0 <= mesh < len(meshes)
+                    or type(node.get("skin")) is not int or node["skin"] != 0
+                    or (self._scene_nodes is not None and index not in self._scene_nodes)):
+                self.add("morph.instance", "bind each selected mesh instance to skin 0")
+                return
+            level = self.body_levels.get(mesh, 0)
+            if level in levels:
+                self.add("morph.instance", "expected one mesh instance per level")
+                return
+            levels[level] = (index, mesh)
+        if set(levels) != set(range(len(meshes))):
+            self.add("morph.instance", "supply consecutive mesh levels starting at LOD0")
+            return
+        self.morph_node = levels[0][0]
+        binding = None
+        for level in range(len(levels)):
+            index, mesh = levels[level]
+            primitive = self.mesh_primitives[mesh][2]
+            current = self._morph_binding(mesh, meshes[mesh], nodes[index], primitive)
+            if level == 0:
+                binding = current
+                self.morph_count = current[0]
+            elif current != binding:
+                self.add("morph.binding", "match target order and defaults across levels", mesh=mesh)
+
+    def _morph_binding(self, index, mesh, node, primitive):
+        targets = primitive.get("targets")
+        count = len(targets) if isinstance(targets, list) else 0
+        extras = mesh.get("extras")
+        names = extras.get("targetNames") if isinstance(extras, dict) else None
+        if (not isinstance(names, list) or len(names) != count
+                or any(not isinstance(name, str) or not re.fullmatch(r"[ -~]{1,63}", name)
+                       or name.strip() != name for name in names)
+                or len(set(names)) != len(names)):
+            self.add("morph.name", "supply distinct printable names in mesh extras.targetNames", mesh=index)
+        defaults = [0] * count
+        for owner in (mesh, node):
+            if "weights" in owner:
+                defaults = owner["weights"]
+                if (not isinstance(defaults, list) or len(defaults) != count
+                        or any(type(w) not in (int, float) or not 0 <= w <= 1 for w in defaults)):
+                    self.add("morph.weights", "supply one weight in [0,1] per target", mesh=index)
+        attributes = primitive.get("attributes")
+        if isinstance(attributes, dict):
+            sizes = {}
+            for key, ref_index, limit in (("POSITION", attributes.get("POSITION"), 1_000_000),
+                                          ("indices", primitive.get("indices"), 3_000_000)):
+                if type(ref_index) is int:
+                    ref = self._accessor(ref_index, index, 0, key)
+                    sizes[key] = self._count(ref) or 0
+                    if sizes[key] > limit:
+                        self.add("morph.limit", f"{key} exceeds {limit} elements", mesh=index)
+            if self.body_role is not None and sizes.get("POSITION", 0) > sizes.get("indices", 0):
+                self.add("morph.geometry", "body vertex count exceeds index count", mesh=index)
+        return count, names, defaults
+
+    def _validate_weight_channel(self, animation: dict[str, Any], channel: dict[str, Any]) -> None:
+        samplers = animation.get("samplers")
+        index = channel.get("sampler")
+        if (not isinstance(samplers, list) or type(index) is not int or not 0 <= index < len(samplers)
+                or not isinstance(samplers[index], dict)):
+            self.add("morph.sampler", "expected a weights sampler")
+            return
+        sampler = samplers[index]
+        if sampler.get("interpolation", "LINEAR") not in ("STEP", "LINEAR"):
+            self.add("morph.sampler", "weights require STEP or LINEAR interpolation")
+            return
+        streams = []
+        for key in ("input", "output"):
+            accessor = sampler.get(key)
+            ref = self._accessor(accessor, None, None, key) if type(accessor) is int else None
+            if (ref is None or ref[1].get("type") != "SCALAR"
+                    or ref[1].get("componentType") != 5126
+                    or ref[1].get("normalized", False) is not False):
+                self.add("morph.sampler", "expected unnormalized float SCALAR streams")
+                return
+            rows = self._decode_accessor(accessor, None, None, key)
+            if rows is None:
+                return
+            if "byteStride" in self.document["bufferViews"][ref[1]["bufferView"]]:
+                self.add("morph.sampler", "expected tightly packed weight keys")
+            streams.append([row[0] for row in rows])
+        times, values = streams
+        if (any(not math.isfinite(t) or t < 0 for t in times)
+                or any(b <= a for a, b in zip(times, times[1:]))):
+            self.add("morph.times", "expected strictly increasing nonnegative finite times")
+        if len(values) != len(times) * self.morph_count or any(not 0 <= w <= 1 for w in values):
+            self.add("morph.weights", "expected one weight in [0,1] per key and target")
+
+    # Shared morph validation and the static profile's document rules.
 
     def _validate_morph_document(self, skinned: bool) -> None:
         if skinned:
@@ -763,10 +875,11 @@ class Validator:
             )
         targets = primitive.get("targets")
         count = len(targets) if isinstance(targets, list) else 0
-        if not isinstance(targets, list) or not 1 <= count <= MAX_MORPH_TARGETS:
+        limit = MAX_SKIN_MORPHS if self.profile == "skinned_morph" else MAX_MORPH_TARGETS
+        if not isinstance(targets, list) or not 1 <= count <= limit:
             self.add(
                 "morph.target_count",
-                f"the morph profile needs 1 to {MAX_MORPH_TARGETS} targets, found {count}",
+                f"the morph profile needs 1 to {limit} targets, found {count}",
                 **context,
             )
             return
@@ -795,6 +908,8 @@ class Validator:
                     continue
                 ref = self._accessor_for_attribute(target, name, mesh, prim)
                 self._check_accessor_shape(ref, "VEC3", {5126}, label, **context)
+                if ref is not None and ref[1].get("normalized", False) is not False:
+                    self.add("morph.delta", "float deltas cannot be normalized", **context)
                 if ref is not None and position_count is not None and self._count(ref) != position_count:
                     self.add(
                         "morph.target_vertex_count",
@@ -829,8 +944,8 @@ class Validator:
         required: bool = True,
     ) -> tuple[int, dict[str, Any]] | None:
         value = attributes.get(name)
-        if not isinstance(value, int):
-            if required:
+        if type(value) is not int:
+            if required or name in attributes:
                 self.add(
                     "attribute.accessor",
                     f"{name} must reference an accessor",
@@ -896,7 +1011,8 @@ class Validator:
         if accessor_ref is None:
             return
         index, accessor = accessor_ref
-        if accessor.get("type") != expected_type or accessor.get("componentType") not in component_types:
+        if (accessor.get("type") != expected_type or type(accessor.get("componentType")) is not int
+                or accessor.get("componentType") not in component_types):
             allowed = ", ".join(str(value) for value in sorted(component_types))
             self.add(
                 "accessor.format",
@@ -1169,9 +1285,12 @@ class Validator:
                 selected = 0 if len(scenes) == 1 else None
             if isinstance(selected, int) and 0 <= selected < len(scenes):
                 in_scene: set[int] = set()
-                pending = [
-                    index for index in scenes[selected].get("nodes", []) if isinstance(index, int)
-                ]
+                scene = scenes[selected]
+                roots_in_scene = scene.get("nodes") if isinstance(scene, dict) else None
+                if not isinstance(roots_in_scene, list):
+                    self.add("skin.scene", "expected an array of scene roots")
+                    return len(expanded)
+                pending = [index for index in roots_in_scene if type(index) is int]
                 while pending:
                     index = pending.pop()
                     if index in in_scene or not 0 <= index < len(nodes):
@@ -1270,16 +1389,24 @@ class Validator:
             if not isinstance(channels, list) or not channels:
                 self.add("animation.empty", f"animation {animation_index} has no channels")
                 continue
+            seen_weights = False
             for channel_index, channel in enumerate(channels):
                 target = channel.get("target", {}) if isinstance(channel, dict) else {}
                 path = target.get("path") if isinstance(target, dict) else None
                 node = target.get("node") if isinstance(target, dict) else None
+                if self.profile == "skinned_morph" and path == "weights":
+                    if seen_weights or type(node) is not int or node != self.morph_node:
+                        self.add("morph.channel", "only one weights channel on the mesh is allowed")
+                    else:
+                        self._validate_weight_channel(animation, channel)
+                    seen_weights = True
+                    continue
                 if path not in ("translation", "rotation", "scale"):
                     self.add(
                         "animation.path",
                         f"animation {animation_index} channel {channel_index} uses unsupported path {path!r}",
                     )
-                if node not in joint_nodes:
+                if type(node) is not int or node not in joint_nodes:
                     self.add(
                         "animation.target",
                         f"animation {animation_index} channel {channel_index} targets a node outside skin 0",
@@ -1513,7 +1640,7 @@ def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
     return report, 0 if report["valid"] else 1
 
 
-USAGE = "validate_glb.py [--json] [--pretty] [--profile ordinary|kit|morph] [--matlib DIR SHA256 REGISTRY] FILE.glb"
+USAGE = "validate_glb.py [--json] [--pretty] [--profile ordinary|kit|morph|skinned_morph] [--matlib DIR SHA256 REGISTRY] FILE.glb"
 
 
 def _usage_error(message: str) -> int:

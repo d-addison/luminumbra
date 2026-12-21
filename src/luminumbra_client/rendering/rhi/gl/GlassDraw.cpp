@@ -194,6 +194,8 @@ void draw_runtime_glass(std::span<const RuntimeGlassBatch> batches, ProgramHandl
     glCullFace(GL_BACK);
     set_uniform(program, "u_mesh", true);
     set_uniform(program, "u_runtimeMesh", true);
+    set_uniform(program, "u_baseColor", 1);
+    set_uniform(program, "u_emissive", 2);
     for (const auto& batch : batches) {
         const auto& material = batch.material;
         const auto& optics = batch.optics;
@@ -209,7 +211,18 @@ void draw_runtime_glass(std::span<const RuntimeGlassBatch> batches, ProgramHandl
                     optics.attenuation_distance);
         set_uniform(program, "u_attenuation", glm::make_vec3(optics.attenuation_color.data()));
         set_uniform(program, "u_roughnessFactor", optics.roughness);
-        glBindVertexArray(Resources::mesh_names(batch.geometry).vao);
+        const auto mesh = Resources::mesh_names(batch.geometry);
+        set_uniform(program, "u_runtimeBase", mesh.base != 0);
+        set_uniform(program, "u_runtimeEmission", mesh.emission != 0);
+        if (mesh.base) {
+            glBindTextureUnit(1, mesh.base);
+            glBindSampler(1, 0);
+        }
+        if (mesh.emission) {
+            glBindTextureUnit(2, mesh.emission);
+            glBindSampler(2, 0);
+        }
+        glBindVertexArray(mesh.vao);
         for (const auto& model : batch.models) {
             const glm::mat3 linear(model);
             const float determinant = glm::determinant(linear);

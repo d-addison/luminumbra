@@ -42,6 +42,8 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                      {"u_terrainNormals", SamplerType::Sampler2DArray, -1},
                      {"u_skinnedTextures", SamplerType::Sampler2DArray, -1},
                      {"u_staticSurface", SamplerType::Sampler2DArray, 6},
+                     {"u_kitBase", SamplerType::Sampler2D, 7},
+                     {"u_kitMask", SamplerType::Sampler2D, 8},
                      {"u_terrainRoughness", SamplerType::Sampler2DArray, -1},
                  };
                  return e;
