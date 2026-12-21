@@ -447,6 +447,25 @@ class KitLods(unittest.TestCase):
             "2c26baedb4ffee8a0f4c4518eadb0df4be0bf788ad0045f67a16e4620feaf2b9"])
         self.assertEqual({p.name for p in tree.iterdir()}, set(kit.members))
 
+    def test_compiled_rows_preserve_detail_and_only_declared_deviation(self):
+        self.bundle(2)
+        manifest = self.source / "manifest.json"
+        source = json.loads(manifest.read_bytes())
+        part = source["parts"][0]
+        part.update(detail_role="held", detail_tier="hero")
+        part["lods"][1]["max_deviation_m"] = 0.005
+        raw = json.dumps(source, sort_keys=True, separators=(",", ":")).encode()
+        manifest.write_bytes(raw)
+        pin = hashlib.sha256(raw).hexdigest()
+        result = self.compile(self.source, "measured", pin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        doc = parts.kit_lods.readback(self.root / "measured", source, pin)
+        rows = doc["parts"]["panel"]
+        self.assertEqual(rows[0]["detail_role"], "held")
+        self.assertEqual(rows[0]["detail_tier"], "hero")
+        self.assertEqual([row.get("max_deviation_m") for row in rows],
+                         [None, 0.005, None, None, None])
+
     def test_authored_wins(self):
         kit, tree = self.bundle(2)
         rows = parts.admit(kit, tree, None, PROCESSOR)["parts"]["panel"]

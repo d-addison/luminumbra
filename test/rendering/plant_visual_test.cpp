@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -550,6 +551,31 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
                 RebakeAllPlants(state, &pass, reg, state.sunDir, state.season, &distantCamera), 1u);
             EXPECT_NE(pass.signature(), signatures.back());
             ASSERT_NO_FATAL_FAILURE(checkLevel(1));
+
+            // Use the rendered unit edge to account for genotype, stage and biomass.
+            const auto vertices = Vertices();
+            ASSERT_GE(vertices.size(), 3u);
+            const float scale = glm::length(vertices.at(1).pos - vertices.front().pos);
+            ASSERT_GT(scale, 0.f);
+            kit.parts.at(id).maxDeviationM = {std::nullopt, .1};
+            state.live.bind_variants(kit, meshes);
+            const glm::vec3 camera{256, 0, 256 + 10 * scale};
+            using namespace Luminumbra::Rendering;
+            using luminumbra::core::GraphicsPreset;
+            const auto draw = [&](float projectionY, GraphicsPreset preset, std::size_t level) {
+                const auto view =
+                    LodView::FromProjection(400, projectionY, LodPolicy::ForPreset(preset));
+                pass.begin_plant_frame();
+                ASSERT_EQ(
+                    RebakeAllPlants(state, &pass, reg, state.sunDir, state.season, &camera, view),
+                    1u);
+                ASSERT_NO_FATAL_FAILURE(checkLevel(level));
+            };
+            for (int repeat = 0; repeat < 2; ++repeat) {
+                ASSERT_NO_FATAL_FAILURE(draw(1, GraphicsPreset::Low, 1));
+                ASSERT_NO_FATAL_FAILURE(draw(2, GraphicsPreset::Low, 0));
+                ASSERT_NO_FATAL_FAILURE(draw(1, GraphicsPreset::Ultra, 0));
+            }
         } else {
             EXPECT_GT(pass.index_count(), 3u);
         }

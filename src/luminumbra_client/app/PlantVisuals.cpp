@@ -70,7 +70,8 @@ void PlantVisuals::bind_variants(const WorldContentKit& kit,
         auto& choices = candidate[species];
         for (const auto& id : group->second) {
             auto& chain = choices.emplace_back();
-            for (const auto& glb : kit.parts.at(id).lodGlbs) {
+            const auto& part = kit.parts.at(id);
+            for (const auto& glb : part.lodGlbs) {
                 const auto& source = meshes.at(glb);
                 if (source.vertices.empty() || source.indices.empty() ||
                     source.indices.size() % 3 != 0 ||
@@ -78,7 +79,12 @@ void PlantVisuals::bind_variants(const WorldContentKit& kit,
                         return index >= source.vertices.size();
                     }))
                     throw std::invalid_argument("invalid plant mesh " + glb);
-                auto& mesh = chain.emplace_back();
+                const auto level = chain.meshes.size();
+                chain.deviation.push_back(
+                    level < part.maxDeviationM.size()
+                        ? static_cast<float>(part.maxDeviationM[level].value_or(0))
+                        : 0.f);
+                auto& mesh = chain.meshes.emplace_back();
                 mesh.indices = source.indices;
                 mesh.vertices.reserve(source.vertices.size());
                 for (const auto& v : source.vertices)
@@ -92,6 +98,8 @@ void PlantVisuals::bind_variants(const WorldContentKit& kit,
         }
     }
     variants = std::move(candidate);
+    for (auto& [id, plant] : applied)
+        plant.previousLod = -1;
 }
 
 namespace {
@@ -115,6 +123,7 @@ struct PlantSnapshot {
     glm::vec3 sun;
     float season;
     const PlantVisuals::Mesh* authored;
+    int lodHistory;
 
     std::uint64_t shape() const {
         auto hash = Core::kFnv1a64HistoricalBasis;
@@ -151,11 +160,20 @@ BiomassBand Band(float biomass) {
     return BiomassBand::Healthy;
 }
 
+float GrowthScale(float growth) {
+    return 0.16f + 0.84f * (growth / static_cast<float>(C::PlantStage::Fruiting));
+}
+
+float GenomeScale(const C::PlantGenomeComponent& genome) {
+    return 0.6f + 1.8f * genome.gene(C::PlantGene::MaxScale);
+}
+
 std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
                                     const PlantVisuals& visuals,
                                     const glm::vec3& sun,
                                     float season,
-                                    const glm::vec3* camera) {
+                                    const glm::vec3* camera,
+                                    Rendering::LodView lodView) {
     const auto view = registry.view<const C::PlantTag,
                                     const C::PlantGenomeComponent,
                                     const C::PlantGrowthComponent,
@@ -172,28 +190,44 @@ std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
         const auto& profile = found == visuals.profiles.end() ? fallback : found->second;
         const auto id = F::PlantSimulationId(registry, entity);
         const auto position = view.get<const C::TransformComponent>(entity).position;
+        const auto& genome = view.get<const C::PlantGenomeComponent>(entity);
+        const auto stage =
+            std::min(growth.stage, static_cast<std::uint8_t>(C::PlantStage::Fruiting));
+        const float scale = useProfile ? profile.scale[static_cast<std::size_t>(band)] : 1.f;
         const PlantVisuals::Mesh* authored = nullptr;
+        int history = -1;
         const auto choices = visuals.variants.find(growth.species_id);
         if (visuals.enabled && choices != visuals.variants.end()) {
             const auto& group = choices->second;
             const auto& chain = group.at(SpeciesVariantIndex(id, group.size()));
             const auto distance = camera ? glm::distance(*camera, position) : 0.f;
-            const auto lod = static_cast<std::size_t>(Rendering::SelectTreeLod(distance, {}));
-            authored = &chain.at(std::min(lod, chain.size() - 1));
+            const auto applied = visuals.applied.find(id);
+            const auto previous =
+                applied == visuals.applied.end() ? -1 : applied->second.previousLod;
+            const auto choice =
+                Rendering::SelectMeshLod(lodView,
+                                         distance,
+                                         scale * GenomeScale(genome) * GrowthScale(stage),
+                                         chain.deviation,
+                                         Rendering::SelectTreeLod(distance, {}),
+                                         previous);
+            history = choice.history;
+            authored = &chain.meshes.at(
+                std::min(static_cast<std::size_t>(choice.level), chain.meshes.size() - 1));
         }
-        result.push_back(
-            {id,
-             position,
-             view.get<const C::PlantGenomeComponent>(entity),
-             growth.species_id,
-             std::min(growth.stage, static_cast<std::uint8_t>(C::PlantStage::Fruiting)),
-             band,
-             useProfile,
-             useProfile ? profile.scale[static_cast<std::size_t>(band)] : 1.0f,
-             profile.tint,
-             sun,
-             season,
-             authored});
+        result.push_back({id,
+                          position,
+                          genome,
+                          growth.species_id,
+                          stage,
+                          band,
+                          useProfile,
+                          scale,
+                          profile.tint,
+                          sun,
+                          season,
+                          authored,
+                          history});
     }
     std::sort(
         result.begin(), result.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
@@ -213,7 +247,7 @@ void AppendPlant(PlantVisuals::Mesh& mesh,
     constexpr auto fruiting = static_cast<float>(C::PlantStage::Fruiting);
     const float growth = std::clamp(stageF, 0.0f, fruiting);
     const auto stage = static_cast<std::uint8_t>(growth);
-    const float scale = plant.effScale * (0.16f + 0.84f * (growth / fruiting));
+    const float scale = plant.effScale * GrowthScale(growth);
     const auto& genome = plant.genome;
     const auto rot = glm::mat3_cast(plant.rot);
     const float hue = genome.gene(G::LeafDensity);
@@ -261,9 +295,10 @@ PlantVisuals::LiveMesh Bake(const PlantSnapshot& plant, std::uint64_t shape) {
     const auto seed =
         static_cast<std::uint32_t>(plant.id ^ ((plant.id & ~F::kLegacyPlantIdTag) >> 32));
     const float yaw = (static_cast<float>((seed * 2654435761u) >> 8) / 16777216.0f) * 6.2831853f;
-    const float scale = 0.6f + 1.8f * plant.genome.gene(C::PlantGene::MaxScale);
+    const float scale = GenomeScale(plant.genome);
     PlantVisuals::LiveMesh result;
     result.shape = shape;
+    result.previousLod = plant.lodHistory;
     result.signature = plant.signature(shape);
     result.scale = plant.scale;
     result.root = plant.position;
@@ -314,6 +349,7 @@ void ApplyChanges(PlantVisuals& visuals,
                 if (exists && current->second.shape == shape) {
                     auto& mesh = current->second;
                     mesh.signature = signature;
+                    mesh.previousLod = plant->lodHistory;
                     mesh.scale = plant->scale;
                     changes.scales[changes.count++] = {
                         mesh.first,
@@ -324,6 +360,8 @@ void ApplyChanges(PlantVisuals& visuals,
                     applied.insert_or_assign(current, plant->id, Bake(*plant, shape));
                     changes.rebuild = true;
                 }
+            } else {
+                current->second.previousLod = plant->lodHistory;
             }
             if (exists)
                 ++current;
@@ -397,10 +435,11 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
                             const entt::registry& reg,
                             const glm::vec3& sunDir,
                             float season,
-                            const glm::vec3* camera) {
+                            const glm::vec3* camera,
+                            Rendering::LodView lodView) {
     if (!pp)
         return 0;
-    const auto snapshot = Snapshot(reg, state.live, sunDir, season, camera);
+    const auto snapshot = Snapshot(reg, state.live, sunDir, season, camera, lodView);
     Changes changes;
     ApplyChanges(state.live, *pp, snapshot, changes);
     const auto sig = CombinedPlantSignature(state);
