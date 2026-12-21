@@ -4707,6 +4707,9 @@ set_tests_properties(TimelapseVerdictCaptureIdentity PROPERTIES LABELS "visual;c
 add_test(NAME SkyAndPondCritique
     COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_visual_critique_sky_water.py)
 set_tests_properties(SkyAndPondCritique PROPERTIES LABELS "visual;critique" TIMEOUT 30)
+add_test(NAME PlacementRepetition
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_placement_repetition.py)
+set_tests_properties(PlacementRepetition PROPERTIES LABELS "visual;critique" TIMEOUT 30)
 
 # Capture diagnostics need both image packages in the same interpreter.
 set(_vl_python "")
@@ -4719,6 +4722,9 @@ foreach(_cand ${_vc_candidates})
     endif()
 endforeach()
 if(_vl_python)
+    add_test(NAME CaptureRepetition
+        COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_capture_repetition.py)
+    set_tests_properties(CaptureRepetition PROPERTIES LABELS "visual;critique" TIMEOUT 60)
     add_test(NAME VisualLintCaptures
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/gates/test_visual_lint.py)
     set_tests_properties(VisualLintCaptures PROPERTIES LABELS "visual;tools" TIMEOUT 60)
