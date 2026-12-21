@@ -8079,7 +8079,11 @@ class PassCallerStateContract(unittest.TestCase):
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")
         self.assertEqual(pipeline.count("set_tree_caster_draw("), 1)
         roster = block(pipeline, "void RenderPipeline::enumerate_shaders(")
-        enabled_roster = compact(block(roster, "if (m_shadow_pass->tree_casters_enabled())"))
+        enabled_roster = compact(block(
+            roster, "if (m_shadow_pass->tree_casters_enabled() || m_gbuffer_pass->has_held_items())"))
+        self.assertIn("shadow_input.held_items = m_gbuffer_pass.get();", stage)
+        self.assertIn("m_last_render_pass_stats.held_items = gstats.held_items;",
+                      block(pipeline, "void RenderPipeline::execute_stage_gbuffer("))
         self.assertIn('visit("shadow_caster", m_shadow_pass->caster_shader().get());', enabled_roster)
         for binding in ("draw_shadow_casters(", "tree_caster_camera()", "tree_caster_time()",
                         "return static_model_tex(path)",

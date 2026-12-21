@@ -1597,8 +1597,10 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
                                    m_taau_jitter_ndc);
-    ctx.lod_view = LodView::FromProjection(
-        static_cast<float>(m_screen_height), m_frame_prepared.projection[1][1], m_lod_policy);
+    ctx.lod_view = LodView::FromProjection(static_cast<float>(m_screen_height),
+                                           m_frame_prepared.projection[1][1],
+                                           m_lod_policy,
+                                           m_gbuffer_pass->aiming_down_sights());
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
@@ -2029,7 +2031,7 @@ void RenderPipeline::enumerate_shaders(
     visit("lighting", m_lighting_pass->shader().get());
     visit("skybox", m_skybox_pass->shader().get());
     visit("shadow", m_shadow_pass->shader().get());
-    if (m_shadow_pass->tree_casters_enabled()) {
+    if (m_shadow_pass->tree_casters_enabled() || m_gbuffer_pass->has_held_items()) {
         visit("shadow_caster", m_shadow_pass->caster_shader().get());
     }
     visit("ssao", m_ssao_pass->ssao().ssaoShader.get());
@@ -3742,19 +3744,31 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         RenderContext shadow_ctx;
         shadow_ctx.frozen_replay = m_far_world_paired;
         shadow_ctx.registry = &m_render_registry;
-        if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired) {
-            RenderContext caster_ctx;
-            caster_ctx.camera = &camera;
-            caster_ctx.lod_view = LodView::FromProjection(static_cast<float>(m_screen_height),
-                                                          m_frame_prepared.projection[1][1],
-                                                          m_lod_policy);
-            caster_ctx.world_system = m_frame_prepared.world_system;
+        shadow_ctx.camera = &camera;
+        shadow_ctx.time_seconds = m_wall_clock_time;
+        shadow_ctx.frustum_planes = m_frame_prepared.frustum_planes;
+        shadow_ctx.lod_view = LodView::FromProjection(static_cast<float>(m_screen_height),
+                                                      m_frame_prepared.projection[1][1],
+                                                      m_lod_policy,
+                                                      m_gbuffer_pass->aiming_down_sights());
+        shadow_ctx.world_system = m_frame_prepared.world_system;
+        if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&
+            m_frame_prepared.registry) {
             m_gbuffer_pass->prepare_shadow_casters(
-                caster_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
+                shadow_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
         }
         m_shadow_pass->set_tree_caster_frame(
             camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions().empty());
         ShadowPassInput shadow_input;
+        if (!m_far_world_paired && m_frame_prepared.registry &&
+            m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain) &&
+            m_gbuffer_pass->prepare_held_items(shadow_ctx, *m_frame_prepared.registry)) {
+            shadow_input.held_items = m_gbuffer_pass.get();
+            shadow_input.static_model_texture_array = static_model_texture_array();
+            shadow_input.static_model_tex = [this](const std::string& path) {
+                return static_model_tex(path);
+            };
+        }
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
         shadow_input.terrain_revision = m_shadow_terrain_revision;
@@ -3978,7 +3992,8 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             m_gbuffer_pass->execute(gbuffer_ctx, registry, gbuffer_input, caller);
         if (gstats.refusal != FarWorldRefusal::None)
             m_frame_far_selection.refusal = gstats.refusal;
-        // Fold with the EXACT current policy: terrain_visible_chunks '=', rest '+='.
+        // Held totals already include every scheduled depth layer.
+        m_last_render_pass_stats.held_items = gstats.held_items;
         m_last_render_pass_stats.terrain_visible_chunks = gstats.terrain_visible_chunks;
         m_last_render_pass_stats.terrain_draws += gstats.terrain_draws;
         m_last_render_pass_stats.terrain_indices_drawn += gstats.terrain_indices;
@@ -4402,6 +4417,10 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     m_glass_oit_pass->set_borrowed_reveal_target(
         reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
+    if (m_glass_oit_pass->accumulated()) {
+        m_last_render_pass_stats.held_items.main_triangles +=
+            m_gbuffer_pass->held_glass_triangles();
+    }
     if (input.meshes.authored && m_glass_oit_pass->accumulated()) {
         m_last_render_pass_stats.authored_draws += input.meshes.authored.draws;
         m_last_render_pass_stats.authored_indices_drawn += input.meshes.authored.indices;
@@ -4974,11 +4993,19 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
         });
 }
 
+void RenderPipeline::select_body_view(entt::entity owner,
+                                      std::shared_ptr<const BodyViewFrame> frame,
+                                      BodyPass pass) {
+    m_gbuffer_pass->select_body_view(owner, std::move(frame), pass);
+}
+
 LodView RenderPipeline::lod_view(const Camera& camera) const {
     const auto projection = camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
                                                        static_cast<int>(m_screen_height));
-    return LodView::FromProjection(
-        static_cast<float>(m_screen_height), projection[1][1], m_lod_policy);
+    return LodView::FromProjection(static_cast<float>(m_screen_height),
+                                   projection[1][1],
+                                   m_lod_policy,
+                                   m_gbuffer_pass->aiming_down_sights());
 }
 
 bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& resolved) {

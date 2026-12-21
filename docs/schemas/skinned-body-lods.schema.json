@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Skinned body LOD declarations in glTF",
+  "description": "Apply alongside the glTF schema. The importer measures indexed triangles and positive weights in the selected scene. LOD4 is required only when LOD3 exceeds the role target.",
+  "type": "object",
+  "required": ["asset", "meshes", "skins"],
+  "properties": {
+    "asset": {
+      "type": "object",
+      "required": ["extras"],
+      "properties": {
+        "extras": {
+          "type": "object",
+          "required": ["body_role"],
+          "properties": {
+            "body_role": {
+              "enum": ["player", "npc", "large_creature", "hero_creature", "creature", "mob"]
+            }
+          }
+        }
+      }
+    },
+    "skins": {"type": "array", "minItems": 1, "maxItems": 1},
+    "meshes": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "required": ["extras"],
+        "properties": {
+          "extras": {
+            "type": "object",
+            "required": ["body_lod"],
+            "properties": {
+              "body_lod": {"type": "integer", "minimum": 0, "maximum": 4}
+            }
+          }
+        }
+      },
+      "allOf": [
+        {"contains": {"properties": {"extras": {"properties": {"body_lod": {"const": 0}}}}}},
+        {"contains": {"properties": {"extras": {"properties": {"body_lod": {"const": 1}}}}}},
+        {"contains": {"properties": {"extras": {"properties": {"body_lod": {"const": 2}}}}}},
+        {"contains": {"properties": {"extras": {"properties": {"body_lod": {"const": 3}}}}}}
+      ]
+    }
+  }
+}

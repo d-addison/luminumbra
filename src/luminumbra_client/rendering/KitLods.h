@@ -48,8 +48,9 @@ private:
                 return {};
             for (const auto& [id, rows] : doc.at("parts").items()) {
                 MeshLodChain chain;
-                if (!rows.is_array() || rows.size() != chain.deviation.size())
+                if (!rows.is_array() || rows.empty() || rows.size() > chain.deviation.size()) {
                     continue;
+                }
                 const auto base = id + ".lmesh";
                 chain.held = rows.front().value("detail_role", "placed") == "held";
                 chain.hero = rows.front().value("detail_tier", "default") == "hero";
@@ -67,8 +68,9 @@ private:
                         previous = error;
                     }
                 }
-                if (previous > 0)
+                if (chain.held || (previous > 0 && rows.size() == chain.deviation.size())) {
                     parts.emplace(base, chain);
+                }
             }
         } catch (const nlohmann::json::exception&) {
             return {};

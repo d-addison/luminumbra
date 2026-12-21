@@ -62,6 +62,9 @@ def readback(directory: Path, source: dict, pin: str):
             data = (directory / mesh).read_bytes()
             info = mesh_info(data)
             if level == 0:
+                if (row.get("detail_role") != part.get("detail_role", "placed")
+                        or row.get("detail_tier") != part.get("detail_tier", "default")):
+                    raise ValueError(f"{mesh}: LOD detail policy mismatch")
                 base_format = info["format"]
                 # LMSH and LMS5 both store the sphere radius after the centre.
                 diameter = 2 * struct.unpack_from("<f", data, 24)[0]

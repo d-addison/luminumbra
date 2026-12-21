@@ -888,9 +888,25 @@ refuse both keys. A [rig sidecar](@ref prop-check-rig) describes one part
 and uses the same keys at its root. A shared GLB must fit every use.
 
 All held items in one view share a budget of **150,000 submitted triangles**,
-including every shadow pass. Held items cast shadows from LOD2. A held item
-that is dropped or placed in the world uses the placed rules and switch
-distances from then on.
+including every shadow pass. Each scheduled cascade that sees the item uses
+LOD2, falling back to the coarsest resident level if LOD2 is missing.
+The renderer counts triangles per instance from resident index buffers.
+When over budget it steps through cheaper shadow levels first, starting
+with the farthest cascade, then through cheaper main-view levels. Within
+each pass, instances take one step per round in entity order.
+
+The Low preset substitutes LOD1 only when a held hero would draw LOD0.
+Aiming down sights in the local body view takes priority over this
+substitution and pins the main view to LOD0. If the available levels still
+exceed the cap, the renderer omits shadow draws before main-view draws.
+These choices leave the distance history unchanged. A dropped item uses
+the placed rules and switch distances.
+
+In `RenderPassFrameStats::held_items`, `main_triangles` and `shadow_triangles`
+count submitted triangles. `main_trimmed` and `shadow_trimmed` count
+triangles saved by budget enforcement, including any `omitted_draws`.
+Runtime snapshots expose the same counters under `render_pass.held_items`
+along with the budget and submitted total.
 
 ### Characters and creatures {#prop-kit-character-budgets}
 
@@ -966,6 +982,46 @@ level from the previous one, accumulates error across levels, locks borders
 on modular seams and weights UVs well above normals. Every LOD is checked at
 its switch distance against LOD0 by silhouette and per-pixel difference.
 
+### Visual admission at the switch distance
+
+On Linux, pass `--renderer` to `tools/assets/parts_library.py admit` to check
+static v2 prop bundles. The Linux admission CTest supplies the renderer.
+The engine fixture test `WorldContentKitLodVisual` runs without a download.
+
+```sh
+python3 -I -B tools/assets/parts_library.py admit "$bundle" \
+  --processor build/release/bin/asset_processor \
+  --renderer build/release/bin/kit_turntable \
+  --lod-reports build/test-artifacts/kit-lod-visual
+```
+
+The turntable uses llvmpipe and a 512 × 512 perspective view with a 60°
+vertical field of view. It samples six azimuths 60° apart at the equator,
+then looks down from 60° above the front and up from 60° below the back.
+For each comparison, the camera targets the LOD0 bounding sphere centre
+and both draws use the same view, projection and studio light. A positive
+deviation sets the distance through the runtime projection rule with unit
+bias. For zero or missing deviation there is no measured switch. The
+harness still compares the level at three LOD0 radii and records
+`distance_source` as `reference_fit`.
+
+Admission writes `<bundle>.json` with schema `luminumbra.kit_lod_visual.v1`
+even when a comparison fails. Each level records the maximum of each metric
+across views and the zero-based `worst_view`. The largest fraction of either
+limit wins, with ties going to the first view.
+
+* `silhouette_px` is the symmetric Hausdorff distance between foreground
+  masks in eight-neighbour pixel steps. It must fit the 2 px world or
+  1 px held and hero limit. Depth marks opaque and cutout pixels. Glass
+  also counts where any RGB channel differs from the empty view by more than
+  one code value. Each view includes the raw disagreement area in
+  `mask_xor_pixels`. A one-sided empty mask costs the frame width. LOD0
+  must be visible in at least one view.
+* `rgb_mae` is the mean absolute channel difference on shared foreground
+  pixels in the graded 8-bit RGB images. It is zero for empty overlap.
+  The studio tolerance is four code values per allowed pixel, giving
+  limits of eight for world parts and four for held and hero parts.
+
 ### Transitions {#prop-kit-lod-transitions}
 
 LODs switch hard, with a 10% distance band: move to the coarser level beyond
@@ -989,6 +1045,38 @@ The renderer reports the visible-instance LOD histogram and the average
 submitted triangles per visible instance. A reference scene fails the
 quality gate when that average exceeds **800**. This is a deterministic count,
 not a timing.
+
+#### Placed cluster imports
+
+`BuildClusterProxy` takes placed static draws and a triangle ceiling. It sorts
+by instance, node and primitive, transforms vertices into cluster-local metres
+and welds coincident positions within each primitive. Each primitive gets at
+least one triangle of the budget. The importer uses `meshoptimizer` separately
+on each primitive to keep material boundaries intact, then merges the results
+into one indexed mesh. A single nearest-filtered palette holds base colour,
+roughness and metallic values. The bake uses flat face normals and omits
+fine wear and normal maps.
+
+The recorded `max_deviation_m` is the largest per-primitive bidirectional
+surface deviation measured by the kit LOD sampler, including an allowance
+for position rounding. `ClusterProxy::Bytes` writes the error, transform,
+bounds, vertices, indices, sidedness and palette in little-endian order.
+The resulting content digest identifies the immutable render resource.
+
+`ClusterLod` groups placed kit instances, including building and rock parts,
+in 32 m cells centred on multiples of 32 m. The default ceiling is the
+smaller of 600 triangles and half the source count. Single instances,
+mixed sidedness, non-opaque or emissive materials and failed reductions
+keep their original draws. Selection uses the distance to the nearest point
+of the source bounds and the live 2 px rule with 10% hysteresis. An exact
+zero-error reduction can switch immediately outside those bounds.
+
+After simulation, the client imports the latest immutable placement snapshot
+before selecting draws. To replace a broken part, publish its fracture draws
+under the same ground ID through `KitGroundDraws::Track`. Replacement,
+movement and removal discard the previous selection and synchronously rebuild
+the affected cells. Unchanged cells retain their history. The original parts
+continue to own interaction, collision and saved state.
 
 ### Wind attribute {#prop-kit-wind}
 

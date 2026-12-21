@@ -14,11 +14,16 @@ uniform mat4 u_model;
 
 void main()
 {
-    mat4 skin =
-        aWeights.x * u_jointMatrices[aJoints.x] +
-        aWeights.y * u_jointMatrices[aJoints.y] +
-        aWeights.z * u_jointMatrices[aJoints.z] +
-        aWeights.w * u_jointMatrices[aJoints.w];
+    mat4 skin = aWeights.x * u_jointMatrices[aJoints.x];
+    if (aWeights.y > 0.0) {
+        skin += aWeights.y * u_jointMatrices[aJoints.y];
+    }
+    if (aWeights.z > 0.0) {
+        skin += aWeights.z * u_jointMatrices[aJoints.z];
+    }
+    if (aWeights.w > 0.0) {
+        skin += aWeights.w * u_jointMatrices[aJoints.w];
+    }
     casterUV = vec2(0.0);
     gl_Position = u_lightSpaceMatrix * (u_model * (skin * vec4(aPos, 1.0)));
 }
