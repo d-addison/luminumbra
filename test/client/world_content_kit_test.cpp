@@ -5,6 +5,7 @@
 #include "rendering/GroundCover.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <deque>
@@ -14,6 +15,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <meshoptimizer.h>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
@@ -639,6 +641,7 @@ TEST_F(PropKitTest, KeepsDetailMetadataWithTheAuthoredLevels) {
     EXPECT_FALSE(placed.held);
     EXPECT_FALSE(placed.hero);
     EXPECT_EQ(placed.TriangleLimit(0), 12000u);
+    EXPECT_EQ(placed.LodPixelLimit(), 2u);
     auto doc = Json::parse(manifest);
     auto& part = doc["parts"][0];
     part["detail_role"] = "held";
@@ -650,9 +653,51 @@ TEST_F(PropKitTest, KeepsDetailMetadataWithTheAuthoredLevels) {
     EXPECT_TRUE(held.held);
     EXPECT_TRUE(held.hero);
     EXPECT_EQ(held.TriangleLimit(0), 60000u);
+    EXPECT_EQ(held.LodPixelLimit(), 1u);
     ASSERT_EQ(held.maxDeviationM.size(), 2u);
     EXPECT_FALSE(held.maxDeviationM[0]);
     EXPECT_EQ(held.maxDeviationM[1], 0.005);
+}
+
+TEST(KitLodTest, LockBorderPreservesTheModularJoin) {
+    // Vertex 1 subdivides the bottom edge of a tile where two neighbours meet.
+    // Removing it costs zero geometric error but creates a T-junction.
+    constexpr auto positions = std::to_array<float>({0, 0, 0, 1, 0, 0, 2, 0, 0, 2, 1, 0, 0, 1, 0});
+    constexpr auto faces = std::to_array<unsigned>({0, 1, 4, 1, 3, 4, 1, 2, 3});
+    const auto preservesJoin = [&](unsigned options) {
+        std::array<unsigned, faces.size()> result{};
+        const auto count = meshopt_simplify(result.data(),
+                                            faces.data(),
+                                            faces.size(),
+                                            positions.data(),
+                                            positions.size() / 3,
+                                            3 * sizeof(float),
+                                            6,
+                                            0.01f,
+                                            options,
+                                            nullptr);
+        const auto hasEdge = [&](unsigned a, unsigned b) {
+            for (std::size_t i = 0; i < count; i += 3)
+                for (std::size_t j = 0; j < 3; ++j)
+                    if (result[i + j] == a && result[i + (j + 1) % 3] == b)
+                        return true;
+            return false;
+        };
+        return hasEdge(0, 1) && hasEdge(1, 2);
+    };
+    EXPECT_FALSE(preservesJoin(meshopt_SimplifyErrorAbsolute));
+    EXPECT_TRUE(preservesJoin(meshopt_SimplifyErrorAbsolute | meshopt_SimplifyLockBorder));
+}
+
+TEST_F(PropKitTest, EitherHeldOrHeroTightensTheSwitchError) {
+    const auto original = Json::parse(manifest);
+    for (const auto* key : {"detail_role", "detail_tier"}) {
+        auto doc = original;
+        doc["parts"][0][key] = std::string_view(key) == "detail_role" ? "held" : "hero";
+        manifest = doc.dump();
+        const auto kit = Load();
+        EXPECT_EQ(kit.parts.at("tin_cup").LodPixelLimit(), 1u);
+    }
 }
 
 TEST_F(PropKitTest, PropVariationIsBoundedAndRepeatable) {

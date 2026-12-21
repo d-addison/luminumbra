@@ -118,9 +118,16 @@ std::uint64_t MeshLoader::file_read_count() {
 }
 
 std::size_t MeshPayload::upload_bytes() const {
-    return vertices.size() * sizeof(Vertex) + skinnedVertices.size() * sizeof(SkinnedVertex) +
-           morphDeltas.size() * sizeof(luminumbra::animation::MorphDelta) +
-           wind.size() * sizeof(Authoring::WindWeights) + indices.size() * sizeof(uint32_t);
+    size_t bytes = vertices.size() * sizeof(Vertex) +
+                   skinnedVertices.size() * sizeof(SkinnedVertex) +
+                   morphDeltas.size() * sizeof(luminumbra::animation::MorphDelta) +
+                   wind.size() * sizeof(Authoring::WindWeights) + indices.size() * sizeof(uint32_t);
+    for (const auto& lod : skinLods) {
+        bytes += lod.skinnedVertices.size() * sizeof(SkinnedVertex) +
+                 lod.morphDeltas.size() * sizeof(luminumbra::animation::MorphDelta) +
+                 lod.indices.size() * sizeof(uint32_t);
+    }
+    return bytes;
 }
 
 std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool optional) {
@@ -304,6 +311,20 @@ std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const std::string& path) {
                                asset.header.boundingSphere[1],
                                asset.header.boundingSphere[2],
                                asset.header.boundingSphere[3]};
+    for (auto& lod : asset.lods) {
+        auto& coarse = payload->skinLods.emplace_back();
+        coarse.skinnedVertices.resize(lod.vertices.size());
+        std::memcpy(coarse.skinnedVertices.data(),
+                    lod.vertices.data(),
+                    lod.vertices.size() * sizeof(SkinnedVertex));
+        coarse.indices = std::move(lod.indices);
+        coarse.jointCount = static_cast<uint32_t>(lod.slots.size());
+        coarse.morph = payload->morph;
+        coarse.morphDeltas = std::move(lod.morphDeltas);
+        coarse.jointSlots = std::move(lod.slots);
+        coarse.boundingSphere = payload->boundingSphere;
+        coarse.resolvedPath = resolvedPath.string();
+    }
     payload->resolvedPath = resolvedPath.string();
     return payload;
 }
@@ -313,7 +334,9 @@ std::unique_ptr<Mesh> MeshLoader::LoadSkinned(const std::string& path) {
     return payload ? Adopt(*payload) : nullptr;
 }
 
-std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
+namespace {
+
+std::unique_ptr<Mesh> AdoptLevel(const MeshPayload& payload) {
     const bool skinned = payload.jointCount != 0;
     const auto count = skinned ? payload.skinnedVertices.size() : payload.vertices.size();
     std::size_t uploadBytes = 0;
@@ -330,22 +353,26 @@ std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
         !mesh_upload_bytes(count,
                            skinned ? skinStride : sizeof(Vertex) + windStride,
                            payload.indices.size(),
-                           uploadBytes))
+                           uploadBytes)) {
         return nullptr;
+    }
     if ((skinned && !payload.vertices.empty()) || (!skinned && !payload.skinnedVertices.empty()) ||
-        payload.jointCount > luminumbra::animation::kMaxJointsPerSkeleton)
+        payload.jointCount > luminumbra::animation::kMaxJointsPerSkeleton) {
         return nullptr;
+    }
     auto geometry =
         skinned
             ? Rhi::SceneGeometry::upload(
                   payload.skinnedVertices, payload.jointCount, payload.indices, payload.morphDeltas)
             : Rhi::SceneGeometry::upload(payload.vertices, payload.indices, payload.wind);
-    if (!geometry.handle())
+    if (!geometry.handle()) {
         return nullptr;
+    }
     auto mesh = std::make_unique<Mesh>(std::move(geometry));
     mesh->indexCount = static_cast<uint32_t>(payload.indices.size());
     mesh->jointCount = payload.jointCount;
     mesh->morph = payload.morph;
+    mesh->jointSlots = payload.jointSlots;
     mesh->hasWind = hasWind;
     mesh->material = payload.material;
     mesh->glass = payload.glass;
@@ -361,6 +388,29 @@ std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
                              payload.resolvedPath,
                              count,
                              mesh->indexCount);
+    }
+    return mesh;
+}
+
+} // namespace
+
+std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
+    auto mesh = AdoptLevel(payload);
+    if (!mesh) {
+        return nullptr;
+    }
+    for (const auto& lod : payload.skinLods) {
+        if (!lod.skinLods.empty() || !lod.jointCount || lod.jointSlots.size() != lod.jointCount ||
+            lod.jointCount > mesh->jointCount || lod.morph.count != mesh->morph.count ||
+            lod.morph.signature != mesh->morph.signature ||
+            lod.morph.defaults != mesh->morph.defaults) {
+            return nullptr;
+        }
+        auto coarse = AdoptLevel(lod);
+        if (!coarse) {
+            return nullptr;
+        }
+        mesh->skinLods.push_back(std::move(coarse));
     }
     return mesh;
 }

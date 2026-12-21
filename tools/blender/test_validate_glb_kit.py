@@ -466,6 +466,32 @@ class SkinnedMorphTests(unittest.TestCase):
                 findings = rules(doc, binary, "skinned_morph")
                 self.assertEqual(findings, set() if 1 <= count <= 4 else {"morph.target_count"})
 
+    def test_authored_morph_levels_share_binding_and_keep_skin_budgets(self) -> None:
+        doc, binary = FIXTURES["skinned_morph_document"]()
+        doc["asset"]["extras"] = {"body_role": "creature"}
+        doc["meshes"][0]["extras"]["body_lod"] = 0
+        for level in range(1, 4):
+            mesh = copy.deepcopy(doc["meshes"][0])
+            mesh["extras"]["body_lod"] = level
+            doc["meshes"].append(mesh)
+            doc["nodes"].append(dict(doc["nodes"][2], mesh=level))
+            doc["scenes"][0]["nodes"].append(level + 2)
+        self.assertEqual(rules(doc, binary, "skinned_morph"), set())
+        doc["meshes"][-1]["extras"]["targetNames"].reverse()
+        self.assertIn("morph.binding", rules(doc, binary, "skinned_morph"))
+        doc["meshes"][-1]["extras"]["targetNames"].reverse()
+        doc["nodes"][-1]["weights"] = [0.5, 0.75]
+        self.assertIn("morph.binding", rules(doc, binary, "skinned_morph"))
+        doc["nodes"][-1]["weights"] = doc["nodes"][2]["weights"]
+        damaged = bytearray(binary)
+        struct.pack_into("<2f", damaged, doc["bufferViews"][5]["byteOffset"], 0.5, 0.5)
+        struct.pack_into("<2B", damaged, doc["bufferViews"][4]["byteOffset"], 0, 1)
+        self.assertEqual(rules(doc, bytes(damaged), "skinned_morph"), {"skin.lod.influences"})
+        doc["meshes"].pop()
+        doc["nodes"].pop()
+        doc["scenes"][0]["nodes"].pop()
+        self.assertIn("skin.lod.chain", rules(doc, binary, "skinned_morph"))
+
     def test_bad_metadata_geometry_and_channels(self) -> None:
         cases = (
             ("morph.name", lambda d: d["meshes"][0].pop("extras")),

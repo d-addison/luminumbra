@@ -146,6 +146,107 @@ moss. The offline mirror exposes `load_variation_sets` and `select_variation`.
 Validate a sidecar with
 `python3 -B tools/assets/asset_kit.py MANIFEST.json --variations SETS.json`.
 
+## Ecotope placement {#prop-kit-ecotopes}
+
+A host opts in by passing JSON rule paths to `EcotopeRules::Load`. The files
+follow `docs/schemas/ecotope.v1.schema.json`. Load the complete kit's variation
+sidecar first with `Authoring::LoadVariationSets` on the server or
+`WorldContentKit::loadVariationSets` on the client. Each rule names a set ID
+in `pool`. The host classifies the referenced parts from the pinned kit.
+Collision, loot, interaction and persistent parts require a `sim_data` file.
+A `client_cosmetic` file can only select presentation parts.
+
+The host supplies a frozen sampler for the centre of each 2 m square. Use
+the local `BiomeTable` ID, eight byte weights and a culture ID. An ecotope
+matches the named biome and any listed culture. An empty culture list matches
+all cultures. Multiply each rule's density by the selected channel divided by
+255. The scheduler assigns ordinals separately per tier in file ID and array
+order. The world seed, file revision, signed cell and ordinal determine each
+candidate. File revisions include the exact JSON bytes and the ordered
+part IDs and weights of the referenced sets.
+
+| Pass | Content |
+| --- | --- |
+| 0 | Authored landmark or scene at the specified XZ sample centre |
+| 1 | Structures, roads and rivers |
+| 2 | Trees and logs |
+| 3 | Vignettes |
+| 4 | Dependents such as mushrooms and trash |
+| 5 | Client ground cover |
+
+Each accepted site stamps its `writes` for later passes. A `requires` entry
+needs a source within the radius. An `excludes` entry rejects that proximity.
+Use a pool reference for exact tests up to the 32 m halo. Use a field for
+longer distances or for linear `falloff` multipliers. Missing sources give
+zero falloff weight and fail requirements. For example, see the log and
+mushroom rules in `test/fixtures/world_content/ecotope.json`.
+
+The five R8 channels share a 4 m grid (312,500 bytes per square kilometre).
+Each texel stores a nearby source offset or a rounded distance. Reads take
+constant time. Conservative bounds can reject borderline sites. Direct
+pool tests use up to eight bits per 2 m sample. Schedule windows of at most
+64 by 64 cells including dependency padding. All files together get 64
+attempts per 32 m cell. Call `step()` until `done()` for at most eight cell
+visits and 512 attempts per call.
+
+Use `authorityIdentity` with the host's base mod packages. Only simulation
+files enter the solver. The server stages accepted sites into prop deltas
+with `EcotopeAuthoritySite::stage` after resolving support height. Pass
+frozen server sites covering `clientSourceWindow` to `client` when cosmetic
+rules depend on them. Send the finished client result to
+`FoliagePass::load_scatter_set` for shared CPU and compute placement. An
+active cover pass replaces scatter for the supplied snapshot, even when
+it emits no sites. Empty rule lists leave existing scatter and identity
+unchanged.
+
+## Story vignettes {#prop-kit-vignettes}
+
+The static prefab service turns `slot:<pool>` empties into a
+`luminumbra.vignette.v1` sidecar. See `tools/blender/authoring/service/PREFABS.md`
+for Blender settings and `docs/schemas/vignette.v1.schema.json` for fields.
+Use `Content::LoadVariationSets` with the server's kit part lookup or
+`WorldContentKit::variations` on a client. Pass the resulting sets, the same
+culture tags and the sidecar bytes from `PrefabAsset::vignette_json()` to
+`Props::Vignette::Load`. Omit the call for prefabs without a sidecar.
+
+Each slot names a weighted `vignette_slots` binding. Optional `part_cultures`
+maps part IDs to lists of eligible tags. An untagged part is universal.
+For example, `{"basket":["hill","coast"]}` permits a basket in either culture.
+Admission removes ineligible and zero-weight parts, then normalizes the
+remaining weights. Every slot must retain at least two choices. Slot IDs
+must be unique. Supply either an inclusive `count` range or a `probability`
+of placing one piece. The sum of maximum counts must fit one 64-piece delta.
+
+A site names a world seed, nonzero rule revision, signed 32 m cell and
+candidate ordinal. Position is relative to the cell centre. Supply a frozen
+support query in world millimetres. Ground and surface queries receive the
+jittered horizontal position. A socket query uses the slot ID to resolve
+the authored anchor before jitter. An absent anchor skips that copy.
+Each piece carries its trace stamps, optional loot binding and five normalized
+story values packed as bytes. Story defaults and jitter radii start at zero.
+Jitter is symmetric and the result is clamped to the unit interval.
+
+For the opt-in prop profile, negotiate `kStoryCapability` and include authority
+recipes in the placement baseline. On the server, `place` applies generated
+roots to `Props::State` and returns the delta for `Props::Apply` on replicas.
+Use `Compact` and `Resolve` for saves and late joins. Read the live pieces
+with `authority`. Each copy retains its original site and persistent ID
+after movement. Terminal site records prevent respawn. All interactive
+and loot slots must use `authority`. Each client calls `cosmetics` locally
+with the same immutable content and site. Cosmetic pieces never allocate
+persistent IDs or contribute to the delta or checkpoint.
+
+Equal-weight slots can opt into a spatial cycle. Set `vignette_row_step`
+on the collection and `cycle_stride` on each participating empty. The
+cycle uses the cell's X coordinate plus `row_step` times Z, a common seeded
+offset, and a separate rotation per slot. The quotient by each stride
+selects a digit modulo its pool size. The camp in
+`test/fixtures/world_content/vignette.json` uses strides 1, 3, 9, 27 and
+81 for 243 combinations. With row step 18 the closest repeated combination
+is separated by 9 cells on one axis and 13 on the other, over 500 m.
+This spacing applies to the declared pools at a fixed candidate ordinal.
+Ordinary weighted draws have no minimum repeat distance.
+
 ## Static prop LODs {#prop-kit-generated-lods}
 
 A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
@@ -164,8 +265,10 @@ only, in order from zero. This example shows the field for a single bake.
 
 For an authored LOD1 append `{"level": 1, "glb": "parts/cup/lod1.glb"}`.
 Levels must stay contiguous. An entry always wins, including its own UVs,
-materials and atlases. The compiler only fills the remaining suffix, always
-from LOD0. Four entries generate just LOD4. Five entries disable generation.
+materials and atlases. The compiler fills the remaining suffix on
+the LOD0 atlas. Its first generated level comes from LOD0 and each subsequent
+level comes from the previous generated mesh. Four entries generate just
+LOD4. Five entries disable generation.
 An authored LOD4 must contain 1 to 600 indexed triangles in the selected
 scene, counting each instance of a mesh. A missing, unpinned or invalid
 authored file fails admission. Never list placeholder files or generated
@@ -177,7 +280,7 @@ pins unless another part uses them. Re-pin the changed manifest and archive.
 | Triangle count and budget | Keep the measured count and approved budget | Omit both. Admission measures compiled indices and applies the table below |
 | UV atlas, resolution and measured texel density | Keep the level's own maps and measurements | Omit the bake, atlas and density fields. Sample the LOD0 material and atlas mip chain |
 | Finish class and limits | Keep each material's `extras.luminumbra_material_class` and the level's finish checks | Omit per-level finish records. Inherit the validated LOD0 material |
-| Geometric error and generator version | No generator fields | The engine writes `error_ppm` and `generator_version` |
+| Geometric error and generator version | Optional `max_deviation_m` | The engine writes `max_deviation_m`, `error_ppm` and `generator_version` |
 
 These measurements in the producer's bake report stay outside the closed
 `luminumbra.asset_kit.v2` input. Each LOD row requires `level` and `glb` and
@@ -186,34 +289,44 @@ may include [`max_deviation_m`](@ref prop-kit-lod-error). This leaves
 The [finish limits](@ref prop-kit-finish) still apply to the retained bake,
 including the per-image pixel cap. See the [export steps](@ref parts-static-lods).
 
-### Generator version 2
+### Generator version 3
 
-| Generated level | Triangle limit per part | Maximum relative object-space error | Protected edges |
-| --- | --- | --- | --- |
-| 1 | 60% | 5,000 ppm (0.5%) | All borders, UV seams and material boundaries |
-| 2 | 35% | 10,000 ppm (1%) | Same |
-| 3 | 20% | 20,000 ppm (2%) | Same |
-| 4 | 600 triangles | 20,000 ppm (2%) | Same |
+| Generated level | Triangle limit per part | Projected diameter at nominal switch |
+| --- | --- | --- |
+| 1 | 60% | 200 px |
+| 2 | 35% | 100 px |
+| 3 | 20% | 50 px |
+| 4 | 600 triangles | 25 px |
 
 Count indexed triangles over the selected scene including repeated instances.
 Percentages refer to LOD0. Round down with a minimum of one triangle.
-LOD4 targets the smaller of 20% of LOD0 and 600 triangles. The compiler
-divides the 600 triangles among draws in proportion to their LOD0 counts
-using integer arithmetic. If the combined count exceeds 600, the compiler
-retries a multi-draw tail once from LOD0, reserving the measured counts of
-later draws. It refuses any result still above the cap. For small parts
-the generated LOD3 and LOD4 can have identical bytes.
+The limits apply to the sum of all draws. A locked island can use triangles
+that another draw saves. Adjacent levels can be identical.
 
-Simplify each primitive independently in baked object space. The error is
-meshoptimizer 0.22's geometric quadric error relative to the largest
-referenced axis extent of that primitive. Record the worst primitive value
-rounded **up** to parts per million. This metric estimates geometric error and gives no
-screen-space guarantee. Split indexed vertices at UV seams. The compiler
-locks both endpoints of each unpaired edge before simplification and checks
-the directed boundary edges again afterward, separately for every draw. It
-retains original positions, normals, selected UVs and wind bytes. An empty draw, changed
-boundary, excessive error or excess triangle count refuses the chain. If
-locks or curvature prevent reduction, adjust the topology or supply the
+Let `D` be twice the bounding sphere radius in the LOD0 mesh header, in
+metres. At a projected diameter of `S` pixels, one pixel corresponds to
+`D / S` metres. Simplify to that cumulative error target, keeping at least
+one triangle per draw. If the triangle limit or a declared deviation
+prevents a one-pixel result, ordinary placed props may retry up to
+`2 × D / S`. Held items and hero props have a hard one-pixel limit.
+Single-file preview assumes an ordinary placed prop.
+
+Weld identical positions, normals, selected UVs and wind bytes per draw
+before finding boundaries. Split indexed vertices at UV seams. The compiler
+locks open borders and both endpoints of every unpaired directed edge,
+including UV and material seams. It verifies the directed edges after
+simplification and retains the original vertex attributes. The pinned
+meshoptimizer 0.22 simplifier uses absolute error with weights of 1 for
+normal components and 10 for UV components.
+
+Measure geometric deviation separately from the weighted collapse cost.
+For each draw, sample vertices, edge midpoints and face centres against
+the nearest point on the other surface in both directions. Sum the maximum
+sample distance of each accepted step along that draw's chain. The part
+records the largest cumulative draw error, with the last declared authored
+deviation as a lower bound. Sampling estimates the maximum surface distance
+and can miss extrema between samples. A changed boundary, excess error or
+excess triangle count refuses the chain. Adjust the topology or supply the
 affected levels as authored GLBs.
 
 ### Compiled kit manifest
@@ -224,8 +337,10 @@ source inventory. Its fields are `schema` (`luminumbra.kit_lods.v1`),
 `parts`, a map from part ID to five ordered rows. Every row contains
 `level`, `mesh`, `sha256` of the compiled bytes, `triangles`, `generated`
 (boolean) and `material_glb` (the original GLB key for the level's material
-and atlas). A generated row always references the LOD0 GLB and adds integer
-`generator_version` (2), integer `error_ppm` and ordered `draws`. Each draw
+and atlas). An authored row copies `max_deviation_m` when declared.
+A generated row references the LOD0 GLB and adds integer `generator_version`
+(3), nonnegative `max_deviation_m`, integer `error_ppm` (the deviation divided
+by `D` and rounded up to parts per million) and ordered `draws`. Each draw
 gives its LOD0 `material` index (−1 for the default) and exclusive cumulative
 `index_end` in the compiled index buffer. No generator fields appear on an
 authored row.
@@ -369,6 +484,8 @@ The limits can require explicit values, including finite attenuation distance.
 - [Anisotropy](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_anisotropy)
   uses `anisotropyStrength` 0.10–1 and `anisotropyRotation` within one
   turn either way in radians. Preset 0.65 and 0. Use non-degenerate UVs.
+  Where U converges at a curved UV pole, the highlight fades to isotropic
+  as the tangent loses its direction.
 - [Diffuse transmission](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_diffuse_transmission)
   uses `diffuseTransmissionFactor` 0.05–0.80, preset 0.35. Base colour
   tints both sides. Use MASK for holes. The sheet still writes depth.
@@ -384,6 +501,8 @@ Use OPAQUE or MASK. No thickness map, specular transmission or refraction.
 
 The sheet keeps its sharp cosine boundary. Subsurface spreads the front
 diffuse lobe across the terminator with a normalised wrap of 0.45.
+Both diffuse lobes ease into shadow over a half-width of 0.45 in light
+cosine, preserving each lobe's integral and avoiding a crease at grazing light.
 Backlighting uses the transmitted fraction times
 `attenuationColor ^ (thicknessFactor / attenuationDistance)` per channel.
 This approximates scattering locally at one depth. There is no transport
@@ -745,8 +864,8 @@ inventory.
 
 ### Triangle budgets {#prop-kit-triangle-budgets}
 
-LOD1 to LOD3 follow the 60 / 35 / 20 percent chain of LOD0, the same ratios
-the engine generator uses. Every static chain ends in a LOD4 of at most 600
+LOD1 to LOD3 have upper bounds of 60 / 35 / 20 percent of the LOD0 budget.
+Every static chain ends in a LOD4 of at most 600
 triangles (see the [far tail](@ref prop-kit-far-tail)).
 
 | Role | Tier | LOD0 / LOD1 / LOD2 / LOD3 | LOD4 | GTX 1060 tier |
@@ -764,9 +883,25 @@ refuse both keys. A [rig sidecar](@ref prop-check-rig) describes one part
 and uses the same keys at its root. A shared GLB must fit every use.
 
 All held items in one view share a budget of **150,000 submitted triangles**,
-including every shadow pass. Held items cast shadows from LOD2. A held item
-that is dropped or placed in the world uses the placed rules and switch
-distances from then on.
+including every shadow pass. Each scheduled cascade that sees the item uses
+LOD2, falling back to the coarsest resident level if LOD2 is missing.
+The renderer counts triangles per instance from resident index buffers.
+When over budget it steps through cheaper shadow levels first, starting
+with the farthest cascade, then through cheaper main-view levels. Within
+each pass, instances take one step per round in entity order.
+
+The Low preset substitutes LOD1 only when a held hero would draw LOD0.
+Aiming down sights in the local body view takes priority over this
+substitution and pins the main view to LOD0. If the available levels still
+exceed the cap, the renderer omits shadow draws before main-view draws.
+These choices leave the distance history unchanged. A dropped item uses
+the placed rules and switch distances.
+
+In `RenderPassFrameStats::held_items`, `main_triangles` and `shadow_triangles`
+count submitted triangles. `main_trimmed` and `shadow_trimmed` count
+triangles saved by budget enforcement, including any `omitted_draws`.
+Runtime snapshots expose the same counters under `render_pass.held_items`
+along with the budget and submitted total.
 
 ### Characters and creatures {#prop-kit-character-budgets}
 
@@ -832,7 +967,8 @@ distance. Held items stay at LOD0 while aiming down sights.
 A part may declare the deviation for each authored LOD as an optional
 `max_deviation_m` on its v2 LOD row. Values are finite, positive and
 non-decreasing by level, comparing declared values across omitted ones.
-A generated level records its own error, which the engine converts to metres.
+A generated level records its cumulative deviation directly in metres.
+An unchanged surface can have zero generated deviation.
 A LOD without a known deviation keeps today's distance selection.
 
 The generator targets about 1 px of error at each switch distance, with the
@@ -840,6 +976,46 @@ allowed error above as the hard cap. It welds vertices first, simplifies each
 level from the previous one, accumulates error across levels, locks borders
 on modular seams and weights UVs well above normals. Every LOD is checked at
 its switch distance against LOD0 by silhouette and per-pixel difference.
+
+### Visual admission at the switch distance
+
+On Linux, pass `--renderer` to `tools/assets/parts_library.py admit` to check
+static v2 prop bundles. The Linux admission CTest supplies the renderer.
+The engine fixture test `WorldContentKitLodVisual` runs without a download.
+
+```sh
+python3 -I -B tools/assets/parts_library.py admit "$bundle" \
+  --processor build/release/bin/asset_processor \
+  --renderer build/release/bin/kit_turntable \
+  --lod-reports build/test-artifacts/kit-lod-visual
+```
+
+The turntable uses llvmpipe and a 512 × 512 perspective view with a 60°
+vertical field of view. It samples six azimuths 60° apart at the equator,
+then looks down from 60° above the front and up from 60° below the back.
+For each comparison, the camera targets the LOD0 bounding sphere centre
+and both draws use the same view, projection and studio light. A positive
+deviation sets the distance through the runtime projection rule with unit
+bias. For zero or missing deviation there is no measured switch. The
+harness still compares the level at three LOD0 radii and records
+`distance_source` as `reference_fit`.
+
+Admission writes `<bundle>.json` with schema `luminumbra.kit_lod_visual.v1`
+even when a comparison fails. Each level records the maximum of each metric
+across views and the zero-based `worst_view`. The largest fraction of either
+limit wins, with ties going to the first view.
+
+* `silhouette_px` is the symmetric Hausdorff distance between foreground
+  masks in eight-neighbour pixel steps. It must fit the 2 px world or
+  1 px held and hero limit. Depth marks opaque and cutout pixels. Glass
+  also counts where any RGB channel differs from the empty view by more than
+  one code value. Each view includes the raw disagreement area in
+  `mask_xor_pixels`. A one-sided empty mask costs the frame width. LOD0
+  must be visible in at least one view.
+* `rgb_mae` is the mean absolute channel difference on shared foreground
+  pixels in the graded 8-bit RGB images. It is zero for empty overlap.
+  The studio tolerance is four code values per allowed pixel, giving
+  limits of eight for world parts and four for held and hero parts.
 
 ### Transitions {#prop-kit-lod-transitions}
 
@@ -864,6 +1040,38 @@ The renderer reports the visible-instance LOD histogram and the average
 submitted triangles per visible instance. A reference scene fails the
 quality gate when that average exceeds **800**. This is a deterministic count,
 not a timing.
+
+#### Placed cluster imports
+
+`BuildClusterProxy` takes placed static draws and a triangle ceiling. It sorts
+by instance, node and primitive, transforms vertices into cluster-local metres
+and welds coincident positions within each primitive. Each primitive gets at
+least one triangle of the budget. The importer uses `meshoptimizer` separately
+on each primitive to keep material boundaries intact, then merges the results
+into one indexed mesh. A single nearest-filtered palette holds base colour,
+roughness and metallic values. The bake uses flat face normals and omits
+fine wear and normal maps.
+
+The recorded `max_deviation_m` is the largest per-primitive bidirectional
+surface deviation measured by the kit LOD sampler, including an allowance
+for position rounding. `ClusterProxy::Bytes` writes the error, transform,
+bounds, vertices, indices, sidedness and palette in little-endian order.
+The resulting content digest identifies the immutable render resource.
+
+`ClusterLod` groups placed kit instances, including building and rock parts,
+in 32 m cells centred on multiples of 32 m. The default ceiling is the
+smaller of 600 triangles and half the source count. Single instances,
+mixed sidedness, non-opaque or emissive materials and failed reductions
+keep their original draws. Selection uses the distance to the nearest point
+of the source bounds and the live 2 px rule with 10% hysteresis. An exact
+zero-error reduction can switch immediately outside those bounds.
+
+After simulation, the client imports the latest immutable placement snapshot
+before selecting draws. To replace a broken part, publish its fracture draws
+under the same ground ID through `KitGroundDraws::Track`. Replacement,
+movement and removal discard the previous selection and synchronously rebuild
+the affected cells. Unchanged cells retain their history. The original parts
+continue to own interaction, collision and saved state.
 
 ### Wind attribute {#prop-kit-wind}
 
@@ -951,8 +1159,8 @@ only the selected part's LOD.
   high word and Z in the low word. Terrain height changes preserve the choice.
 - Props vary tint, dirt and edge wear deterministically from the instance seed
   without changing authority state.
-- Clump-coherent grass and variance or ecotope maps are approved. Their
-  rules belong to the world variety work and add no producer rule yet.
+- Clump-coherent grass and variance maps remain optional. See
+  [ecotope placement](@ref prop-kit-ecotopes) for the rule sidecar.
 
 ## What the renderer draws today {#prop-kit-renderer-status}
 
@@ -1138,6 +1346,35 @@ baked convexity and cavity masks when present. On unbaked meshes, occlusion
 increases dirt coverage and the difference between the smooth normal and the
 face normal identifies bevels. Flat faces with matching normals get no edge
 highlight. The forward glass pass is unchanged.
+
+### Prop story and cosmetic decay
+
+Each `Props::StoryState` uses eight bytes. Age, neglect, burn, flood line
+and damage each use one linear byte from 0 to 255. The next byte holds
+`decay` and `repaired` flags. The final two bytes must be zero. An absent
+story and an all-zero story preserve the original finish indefinitely.
+
+For an authority prop, pass `root.Placement()` as the third field of
+`Rendering::PropAppearance`. The root retains its birth tick and nonzero
+base story across saves. Only explicit edits change those bytes. For a
+cosmetic prop use `PropAppearance::Cosmetic(ranges, seed, placement_tick)`.
+The stable seed gives initial age and neglect in the range 0 to 31.
+Browser capture opts a prop into this mode with an unsigned `placement_tick`
+alongside the seed. Switching LOD preserves the story. The finish debug
+view hides it.
+
+With `decay` enabled, the client adds one age step per 5,400 elapsed world
+ticks and one neglect step per 1,800, saturating at 255. Sampling uses the
+absolute clock and the original base even after reload or rewind. No decay
+updates enter saves, replication, physics or loot.
+
+Opaque and masked draws apply damage, scorch and repair stamps after tint.
+Wear and crevice grime follow, then silt, exposed top dust and moss, metal
+rust and char, before surface weather. A nonzero flood line maps linearly
+to a horizontal stain up to two metres above the placement origin. For
+projected role stamps pass the sampled story to `AppendPartDecals`.
+Damage weights cracks and repairs, and `FractureWeight()` exposes the
+same fraction to visual fracture or morph consumers.
 
 ## Edge wear, grime and layering {#prop-kit-wear}
 

@@ -32,7 +32,6 @@
 #include "../simulation/SimulationIdentity.h"
 #include "../world/GroundObjectStore.h"
 
-#include "core/SystemConfig.h"
 #include "persistence/SavedJsonAdmission.h"
 
 #include <locale>
@@ -41,6 +40,9 @@
 namespace luminumbra::foliage {
 inline constexpr std::size_t kPlantKinds = 17;
 inline constexpr std::size_t kPlantRecords = 1u << 20;
+// The v2 wire key remains "authority_revision". Bump only for changes to the
+// plant envelope layout or semantics, independently of simulation rules.
+inline constexpr std::uint32_t kPlantEnvelopeRevision = 24;
 
 namespace pp_detail {
 // Test representation before get<T>: JSON numeric conversion otherwise silently
@@ -290,7 +292,7 @@ using Json = nlohmann::json;
 namespace E = ::Luminumbra::Ecs;
 namespace P = ::Luminumbra::Persistence;
 namespace Limits = P::SavedInputLimits;
-inline constexpr auto kRevision = core::SimulationIdentityValues::kAuthorityRulesRevision;
+inline constexpr auto kRevision = kPlantEnvelopeRevision;
 inline constexpr std::string_view kSchema = "luminumbra.plants.v2";
 inline constexpr std::string_view kOrder = "simulation_id_ascending_component_type_ascending";
 
@@ -373,10 +375,15 @@ struct DocumentReader {
             Json::parse(bytes, [this](int depth, Json::parse_event_t event, Json& value) {
                 return Visit(depth, event, value);
             });
-        if (header.value("schema", "") != kSchema ||
-            Unsigned(header.at("authority_revision")) != kRevision)
-            throw std::invalid_argument(
-                "unsupported plant format or authority revision (expected luminumbra.plants.v2)");
+        if (header.value("schema", "") != kSchema) {
+            throw std::invalid_argument("unsupported plant format (expected luminumbra.plants.v2)");
+        }
+        const auto revision = header.find("authority_revision");
+        if (revision == header.end() || !revision->is_number_unsigned() ||
+            revision->get<std::uint64_t>() != kRevision) {
+            throw std::invalid_argument("unsupported plant envelope revision (expected " +
+                                        std::to_string(kRevision) + ")");
+        }
         Require(header.size() == 7 &&
                 ::Luminumbra::Core::JsonEquals(header.at("order_contract"), kOrder) &&
                 header.at("entities").is_array() && header.at("entities").empty() &&

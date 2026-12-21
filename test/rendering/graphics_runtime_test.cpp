@@ -430,6 +430,9 @@ TEST_F(GraphicsRuntime, PreviewExitRestoresEveryPresetIncludingUltraWithUnchange
         EXPECT_FLOAT_EQ(foliage->density_scale(), densities[i]);
         EXPECT_FLOAT_EQ(foliage->fade_start_m(), starts[i]);
         EXPECT_FLOAT_EQ(foliage->fade_end_m(), ends[i]);
+        const std::array biases{1.3f, 1.f, 1.f, .8f};
+        EXPECT_FLOAT_EQ(foliage->effective_fade_start_m(), starts[i] / biases[i]);
+        EXPECT_FLOAT_EQ(foliage->effective_fade_end_m(), ends[i] / biases[i]);
         EXPECT_EQ(state().allocations, allocations);
     }
 }

@@ -1,5 +1,6 @@
 // Offline inspection only. The same StaticDrawPass and LightingPass used by
 // authored statics supply both the review image and the diagnostic attachments.
+#include "LodVisual.h"
 #include "rendering/ExposureModel.h"
 #include "rendering/SkyAtmosphereLut.h"
 #include "rendering/SunLightModel.h"
@@ -24,6 +25,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 using namespace Luminumbra::Rendering;
@@ -283,6 +285,7 @@ void Capture(const std::string& root,
     studio.light_direction = {.35f, -.55f, -.75f};
     studio.light_color = {1, 1, 1};
     studio.sky_ambient = {.22f, .22f, .22f};
+    studio.studio_reflections = true;
     auto dawn = Dawn();
     const bool has_glass =
         std::any_of(snapshot->draws.begin(), snapshot->draws.end(), [](const auto& draw) {
@@ -307,7 +310,8 @@ void Capture(const std::string& root,
         const std::string name = rig == &studio ? "studio" : "dawn";
         report["rigs"][name] = {{"direction", rig->light_direction},
                                 {"color", rig->light_color},
-                                {"sky_ambient", rig->sky_ambient}};
+                                {"sky_ambient", rig->sky_ambient},
+                                {"studio_reflections", rig->studio_reflections}};
         for (int elevation : {15, 45}) {
             for (int azimuth = 0; azimuth < 360; azimuth += 45) {
                 const auto frame =
@@ -337,9 +341,14 @@ void Capture(const std::string& root,
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 5)
+        if (argc == 4 && std::string_view(argv[1]) == "--lod") {
+            Luminumbra::Kit::CompareLods(argv[2], argv[3]);
+            return 0;
+        }
+        if (argc != 5) {
             throw std::invalid_argument(
-                "expected RESOURCE_ROOT PROJECT GENERATION MANIFEST_SHA256");
+                "expected RESOURCE_ROOT PROJECT GENERATION MANIFEST_SHA256 or --lod ROOT WORK");
+        }
         Capture(argv[1], argv[2], argv[3], argv[4]);
         return 0;
     } catch (const std::exception& error) {

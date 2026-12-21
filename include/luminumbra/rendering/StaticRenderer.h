@@ -59,6 +59,7 @@ struct StaticInspection {
     std::array<float, 3> light_direction{}, light_color{}, sky_ambient{};
     std::vector<float> specular_rgba;
     std::vector<std::uint8_t> albedo_roughness;
+    bool studio_reflections = false; // Analytic environment for turntable review frames.
 };
 
 // Initial installed inspection module: one hidden context on its owning thread,

@@ -21,6 +21,8 @@ static_assert(sizeof(MorphDelta) == 24);
 struct SkinMorphTarget {
     std::array<char, kMorphNameBytes> name{};
     float weight = 0;
+
+    bool operator==(const SkinMorphTarget&) const = default;
 };
 static_assert(sizeof(SkinMorphTarget) == 68);
 

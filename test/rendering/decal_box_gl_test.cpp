@@ -83,6 +83,30 @@ glm::vec2 EncodeOct(glm::vec3 n) {
     return e * 0.5f + 0.5f;
 }
 
+TEST(DecalStory, RetainedChannelsWeightProjectedStampsInLayerOrder) {
+    using Luminumbra::Props::StoryState;
+    const auto manifest = DecalManifest::LoadFile(LUMINUMBRA_SOURCE_ROOT
+                                                  "/test/fixtures/world_content/story_stamps.json");
+    const glm::mat4 identity(1.f);
+    std::vector<DecalWorldInstance> boxes;
+    AppendPartDecals(boxes, manifest, "panel", 12, {}, identity, 1);
+    EXPECT_TRUE(boxes.empty());
+    const StoryState story{.burn = 51, .damage = 204, .flags = StoryState::repaired};
+    AppendPartDecals(boxes, manifest, "panel", 12, {}, identity, 1, story);
+    ASSERT_EQ(boxes.size(), 3u);
+    const std::array order{0u, 2u, 1u};
+    const std::array weights{.8f, .2f, .8f};
+    for (std::size_t i = 0; i < boxes.size(); ++i) {
+        ASSERT_EQ(boxes[i].stamp_index, order[i]);
+        const auto gpu = MakeDecalBoxInstance(manifest, boxes[i], identity);
+        EXPECT_FLOAT_EQ(gpu.tint_opacity[3], manifest.Stamps()[order[i]].opacity * weights[i]);
+    }
+    boxes.clear();
+    AppendPartDecals(boxes, manifest, "panel", 12, {}, identity, 1, {.burn = 255});
+    ASSERT_EQ(boxes.size(), 1u);
+    EXPECT_EQ(boxes.front().stamp_index, 2u);
+}
+
 class DecalBoxScene : public testing::Test {
 protected:
     void SetUp() override {

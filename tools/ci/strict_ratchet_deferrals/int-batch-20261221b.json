@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "c4f73599a55d11545b6c0c1d03391d95d5337d525faea1767b9276ee439cc2ee",
+  "reason": "The second December 21 integration batch merges four verified SDK, destruction, server compatibility and persistence features (#2755, #2584, #2756, #2599). Together they touch shared CMake, destruction, server and plant-snapshot headers, selecting the full client tree above the 40-pair inline budget. All GCC, Clang, clang-tidy, Strict diagnostics matrix shards and ASan CI jobs compile, scan and test the merged tree."
+}

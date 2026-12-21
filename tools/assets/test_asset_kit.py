@@ -238,6 +238,16 @@ class DetailTests(unittest.TestCase):
         self.doc["glbs"] = {}
         self.glbs = {}
 
+    def test_body_tags_require_a_complete_chain_without_library_bindings(self):
+        doc, data = make_document(skinned=True)
+        doc["asset"]["extras"] = {"body_role": "player"}
+        doc["meshes"][0]["extras"] = {"body_lod": 0}
+        path = self.root / "body.glb"
+        write_glb(path, doc, data)
+        self.part["lods"].append({"level": 0, "glb": path.name})
+        with self.assertRaisesRegex(ak.KitError, "skin.lod.chain"):
+            ak.check_library_parts([self.part], {path.name: path.read_bytes()}, None, False)
+
     def level(self, level, triangles, edge=None, instances=1):
         doc, data = make_document(skinned=False)
         data = data[:-6] + data[-6:] * triangles
@@ -334,6 +344,16 @@ class DetailTests(unittest.TestCase):
             lods[2]["max_deviation_m"] = value
             with self.assertRaisesRegex(ak.KitError, "invalid max_deviation_m"):
                 ak.load_manifest(self.doc, materials={"steel", "wood_dry"})
+
+    def test_generated_metadata_stays_out_of_source(self):
+        self.level(0, 1)
+        lod = self.part["lods"][0]
+        lod["max_deviation_m"] = 0.005
+        self.check()
+        for key, value in (("generator_version", 3), ("error_ppm", 5000)):
+            lod[key] = value
+            self.check("unexpected kit fields")
+            del lod[key]
 
     def test_closed_fields(self):
         self.level(0, 1)

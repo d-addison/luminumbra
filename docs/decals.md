@@ -80,26 +80,24 @@ and subtract. Each is skipped when no decal in the batch needs it.
 
 ## Stamp placement {#decals-placement}
 
-`PlaceStamps(manifest, role, seed, active_states)` returns the stamps for one part. It is a
-pure function of its arguments: a splitmix64 mix of the seed and the slot identity drives
+`PlaceStamps(manifest, role, seed, active_states, story)` returns the stamps for one part.
+A SplitMix64 mix of the seed and the slot identity drives
 the chance roll, the choice among a slot's stamps, the jitter and the roll, with a separate
-salt per field. The random draws are integer-only; the float work that follows is plain
-add, multiply and divide of those values plus the tangent frame, with no clock and no
-global state. Slots with a `state` key only apply while the part
-reports that key. The result is capped at 8 stamps per part and ordered by layer, stamp id
-and slot.
+salt per field. The random draws are integer-only and use no clock or global state.
+Retained keys enable matching slots. Burn also enables and weights worn scorch marks.
+Damage weights cracks and other damage, and the repaired flag enables repair patches
+at the same weight. With no story, the original state keys and opacities apply.
+The result is capped at 8 stamps per part and ordered by layer, stamp ID and slot.
 
 Positions are in part-local space; `StampBoxToWorld` and `AppendPartDecals`
 (`DecalStampInstances.h`) turn them into world boxes with the part transform.
 
 ### Persistence and replication {#decals-persistence}
 
-There is no new save data and no new wire data. Stamps are derived from three inputs that
-already persist and replicate with a prop: the part role, the part seed and the retained
-state keys (for example `worn` or `repaired`). A client and a server that agree on those
-three inputs derive the same stamps, and a reloaded save derives the same stamps again.
-`DecalWorldInstance` and the GPU instance block are per-frame, render-only values; nothing
-here feeds the world hash or any authority revision, so no revision bump is involved.
+A prop root retains its base story alongside its part state. Cosmetic placements derive
+their base story from the placement seed. Peers with the same inputs derive the same
+stamps after reload. Placed stamps, `DecalWorldInstance` and the GPU instance block stay
+out of save data, replication and the authority hash.
 
 A future change that stored placed stamps (for example player-painted marks) would be new
 save data and would need its own format revision and an owner decision.

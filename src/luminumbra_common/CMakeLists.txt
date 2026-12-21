@@ -3,6 +3,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
 
 # Create the static library with all its source files at once.
 add_library(luminumbra_common STATIC ${COMMON_SOURCES})
+set_target_properties(luminumbra_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Composed hosts use the same implementations that standalone hosts import.
 target_link_libraries(luminumbra_common PRIVATE
     Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)

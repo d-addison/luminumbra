@@ -4746,6 +4746,13 @@ class TerrainMaterialWiring(unittest.TestCase):
                 self.assertIn("flat vec3 PropVariation;", fragment_interface)
                 variation = "aPropVariation" if name == "instanced_mesh.vert" else "vec3(0.0)"
                 self.assertIn(f"vs_out.PropVariation = {variation};", source)
+                self.assertIn("flat vec3 PropStory;", fragment_interface)
+                self.assertIn("flat vec4 PropMarks;", fragment_interface)
+                instanced = name == "instanced_mesh.vert"
+                story = "aPropStory" if instanced else "vec3(0.0)"
+                marks = "vec4(aPropMarks, aInstanceMatrix[3].y)" if instanced else "vec4(0.0)"
+                self.assertIn(f"vs_out.PropStory = {story};", source)
+                self.assertIn(f"vs_out.PropMarks = {marks};", source)
                 self.assertIn("vec4 GroundWeights;", fragment_interface)
                 self.assertIn("float DeepslateWeight;", fragment_interface)
                 if name != "g_buffer.vert":
@@ -5783,13 +5790,18 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("const bool impostorsOn = input.tree_impostor_enabled;", draw)
         self.assertIn("if (impostorsOn && authoredTree && lod == 3 && cp.impostorTree)", draw)
         self.assertIn("if (cp.impostorTree && !authoredTree) { lod = std::min(lod, 2); }", draw)
-        # Authored-tree LOD selection goes through tree_level, which keeps the
-        # refusal: without a usable atlas both the legacy config and a bound
-        # canopy clamp to mesh levels.
-        self.assertIn("int lod = tree_level(cp, dist, impostorsOn);", draw)
+        # The measured and fallback paths must both exclude the impostor
+        # when its atlas was refused.
+        self.assertIn("const auto choice = prop_level(cp, dist, impostorsOn, ctx.lod_view);", draw)
+        self.assertIn("int lod = choice.level;", draw)
         level = compact(block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
-                              "int GBufferPass::tree_level("))
-        self.assertIn("return prop.canopy->select(distance, prop.maxScale, atlas);", level)
+                              "LodChoice GBufferPass::prop_level("))
+        self.assertIn("const auto& tree = *prop.canopy;", level)
+        self.assertIn("const auto levels = atlas ? tree.deviation.size() : tree.meshes.size();",
+                      level)
+        self.assertIn("return SelectMeshLod(view, distance, prop.maxScale, "
+                      "std::span(tree.deviation).first(levels), "
+                      "tree.select(distance, prop.maxScale, atlas), prop.previousLod);", level)
         self.assertIn("AuthoredTreeLodConfig(atlas)", level)
         canopy = compact(block(read(CLIENT / "rendering/Canopy.h"), "int select("))
         self.assertIn("return atlas ? level : std::min(level, 2);", canopy)
@@ -6682,9 +6694,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x6b6eda4c68ee5786)
+                         0x98e492079f167773)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x1720e483fb807c07)
+                         0xbeafb6ab11ca64e8)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -8068,7 +8080,11 @@ class PassCallerStateContract(unittest.TestCase):
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")
         self.assertEqual(pipeline.count("set_tree_caster_draw("), 1)
         roster = block(pipeline, "void RenderPipeline::enumerate_shaders(")
-        enabled_roster = compact(block(roster, "if (m_shadow_pass->tree_casters_enabled())"))
+        enabled_roster = compact(block(
+            roster, "if (m_shadow_pass->tree_casters_enabled() || m_gbuffer_pass->has_held_items())"))
+        self.assertIn("shadow_input.held_items = m_gbuffer_pass.get();", stage)
+        self.assertIn("m_last_render_pass_stats.held_items = gstats.held_items;",
+                      block(pipeline, "void RenderPipeline::execute_stage_gbuffer("))
         self.assertIn('visit("shadow_caster", m_shadow_pass->caster_shader().get());', enabled_roster)
         for binding in ("draw_shadow_casters(", "tree_caster_camera()", "tree_caster_time()",
                         "return static_model_tex(path)",

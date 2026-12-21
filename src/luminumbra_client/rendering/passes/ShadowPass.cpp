@@ -116,8 +116,12 @@ ShadowPass::execute(const RenderContext& ctx,
     // were rendered with; the lighting pass reads these matrices, so they stay paired.
     // Animated owners invalidate even amortised layers on entry, motion and removal.
     const bool has_body = body_casters && body_casters->has_body_caster() && !ctx.frozen_replay;
-    if (has_body || m_had_body)
+    const bool held =
+        input.held_items && !ctx.frozen_replay && m_caster_shader && m_caster_shader->IsValid();
+    if (has_body || m_had_body || held != m_had_held) {
         m_schedule.invalidate();
+    }
+    m_had_held = held;
     m_had_body = has_body;
     const bool consecutive = m_last_frame && input.frame_index == *m_last_frame + 1;
     if (!consecutive || m_schedule.refresh_pending())
@@ -133,11 +137,11 @@ ShadowPass::execute(const RenderContext& ctx,
     // Only reuse opaque terrain whose complete revision the caller owns.
     // Animated foliage and glass may change without a terrain upload. Preserve
     // explicit interval scheduling, capture refreshes and frozen replay.
-    const bool cacheable = !has_body && PerformanceLevers().Enabled(PerfLever::ShadowReuse) &&
-                           input.terrain_revision && !ctx.frozen_replay &&
-                           !input.force_full_refresh && !m_schedule.amortised() &&
-                           (!input.glass_items || input.glass_items->empty()) &&
-                           m_shadow_shader->IsValid();
+    const bool cacheable =
+        !has_body && !held && PerformanceLevers().Enabled(PerfLever::ShadowReuse) &&
+        input.terrain_revision && !ctx.frozen_replay && !input.force_full_refresh &&
+        !m_schedule.amortised() && (!input.glass_items || input.glass_items->empty()) &&
+        m_shadow_shader->IsValid();
     for (std::size_t layer = 0; layer < m_layers.size(); ++layer) {
         auto& saved = m_layers[layer];
         if (!cacheable || (m_tree_casters_enabled && m_has_trees && m_tree_caster_draw &&
@@ -157,6 +161,9 @@ ShadowPass::execute(const RenderContext& ctx,
             render_cascade[layer] = false;
         saved = key;
     }
+    if (held) {
+        input.held_items->plan_held_shadows(render_cascade, light_space_matrices);
+    }
     const bool have_glass = input.glass_items && !input.glass_items->empty() &&
                             input.glass_vao != 0 && m_tint_shader && m_tint_shader->IsValid();
     std::array<Rhi::ShadowLayer, ShadowMap::CASCADE_COUNT> layers{};
@@ -169,6 +176,10 @@ ShadowPass::execute(const RenderContext& ctx,
         if (!render_cascade[static_cast<std::size_t>(i)])
             continue;
         layers[index].depth = true;
+        if (held) {
+            layers[index].caster = true;
+            cast = true;
+        }
         if (m_tree_casters_enabled && !ctx.frozen_replay && i < kTreeCasterCascades &&
             m_tree_caster_draw && m_caster_shader && m_caster_shader->IsValid()) {
             layers[index].caster = true;
@@ -190,7 +201,18 @@ ShadowPass::execute(const RenderContext& ctx,
         }
     };
     const auto caster = [&](int i) {
-        m_tree_caster_draw(*m_caster_shader, i);
+        if (m_tree_casters_enabled && i < kTreeCasterCascades && m_tree_caster_draw) {
+            m_tree_caster_draw(*m_caster_shader, i);
+        }
+        if (held) {
+            input.held_items->draw_held_casters(
+                *m_caster_shader,
+                {.camera_position = input.camera_position,
+                 .time_seconds = ctx.time_seconds,
+                 .cascade = i,
+                 .static_model_texture_array = input.static_model_texture_array,
+                 .static_model_tex = input.static_model_tex});
+        }
     };
     const Rhi::ShadowDraw draw{
         .resources = *m_registry,

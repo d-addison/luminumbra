@@ -3,6 +3,7 @@
 #include "AuthorityContributor.h"
 #include <array>
 #include <cstdint>
+#include <luminumbra/PropStory.h>
 #include <map>
 #include <optional>
 #include <span>
@@ -39,6 +40,8 @@ struct Policy {
     Adoption adoption = Adoption::NewOnly;
     bool operator==(const Policy&) const = default;
 };
+// Opt in to the extra section descriptor without changing existing checkpoint headers.
+inline constexpr std::uint32_t kStoryCapability = 1u << 31;
 struct Identity {
     std::string authority, baseline, simulation, scripts;
     std::uint32_t capabilities{};
@@ -91,7 +94,8 @@ enum class Tag : std::uint16_t {
     Behaviour,  // stream, RNG counter, disabled reason, last consumed sequence
     Timer,      // due, event
     Pending,    // due, event, sequence, actor, argument
-    Cursor      // transaction, event, work
+    Cursor,     // transaction, event, work
+    Story       // packed UNORM8 age, neglect, burn, flood line, damage (low byte first)
 };
 using Row = std::vector<std::uint64_t>;
 using Section = std::map<std::uint32_t, Row>;
@@ -103,6 +107,11 @@ struct Record {
     Decision decision{};
     std::uint32_t reason{};
     Components components;
+    StoryState story{};
+
+    [[nodiscard]] StoryPlacement Placement() const {
+        return {story, creation.birth_tick};
+    }
     bool operator==(const Record&) const = default;
 };
 struct Receipt {
@@ -139,6 +148,7 @@ struct Change {
     std::uint32_t
         reset{}; // restore entire named sections from immutable defaults, including absence
     std::uint32_t reason{}, feedback{};
+    std::optional<StoryState> story{}; // Explicit base edit only. Zero clears the story.
 };
 struct Delta {
     Identity identity;

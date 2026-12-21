@@ -297,6 +297,7 @@ BuildBodyView(const BodyViewInput& in, const CandidateSet& cover, WorkBudget& bu
         } else
             return {};
     }
+    frame->aiming_down_sights = !frame->third_person && aim.fraction != 0;
     return frame;
 }
 

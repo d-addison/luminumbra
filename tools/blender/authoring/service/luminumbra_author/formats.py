@@ -129,6 +129,66 @@ def texture_info(data):
             "mip_levels": count, "bytes": len(data)}
 
 
+def skin_lods(reader, parents, base_triangles, base_vertices, version):
+    roles = ("player", "npc", "large_creature", "hero_creature", "creature", "mob")
+    role, levels = reader.take("2I")
+    if version == 3 and (role, levels) == (0xffffffff, 1):
+        return None, base_vertices
+    require(role < len(roles) and levels in (4, 5) and len(parents) <= 128
+            and base_vertices <= base_triangles * 3, "output.skin", "Invalid body LOD header.")
+    total_vertices = base_vertices
+    cap, target = (50000, 8000) if role < 4 else (35000, 5600)
+    require(base_triangles <= cap,
+            "output.skin", "Invalid body skeleton or LOD0 triangle count.")
+    retained = set(range(len(parents)))
+    triangles = [base_triangles]
+    for level in range(1, levels):
+        bones, vertices, indices = reader.take("3I")
+        limit = cap * (100, 60, 35, 20)[level] // 100 if level < 4 else target
+        require(0 < bones <= (128, 96, 64, 32, 24)[level] and 0 < vertices <= indices
+                and indices % 3 == 0 and indices // 3 <= min(limit, triangles[-1]),
+                "output.skin", "Invalid body LOD counts.")
+        triangles.append(indices // 3)
+        total_vertices += vertices
+        slots = list(reader.take(f"{bones}I"))
+        current = set(slots)
+        require(slots == sorted(current) and current <= retained and 0 in current
+                and all(parents[j] in current for j in slots[1:]),
+                "output.skin", "Invalid retained palette.")
+        retained = current
+        for _ in range(vertices):
+            finite(reader.take("8f"))
+            lanes = reader.take("8B")
+            require(max(lanes[:4]) < bones and sum(lanes[4:]) == 255
+                    and sum(w > 0 for w in lanes[4:]) <= (4, 4, 2, 1, 1)[level],
+                    "output.weights", "Invalid LOD influences.")
+        for _ in range(indices):
+            require(reader.take("I")[0] < vertices, "output.index", "Invalid LOD index.")
+    require((triangles[3] > target) == (levels == 5), "output.skin", "Invalid last LOD.")
+    return {"role": roles[role], "triangles": triangles}, total_vertices
+
+
+def skin_morphs(reader, vertices):
+    count, = reader.take("I")
+    require(1 <= count <= 4, "output.morph", "Invalid target count.")
+    reader.extent(count * (68 + vertices * 24))
+    names = []
+    signature = 2166136261
+    for _ in range(count):
+        padded, weight = reader.take("64sf")
+        name = padded.rstrip(bytes(1))
+        require(1 <= len(name) <= 63 and all(32 <= c <= 126 for c in name)
+                and name.strip() == name and 0 <= weight <= 1,
+                "output.morph", "Invalid target name or default.")
+        names.append(name.decode("ascii"))
+        for byte in padded:
+            signature = ((signature ^ byte) * 16777619) & 0xffffffff
+    require(len(set(names)) == count, "output.morph", "Duplicate target name.")
+    for _ in range(count * vertices):
+        finite(reader.take("6f"))
+    return {"names": names, "signature": signature}
+
+
 def mesh_info(data):
     reader = Reader(data)
     magic, = reader.take("4s")
@@ -141,7 +201,7 @@ def mesh_info(data):
     material = magic == b"LMS4"
     if skinned:
         version, vertices, indices, joints = reader.take("4I")
-        require(version == 1 and 1 <= joints <= 256, "output.skin", "Unsupported LMS2 palette.")
+        require(version in (1, 2, 3) and 1 <= joints <= 256, "output.skin", "Unsupported LMS2 palette.")
     else:
         vertices, indices = reader.take("2I")
         joints = 0
@@ -152,7 +212,13 @@ def mesh_info(data):
     vertex_bytes = 40 if skinned else 36 if vertex_trailer else 32
     size = vertices * vertex_bytes + indices * 4 + joints * 112 + (40 if material else 0)
     optical = material and len(data) - reader.at == size + 56
-    reader.extent(size + (56 if optical else 0))
+    if skinned and version == 3:
+        require(vertices <= 1_000_000 and indices <= 3_000_000 and size <= len(data) - reader.at,
+                "output.skin", "Invalid morph counts.")
+    elif skinned and version == 2:
+        require(vertices <= indices <= 150000 and joints <= 128, "output.skin", "Invalid body counts.")
+    else:
+        reader.extent(size + (56 if optical else 0))
     for _ in range(vertices):
         finite(reader.take("8f"))
         if skinned:
@@ -174,37 +240,56 @@ def mesh_info(data):
                     and (distance == 0 or .001 <= distance <= 1000) and all(0 <= v <= 1 for v in rest[:4]),
                     "output.glass", "Invalid compiled glass optics.")
     names = set()
+    parents = []
     for index in range(joints):
         name, parent = reader.take("Ii")
         require(name not in names and -1 <= parent < index,
                 "output.hierarchy", "Invalid joint identity or parent ordering.")
         names.add(name)
+        parents.append(parent)
         bind = reader.take("16f")
         pose = reader.take("10f")
         finite(bind + pose)
         require((bind[3], bind[7], bind[11], bind[15]) == (0, 0, 0, 1)
                 and sum(x * x for x in pose[3:7]) > 0,
                 "output.bind", "Invalid inverse bind or local rotation.")
-    return {"format": magic.decode(), "vertices": vertices, "triangles": indices // 3,
+    info = {"format": magic.decode(), "vertices": vertices, "triangles": indices // 3,
             "joints": joints, "joint_ids": sorted(names), "bytes": len(data)}
+    if skinned and version >= 2:
+        require(-1 not in parents[1:], "output.skin", "Expected one skeleton root.")
+        body, total_vertices = skin_lods(reader, parents, indices // 3, vertices, version)
+        if body is not None:
+            info["body"] = body
+        if version == 3:
+            info["morph"] = skin_morphs(reader, total_vertices)
+        reader.extent(0)
+    return info
 
 
-def clip_info(data, joint_ids):
+def clip_info(data, joint_ids, morph=None):
     reader = Reader(data)
     magic, version, tracks, duration = reader.take("4sIIf")
-    require(magic == b"LANM" and version in (1, 2) and math.isfinite(duration) and duration >= 0,
+    require(magic == b"LANM" and version in (1, 2, 3) and math.isfinite(duration) and duration >= 0,
             "output.clip", "Unknown or invalid animation clip header.")
-    require(0 < tracks <= (len(data) - 16) // (20 if version == 2 else 16),
+    require(0 < tracks <= (len(data) - 16) // (20 if version >= 2 else 16),
             "output.tracks", "Invalid animation track count.")
+    has_weights = False
     targets = set()
     modes = set()
     for _ in range(tracks):
         joint, target, count, components = reader.take("4I")
-        mode = reader.take("I")[0] if version == 2 else 0
-        require(joint in joint_ids and target <= 2 and components == (4 if target == 1 else 3)
-                and count > 0 and (joint, target) not in targets,
+        mode = reader.take("I")[0] if version >= 2 else 0
+        if target == 3:
+            require(version == 3 and not has_weights and mode in (1, 2) and morph is not None
+                    and joint == morph["signature"] and components == len(morph["names"]),
+                    "output.morph", "Invalid weights track or mesh binding.")
+            has_weights = True
+        else:
+            require(joint in joint_ids and target <= 2 and components == (4 if target == 1 else 3),
+                    "output.track", "Invalid joint track.")
+        require(count > 0 and (joint, target) not in targets,
                 "output.track", "Invalid or duplicate animation target.")
-        require(mode in ((1, 2, 3) if version == 2 else (0,)) and (mode != 3 or count >= 2),
+        require(mode in ((1, 2, 3) if version >= 2 else (0,)) and (mode != 3 or count >= 2),
                 "output.interpolation", "Invalid interpolation mode/key count.")
         targets.add((joint, target))
         modes.add(mode)
@@ -220,11 +305,14 @@ def clip_info(data, joint_ids):
         for _ in range(count):
             values = reader.take(f"{stride}f")
             finite(values)
+            if target == 3:
+                require(all(0 <= w <= 1 for w in values), "output.morph", "Invalid morph weights.")
             if target == 1:
                 key = values[components:components * 2] if mode == 3 else values
                 norm = sum(x * x for x in key)
                 require(norm > 0 and (version == 1 or abs(norm - 1) <= 0.001),
                         "output.rotation", "Invalid animation rotation key.")
+    require(version != 3 or has_weights, "output.morph", "Missing weights track.")
     reader.extent(0)
     return {"format": "LANM", "version": version, "tracks": tracks,
             "duration": duration, "interpolation_modes": sorted(modes), "bytes": len(data)}

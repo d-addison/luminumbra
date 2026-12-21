@@ -25,18 +25,15 @@
 
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include <entt/entt.hpp>
 
 #include "components/DestructionComponents.h"
+#include "destruction/DebrisContacts.h"
 #include "destruction/FractureSet.h"
-
-namespace Luminumbra::Destruction {
-class DebrisWorld;
-}
 
 namespace Luminumbra::Systems {
 
@@ -121,6 +118,11 @@ public:
     const Destruction::FractureSet* find_fracture(std::uint64_t digest) const;
 
     void set_carve_hook(CarveHook hook);
+    // Replace the height source (empty restores flat ground). Call again after
+    // external terrain edits. Successful carve hooks invalidate tiles automatically.
+    void set_terrain_height_sampler(Destruction::TerrainHeightSampler sampler);
+    // Copy a complete snapshot before tick. Omitted avatars leave the debris world.
+    void set_avatar_proxies(std::span<const Destruction::AvatarProxy> proxies);
     void queue_damage(const DamageRequest& request);
 
     void tick(entt::registry& registry, std::uint32_t tick);
@@ -134,6 +136,9 @@ public:
     const std::vector<DestructionEvent>& events() const {
         return m_events;
     }
+    const std::vector<Destruction::DebrisImpact>& impacts() const {
+        return m_impacts;
+    }
     void clear_events();
 
     // Folds every destructible (sorted by stable_id) into `seed`. With zero
@@ -146,6 +151,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     std::vector<DestructionEvent> m_events;
+    std::vector<Destruction::DebrisImpact> m_impacts;
 };
 
 } // namespace Luminumbra::Systems

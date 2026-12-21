@@ -14,6 +14,7 @@
 #include "luminumbra_client/core/ScenarioRunner.h"
 #include "luminumbra_client/core/TimelapseVista.h"
 #include "luminumbra_client/core/scenarios/ScenarioCommon.h"
+#include "luminumbra_client/player/BodyView.h"
 #include "luminumbra_client/rendering/AsyncReadbackRing.h"
 #include "luminumbra_client/rendering/BenchmarkGpuQueries.h"
 #include "luminumbra_client/rendering/Camera.h"
@@ -55,6 +56,7 @@
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
 #include "luminumbra_client/rendering/passes/PassGlHelpers.h"
 #include "luminumbra_client/rendering/passes/PostPass.h"
+#include "luminumbra_client/rendering/passes/ShadowPass.h"
 #include "luminumbra_client/rendering/passes/SkyboxPass.h"
 #include "luminumbra_client/rendering/passes/SsaoPass.h"
 #include "luminumbra_client/rendering/passes/TaauPass.h"
@@ -18269,11 +18271,14 @@ TEST(RenderSmokeTest, DiagnosticRefusalPrecedesManifestAndRetractsLateCompletion
 }
 
 namespace {
-bool WritePreparedMesh(const fs::path& path, bool skinned = false, std::uint32_t vertex_count = 3) {
+bool WritePreparedMesh(const fs::path& path,
+                       bool skinned = false,
+                       std::uint32_t vertex_count = 3,
+                       std::uint32_t static_triangles = 1) {
     using namespace Luminumbra::Rendering;
     namespace anim = luminumbra::animation;
     std::ofstream output(path, std::ios::binary);
-    const std::array<std::uint32_t, 3> indices{0, 1, 2};
+    const auto indices = std::to_array<std::uint32_t>({0, 1, 2});
     if (skinned) {
         anim::Lms2Header header;
         header.vertexCount = vertex_count;
@@ -18281,8 +18286,9 @@ bool WritePreparedMesh(const fs::path& path, bool skinned = false, std::uint32_t
         header.jointCount = 1;
         header.boundingSphere[3] = 1;
         std::vector<anim::SkinnedVertexData> vertices(vertex_count);
-        for (auto& vertex : vertices)
+        for (auto& vertex : vertices) {
             vertex.weights[0] = 255;
+        }
         const anim::Lms2Joint joint;
         output.write(reinterpret_cast<const char*>(&header), sizeof(header));
         output.write(reinterpret_cast<const char*>(vertices.data()),
@@ -18291,14 +18297,17 @@ bool WritePreparedMesh(const fs::path& path, bool skinned = false, std::uint32_t
         output.write(reinterpret_cast<const char*>(&joint), sizeof(joint));
     } else {
         constexpr std::uint32_t magic = 0x48534d4c;
-        const std::array<std::uint32_t, 3> counts{magic, vertex_count, 3};
-        const std::array<float, 4> sphere{0, 0, 0, 1};
+        const auto counts =
+            std::to_array<std::uint32_t>({magic, vertex_count, 3 * static_triangles});
+        const auto sphere = std::to_array<float>({0, 0, 0, 1});
         const std::vector<Vertex> vertices(vertex_count, Vertex{{0, 0, 0}, {0, 1, 0}, {0, 0}});
         output.write(reinterpret_cast<const char*>(counts.data()), sizeof(counts));
         output.write(reinterpret_cast<const char*>(sphere.data()), sizeof(sphere));
         output.write(reinterpret_cast<const char*>(vertices.data()),
                      static_cast<std::streamsize>(vertices.size() * sizeof(Vertex)));
-        output.write(reinterpret_cast<const char*>(indices.data()), sizeof(indices));
+        for (std::uint32_t i = 0; i < static_triangles; ++i) {
+            output.write(reinterpret_cast<const char*>(indices.data()), sizeof(indices));
+        }
     }
     output.close();
     return output.good();
@@ -18363,6 +18372,252 @@ struct MeshAdoptionCalls {
     }
 };
 } // namespace
+
+TEST(RenderSmokeTest, CompiledHeldPropUsesLiveProjectionAndKeepsHistoryAcrossCacheRebuilds) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("measured-", ".lmesh");
+    ASSERT_TRUE(WritePreparedMesh(temporary.Path()));
+    RenderResourceRegistry resources;
+    GBufferPass pass;
+    pass.init_geometry_shader(SourceRoot());
+    pass.init_instanced_static_mesh(SourceRoot());
+    pass.init_skinned_mesh(SourceRoot());
+    pass.init_gbuffer(resources, 32, 32);
+    struct Cleanup {
+        GBufferPass& pass;
+        RenderResourceRegistry& resources;
+        ~Cleanup() {
+            pass.destroy_instanced_static_mesh();
+            pass.destroy_skinned_mesh();
+            pass.destroy_gbuffer(resources);
+        }
+    } cleanup{pass, resources};
+    Camera camera({0, 0, 0});
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    glm::vec4 planes[6];
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = 32;
+    ctx.screen_height = 32;
+    ctx.isolation = &isolation;
+    ctx.frustum_planes = planes;
+    GBufferPassInput input;
+    input.root_path = temporary.Path().parent_path();
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    input.static_model_tex = [](const std::string&) -> const StaticModelTex* {
+        return nullptr;
+    };
+    entt::registry entities;
+    const auto base = temporary.Path().filename().string();
+    const auto entity = entities.create();
+    entities.emplace<Luminumbra::Components::TransformComponent>(entity);
+    entities.emplace<Luminumbra::Components::StaticMeshComponent>(entity).meshPath = base;
+    nlohmann::json doc{{"schema", "luminumbra.kit_lods.v1"}};
+    auto& rows = doc["parts"][temporary.Path().stem().string()];
+    for (int level = 0; level < kStaticPropLodCount; ++level)
+        rows.push_back({{"level", level}, {"mesh", LodMeshPath(base, level)}});
+    rows.at(0)["detail_role"] = "held";
+    rows.at(1)["max_deviation_m"] = 1.f;
+    std::ofstream(input.root_path / "kit.lods.json") << doc;
+    auto coarse = MeshLoader::CreateFromArrays({{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
+                                                {{1, -1, 0}, {0, 0, 1}, {1, 0}},
+                                                {{0, 1, 0}, {0, 0, 1}, {.5f, 1}}},
+                                               {0, 1, 2, 0, 2, 1});
+    ASSERT_NE(coarse, nullptr);
+    pass.register_cached_mesh(LodMeshPath(base, 1), std::move(coarse));
+    ASSERT_EQ(pass.prepare_static_props(entities), 1u);
+    for (int i = 0; i < kStaticPropLodCount; ++i) {
+        if (!pass.prepare_meshes(entities, input.root_path, UploadPresentation::Settled).pending)
+            break;
+    }
+    ASSERT_TRUE(pass.cached_mesh(base));
+    TreeSubmissionCapture submissions;
+    auto& capture = TreeSubmissionCapture::Current();
+    const auto draw = [&](float distance, float fov, int indices) {
+        camera.Position.z = distance;
+        camera.Zoom = fov;
+        ctx.lod_view = LodView::FromProjection(32, camera.GetProjectionMatrix(32, 32)[1][1]);
+        capture.mesh_draws = 0;
+        EXPECT_EQ(pass.execute(ctx, entities, input).invalid_program_refusals, 0u);
+        ASSERT_EQ(capture.mesh_draws, 1u);
+        EXPECT_EQ(capture.mesh_indices, indices);
+    };
+    // At 90 degrees the held switch is 16 m. A world prop would switch at 8 m.
+    draw(12, 90, 3);
+    draw(17, 90, 3);
+    draw(18, 90, 6);
+    entities.patch<Luminumbra::Components::TransformComponent>(entity);
+    draw(15, 90, 6);
+    draw(15, 45, 3);
+    draw(15, 90, 3);
+}
+
+TEST(RenderSmokeTest, HeldItemSubmissionsShareTheViewBudgetAcrossScheduledShadows) {
+    using namespace Luminumbra::Rendering;
+    using luminumbra::core::GraphicsPreset;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("held-", ".lmesh");
+    const auto root = temporary.Path().parent_path();
+    nlohmann::json doc{{"schema", "luminumbra.kit_lods.v1"}};
+    const auto triangles = std::to_array<std::uint32_t>({60'000, 36'000, 21'000, 12'000, 600});
+    for (const std::string part : {"hero", "short"}) {
+        const int levels = part == "short" ? 2 : kStaticPropLodCount;
+        auto& rows = doc["parts"][part];
+        for (int level = 0; level < levels; ++level) {
+            const auto mesh = LodMeshPath(part + ".lmesh", level);
+            const auto count = part == "short" ? (level == 0 ? 10u : 5u)
+                                               : triangles.at(static_cast<std::size_t>(level));
+            ASSERT_TRUE(WritePreparedMesh(root / mesh, false, 3, count));
+            rows.push_back({{"level", level}, {"mesh", mesh}});
+            if (level && part == "hero") {
+                rows.back()["max_deviation_m"] = level;
+            }
+        }
+        rows.front()["detail_role"] = "held";
+        rows.front()["detail_tier"] = "hero";
+    }
+    std::ofstream(root / "kit.lods.json") << doc;
+    RenderResourceRegistry resources;
+    GBufferPass pass;
+    ShadowPass shadow;
+    pass.init_geometry_shader(SourceRoot());
+    pass.init_instanced_static_mesh(SourceRoot());
+    pass.init_skinned_mesh(SourceRoot());
+    pass.init_gbuffer(resources, 32, 32);
+    shadow.shadow_map().resolution = 8;
+    shadow.init_shader(SourceRoot());
+    ASSERT_TRUE(shadow.init_shadow_map(resources));
+    struct Cleanup {
+        GBufferPass& pass;
+        ShadowPass& shadow;
+        RenderResourceRegistry& resources;
+        ~Cleanup() {
+            shadow.destroy_shadow_map(resources);
+            pass.destroy_instanced_static_mesh();
+            pass.destroy_skinned_mesh();
+            pass.destroy_gbuffer(resources);
+        }
+    } cleanup{pass, shadow, resources};
+    Camera camera({0, 0, 1});
+    camera.Zoom = 90;
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    glm::vec4 planes[6];
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = ctx.screen_height = 32;
+    ctx.isolation = &isolation;
+    ctx.frustum_planes = planes;
+    GBufferPassInput input;
+    input.root_path = root;
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    ShadowPassInput depth;
+    depth.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1.f));
+    depth.submit_terrain = input.submit_terrain_chunks;
+    depth.held_items = &pass;
+    entt::registry entities;
+    const auto spawn = [&](const std::string& path) {
+        const auto entity = entities.create();
+        entities.emplace<Luminumbra::Components::TransformComponent>(entity);
+        entities.emplace<Luminumbra::Components::StaticMeshComponent>(entity).meshPath = path;
+        return entity;
+    };
+    const auto prepare = [&] {
+        for (int i = 0; i < kStaticPropLodCount; ++i) {
+            if (!pass.prepare_meshes(entities, root, UploadPresentation::Settled).pending) {
+                return;
+            }
+        }
+        FAIL() << "Held meshes did not become resident";
+    };
+    const auto count = [](const auto& submit) {
+        GLuint query = 0;
+        glGenQueries(1, &query);
+        glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+        submit();
+        glEndQuery(GL_PRIMITIVES_GENERATED);
+        GLuint result = 0;
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT, &result);
+        glDeleteQueries(1, &query);
+        return result;
+    };
+    const auto render = [&](GraphicsPreset preset, bool shadows) {
+        ctx.lod_view = LodView::FromProjection(
+            32, camera.GetProjectionMatrix(32, 32)[1][1], LodPolicy::ForPreset(preset));
+        GLuint casters = 0;
+        if (shadows) {
+            EXPECT_TRUE(pass.prepare_held_items(ctx, entities));
+            depth.camera_position = camera.Position;
+            casters = count([&] { shadow.execute_external(ctx, depth); });
+            ++depth.frame_index;
+        }
+        GBufferDrawStats stats;
+        const auto visible = count([&] { stats = pass.execute(ctx, entities, input); });
+        EXPECT_EQ(stats.invalid_program_refusals, 0u);
+        EXPECT_EQ(stats.held_items.main_triangles, visible);
+        EXPECT_EQ(stats.held_items.shadow_triangles, casters);
+        EXPECT_LE(visible + casters, kHeldItemTriangleBudget);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return stats.held_items;
+    };
+
+    const auto owner = spawn("hero.lmesh");
+    prepare();
+    shadow.set_cascade_update_intervals({4, 4, 4, 4});
+    const auto single = render(GraphicsPreset::Medium, true);
+    EXPECT_EQ(single.main_triangles, 60'000u);
+    EXPECT_EQ(single.shadow_triangles, 4u * 21'000u);
+    EXPECT_EQ(single.shadow_trimmed, 0u);
+    const auto partial = render(GraphicsPreset::Medium, true);
+    EXPECT_EQ(partial.shadow_triangles, 21'000u);
+    EXPECT_EQ(partial.main_triangles, 60'000u);
+    shadow.set_cascade_update_intervals(ShadowCascadeSchedule::kEveryFrame);
+    EXPECT_EQ(render(GraphicsPreset::Low, false).main_triangles, 36'000u);
+    const auto sight = std::make_shared<BodyViewFrame>();
+    sight->aiming_down_sights = true;
+    pass.select_body_view(owner, sight, BodyPass::Local);
+    for (float distance : {1.f, 20.f, 100.f, 1000.f}) {
+        camera.Position.z = distance;
+        EXPECT_EQ(render(GraphicsPreset::Low, false).main_triangles, 60'000u) << distance;
+    }
+    pass.select_body_view(entt::null, nullptr, BodyPass::Local);
+    EXPECT_EQ(render(GraphicsPreset::Low, false).main_triangles, 600u);
+    camera.Position.z = 1;
+    spawn("hero.lmesh");
+    const auto pair = render(GraphicsPreset::Medium, true);
+    EXPECT_EQ(pair.main_triangles, 120'000u);
+    EXPECT_EQ(pair.shadow_triangles, 2u * 12'000u + 6u * 600u);
+    EXPECT_EQ(pair.shadow_trimmed, 8u * 21'000u - pair.shadow_triangles);
+    EXPECT_EQ(pair.main_trimmed, 0u);
+    EXPECT_EQ(pair.omitted_draws, 0u);
+    EXPECT_EQ(pair.submitted(), 147'600u);
+
+    const auto third = spawn("hero.lmesh");
+    const auto crowded = render(GraphicsPreset::Medium, false);
+    EXPECT_EQ(crowded.main_triangles, 60'000u + 2u * 36'000u);
+    EXPECT_EQ(crowded.main_trimmed, 48'000u);
+    EXPECT_EQ(crowded.shadow_trimmed, 0u);
+    entities.destroy(third);
+    const auto recovered = render(GraphicsPreset::Medium, false);
+    EXPECT_EQ(recovered.main_triangles, 120'000u);
+    EXPECT_EQ(recovered.main_trimmed, 0u);
+
+    entities.clear();
+    spawn("short.lmesh");
+    prepare();
+    const auto shortChain = render(GraphicsPreset::Low, true);
+    EXPECT_EQ(shortChain.main_triangles, 5u);
+    EXPECT_EQ(shortChain.shadow_triangles, 4u * 5u);
+    EXPECT_EQ(shortChain.shadow_trimmed, 0u);
+}
 
 TEST(RenderSmokeTest, MeshDrawCacheMissesDoNoFileReadsOrMeshUploads) {
     using namespace Luminumbra::Rendering;

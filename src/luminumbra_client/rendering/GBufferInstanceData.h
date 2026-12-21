@@ -21,13 +21,16 @@ struct ImpostorImages {
 // Dense stands may exceed a single upload. Keep the three streams in
 // lockstep with the allocation and split larger groups without truncation.
 inline constexpr std::size_t kStaticInstanceCapacity = 131072;
-// Divisor-one attributes 7 and 8 share one stream and base-instance offset.
+// Divisor-one attributes 7, 9, 10 and 11 share one stream and base-instance offset.
 struct StaticInstanceSurface {
     glm::vec3 tint{1};
     PropVariation variation{};
+    Props::StoryState story{};
 };
-static_assert(sizeof(StaticInstanceSurface) == 24 &&
-              offsetof(StaticInstanceSurface, variation) == 12);
+static_assert(sizeof(StaticInstanceSurface) == 32 &&
+              offsetof(StaticInstanceSurface, variation) == 12 &&
+              offsetof(StaticInstanceSurface, story) == 24 &&
+              offsetof(Props::StoryState, flood_line) == 3);
 
 struct ImpostorInstance {
     glm::mat4 model;

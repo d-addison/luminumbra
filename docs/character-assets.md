@@ -59,9 +59,10 @@ build/release/bin/asset_processor test/fixtures/skinned_morph.glb creature.lmesh
 ```
 
 Supply one embedded GLB buffer without extensions, one skin with inverse binds
-and one instance of one indexed triangle primitive. Use dense float POSITION,
-NORMAL and TEXCOORD_0 with one JOINTS_0 and WEIGHTS_0 pair. The limits are
-one million vertices and three million indices. Each of the one to four targets
+and one instance of one indexed triangle primitive per level.
+Use dense float POSITION, NORMAL and TEXCOORD_0 with one JOINTS_0 and
+WEIGHTS_0 pair. The limits are one million vertices and three million
+indices. Each of the one to four targets
 supplies POSITION, NORMAL or both as dense, finite, unnormalized float VEC3
 deltas matching the base vertex count. Missing streams contribute zero.
 Give each target a distinct name in `mesh.extras.targetNames` in target order.
@@ -76,20 +77,32 @@ set of weights in target order. Cubic interpolation remains available for joint
 tracks only.
 
 The compiler preserves source vertex order, including equal base vertices with
-different deltas. Bind bounds include simultaneous target displacement. With
-`--emit-lods`, `creature.lod1.lmesh` and `creature.lod2.lmesh` retain all
+different deltas. Bind bounds include simultaneous target displacement across
+all levels. For an untagged mesh with `--emit-lods`,
+`creature.lod1.lmesh` and `creature.lod2.lmesh` retain all
 vertices, influences and targets. Only the index list is simplified, aiming for
 half and a quarter of the original triangle count within 10% relative error.
 Topology can prevent reduction. An empty result uses the original indices.
 Select the desired mesh path explicitly and share the base clips across levels.
-Use LOD0 when variants are absent. This profile emits no coarser levels.
+Use LOD0 when variants are absent.
 
-LMS2 version 2 inserts a u32 target count immediately after the 36-byte header.
-The original vertex, index and joint blocks follow. Each target then has a
-64-byte zero-padded name and a float32 default. After all target records come
-the target-major deltas in vertex order, six float32 values each (position XYZ,
-normal XYZ). A clip with weights uses LANM version 3 and the version 2 track
-layout. Target type 3 stores the target count as its component count and the
+For automatic distance selection, supply the authored body levels described
+below and use `--skinned-morph` without `--emit-lods`. Each level has its own
+geometry and deltas. Keep the vertex count at or below the index count and
+use the same ordered names and effective defaults at every level. Animate the
+LOD0 mesh node. The renderer applies those weights to the selected level in
+both the main and shadow passes. All body budgets apply before morphing.
+
+LMS2 version 3 keeps the 36-byte header, base vertices, indices, joints and
+the complete version 2 body chain described below. For a standalone mesh,
+the role and level count are `0xffffffff` and `1`, with no coarse records.
+A `u32` target count follows the chain. Each target has a 64-byte zero-padded
+name and a float32 default. The table is followed by one block per level in
+ascending order starting at LOD0. Each block stores the deltas in target order,
+then vertex order, with six float32 values per delta (position XYZ, normal XYZ).
+
+A clip with weights uses LANM version 3 and the version 2 track layout.
+Target type 3 stores the target count as its component count and the
 32-bit FNV-1a of the concatenated padded names in the joint hash field.
 A missing track or mismatched count or signature leaves defaults in effect.
 
@@ -102,10 +115,58 @@ weighted deltas in bind space before the joint palette. Zero lanes skip the
 addition. Normals are normalized after skinning, with a cancelled bind normal
 falling back to the base normal. The body shadow caster uses the same positions.
 
+## Skinned body LODs
+
+Declare one `asset.extras.body_role` per character or creature GLB and set
+`meshes[].extras.body_lod` to an integer on every mesh. See the
+glTF schema supplement (`docs/schemas/skinned-body-lods.schema.json`).
+Instance all levels with the same skin in the selected scene. Multiple meshes,
+primitives and instances at one level share that level's triangle allowance.
+Use `python3 tools/blender/validate_glb.py source.glb` followed by
+`asset_processor source.glb character.lmesh`. Supply authored geometry for each
+level and omit the static `--emit-lods` option. Untagged legacy skins retain
+their single-mesh LMS2 version 1 layout.
+
+| Role | LOD0 | LOD1 | LOD2 | LOD3 | Final target |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `player`, `npc` | 50,000 | 30,000 | 17,500 | 10,000 | 5,000–8,000 |
+| `large_creature`, `hero_creature` | 50,000 | 30,000 | 17,500 | 10,000 | 5,000–8,000 |
+| `creature`, `mob` | 35,000 | 21,000 | 12,250 | 7,000 | ≤5,600 |
+
+LOD0 through LOD3 are mandatory. Counts must stay positive and never increase.
+The percentages apply to the role cap even for smaller assets. The upper end
+of the final target is a hard ceiling. Smaller tails such as a large creature
+with 40,000 / 20,000 / 10,000 / 4,000 triangles are valid. Supply LOD4 exactly
+when LOD3 exceeds the final ceiling. LOD4 must meet that ceiling.
+
+| Budget | LOD0 | LOD1 | LOD2 | LOD3 | LOD4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Expanded or retained bones | 128 | 96 | 64 | 32 | 24 |
+| Positive influences per vertex | 4 | 4 | 2 | 1 | 1 |
+
+The importer counts positive source weights across all sets before quantization.
+For coarse meshes it collapses optional finger, facial and twist leaves first,
+then removes optional leaves in reverse expanded order until the palette fits.
+Every removed joint maps to its nearest retained ancestor. Equal slots merge
+and weights are normalized to 255 with deterministic remainder assignment.
+Declare gameplay frames and sockets through the sibling `.body_rig_source.json`.
+Every bound role and its ancestors must fit every palette, including the bound
+parents of virtual roles. An impossible palette fails import. Rig readback
+checks all bindings against the stored slots.
+
+LMS2 version 2 keeps the base geometry and full skeleton, then appends the role
+index in schema order and total level count as two little-endian `u32` values.
+Each successive level stores three `u32` counts for slots, vertices and indices,
+followed by ascending full joint indices (`u32`), 40-byte vertices referencing
+compact slots, then triangle indices (`u32`). The rig manifest covers the entire
+file. The sphere includes every level in the bind pose. At 10, 25, 50 and 100 m
+the renderer switches to the next available mesh and gathers its matrices from
+the full pose. Local first-person geometry retains its LOD0 interior mask.
+
 ## Clip versions
 
-Ordinary skins still use LMS2 version 1. LANM has a 16-byte file header with
-magic, version and track count as `u32`, followed by duration as `f32`.
+The 16-byte LANM header stores magic, version and track count as `u32`,
+followed by duration as `f32`.
 Records use little-endian scalar fields on the supported platforms.
 
 | LANM version | Track header | Playback |
@@ -142,7 +203,7 @@ error regression limit is `0.001` radians. Legacy nlerp and pose blending retain
 their existing arithmetic. Animation sampling keeps contraction disabled.
 
 Times must be finite, nonnegative and strictly increasing; values must be finite.
-Version 2 rotation keys must have unit length (squared-norm tolerance `0.001`);
+Version 2 and 3 rotation keys must have unit length (squared-norm tolerance `0.001`);
 legacy version 1 retains its nonzero-key requirement.
 Import requires densely packed float accessors backed by aligned buffer views
 for times and values. Ordinary skin conversion refuses morph channels and tracks

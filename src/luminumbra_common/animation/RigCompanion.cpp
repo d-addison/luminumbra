@@ -1894,6 +1894,11 @@ void VerifyImpl(const RigCompanion& c, const animation::SkinnedMeshAsset& mesh) 
     const auto& v = *c.visual;
     CheckVisual(g, v, c.pins.jointCount);
     for (const auto& b : v.bindings) {
+        for (const auto& lod : mesh.lods) {
+            Require(std::ranges::binary_search(lod.slots, b.joint),
+                    "lod.binding",
+                    "a skin palette lost a bound gameplay frame");
+        }
         Require(joints[b.joint].nameHash == b.nameHash,
                 "binding.hash",
                 "a bound joint name hash differs from the mesh");

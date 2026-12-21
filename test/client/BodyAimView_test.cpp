@@ -164,6 +164,7 @@ void CheckViews(const Course& course, const AimSample& sample) {
         const auto frame = BuildBodyView(input, {}, budget);
         ASSERT_TRUE(frame);
         EXPECT_EQ(frame->third_person, third);
+        EXPECT_EQ(frame->aiming_down_sights, !third);
         EXPECT_EQ(frame->eye_mm, sight) << "field view.eye_mm";
         EXPECT_NE(frame->camera_mm, sample.ray.origin_mm) << "field camera origin";
         EXPECT_EQ(frame->yaw, sample.ray.angles.yaw);

@@ -7322,7 +7322,9 @@ int main(int argc, char* argv[]) {
                                             gameSession->GetRegistry(),
                                             g_procgen.sunDir,
                                             g_procgen.season,
-                                            g_camera ? &g_camera->Position : nullptr);
+                                            g_camera ? &g_camera->Position : nullptr,
+                                            g_camera ? renderPipeline.lod_view(*g_camera)
+                                                     : Luminumbra::Rendering::LodView{});
                         rb_rebake_ms = std::chrono::duration<double, std::milli>(
                                            std::chrono::steady_clock::now() - _fb0)
                                            .count();
@@ -7412,7 +7414,10 @@ int main(int argc, char* argv[]) {
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
                     try {
-                        kitBrowser.Submit(renderPipeline, *g_camera);
+                        // Simulation may settle or remove a member after BeginFrame.
+                        kitBrowser.Submit(renderPipeline,
+                                          *g_camera,
+                                          kitGround.Snapshot(&gameSession->GetGroundObjects()));
                     } catch (const std::exception& error) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
                         exit_code = 2;
