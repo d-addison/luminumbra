@@ -51,8 +51,8 @@ bool InstanceCullPass::prepare(const std::filesystem::path& root) {
     if (!program || !Rhi::prepare_compute(
                         program.handle(),
                         {.name = "instance_cull",
-                         .samples = {{"priorDepth", Rhi::ViewDimension::Image2D, true},
-                                     {"currentDepth", Rhi::ViewDimension::Image2D, true}},
+                         .samples = {{"u_priorDepth", Rhi::ViewDimension::Image2D, true},
+                                     {"u_currentDepth", Rhi::ViewDimension::Image2D, true}},
                          .buffers = {{0, Access::Read, sizeof(CullView)},
                                      {1, Access::Read, sizeof(CullInstance)},
                                      {2, Access::Read, sizeof(CullGroup)},

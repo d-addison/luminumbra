@@ -52,8 +52,9 @@ public:
         ComputePipelineStateCreateInfo pipeline;
         pipeline.PSODesc.Name = shader.Desc.Name;
         pipeline.PSODesc.PipelineType = PIPELINE_TYPE_COMPUTE;
-        const ImmutableSamplerDesc samplers[]{{SHADER_TYPE_COMPUTE, "priorDepth", SamplerDesc{}},
-                                              {SHADER_TYPE_COMPUTE, "currentDepth", SamplerDesc{}}};
+        const ImmutableSamplerDesc samplers[]{
+            {SHADER_TYPE_COMPUTE, "u_priorDepth", SamplerDesc{}},
+            {SHADER_TYPE_COMPUTE, "u_currentDepth", SamplerDesc{}}};
         pipeline.PSODesc.ResourceLayout.ImmutableSamplers = samplers;
         pipeline.PSODesc.ResourceLayout.NumImmutableSamplers = 2;
         pipeline.pCS = compute;
@@ -61,8 +62,8 @@ public:
         device.CreateComputePipelineState(pipeline, &state);
         if (!state)
             return false;
-        auto* previous = state->GetStaticVariableByName(SHADER_TYPE_COMPUTE, "priorDepth");
-        auto* depth = state->GetStaticVariableByName(SHADER_TYPE_COMPUTE, "currentDepth");
+        auto* previous = state->GetStaticVariableByName(SHADER_TYPE_COMPUTE, "u_priorDepth");
+        auto* depth = state->GetStaticVariableByName(SHADER_TYPE_COMPUTE, "u_currentDepth");
         if (!previous || !depth)
             return false;
         previous->Set(prior);

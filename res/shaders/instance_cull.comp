@@ -54,8 +54,8 @@ layout(std430, binding = 6) buffer Counts {
     uint occluded;
     uint draws[];
 };
-layout(binding = 7) uniform sampler2D priorDepth;
-layout(binding = 8) uniform sampler2D currentDepth;
+layout(binding = 7) uniform sampler2D u_priorDepth;
+layout(binding = 8) uniform sampler2D u_currentDepth;
 
 bool outside(vec3 center, float radius) {
     for (int i = 0; i < 6; ++i)
@@ -138,8 +138,8 @@ void main() {
         atomicAdd(tested, 1u);
         // Confirm last frame's rejection against this frame's terrain. Moving
         // cameras and edited terrain cannot leave stale holes in the prop layer.
-        if (hidden(priorDepth, previous, position, radius) &&
-            hidden(currentDepth, current, position, radius)) {
+        if (hidden(u_priorDepth, previous, position, radius) &&
+            hidden(u_currentDepth, current, position, radius)) {
             atomicAdd(occluded, 1u);
             return;
         }
