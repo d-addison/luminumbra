@@ -177,13 +177,21 @@ struct RenderTarget {
     GLuint fbo = 0;
     int w = 0, h = 0;
 };
-RenderTarget MakeTarget(int w, int h) {
+RenderTarget MakeTarget(int w, int h, GLenum format = GL_RGBA8) {
     RenderTarget rt;
     rt.w = w;
     rt.h = h;
     glGenTextures(1, &rt.tex);
     glBindTexture(GL_TEXTURE_2D, rt.tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D,
+                 0,
+                 static_cast<GLint>(format),
+                 w,
+                 h,
+                 0,
+                 GL_RGBA,
+                 format == GL_RGBA16F ? GL_FLOAT : GL_UNSIGNED_BYTE,
+                 nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -5165,7 +5173,7 @@ struct GlassPrewarmScene {
     RenderContext ctx;
     Luminumbra::Rendering::GlassOitPassInput input;
 
-    GlassPrewarmScene() {
+    explicit GlassPrewarmScene(GLenum target_format = GL_RGBA8) {
         std::array<GLuint, 2> buffers{};
         glGenBuffers(2, buffers.data());
         glGenVertexArrays(1, &pane_vao);
@@ -5195,7 +5203,7 @@ struct GlassPrewarmScene {
         panes[0].tint = glm::vec3(0.2f, 0.8f, 0.3f);
         panes[0].thickness = 1;
         input = {&panes, pane_vao, LUMINUMBRA_SOURCE_ROOT};
-        target = MakeTarget(extent, extent);
+        target = MakeTarget(extent, extent, target_format);
         opaque = MakeFloatTexture(extent,
                                   extent,
                                   std::vector<float>(static_cast<std::size_t>(extent) *
@@ -5275,7 +5283,9 @@ TEST(PassContext, CompiledKitMapsDriveHdrCutoutAndGlassAccumulation) {
     namespace SH = Luminumbra::Client::ScenarioHarness;
     namespace C = Luminumbra::Components;
     namespace A = Luminumbra::Authoring;
-    GlassPrewarmScene scene;
+    // Use an HDR destination target matching the production lit_scene format so
+    // >1.0 glass emission is not clamped to 1.0 before fixed-point blending.
+    GlassPrewarmScene scene(GL_RGBA16F);
     constexpr int side = GlassPrewarmScene::extent;
     constexpr int mid = side / 2;
     scene.input.glass_items = nullptr;

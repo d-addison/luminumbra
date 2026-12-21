@@ -1786,6 +1786,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 2083,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/make_kit_materials.py",
+      "sha256": "c323eedb3da3cf4d2ec4ad3ae210ffeadb3f790cce3dce33f16b0e84adf6af6f",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 2005,
       "license": "MIT",
       "path": "test/fixtures/world_content/placements.json",
