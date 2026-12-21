@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra ecotope placement rules",
+  "description": "One kit and tier per file. Admission resolves the biome and variation_set.v1 pools, checks part tiers and earlier-pass dependencies, and limits the combined schedule to 64 attempts per 32 m cell.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "kit_id", "tier", "ecotopes"],
+  "properties": {
+    "schema": {"const": "luminumbra.ecotope.v1"},
+    "id": {"$ref": "#/$defs/id"},
+    "kit_id": {"$ref": "#/$defs/id"},
+    "tier": {"enum": ["sim_data", "client_cosmetic"]},
+    "ecotopes": {
+      "type": "array", "minItems": 1, "maxItems": 64,
+      "items": {"$ref": "#/$defs/ecotope"}
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "field": {"enum": ["near:road", "near:log", "near:water", "near:structure", "trodden"]},
+    "ecotope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "biome", "channel", "cultures", "rules"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "biome": {"$ref": "#/$defs/id"},
+        "channel": {
+          "description": "Index into the eight R8 weights sampled on the 2 m grid.",
+          "type": "integer", "minimum": 0, "maximum": 7
+        },
+        "cultures": {
+          "description": "Allowed cultures. An empty list matches any culture.",
+          "type": "array", "uniqueItems": true, "maxItems": 32,
+          "items": {"$ref": "#/$defs/id"}
+        },
+        "rules": {
+          "type": "array", "minItems": 1, "maxItems": 64,
+          "items": {"$ref": "#/$defs/rule"}
+        }
+      }
+    },
+    "influence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field", "radius_m"],
+      "properties": {
+        "field": {"$ref": "#/$defs/field"},
+        "radius_m": {"type": "integer", "minimum": 1, "maximum": 120}
+      }
+    },
+    "halo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pool", "radius_m"],
+      "properties": {
+        "pool": {"$ref": "#/$defs/id"},
+        "radius_m": {"type": "integer", "minimum": 1, "maximum": 32}
+      }
+    },
+    "predicates": {
+      "type": "array", "maxItems": 8,
+      "items": {"oneOf": [{"$ref": "#/$defs/influence"}, {"$ref": "#/$defs/halo"}]}
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pass", "pool", "attempts", "density", "requires", "excludes", "falloff", "writes"],
+      "properties": {
+        "pass": {
+          "description": "0 authored landmarks and scenes, 1 structures, roads and rivers, 2 trees and logs, 3 vignettes, 4 dependents, 5 client ground cover.",
+          "type": "integer", "minimum": 0, "maximum": 5
+        },
+        "at": {
+          "description": "Authored XZ position in metres at a 2 m sample centre.",
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"type": "integer", "minimum": -999999, "maximum": 999999, "not": {"multipleOf": 2}}
+        },
+        "pool": {"$ref": "#/$defs/id"},
+        "attempts": {"type": "integer", "minimum": 1, "maximum": 64},
+        "density": {"type": "number", "minimum": 0, "maximum": 1},
+        "requires": {"$ref": "#/$defs/predicates"},
+        "excludes": {"$ref": "#/$defs/predicates"},
+        "falloff": {
+          "description": "Multiply density by max(0, 1 - distance / radius_m) for each field.",
+          "type": "array", "maxItems": 8,
+          "items": {"$ref": "#/$defs/influence"}
+        },
+        "writes": {
+          "type": "array", "uniqueItems": true, "maxItems": 5,
+          "items": {"$ref": "#/$defs/field"}
+        }
+      },
+      "if": {"properties": {"pass": {"const": 0}}},
+      "then": {"required": ["at"], "properties": {"attempts": {"const": 1}}},
+      "else": {"not": {"required": ["at"]}}
+    }
+  }
+}

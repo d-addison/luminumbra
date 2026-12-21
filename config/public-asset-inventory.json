@@ -1730,6 +1730,27 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 644,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope.json",
+      "sha256": "fdd05bf38df3db15edb6c97bbef6ec8e9cdc9441caa28c0a30f2a55c266da686",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 424,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope_cover.json",
+      "sha256": "3df1aea01615b1d1f64b9213832de0376569c61a80e8ab6658bdee39ff4b0b32",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 814,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope_pools.json",
+      "sha256": "0c894167c763d973621a9890367cadb17f024b2de41808372ab16c507b4602ce",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3405,
       "license": "MIT",
       "path": "test/fixtures/world_content/kit_browser.py",

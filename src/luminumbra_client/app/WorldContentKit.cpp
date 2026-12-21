@@ -1,5 +1,6 @@
 #include "WorldContentKit.h"
 
+#include "luminumbra_common/authoring/KitJson.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/authoring/StaticPropLod.h"
 #include "luminumbra_common/core/JsonCompare.h"
@@ -7,7 +8,6 @@
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
-#include <limits>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
@@ -29,66 +29,14 @@ using Luminumbra::Core::JsonEquals;
 using Names = std::set<std::string>;
 using Authoring::Detail::Sha256;
 
-void Require(bool condition, const std::string& error) {
-    if (!condition)
-        throw std::invalid_argument(error);
-}
-
-Json Parse(std::string_view bytes) {
-    // The parser otherwise treats an embedded zero byte as end of input.
-    Require(bytes.find('\0') == std::string_view::npos, "embedded zero byte in kit JSON");
-    // Reject ambiguous documents before the JSON library overwrites duplicate keys.
-    std::vector<Names> objects;
-    return Json::parse(bytes, [&](int depth, Json::parse_event_t event, const Json& value) {
-        Require(depth <= 32, "kit JSON nesting exceeds limit");
-        if (event == Json::parse_event_t::object_start)
-            objects.emplace_back();
-        else if (event == Json::parse_event_t::object_end)
-            objects.pop_back();
-        else if (event == Json::parse_event_t::key) {
-            const auto& key = value.get_ref<const std::string&>();
-            Require(objects.back().insert(key).second, "duplicate JSON key " + key);
-        }
-        return true;
-    });
-}
-
-void Fields(const Json& object, std::initializer_list<const char*> keys) {
-    Require(object.is_object() && object.size() == keys.size(), "unexpected kit fields");
-    for (const auto* key : keys)
-        Require(object.contains(key), std::string("missing field ") + key);
-}
-
-// Exact field check with optional keys: every required key present, nothing else allowed.
-void FieldsOptional(const Json& object,
-                    std::initializer_list<const char*> required,
-                    std::initializer_list<const char*> optional) {
-    Require(object.is_object(), "unexpected kit fields");
-    for (const auto* key : required)
-        Require(object.contains(key), std::string("missing field ") + key);
-    for (const auto& item : object.items()) {
-        const std::string& key = item.key();
-        bool known = false;
-        for (const char* name : required)
-            known = known || key == name;
-        for (const char* name : optional)
-            known = known || key == name;
-        Require(known, "unexpected kit fields");
-    }
-}
-
-bool Identifier(std::string_view id, bool surface = false) {
-    const auto lower = [](char c) {
-        return c >= 'a' && c <= 'z';
-    };
-    const auto upper = [](char c) {
-        return c >= 'A' && c <= 'Z';
-    };
-    return !id.empty() && id.size() <= 64 && (surface ? upper(id.front()) : lower(id.front())) &&
-           std::all_of(id.begin(), id.end(), [&](char c) {
-               return lower(c) || (surface && upper(c)) || (c >= '0' && c <= '9') || c == '_';
-           });
-}
+using Authoring::KitJson::Fields;
+using Authoring::KitJson::FieldsOptional;
+using Authoring::KitJson::Id;
+using Authoring::KitJson::Identifier;
+using Authoring::KitJson::Number;
+using Authoring::KitJson::Parse;
+using Authoring::KitJson::Require;
+using Authoring::KitJson::Vec3;
 
 // Producer kits key GLBs by relative path (parts/<id>/<version>/<variant>/lod<N>.glb).
 // Directory segments start with a lowercase letter or digit, which rules out "." and "..";
@@ -119,12 +67,6 @@ bool GlbPath(std::string_view path) {
     }
 }
 
-std::string Id(const Json& object, const char* field) {
-    auto id = object.at(field).get<std::string>();
-    Require(Identifier(id), std::string("invalid ") + field);
-    return id;
-}
-
 // --- Prop admission (asset_kit.v2) -------------------------------------------------------
 // Every constant here is mirrored by tools/assets/asset_kit.py; the shared fixture tests keep
 // the two validators in agreement.
@@ -135,21 +77,6 @@ constexpr double kMinFootprintArea = 1e-6; // Square metres.
 constexpr double kMinHullVolume = 1e-9;    // Cubic metres, non-degenerate hull.
 constexpr double kPointEpsilon = 1e-9;
 constexpr std::size_t kMaxBundles = 16;
-
-double Number(const Json& value, double lo, double hi, const char* what) {
-    Require(value.is_number(), std::string(what) + " must be a number");
-    const auto number = value.get<double>();
-    Require(std::isfinite(number) && number >= lo && number <= hi,
-            std::string(what) + " out of range");
-    return number;
-}
-
-KitVec3 Vec3(const Json& value, double lo, double hi, const char* what) {
-    Require(value.is_array() && value.size() == 3, std::string(what) + " must have 3 numbers");
-    return {Number(value[0], lo, hi, what),
-            Number(value[1], lo, hi, what),
-            Number(value[2], lo, hi, what)};
-}
 
 double Dot(const KitVec3& a, const KitVec3& b) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -423,49 +350,6 @@ KitProp LoadProp(const Json& value, const KitLoadOptions& options, const Names& 
         prop.morph = value.at("morph").get<bool>();
     }
     return prop;
-}
-
-std::array<double, 2> VariationRange(const Json& row, const char* key, double lo, double hi) {
-    const auto& range = row.at(key);
-    Require(range.is_array() && range.size() == 2, std::string(key) + " needs 2 numbers");
-    const auto low = Number(range.front(), lo, hi, key);
-    const auto high = Number(range.back(), lo, hi, key);
-    Require(low <= high, std::string(key) + " is reversed");
-    return {low, high};
-}
-
-VariationSet LoadVariation(const WorldContentKit& kit, const Json& row) {
-    VariationSet set;
-    const auto& pool = row.at("pool");
-    Require(pool.is_array() && !pool.empty(), "expected variation pool");
-    Names seen;
-    for (const auto& entry : pool) {
-        Fields(entry, {"part", "weight"});
-        Require(entry.at("part").is_string(), "invalid part");
-        const auto part = Id(entry, "part");
-        Require(kit.parts.contains(part), "unknown variation part " + part);
-        Require(seen.insert(part).second, "duplicate variation part " + part);
-        const auto weight =
-            Number(entry.at("weight"), 0, std::numeric_limits<double>::max(), "variation weight");
-        set.totalWeight += weight;
-        Require(std::isfinite(set.totalWeight), "variation weight overflow");
-        set.pool.push_back({part, weight, set.totalWeight});
-    }
-    Require(set.totalWeight > 0, "zero variation weight total");
-    for (auto& member : set.pool)
-        member.upperBound /= set.totalWeight;
-
-    const auto& tint = row.at("tint_ramp");
-    Require(tint.is_array() && tint.size() == 2, "tint_ramp needs 2 colors");
-    set.tintRamp = {Vec3(tint.front(), 0, 1, "tint_ramp"), Vec3(tint.back(), 0, 1, "tint_ramp")};
-    set.wearRange = VariationRange(row, "wear_range", 0, 1);
-    set.scaleRange = VariationRange(row, "scale_range", 0.01, 10);
-    const auto& season = row.at("season_ramp");
-    Require(season.is_array() && season.size() == set.seasonRamp.size(),
-            "season_ramp needs 4 numbers");
-    for (std::size_t i = 0; i < set.seasonRamp.size(); ++i)
-        set.seasonRamp[i] = Number(season.at(i), 0, 1, "season_ramp");
-    return set;
 }
 
 constexpr std::string_view kSchemaV1 = "luminumbra.asset_kit.v1";
@@ -995,49 +879,10 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
     return merged;
 }
 
-void WorldContentKit::loadVariationSets(std::string_view sidecar) try {
+void WorldContentKit::loadVariationSets(std::string_view sidecar) {
     Require(bundle.count == 1, "merge bundles before variation binding");
-    const auto data = Parse(sidecar);
-    Fields(data, {"schema", "kit_id", "sets", "bindings"});
-    Require(data.at("schema") == "luminumbra.variation_set.v1", "unsupported variation schema");
-    Require(data.at("kit_id") == kitId, "variation kit_id mismatch");
-    const auto& rows = data.at("sets");
-    Require(rows.is_array() && !rows.empty(), "expected variation sets");
-    VariationSets candidate;
-    for (const auto& row : rows) {
-        Fields(row, {"id", "pool", "tint_ramp", "wear_range", "scale_range", "season_ramp"});
-        Require(row.at("id").is_string(), "invalid id");
-        const auto id = Id(row, "id");
-        Require(!candidate.sets.contains(id), "duplicate variation set " + id);
-        candidate.sets.emplace(id, std::make_shared<const VariationSet>(LoadVariation(*this, row)));
-    }
-
-    const auto& bindings = data.at("bindings");
-    FieldsOptional(bindings, {}, {"cover", "canopy", "vignette_slots", "loot", "soundscape"});
-    const auto bind = [&](const char* group, VariationPools& output) {
-        if (!bindings.contains(group))
-            return;
-        const auto& refs = bindings.at(group);
-        Require(refs.is_object(), "expected variation bindings");
-        for (const auto& [key, ref] : refs.items()) {
-            Require(Identifier(key), "invalid variation binding");
-            Require(ref.is_string() && Identifier(ref.get_ref<const std::string&>()),
-                    "invalid variation set reference");
-            const auto& id = ref.get_ref<const std::string&>();
-            const auto found = candidate.sets.find(id);
-            Require(found != candidate.sets.end(), "unknown variation set " + id);
-            output.emplace(key, found->second);
-        }
-    };
-    bind("cover", candidate.cover);
-    bind("canopy", candidate.canopy);
-    bind("vignette_slots", candidate.vignetteSlots);
-    bind("loot", candidate.loot);
-    bind("soundscape", candidate.soundscape);
-    variations = std::move(candidate);
-} catch (const Json::exception&) {
-    // Includes invalid tokens such as NaN and numbers outside binary64.
-    throw std::invalid_argument("invalid variation JSON");
+    variations = Authoring::LoadVariationSets(
+        sidecar, kitId, [this](const std::string& id) { return parts.contains(id); });
 }
 
 PartSounds

@@ -48,6 +48,7 @@ set(COMMON_SOURCES
     # Shared exact-byte SHA-256 for content and capture manifests.
     ${CMAKE_CURRENT_LIST_DIR}/authoring/PrefabAsset.cpp
     ${CMAKE_CURRENT_LIST_DIR}/authoring/PrefabDigest.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/authoring/VariationSet.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/NativePluginLoader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/NativePluginLoader.h
     ${CMAKE_CURRENT_LIST_DIR}/../../include/luminumbra/abi/luminumbra_abi.h
@@ -176,6 +177,8 @@ set(COMMON_SOURCES
 
     # World
     ${CMAKE_CURRENT_LIST_DIR}/world/BiomeTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/Ecotope.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/EcotopePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/MaterialRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Chunk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/FarLodStore.cpp
