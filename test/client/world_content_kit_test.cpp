@@ -657,7 +657,7 @@ TEST_F(PropKitTest, KeepsDetailMetadataWithTheAuthoredLevels) {
 
 TEST_F(PropKitTest, PropVariationIsBoundedAndRepeatable) {
     using Words = std::array<std::uint32_t, 3>;
-    const auto load_variation = [&]() -> std::optional<PropVariationSpec> {
+    const auto load_variation = [&]() -> std::optional<Rendering::PropVariationRanges> {
         const auto prop = Load().parts.at("tin_cup").prop;
         if (!prop.has_value()) {
             ADD_FAILURE() << "tin_cup prop metadata missing";
