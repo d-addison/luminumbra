@@ -452,6 +452,11 @@ TEST_P(PassLayoutValidation, RealShaderMatchesRegisteredLayoutNonVacuously) {
         EXPECT_EQ(type, static_cast<GLint>(GL_FLOAT_VEC3));
         if (instanced) {
             EXPECT_EQ(glGetAttribLocation(prog, name), 9);
+            EXPECT_EQ(glGetAttribLocation(prog, "aPropStory"), 10);
+            EXPECT_EQ(glGetAttribLocation(prog, "aPropMarks"), 11);
+        } else {
+            EXPECT_GE(glGetUniformLocation(prog, "u_propStory"), 0);
+            EXPECT_GE(glGetUniformLocation(prog, "u_propMarks"), 0);
         }
     }
     glDeleteProgram(prog);

@@ -1158,6 +1158,35 @@ increases dirt coverage and the difference between the smooth normal and the
 face normal identifies bevels. Flat faces with matching normals get no edge
 highlight. The forward glass pass is unchanged.
 
+### Prop story and cosmetic decay
+
+Each `Props::StoryState` uses eight bytes. Age, neglect, burn, flood line
+and damage each use one linear byte from 0 to 255. The next byte holds
+`decay` and `repaired` flags. The final two bytes must be zero. An absent
+story and an all-zero story preserve the original finish indefinitely.
+
+For an authority prop, pass `root.Placement()` as the third field of
+`Rendering::PropAppearance`. The root retains its birth tick and nonzero
+base story across saves. Only explicit edits change those bytes. For a
+cosmetic prop use `PropAppearance::Cosmetic(ranges, seed, placement_tick)`.
+The stable seed gives initial age and neglect in the range 0 to 31.
+Browser capture opts a prop into this mode with an unsigned `placement_tick`
+alongside the seed. Switching LOD preserves the story. The finish debug
+view hides it.
+
+With `decay` enabled, the client adds one age step per 5,400 elapsed world
+ticks and one neglect step per 1,800, saturating at 255. Sampling uses the
+absolute clock and the original base even after reload or rewind. No decay
+updates enter saves, replication, physics or loot.
+
+Opaque and masked draws apply damage, scorch and repair stamps after tint.
+Wear and crevice grime follow, then silt, exposed top dust and moss, metal
+rust and char, before surface weather. A nonzero flood line maps linearly
+to a horizontal stain up to two metres above the placement origin. For
+projected role stamps pass the sampled story to `AppendPartDecals`.
+Damage weights cracks and repairs, and `FractureWeight()` exposes the
+same fraction to visual fracture or morph consumers.
+
 ## Edge wear, grime and layering {#prop-kit-wear}
 
 Kit props can draw procedural wear from the baked channel described in

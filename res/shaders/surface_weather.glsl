@@ -22,6 +22,16 @@ float surfaceCoverage(vec2 cell) {
     return smoothstep(-1.0, 0.0, min(edge.x, edge.y));
 }
 
+float surfaceSky(vec3 position) {
+    float sky = 1.0;
+    if (u_surfaceRoof.w > 0.0) {
+        vec2 cell = (position.xz - u_surfaceRoof.xy) * u_surfaceRoof.z;
+        float overhead = surfaceSample(u_surfaceHeights, cell) - position.y;
+        sky -= surfaceCoverage(cell) * smoothstep(0.4, 1.5, overhead);
+    }
+    return sky;
+}
+
 void applySurfaceWeather(inout vec4 material, vec3 position, float up, float ao,
                          vec4 response, float mask, bool terrain) {
     vec4 history = u_surfaceHistory;
@@ -33,12 +43,7 @@ void applySurfaceWeather(inout vec4 material, vec3 position, float up, float ao,
     }
     if (all(equal(history, vec4(0.0))) || up < -0.25) return;
 
-    float sky = 1.0;
-    if (u_surfaceRoof.w > 0.0) {
-        vec2 cell = (position.xz - u_surfaceRoof.xy) * u_surfaceRoof.z;
-        float overhead = surfaceSample(u_surfaceHeights, cell) - position.y;
-        sky -= surfaceCoverage(cell) * smoothstep(0.4, 1.5, overhead);
-    }
+    float sky = surfaceSky(position);
     float exposed = sky * clamp(ao, 0.0, 1.0);
     float top = clamp(up, 0.0, 1.0);
     float facing = smoothstep(-0.25, 0.0, up);

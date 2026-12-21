@@ -44,12 +44,14 @@ void AppendPartDecals(std::vector<DecalWorldInstance>& out,
                       std::uint64_t seed,
                       std::span<const std::string_view> active_states,
                       const glm::mat4& part_to_world,
-                      std::uint64_t id_base) {
+                      std::uint64_t id_base,
+                      Props::StoryState story) {
     std::uint64_t ordinal = 0;
-    for (const auto& placed : Materials::PlaceStamps(manifest, role, seed, active_states)) {
+    for (const auto& placed : Materials::PlaceStamps(manifest, role, seed, active_states, story)) {
         DecalWorldInstance instance;
         instance.id = id_base * 16u + ordinal++;
         instance.stamp_index = placed.stampIndex;
+        instance.weight = placed.weight;
         instance.box_to_world = StampBoxToWorld(placed, part_to_world);
         out.push_back(instance);
     }
@@ -82,7 +84,8 @@ Rhi::DecalBoxInstance MakeDecalBoxInstance(const Materials::DecalManifest& manif
     out.box_to_view = Flatten(box_to_view);
     out.view_to_box = Flatten(glm::inverse(box_to_view));
     out.atlas_rect = Materials::AtlasRect(manifest, stamp);
-    out.tint_opacity = {stamp.tint[0], stamp.tint[1], stamp.tint[2], stamp.opacity};
+    out.tint_opacity = {
+        stamp.tint[0], stamp.tint[1], stamp.tint[2], stamp.opacity * instance.weight};
     out.shape = {stamp.normalStrength, stamp.roughnessDelta, stamp.edgeFade, 0.0f};
     out.angle = {std::cos(stamp.angleFadeStartDeg * kDegToRad),
                  std::cos(stamp.angleFadeEndDeg * kDegToRad),
