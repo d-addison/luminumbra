@@ -358,6 +358,13 @@
       "source": "Lora"
     },
     {
+      "bytes": 4917,
+      "license": "MIT",
+      "path": "data/locales/en-US.json",
+      "sha256": "4a3a7775069648ef9c1504b67b14f0ce4df4e34c1489fdc874564a7331f7cc0b",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 16617,
       "license": "MIT",
       "path": "data/models/creatures/grovestrider/grovestrider.gltf",
