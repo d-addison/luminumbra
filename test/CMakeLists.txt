@@ -528,6 +528,7 @@ add_executable(common_tests
     common/WorldClock_test.cpp
     common/StructurePlacement_test.cpp
     common/StructureStamping_test.cpp
+    common/CultureTable_test.cpp
     common/TerrainPresetLoader_test.cpp
     common/SimulationTerrain_test.cpp
     # Body collision admission, stable geometry and frozen retry.

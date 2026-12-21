@@ -27,6 +27,10 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <memory>
+#include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -35,6 +39,16 @@
 namespace Luminumbra::World {
 
 class MaterialRegistry;
+struct StructureTemplatePool;
+
+// Part names are local to a kit, piece names to a structure type.
+struct CultureKit {
+    std::string key;
+    std::string kit_id;
+    std::map<std::string, std::set<std::string>> structures;
+    std::set<std::string> props;
+    std::set<std::string> items;
+};
 
 // Sentinel: the column matched no authored biome.
 constexpr u8 kNoBiome = 255u;
@@ -112,6 +126,22 @@ public:
                                        const MaterialRegistry& registry,
                                        const WorldgenFileReader& read_file = ReadWorldgenFile);
 
+    // Resolve all references before publishing a snapshot. The reader takes data-root
+    // relative paths. Invalid documents throw invalid_argument without changing the table.
+    void BindCultures(const std::string& path,
+                      std::span<const StructureTemplatePool> pools,
+                      const WorldgenFileReader& read_relative);
+    bool has_cultures() const {
+        return m_cultures != nullptr;
+    }
+    bool knows_culture(const std::string& key) const;
+    // Null means unrestricted, including unmatched and unbound rows.
+    const CultureKit* culture_for(u8 biome_id) const;
+    bool allows_item(u8 biome_id, const std::string& item) const {
+        const auto* culture = culture_for(biome_id);
+        return !culture || culture->items.contains(item);
+    }
+
     bool ok() const {
         return m_ok;
     }
@@ -163,6 +193,8 @@ private:
     static BiomeTable LoadImpl(const std::filesystem::path& table_path,
                                const WorldgenFileReader& read_file,
                                const MaterialRegistry* registry);
+    struct Cultures;
+    std::shared_ptr<const Cultures> m_cultures;
     std::vector<BiomeDefinition> m_biomes;
     // id -> index into m_biomes (255 entries, kNoBiome means absent). Built at
     // load time so palette_for is O(1).

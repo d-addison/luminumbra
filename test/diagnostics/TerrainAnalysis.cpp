@@ -116,7 +116,7 @@ std::string Digest(const Generator& world, unsigned workers, bool reverse) {
     for (const auto& pool : world.structure_pools()) {
         for (const auto& site : SitesInArea(pool, world.get_seed(), -256, -256, 256, 256)) {
             h.mix(site.site_seed);
-            h.mix(ComputeAssembledVoxelHash(AssembleStructure(pool, site)));
+            h.mix(ComputeAssembledVoxelHash(world.AssembleSite(pool, site)));
         }
     }
     std::ostringstream out;

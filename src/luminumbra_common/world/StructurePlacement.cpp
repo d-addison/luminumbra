@@ -431,14 +431,15 @@ std::optional<StructureSite> LocateNearestSite(const StructureTemplatePool& pool
                                                int world_seed,
                                                int near_x,
                                                int near_z,
-                                               int search_radius_cells) {
+                                               int search_radius_cells,
+                                               const StructureSiteFilter& eligible) {
     if (!ValidPool(pool) || search_radius_cells < 0 || search_radius_cells > 31) {
         return std::nullopt;
     }
     const int cx = FloorDiv(near_x, pool.spacing);
     const int cz = FloorDiv(near_z, pool.spacing);
     std::optional<StructureSite> best;
-    std::optional<std::pair<bool, std::uint64_t>> best_d2;
+    std::pair<bool, std::uint64_t> best_d2{};
     for (int dz = -search_radius_cells; dz <= search_radius_cells; ++dz) {
         for (int dx = -search_radius_cells; dx <= search_radius_cells; ++dx) {
             const auto cell_x = static_cast<std::int64_t>(cx) + dx;
@@ -457,7 +458,7 @@ std::optional<StructureSite> LocateNearestSite(const StructureTemplatePool& pool
             const auto x2 = x_distance * x_distance;
             const auto z2 = z_distance * z_distance;
             const std::pair d2{x2 > std::numeric_limits<std::uint64_t>::max() - z2, x2 + z2};
-            if (!best_d2 || d2 < *best_d2) {
+            if ((!best || d2 < best_d2) && (!eligible || eligible(*site))) {
                 best_d2 = d2;
                 best = site;
             }
@@ -546,17 +547,30 @@ void StampPiece(const StructurePiece& piece,
 } // namespace
 
 std::vector<StructureVoxel> AssembleStructure(const StructureTemplatePool& pool,
-                                              const StructureSite& site) {
+                                              const StructureSite& site,
+                                              const std::set<std::string>* allowed) {
     std::vector<StructureVoxel> voxels;
     if (!ValidPool(pool))
         return voxels;
     std::size_t template_voxels = 0;
-    for (const auto& piece : pool.pieces)
-        if (!CountPiece(piece, IVec3(0), template_voxels))
+    std::array<const StructurePiece*, kMaxStructurePieces> choices{};
+    int choice_count = 0;
+    for (const auto& piece : pool.pieces) {
+        if (!CountPiece(piece, IVec3(0), template_voxels)) {
             return voxels;
+        }
+        if (!allowed || allowed->contains(piece.name)) {
+            choices[static_cast<std::size_t>(choice_count++)] = &piece;
+        }
+    }
+    if (choice_count == 0) {
+        return voxels;
+    }
     SplitMix64 rng(site.site_seed);
-    const StructurePiece& root =
-        pool.pieces[static_cast<std::size_t>(rng.next_int(static_cast<int>(pool.pieces.size())))];
+    const auto draw = [&]() -> const StructurePiece& {
+        return *choices[static_cast<std::size_t>(rng.next_int(choice_count))];
+    };
+    const StructurePiece& root = draw();
     struct Placement {
         const StructurePiece* piece = nullptr;
         IVec3 offset{0};
@@ -566,8 +580,7 @@ std::vector<StructureVoxel> AssembleStructure(const StructureTemplatePool& pool,
     placements[0] = {&root, site.origin};
     std::size_t count = 1;
     for (const auto& socket : root.sockets) {
-        const auto& candidate = pool.pieces[static_cast<std::size_t>(
-            rng.next_int(static_cast<int>(pool.pieces.size())))];
+        const auto& candidate = draw();
         if (candidate.sockets.empty())
             continue;
         IVec3 offset(0);

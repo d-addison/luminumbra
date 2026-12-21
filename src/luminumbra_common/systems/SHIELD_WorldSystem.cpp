@@ -1647,7 +1647,11 @@ std::optional<World::StructureSite> SHIELD_WorldSystem::LocateStructure(
     const std::string& type, int world_x, int world_z, int search_radius_cells) const {
     for (const World::StructureTemplatePool& pool : m_structure_pools) {
         if (pool.type == type) {
-            return World::LocateNearestSite(pool, m_seed, world_x, world_z, search_radius_cells);
+            const auto eligible = [&](const World::StructureSite& site) {
+                return !m_biome_table.has_cultures() || !AssembleSite(pool, site).empty();
+            };
+            return World::LocateNearestSite(
+                pool, m_seed, world_x, world_z, search_radius_cells, eligible);
         }
     }
     return std::nullopt;
@@ -7364,6 +7368,35 @@ SHIELD_WorldSystem::get_frustum_surface_coverage_stats(const Vec3& camera_positi
     return stats;
 }
 
+std::vector<World::StructureVoxel>
+SHIELD_WorldSystem::AssembleSite(const World::StructureTemplatePool& pool,
+                                 const World::StructureSite& site) const {
+    if (!m_biome_table.has_cultures()) {
+        return World::AssembleStructure(pool, site);
+    }
+    const auto at = [&](const IVec3& position) {
+        return CultureAt(static_cast<float>(position.x), static_cast<float>(position.z));
+    };
+    const auto* culture = at(site.origin);
+    if (culture && !culture->structures.contains(pool.type)) {
+        return {};
+    }
+    auto voxels = World::AssembleStructure(
+        pool, site, culture ? &culture->structures.at(pool.type) : nullptr);
+    // Test the complete footprint before clipping to any chunk. Reject a crossing
+    // as a unit so a neighbour never receives foreign pieces or a partial building.
+    auto previous = site.origin;
+    for (const auto& voxel : voxels) {
+        if (voxel.position.x != previous.x || voxel.position.z != previous.z) {
+            if (at(voxel.position) != culture) {
+                return {};
+            }
+            previous = voxel.position;
+        }
+    }
+    return voxels;
+}
+
 bool SHIELD_WorldSystem::StructureOccupiesSurfaceCell(int x, int z) const {
     if (!m_structures_enabled)
         return false;
@@ -7377,7 +7410,7 @@ bool SHIELD_WorldSystem::StructureOccupiesSurfaceCell(int x, int z) const {
             if (GetTerrainHeightAt(static_cast<float>(site.origin.x),
                                    static_cast<float>(site.origin.z)) < SEA_LEVEL)
                 continue;
-            for (const auto& voxel : World::AssembleStructure(pool, site)) {
+            for (const auto& voxel : AssembleSite(pool, site)) {
                 if (voxel.position.x >= x && voxel.position.x <= x + 1 && voxel.position.z >= z &&
                     voxel.position.z <= z + 1)
                     return true;
@@ -7438,7 +7471,7 @@ void SHIELD_WorldSystem::StampStructuresIntoChunk(Luminumbra::Chunk& chunk,
 
             World::StructureSite site = enumerated;
             site.origin.y = floor_y;
-            const std::vector<World::StructureVoxel> voxels = World::AssembleStructure(pool, site);
+            const std::vector<World::StructureVoxel> voxels = AssembleSite(pool, site);
 
             for (const World::StructureVoxel& voxel : voxels) {
                 // Only write voxels that fall inside this chunk's lattice. The
@@ -9177,8 +9210,7 @@ bool SHIELD_WorldSystem::sample_collision_layers(CollisionSamples& cached,
                         continue;
                     World::StructureSite site = enumerated;
                     site.origin.y = static_cast<int>(std::floor(surface));
-                    const std::vector<World::StructureVoxel> voxels =
-                        World::AssembleStructure(pool, site);
+                    const auto voxels = AssembleSite(pool, site);
                     for (std::size_t i = 0; i < count; ++i) {
                         if (!generated_slab[i])
                             continue;
@@ -9424,8 +9456,7 @@ bool SHIELD_WorldSystem::build_generated_collision_layers(
                         continue;
                     World::StructureSite site = enumerated;
                     site.origin.y = static_cast<int>(std::floor(surface));
-                    const std::vector<World::StructureVoxel> voxels =
-                        World::AssembleStructure(pool, site);
+                    const auto voxels = AssembleSite(pool, site);
                     for (std::size_t i = 0; i < slab_count; ++i) {
                         if (!generated_slab[i])
                             continue;

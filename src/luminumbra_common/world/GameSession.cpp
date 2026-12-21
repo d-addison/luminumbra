@@ -5901,6 +5901,12 @@ void GameSession::RecordActiveRegionWork(RegionWork work) {
 
 namespace {
 
+float GroundSampleMetres(std::int64_t mm) {
+    // The adjacent interior floats are exact. Accepted millimetres can round to the boundary.
+    constexpr float limit = 16777215.0f;
+    return std::clamp(static_cast<float>(mm) / 1000.0f, -limit, limit);
+}
+
 std::string GroundEventPayload(const GroundObject& object) {
     return std::to_string(object.id) + "," + std::to_string(object.type) + "," +
            std::to_string(object.x_mm) + "," + std::to_string(object.y_mm) + "," +
@@ -5917,12 +5923,8 @@ std::optional<std::int64_t> GameSession::GroundHeightMm(const GroundObject& obje
         object.y_mm <= -GroundObjectStore::kMaxVerticalMm ||
         object.y_mm >= GroundObjectStore::kMaxVerticalMm)
         return std::nullopt;
-    // The adjacent interior floats are exact; accepted millimetres can round to the boundary.
-    constexpr float kSamplerLimit = 16777215.0f;
-    const float x =
-        std::clamp(static_cast<float>(object.x_mm) / 1000.0f, -kSamplerLimit, kSamplerLimit);
-    const float z =
-        std::clamp(static_cast<float>(object.z_mm) / 1000.0f, -kSamplerLimit, kSamplerLimit);
+    const float x = GroundSampleMetres(object.x_mm);
+    const float z = GroundSampleMetres(object.z_mm);
     const float height = m_worldSystem->GetTerrainHeightAt(x, z);
     if (!std::isfinite(height) || std::abs(height) >= 1048576.0f)
         return std::nullopt;
@@ -5978,6 +5980,18 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
         !GroundObjectStore::valid(candidate)) {
         ++m_regionInputRejections.ground_spawns;
         return 0;
+    }
+    // Restrict new placements before allocating an ID. Restored objects keep their
+    // saved ownership even if they have since moved across a biome boundary.
+    if (m_worldSystem->biome_table().has_cultures()) {
+        const auto* kit =
+            m_worldSystem->CultureAt(GroundSampleMetres(x_mm), GroundSampleMetres(z_mm));
+        if (kit && std::none_of(kit->items.begin(), kit->items.end(), [type](const auto& item) {
+                return luminumbra::game::ItemTypeId(item) == type;
+            })) {
+            ++m_regionInputRejections.ground_spawns;
+            return 0;
+        }
     }
     const auto height = GroundHeightMm(candidate);
     if (m_regionFault.has_value())

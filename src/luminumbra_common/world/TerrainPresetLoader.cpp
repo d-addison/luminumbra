@@ -216,6 +216,16 @@ bool ResolveDependencyManifest(TerrainPresetLoadResult& preset,
                 }
             }
         }
+        if (!preset.extras.biomes.culture_table.empty()) {
+            const World::WorldgenFileReader read_relative =
+                [&](const std::filesystem::path& relative, std::string& bytes) {
+                    const auto logical = logical_path(relative);
+                    return !logical.empty() &&
+                           read_file(data_root / Filesystem::PathFromUtf8(logical), bytes);
+                };
+            snapshot->biome_table.BindCultures(
+                preset.extras.biomes.culture_table, snapshot->structure_pools, read_relative);
+        }
         // Species are session inputs even when biome/structure generation is off.
         // Parse through the manifest reader, then retain that exact registry so
         // GameSession cannot reopen different bytes after identity construction.
@@ -479,6 +489,7 @@ void ParseBiomesBlock(const nlohmann::json& gen_params,
     biomes.relief_enabled = block.value("relief_enabled", biomes.relief_enabled);
     biomes.relief_strength = block.value("relief_strength", biomes.relief_strength);
     biomes.table = block.value("table", biomes.table);
+    biomes.culture_table = block.value("culture_table", std::string{});
     biomes.enabled = !biomes.table.empty();
     if (biomes.enabled) {
         // The table path is relative to the data/ root, resolved against the
@@ -491,6 +502,7 @@ void ParseBiomesBlock(const nlohmann::json& gen_params,
                     {"temperature_frequency",
                      "humidity_frequency",
                      "table",
+                     "culture_table",
                      "relief_enabled",
                      "relief_strength"},
                     provenance,
