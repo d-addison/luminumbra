@@ -117,8 +117,7 @@ void ApplyTickInputs(core::FieldService& fields, std::uint64_t tick) {
     particulate.adjust((tick + 1u) % kGridWidth, (tick + 3u) % kGridHeight, pulse / 2);
 }
 
-SimulationSnapshot CaptureSnapshot(const core::SimulationClock& clock,
-                                   core::FieldService& fields) {
+SimulationSnapshot CaptureSnapshot(const core::SimulationClock& clock, core::FieldService& fields) {
     const auto temp_cells = fields.channel(kTemperatureChannel).cells();
     const auto part_cells = fields.channel(kParticulateChannel).cells();
     return SimulationSnapshot{
