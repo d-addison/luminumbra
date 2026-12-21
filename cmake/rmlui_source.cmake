@@ -10,7 +10,8 @@ set(_rmlui_helper "${CMAKE_SOURCE_DIR}/tools/ci/rmlui_source.py")
 set(_rmlui_manifest "${CMAKE_SOURCE_DIR}/vendor/rmlui/rmlui-6.1-source.json")
 set(_rmlui_patch "${CMAKE_SOURCE_DIR}/cmake/patches/rmlui-6.1-shadow.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${_rmlui_helper}" "${_rmlui_manifest}" "${_rmlui_patch}")
+  "${_rmlui_helper}" "${_rmlui_manifest}" "${_rmlui_patch}"
+  "${CMAKE_SOURCE_DIR}/tools/ci/dependency_source.py")
 set(_rmlui_identity "60304a1ae56d9a21c2e0db0853d02b5946bc4ac2030aa8f21ef84d9ae752f1de")
 set(_rmlui_expected_source "${CMAKE_BINARY_DIR}/_deps/rmlui-${_rmlui_identity}-src")
 # FetchContent creates SOURCE_DIR before DOWNLOAD_COMMAND. Keep that empty

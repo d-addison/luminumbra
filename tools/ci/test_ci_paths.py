@@ -524,6 +524,15 @@ class PathGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Ran 2 tests", result.stderr)
 
+    def test_basisu_inputs_require_python_and_native_lanes(self):
+        for path in ("tools/ci/dependency_source.py", "tools/ci/test_dependency_source.py",
+                     "vendor/basisu/basisu-v1_60-source.json", "vendor/basisu/CMakeLists.txt",
+                     "cmake/patches/basisu-v1_60.patch"):
+            with self.subTest(path=path):
+                self.assertTrue(gate.needs_python(path))
+                self.assertTrue(gate.needs_native(path))
+        self.assertIn(("tools/ci/test_dependency_source.py",), gate.python_test_commands(ROOT))
+
     def test_rmlui_manifest_requires_python_and_native_lanes(self):
         manifest = "vendor/rmlui/rmlui-6.1-source.json"
         for paths in ([manifest], ["docs/dependency-source.md", manifest],

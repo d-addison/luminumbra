@@ -133,9 +133,8 @@ endif()
 get_target_property(PREVIEW_SOURCES luminumbra_render_static SOURCES)
 file(GLOB_RECURSE PREVIEW_IDENTITY_INPUTS CONFIGURE_DEPENDS
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/kit/KitTexture.cpp"
-    "${STATIC_PREVIEW_ROOT}/vendor/basisu/transcoder/*"
-    "${STATIC_PREVIEW_ROOT}/vendor/basisu/encoder/*"
-    "${STATIC_PREVIEW_ROOT}/vendor/basisu/zstd/*"
+    "${STATIC_PREVIEW_ROOT}/vendor/basisu/basisu-v1_60-source.json"
+    "${STATIC_PREVIEW_ROOT}/cmake/patches/basisu-v1_60.patch"
     "${STATIC_PREVIEW_ROOT}/vendor/basisu/CMakeLists.txt"
     "${STATIC_PREVIEW_ROOT}/include/luminumbra/rendering/*.h"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/authoring/*.cpp"

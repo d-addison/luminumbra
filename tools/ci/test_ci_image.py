@@ -215,7 +215,10 @@ class ToolchainTests(unittest.TestCase):
                               manifest.requirements("native") + manifest.requirements("schema"))
         git = dict(line.split("=") for line in (CI / "image/git.lock").read_text(encoding="utf-8").splitlines())
         deps = manifest.offline_deps.declarations(ROOT)
-        self.assertEqual({key for key in git if "/" not in key}, {*deps, "rmlui"})
+        self.assertEqual({key for key in git if "/" not in key}, {*deps, "rmlui", "basisu"})
+        for name, pin in manifest.offline_deps.PINS.items():
+            self.assertEqual(git[name], pin.revision)
+            self.assertIn(pin.manifest, recipe)
         for name, entry in deps.items():
             if len(entry["revision"]) == 40:
                 self.assertEqual(git[name], entry["revision"])
@@ -246,13 +249,15 @@ class ToolchainTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             image = Path(directory).resolve()
             deps = manifest.offline_deps.declarations(ROOT)
-            lock = {"dependencies": deps, "rmlui_pack": "pack-digest"}
+            packs = {"rmlui_pack": "pack-digest", "basisu_pack": "basisu-digest"}
+            lock = {"dependencies": deps, **packs}
             (image / "lock.json").write_text(json.dumps(lock), encoding="utf-8")
             for name in deps:
                 source = image / "sources" / name
                 source.mkdir(parents=True)
                 (source / "file").write_bytes(name.encode())
             (image / "sources/rmlui.pack").write_bytes(b"PACK")
+            (image / "sources/basisu.pack").write_bytes(b"PACKbasisu")
             for profile in ("core", "gns", "diligent"):
                 root = image / profile
                 root.mkdir()
@@ -263,10 +268,11 @@ class ToolchainTests(unittest.TestCase):
                     declarations.assert_called_once_with(root, profile)
                 cache = root / "scratch/fast-deps"
                 self.assertEqual(json.loads((cache / "lock.json").read_bytes()),
-                                 {"dependencies": selected, "rmlui_pack": "pack-digest"})
+                                 {"dependencies": selected, **packs})
                 sources = cache / "sources"
-                self.assertEqual({p.name for p in sources.iterdir()}, {*selected, "rmlui.pack"})
+                self.assertEqual({p.name for p in sources.iterdir()}, {*selected, "rmlui.pack", "basisu.pack"})
                 self.assertEqual((sources / "rmlui.pack").read_bytes(), b"PACK")
+                self.assertEqual((sources / "basisu.pack").read_bytes(), b"PACKbasisu")
                 for name in selected:
                     self.assertEqual((sources / name / "file").read_bytes(), name.encode())
 
