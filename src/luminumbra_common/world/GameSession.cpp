@@ -9,7 +9,6 @@
 #include "../core/ModuleRegistry.h"
 #include "../core/PhaseScheduler.h"
 #include "../core/SystemConfig.h"
-#include "../game/ItemCatalogue.h"
 #include "../persistence/DestructionPersistence.h"
 #include "../persistence/PublicationFilesystem.h"
 #include "../persistence/SimulationPendingState.h"
@@ -8128,8 +8127,7 @@ bool ReadSavedOwnerMetadata(const fs::path& save_dir,
         // Only consult installed kits when this host has not registered a saved set yet.
         fractures = options.fractures;
         if (error != "destruction.unregistered" ||
-            !luminumbra::game::PinnedKitParts::LoadInstalledFractures(
-                options.root_path, fractures, error) ||
+            !Persistence::load_installed_fractures(options.root_path, fractures, error) ||
             !Persistence::read_destructibles(metadata, fractures, destructibles, error)) {
             input_refused = true;
             error = "Saved-input admission refused: " + error;

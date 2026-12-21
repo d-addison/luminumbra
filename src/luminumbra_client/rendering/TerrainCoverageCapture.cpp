@@ -184,6 +184,7 @@ bool CaptureTexture(const std::filesystem::path& directory,
 // its unchanged uploaded uniforms and current-frame inputs. No scene advancement.
 struct FogReadback {
     static constexpr HistoryClass history_class = HistoryClass::Other;
+    static_assert(history_class == HistoryClass::Other);
 
     GLint draw_fbo = 0, program = 0, vao = 0, active = 0;
     std::array<GLint, 4> viewport{}, texture_2d{}, texture_3d{};

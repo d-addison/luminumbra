@@ -6228,10 +6228,14 @@ TEST(HistoryStorageGl, PipelineReusesTargetsAndStaysFlatAcrossResolvedFrames) {
             ASSERT_EQ(pipeline.internal_height(), size.render_height);
             ASSERT_FALSE(pipeline.taau_history_valid());
             ASSERT_EQ(names(), original);
-            if (generation != pipeline.resize_generation())
+            if (generation != pipeline.resize_generation()) {
                 EXPECT_FALSE(pipeline.gbuffer().owner->valid(previous_motion));
+            }
             const auto bound = HistoryStorageBound(size.width, size.height, size.scale, cap);
             ASSERT_TRUE(bound);
+            if (!bound) {
+                return;
+            }
             const auto live = pipeline.history_storage();
             EXPECT_EQ(live.targets, 3u);
             EXPECT_EQ(live.allocations, before.allocations + size.redefinitions);

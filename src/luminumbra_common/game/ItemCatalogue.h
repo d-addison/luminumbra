@@ -1,6 +1,5 @@
 #pragma once
 
-#include "../destruction/FractureSet.h"
 #include "containers/ContainerTypes.h"
 
 #include <cstdint>
@@ -60,10 +59,6 @@ public:
     // `manifest.json` member. Transactional: failure leaves out unchanged.
     static bool
     LoadPartsLibrary(const std::filesystem::path& library, PinnedKitParts& out, std::string& error);
-    // Resolve saved fracture identities on a fresh host without loading render assets.
-    static bool LoadInstalledFractures(const std::filesystem::path& root,
-                                       Luminumbra::Destruction::FractureLibrary& library,
-                                       std::string& error);
     // The manifest pin of a kit key, or null when the kit is not pinned.
     [[nodiscard]] const std::string* Pin(std::string_view key) const;
     [[nodiscard]] bool Contains(std::string_view key, std::string_view part) const;

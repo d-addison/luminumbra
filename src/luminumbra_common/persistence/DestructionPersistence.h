@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
@@ -62,6 +63,10 @@ bool read_destructibles(const nlohmann::json& metadata,
                         DestructionRoster& out,
                         std::string& error);
 void replace_destructibles(entt::registry& registry, DestructionRoster& saved);
+// Resolve saved fracture identities from pinned installed kits without loading render assets.
+bool load_installed_fractures(const std::filesystem::path& root,
+                              Destruction::FractureLibrary& library,
+                              std::string& error);
 
 struct StageDelta {
     std::uint64_t stable_id = 0;

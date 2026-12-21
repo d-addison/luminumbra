@@ -764,7 +764,12 @@ TEST_F(PropKitTest, PropVariationRefusesInvalidRanges) {
 
 TEST_F(PropKitTest, FracturePinBindsTheExactSidecarBytes) {
     const auto kit = Load();
-    ASSERT_NE(kit.parts.at("tin_cup").prop->fractureSet, nullptr);
+    const auto& tin_cup = kit.parts.at("tin_cup");
+    ASSERT_TRUE(tin_cup.prop.has_value());
+    if (!tin_cup.prop) {
+        return;
+    }
+    ASSERT_NE(tin_cup.prop->fractureSet, nullptr);
     EXPECT_EQ(kit.fractureSidecarDigests.size(), 1u);
     Change("/fracture_sidecars/synthetic_wall.fracture.json",
            std::string(64, '0'),

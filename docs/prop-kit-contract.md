@@ -70,7 +70,7 @@ comes from the material) and is exempt from biome binding. `prop` carries:
   Each map uses the bundle-relative filename as key and the lowercase SHA-256 of
   the exact file bytes as value. Include exactly one sidecar per fracture GLB.
   Kits without fracture GLBs may omit the map. The loader checks both hashes,
-  the sidecar's own `glb_sha256` and the [fracture contract](destruction.md).
+  the sidecar's own `glb_sha256` and the fracture contract (`docs/destruction.md`).
 - `container`: optional free object, at most 16 KiB canonical. Reserved here; the
   container owner defines its contents.
 - `morph`: optional boolean, default false. A morph part's GLBs are validated with

@@ -998,6 +998,9 @@ TEST_F(DestructionWorld, SaveAndRestoreDamagedAndSettledPropsWithAuthorityParity
     auto& registry = session.GetRegistry();
     const auto pristine = session.CaptureAuthorityHashes();
     ASSERT_TRUE(pristine.capture);
+    if (!pristine.capture) {
+        return;
+    }
     auto& settled = registry.emplace<Comp::DestructibleComponent>(registry.create());
     const auto saved_wall = Pers::encode_destructible(scene.get(wall));
     ASSERT_TRUE(Pers::decode_destructible(saved_wall, *scene.set, settled, nullptr));
@@ -1008,6 +1011,9 @@ TEST_F(DestructionWorld, SaveAndRestoreDamagedAndSettledPropsWithAuthorityParity
     ASSERT_TRUE(session.SaveWorldState());
     const auto before = session.CaptureAuthorityHashes();
     ASSERT_TRUE(before.capture);
+    if (!before.capture) {
+        return;
+    }
     EXPECT_NE(pristine.capture->composite, before.capture->composite);
 
     Luminumbra::world::GameSession loaded;
@@ -1051,6 +1057,9 @@ TEST_F(DestructionWorld, SaveAndRestoreDamagedAndSettledPropsWithAuthorityParity
     EXPECT_FALSE(objects.back()->bodies_ready);
     const auto after = loaded.CaptureAuthorityHashes();
     ASSERT_TRUE(after.capture);
+    if (!after.capture) {
+        return;
+    }
     EXPECT_EQ(after.capture->composite, before.capture->composite);
 
     const auto duplicate = registry.create();
@@ -1068,6 +1077,9 @@ TEST_F(DestructionWorld, SaveAndRestoreDamagedAndSettledPropsWithAuthorityParity
     EXPECT_EQ(updated.front()->damage, 33);
     const auto changed = loaded.CaptureAuthorityHashes();
     ASSERT_TRUE(changed.capture);
+    if (!changed.capture) {
+        return;
+    }
     EXPECT_NE(changed.capture->composite, before.capture->composite);
 
     registry.clear<Comp::DestructibleComponent>();
@@ -1078,6 +1090,9 @@ TEST_F(DestructionWorld, SaveAndRestoreDamagedAndSettledPropsWithAuthorityParity
     ASSERT_TRUE(cleared.capture);
     const auto empty = session.CaptureAuthorityHashes();
     ASSERT_TRUE(empty.capture);
+    if (!cleared.capture || !empty.capture) {
+        return;
+    }
     EXPECT_EQ(cleared.capture->composite, empty.capture->composite);
     EXPECT_NE(cleared.capture->composite, changed.capture->composite);
 }
@@ -1157,8 +1172,9 @@ public:
             refused = frame;
             return false;
         }
-        if (attempts == 2)
+        if (attempts == 2) {
             EXPECT_EQ(frame, refused);
+        }
         return peer.SendFrame(frame, delivery);
     }
     bool TryReceiveFrame(std::vector<std::uint8_t>& frame) override {

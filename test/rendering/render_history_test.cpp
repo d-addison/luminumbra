@@ -119,6 +119,9 @@ TEST(HistoryStorage, OutputAndRoundedRenderPixelsHaveIndependentCosts) {
         SCOPED_TRACE(c.width);
         const auto bound = HistoryStorageBound(c.width, c.height, c.scale, c.cap);
         ASSERT_TRUE(bound);
+        if (!bound) {
+            return;
+        }
         HistoryStorage usage;
         usage.add_target(4ull * c.render_width * c.render_height);
         usage.add_target(8ull * c.width * c.height);

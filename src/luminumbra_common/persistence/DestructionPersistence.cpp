@@ -2,7 +2,13 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fstream>
+#include <span>
+#include <stdexcept>
+#include <string_view>
 
+#include "authoring/KitJson.h"
+#include "authoring/PrefabDigest.h"
 #include "core/IntegerPrimitives.h"
 
 namespace Luminumbra::Persistence {
@@ -590,6 +596,142 @@ bool decode_replication(const std::vector<std::uint8_t>& bytes, DecodedReplicati
     }
     out = std::move(result);
     return true;
+}
+
+namespace {
+bool kit_key_valid(std::string_view key) {
+    const auto lower = [](char c) {
+        return c >= 'a' && c <= 'z';
+    };
+    const auto digit = [](char c) {
+        return c >= '0' && c <= '9';
+    };
+    const auto split = key.rfind("-v");
+    if (key.size() > 64 || split == std::string_view::npos || split == 0 || !lower(key.front())) {
+        return false;
+    }
+    for (const char c : key.substr(0, split)) {
+        if (!lower(c) && !digit(c) && c != '_' && c != '-') {
+            return false;
+        }
+    }
+    const auto version = key.substr(split + 2);
+    bool seen_digit = false;
+    for (const char c : version) {
+        if (c == '.' && seen_digit) {
+            seen_digit = false;
+        } else if (digit(c)) {
+            seen_digit = true;
+        } else {
+            return false;
+        }
+    }
+    return seen_digit;
+}
+
+bool pin_valid(std::string_view pin) {
+    return pin.size() == 64 && pin.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+std::string read_bounded_kit_file(const std::filesystem::path& path, std::size_t limit) {
+    if (std::filesystem::is_symlink(path) || !std::filesystem::is_regular_file(path) ||
+        std::filesystem::file_size(path) > limit) {
+        throw std::invalid_argument("missing, linked, nonregular or oversized " +
+                                    path.filename().string());
+    }
+    std::ifstream input(path, std::ios::binary);
+    std::string bytes(limit + 1, '\0');
+    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    bytes.resize(static_cast<std::size_t>(input.gcount()));
+    if (input.bad() || (!input.eof() && input.fail()) || bytes.size() > limit) {
+        throw std::invalid_argument("unreadable " + path.filename().string());
+    }
+    return bytes;
+}
+} // namespace
+
+bool load_installed_fractures(const std::filesystem::path& root,
+                              Destruction::FractureLibrary& library,
+                              std::string& error) {
+    namespace fs = std::filesystem;
+    constexpr std::size_t kMaxKitJsonBytes = 4u * 1024u * 1024u;
+    const auto bytes = [](const std::string& text) {
+        return std::span<const std::uint8_t>{reinterpret_cast<const std::uint8_t*>(text.data()),
+                                             text.size()};
+    };
+    try {
+        const auto index = root / "parts-library";
+        const auto installed = root / "build" / "parts-library";
+        const auto pins =
+            Authoring::KitJson::Parse(read_bounded_kit_file(index / "pins.json", kMaxKitJsonBytes));
+        const auto bundles = Authoring::KitJson::Parse(
+            read_bounded_kit_file(index / "bundles.json", kMaxKitJsonBytes));
+        Destruction::FractureLibrary staged;
+        for (const auto& [key, pin] : pins.items()) {
+            const auto& members = pin.at("members");
+            const auto digest = bundles.at(key).at("sha256").get<std::string>();
+            if (!kit_key_valid(key) || !pin_valid(digest)) {
+                throw std::invalid_argument("invalid kit identity");
+            }
+            const auto directory = installed / key / digest;
+            if (!fs::exists(directory)) {
+                continue;
+            }
+            if (fs::is_symlink(installed / key) || fs::is_symlink(directory)) {
+                throw std::invalid_argument("linked kit directory");
+            }
+            const auto read = [&](const std::string& name, std::size_t limit) {
+                auto path = directory;
+                if (name.empty() || name.size() > 255 || name.front() == '/' ||
+                    name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-./") !=
+                        std::string::npos) {
+                    throw std::invalid_argument("invalid kit member");
+                }
+                for (const auto& part : fs::path(name)) {
+                    path /= part;
+                    if (part == ".." || part == "." || fs::is_symlink(path)) {
+                        throw std::invalid_argument("invalid kit member path");
+                    }
+                }
+                auto data = read_bounded_kit_file(path, limit);
+                const auto& identity = members.at(name);
+                if (identity.at("size") != data.size() ||
+                    identity.at("sha256") != Authoring::Detail::Sha256(bytes(data))) {
+                    throw std::invalid_argument("kit member pin mismatch: " + name);
+                }
+                return data;
+            };
+            const auto manifest =
+                Authoring::KitJson::Parse(read("manifest.json", kMaxKitJsonBytes));
+            for (const auto& part : manifest.at("parts")) {
+                if (!part.contains("prop") || !part.at("prop").contains("fracture")) {
+                    continue;
+                }
+                const auto glb = part.at("prop").at("fracture").get<std::string>();
+                if (!glb.ends_with(".glb") || manifest.at("schema") != "luminumbra.asset_kit.v2") {
+                    throw std::invalid_argument("invalid fracture member");
+                }
+                const auto name = glb.substr(0, glb.size() - 4) + ".fracture.json";
+                if (manifest.at("fracture_sidecars").at(name) != members.at(name).at("sha256") ||
+                    manifest.at("glbs").at(glb) != members.at(glb).at("sha256")) {
+                    throw std::invalid_argument("fracture manifest pin mismatch");
+                }
+                const auto sidecar = read(name, Destruction::kMaxSidecarBytes);
+                const auto mesh = read(glb, Destruction::kMaxFractureGlbBytes);
+                const auto loaded = Destruction::load_fracture_set(sidecar, bytes(mesh));
+                if (!loaded.ok()) {
+                    throw std::invalid_argument("invalid fracture set: " + name);
+                }
+                staged.emplace(loaded.set->digest, loaded.set);
+            }
+        }
+        library.merge(staged);
+        error.clear();
+        return true;
+    } catch (const std::exception& exception) {
+        error = std::string("destruction.unregistered: ") + exception.what();
+        return false;
+    }
 }
 
 } // namespace Luminumbra::Persistence

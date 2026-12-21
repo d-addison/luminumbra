@@ -938,7 +938,8 @@ add_executable(motion_history_test
     rendering/motion_fixtures_test.cpp
     ../src/luminumbra_client/rendering/MotionFixtures.cpp
     rendering/ghosting_metrics_test.cpp
-    ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
+    ../src/luminumbra_client/rendering/GhostingMetrics.cpp
+    ../src/luminumbra_common/core/FilesystemPath.cpp)
 target_include_directories(motion_history_test PRIVATE ../src)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
