@@ -653,7 +653,8 @@ void GBufferPass::register_cached_mesh(const std::string& key, std::unique_ptr<M
         m_meshCache[key] = std::move(mesh);
         if (const auto it = m_mesh_preparation->chains.find(key);
             it != m_mesh_preparation->chains.end()) {
-            if (it->second.has_value() && it->second->held) {
+            const auto& chain = it->second;
+            if (chain.has_value() && chain->held) {
                 m_heldDirty = true;
             }
             it->second.reset();
@@ -1837,6 +1838,17 @@ GBufferPass::static_prop_candidates(const RenderContext& ctx,
     return candidates;
 }
 
+namespace {
+bool sphere_culled_by_frustum(const glm::vec3& center, float radius, const glm::vec4 (&planes)[6]) {
+    for (const auto& plane : planes) {
+        if (glm::dot(glm::vec4(center, 1.0f), plane) < -radius) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
 void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                               const GBufferPassInput& input,
                                               const Rhi::GBufferBegin& stage,
@@ -2003,14 +2015,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 const glm::vec3 c(cp.model * glm::vec4(center, 1.0f));
                 const float r =
                     (cp.canopy ? cp.canopy->radius : input.tree_impostor_radius) * cp.maxScale;
-                bool culled = false;
-                for (int i = 0; i < 6; i++) {
-                    if (glm::dot(glm::vec4(c, 1.0f), frustum_planes[i]) < -r) {
-                        culled = true;
-                        break;
-                    }
-                }
-                if (!culled) {
+                if (!sphere_culled_by_frustum(c, r, frustum_planes)) {
                     auto& atlas = m_impostorBatches[cp.variant];
                     auto& impostorInstances = atlas.instances;
                     if (atlas.selection.Select(propIndex)) {
@@ -2031,14 +2036,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             glm::vec3(cp.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.0f));
         const float radius = mesh->boundingSphere.w * cp.maxScale +
                              (cp.canopy ? cp.canopy->windBound : (mesh->hasWind ? .1f : 0.f));
-        bool culled = false;
-        for (int i = 0; i < 6; i++) {
-            if (glm::dot(glm::vec4(world_sphere_center, 1.0f), frustum_planes[i]) < -radius) {
-                culled = true;
-                break;
-            }
-        }
-        if (culled)
+        if (sphere_culled_by_frustum(world_sphere_center, radius, frustum_planes))
             continue;
         if (!static_prop_supported(ctx, cp))
             continue;

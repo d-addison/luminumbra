@@ -77,36 +77,52 @@ std::optional<ClusterProxy> Bake(const StaticDrawSnapshot& scene) {
 
 TEST(ClusterLod, CanonicalBytesIncludeGeometryPaletteAndMeasuredError) {
     auto scene = Reference();
-    const auto first = Bake(*scene);
-    ASSERT_TRUE(first.has_value());
-    EXPECT_GT(first->max_deviation_m, 0);
-    EXPECT_LE(first->draw.mesh->indices.size(), 3 * kBudget);
-    const auto& colors = first->draw.material->textures.front().texture;
+    const auto first_opt = Bake(*scene);
+    if (!first_opt.has_value()) {
+        FAIL() << "first proxy bake failed";
+        return;
+    }
+    const auto& first = *first_opt;
+    EXPECT_GT(first.max_deviation_m, 0);
+    EXPECT_LE(first.draw.mesh->indices.size(), 3 * kBudget);
+    const auto& colors = first.draw.material->textures.front().texture;
     ASSERT_TRUE(colors);
     ASSERT_FALSE(colors->mips.empty());
     EXPECT_EQ(colors->mips.front().width, 2u);
     EXPECT_NE(colors->mips.front().rgba8.at(0), colors->mips.front().rgba8.at(4));
     scene = Reference();
     std::ranges::reverse(scene->draws);
-    const auto second = Bake(*scene);
-    ASSERT_TRUE(second.has_value());
-    EXPECT_EQ(first->Bytes(), second->Bytes());
-    EXPECT_EQ(first->draw.mesh->identity, second->draw.mesh->identity);
+    const auto second_opt = Bake(*scene);
+    if (!second_opt.has_value()) {
+        FAIL() << "second proxy bake failed";
+        return;
+    }
+    const auto& second = *second_opt;
+    EXPECT_EQ(first.Bytes(), second.Bytes());
+    EXPECT_EQ(first.draw.mesh->identity, second.draw.mesh->identity);
     scene->draws.front().model[0] = -2;
-    const auto scaled = Bake(*scene);
-    ASSERT_TRUE(scaled.has_value());
-    EXPECT_NE(first->Bytes(), scaled->Bytes());
-    EXPECT_DOUBLE_EQ(scaled->draw.world_bounds.maximum[0], 5);
+    const auto scaled_opt = Bake(*scene);
+    if (!scaled_opt.has_value()) {
+        FAIL() << "scaled proxy bake failed";
+        return;
+    }
+    const auto& scaled = *scaled_opt;
+    EXPECT_NE(first.Bytes(), scaled.Bytes());
+    EXPECT_DOUBLE_EQ(scaled.draw.world_bounds.maximum[0], 5);
 }
 
 TEST(ClusterLod, TwoPixelsAndBothSidesOfTheBand) {
     const auto scene = Reference();
-    const auto proxy = Bake(*scene);
-    ASSERT_TRUE(proxy.has_value());
+    const auto proxy_opt = Bake(*scene);
+    if (!proxy_opt.has_value()) {
+        FAIL() << "proxy bake failed";
+        return;
+    }
+    const auto& proxy = *proxy_opt;
     ClusterLod lod(kBudget);
     lod.Import(scene);
     const LodView view{800};
-    const float distance = proxy->max_deviation_m * 400;
+    const float distance = proxy.max_deviation_m * 400;
     // Distance is measured to the nearest point on the source box.
     const auto select = [&](float factor) {
         return lod.Select(view, {0, 0, -7 + distance * factor});
@@ -115,7 +131,7 @@ TEST(ClusterLod, TwoPixelsAndBothSidesOfTheBand) {
     EXPECT_EQ(select(1.09f), scene);
     const auto far = select(1.11f);
     ASSERT_EQ(far->draws.size(), 1u);
-    EXPECT_EQ(far->draws.front().mesh->identity, proxy->draw.mesh->identity);
+    EXPECT_EQ(far->draws.front().mesh->identity, proxy.draw.mesh->identity);
     std::size_t nearIndices = 0;
     for (const auto& part : scene->draws) {
         nearIndices += part.mesh->indices.size();
@@ -263,12 +279,16 @@ TEST(KitBrowserCapture, ClusterSubmitsOneDrawAndFewerTrianglesPerVisibleInstance
     const auto view = LodView::FromProjection(static_cast<float>(camera.height),
                                               static_cast<float>(projection[1][1]));
     const auto scene = Reference();
-    const auto baked = Bake(*scene);
-    ASSERT_TRUE(baked.has_value());
+    const auto baked_opt = Bake(*scene);
+    if (!baked_opt.has_value()) {
+        FAIL() << "baked proxy failed";
+        return;
+    }
+    const auto& baked = *baked_opt;
     ClusterLod lod(kBudget);
     lod.Import(scene);
     const auto parts = renderer.Render(RenderView::Validate(camera), lod.Select(view, {0, 0, 0}));
-    const float z = 1.2f * view.switch_distance(baked->max_deviation_m, 2) - 7;
+    const float z = 1.2f * view.switch_distance(baked.max_deviation_m, 2) - 7;
     camera.view[14] = -z;
     ++camera.revision;
     const auto proxy = renderer.Render(RenderView::Validate(camera), lod.Select(view, {0, 0, z}));

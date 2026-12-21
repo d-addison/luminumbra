@@ -54,7 +54,7 @@ character baseline.
 
 Declare one `asset.extras.body_role` per character or creature GLB and set
 `meshes[].extras.body_lod` to an integer on every mesh. See the
-[glTF schema supplement](schemas/skinned-body-lods.schema.json).
+glTF schema supplement (`docs/schemas/skinned-body-lods.schema.json`).
 Instance all levels with the same skin in the selected scene. Multiple meshes,
 primitives and instances at one level share that level's triangle allowance.
 Use `python3 tools/blender/validate_glb.py source.glb` followed by
