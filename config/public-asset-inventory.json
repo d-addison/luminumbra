@@ -1492,10 +1492,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 3340,
+      "bytes": 3345,
       "license": "MIT",
       "path": "test/fixtures/audio_pack/make_audio_pack.py",
-      "sha256": "1cee40d47e591939e1f0351c3c81151717696ad1e784e0e273479e946b14e02b",
+      "sha256": "f083e285ddac3600d37dae62c4137722b61806bd38b687a84653361601b060d7",
       "source": "Luminumbra test fixtures"
     },
     {
