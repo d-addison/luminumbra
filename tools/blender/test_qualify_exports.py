@@ -655,6 +655,31 @@ class TwoVersionTests(QualificationTests):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--processor", type=Path)
+    parser.add_argument("--shard", default="")
     options, remaining = parser.parse_known_args()
     PROCESSOR = options.processor
+    if options.shard:
+        index_s, total_s = options.shard.split("/", 1)
+        shard_index, shard_total = int(index_s), int(total_s)
+        if shard_index < 1 or shard_index > shard_total:
+            raise SystemExit(f"invalid --shard {options.shard!r}")
+        loader = unittest.defaultTestLoader
+        names = remaining or ["QualificationTests", "TwoVersionTests"]
+        loaded = loader.loadTestsFromNames(names, module=sys.modules[__name__])
+        flat = []
+
+        def collect(suite):
+            for item in suite:
+                if isinstance(item, unittest.TestSuite):
+                    collect(item)
+                else:
+                    flat.append(item)
+
+        collect(loaded)
+        flat.sort(key=lambda t: t.id())
+        selected = unittest.TestSuite(
+            t for i, t in enumerate(flat) if i % shard_total == shard_index - 1
+        )
+        result = unittest.TextTestRunner(verbosity=2).run(selected)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main(argv=[sys.argv[0], *remaining])

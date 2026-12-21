@@ -2107,6 +2107,13 @@ if(BUILD_TESTING)
     set_tests_properties(V03ExpandedReceiptContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
+        NAME V03ExpandedReceiptRefusalContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptRefusalContract)
+    set_tests_properties(V03ExpandedReceiptRefusalContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
         NAME DocumentationLinkValidatorContract
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_docs.py")

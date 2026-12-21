@@ -856,9 +856,12 @@ endif()
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
     QualificationTests)
-add_test(NAME BlenderQualifyExportsTwoVersionPython COMMAND "${Python3_EXECUTABLE}" -B
+add_test(NAME BlenderQualifyExportsTwoVersionPart1Python COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
-    TwoVersionTests)
+    --shard 1/2 TwoVersionTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart2Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 2/2 TwoVersionTests)
 
 # Discover kits from the reviewed catalog at test time. Keep acquisition out
 # of configure, the default build and the game startup path.

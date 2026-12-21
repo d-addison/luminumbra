@@ -901,7 +901,7 @@ class FarBudgetReceiptContract(unittest.TestCase):
                 tool.load_receipt(path)
 
 
-class ExpandedReceiptContract(unittest.TestCase):
+class _ExpandedReceiptBase:
     revision = "1" * 40
 
     @classmethod
@@ -1090,6 +1090,8 @@ class ExpandedReceiptContract(unittest.TestCase):
         self.assertEqual(check["verdict"], "fail")
         self.assertIn(reason, check["detail"])
 
+
+class ExpandedReceiptContract(_ExpandedReceiptBase, unittest.TestCase):
     def test_complete_expanded_receipt_passes(self):
         self.write("receipt.json", self.receipt)
         self.write("approval.json", self.approval)
@@ -1132,6 +1134,8 @@ class ExpandedReceiptContract(unittest.TestCase):
         limits_path.write_bytes(self.budget.canonical(limits))
         self.assert_refused("far_budget", "unapproved_far_budget_limits")
 
+
+class ExpandedReceiptRefusalContract(_ExpandedReceiptBase, unittest.TestCase):
     def test_stale_ladder_manifest_refuses(self):
         self.coverage["revision"] = "2" * 40
         self.write("coverage.json", self.coverage)
