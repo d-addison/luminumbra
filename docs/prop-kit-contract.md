@@ -146,6 +146,59 @@ moss. The offline mirror exposes `load_variation_sets` and `select_variation`.
 Validate a sidecar with
 `python3 -B tools/assets/asset_kit.py MANIFEST.json --variations SETS.json`.
 
+## Ecotope placement {#prop-kit-ecotopes}
+
+A host opts in by passing JSON rule paths to `EcotopeRules::Load`. The files
+follow `docs/schemas/ecotope.v1.schema.json`. Load the complete kit's variation
+sidecar first with `Authoring::LoadVariationSets` on the server or
+`WorldContentKit::loadVariationSets` on the client. Each rule names a set ID
+in `pool`. The host classifies the referenced parts from the pinned kit.
+Collision, loot, interaction and persistent parts require a `sim_data` file.
+A `client_cosmetic` file can only select presentation parts.
+
+The host supplies a frozen sampler for the centre of each 2 m square. Use
+the local `BiomeTable` ID, eight byte weights and a culture ID. An ecotope
+matches the named biome and any listed culture. An empty culture list matches
+all cultures. Multiply each rule's density by the selected channel divided by
+255. The scheduler assigns ordinals separately per tier in file ID and array
+order. The world seed, file revision, signed cell and ordinal determine each
+candidate. File revisions include the exact JSON bytes and the ordered
+part IDs and weights of the referenced sets.
+
+| Pass | Content |
+| --- | --- |
+| 0 | Authored landmark or scene at the specified XZ sample centre |
+| 1 | Structures, roads and rivers |
+| 2 | Trees and logs |
+| 3 | Vignettes |
+| 4 | Dependents such as mushrooms and trash |
+| 5 | Client ground cover |
+
+Each accepted site stamps its `writes` for later passes. A `requires` entry
+needs a source within the radius. An `excludes` entry rejects that proximity.
+Use a pool reference for exact tests up to the 32 m halo. Use a field for
+longer distances or for linear `falloff` multipliers. Missing sources give
+zero falloff weight and fail requirements. For example, see the log and
+mushroom rules in `test/fixtures/world_content/ecotope.json`.
+
+The five R8 channels share a 4 m grid (312,500 bytes per square kilometre).
+Each texel stores a nearby source offset or a rounded distance. Reads take
+constant time. Conservative bounds can reject borderline sites. Direct
+pool tests use up to eight bits per 2 m sample. Schedule windows of at most
+64 by 64 cells including dependency padding. All files together get 64
+attempts per 32 m cell. Call `step()` until `done()` for at most eight cell
+visits and 512 attempts per call.
+
+Use `authorityIdentity` with the host's base mod packages. Only simulation
+files enter the solver. The server stages accepted sites into prop deltas
+with `EcotopeAuthoritySite::stage` after resolving support height. Pass
+frozen server sites covering `clientSourceWindow` to `client` when cosmetic
+rules depend on them. Send the finished client result to
+`FoliagePass::load_scatter_set` for shared CPU and compute placement. An
+active cover pass replaces scatter for the supplied snapshot, even when
+it emits no sites. Empty rule lists leave existing scatter and identity
+unchanged.
+
 ## Static prop LODs {#prop-kit-generated-lods}
 
 A standalone v2 static prop kit can ship **LOD0 only**. Generation runs at
@@ -951,8 +1004,8 @@ only the selected part's LOD.
   high word and Z in the low word. Terrain height changes preserve the choice.
 - Props vary tint, dirt and edge wear deterministically from the instance seed
   without changing authority state.
-- Clump-coherent grass and variance or ecotope maps are approved. Their
-  rules belong to the world variety work and add no producer rule yet.
+- Clump-coherent grass and variance maps remain optional. See
+  [ecotope placement](@ref prop-kit-ecotopes) for the rule sidecar.
 
 ## What the renderer draws today {#prop-kit-renderer-status}
 

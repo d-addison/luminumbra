@@ -1,0 +1,20 @@
+{
+  "schema": "luminumbra.ecotope.v1",
+  "id": "ground",
+  "kit_id": "atlas",
+  "tier": "client_cosmetic",
+  "ecotopes": [
+    {
+      "id": "understory",
+      "biome": "woodland",
+      "channel": 3,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 5, "pool": "understory", "attempts": 16, "density": 1,
+          "requires": [], "excludes": [], "falloff": [], "writes": []
+        }
+      ]
+    }
+  ]
+}

@@ -424,7 +424,14 @@ const std::vector<glm::vec4>* FoliagePass::prepare_ground_samples(const ChunkSca
 
 bool FoliagePass::contributes_to_scatter(const ChunkScatter& chunk,
                                          const glm::vec3& camera_pos) const {
-    if (!(chunk.density > 0.0f) || !m_cover || m_cover->row(chunk.biome_id).keys.empty()) {
+    if (!m_cover) {
+        return false;
+    }
+    if (m_cover->ecotopes.has_value()) {
+        if (!m_cover->ecotopes->contains({chunk.chunk_xz.x, chunk.chunk_xz.y})) {
+            return false;
+        }
+    } else if (!(chunk.density > 0.0f) || m_cover->row(chunk.biome_id).keys.empty()) {
         return false;
     }
     // Preserve the CPU/GPU admission arithmetic and conservative footprint.
@@ -583,7 +590,8 @@ bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
                                    const World::BiomeTable* biomes,
                                    int seed,
                                    std::optional<glm::vec2> spawn,
-                                   const Client::App::WorldContentKit* kit) {
+                                   const Client::App::WorldContentKit* kit,
+                                   const World::EcotopeResult* ecotopes) {
     invalidate_placement();
     m_palette_dirty = true;
     m_palette_uploaded = false;
@@ -623,8 +631,11 @@ bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
         return fail();
     }
     try {
-        m_cover = std::make_shared<const GroundCover>(
-            GroundCover::Compile(nlohmann::json::parse(in), biomes, seed, spawn, kit));
+        auto cover = GroundCover::Compile(nlohmann::json::parse(in), biomes, seed, spawn, kit);
+        if (ecotopes) {
+            cover.bindEcotopes(*ecotopes);
+        }
+        m_cover = std::make_shared<const GroundCover>(std::move(cover));
     } catch (const std::exception& e) {
         LUMINUMBRA_CORE_WARN(
             "FoliagePass: failed to parse scatter set '{}': {}", json_path.string(), e.what());
@@ -1267,7 +1278,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
         gc.id_density[0] = static_cast<float>(chunk.chunk_xz.x);
         gc.id_density[1] = static_cast<float>(chunk.chunk_xz.y);
         gc.id_density[2] = static_cast<float>(chunk.biome_id);
-        gc.id_density[3] = chunk.density;
+        gc.id_density[3] = placement_data.anchors ? 1.0f : chunk.density;
         gc.hash_low = static_cast<std::uint32_t>(placement_data.basis);
         gc.hash_high = static_cast<std::uint32_t>(placement_data.basis >> 32);
         gc.count = placement_data.count;

@@ -3,6 +3,7 @@
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
+#include "luminumbra_common/world/Ecotope.h"
 #include "rendering/Camera.h"
 #include "rendering/FoliageGroundWork.h"
 #include "rendering/LandmarkVolumes.h"
@@ -280,6 +281,79 @@ using AtlasTest::ReadAtlasFile;
 using Luminumbra::Rendering::FoliagePlacement;
 using Luminumbra::Rendering::GroundCover;
 using Json = nlohmann::json;
+
+TEST_F(GroundCoverTest, EcotopeCandidatesMatchCpuAndComputeReadback) {
+    using namespace Luminumbra::World;
+    const auto fixtures = root / "test/fixtures/world_content";
+    auto kit = AtlasTest::Kit();
+    kit.loadVariationSets(ReadAtlasFile(fixtures / "variation_sets.json"));
+    const std::array paths{fixtures / "ecotope_cover.json"};
+    const auto rules = EcotopeRules::Load(paths, atlas, kit.variations, [](const std::string&) {
+        return luminumbra::mods::ModTier::ClientCosmetic;
+    });
+    const auto generate = [&] {
+        auto work = rules.client(42, {0, 0, 1, 1}, [](int, int) {
+            EcotopeSample sample;
+            sample.biome = 7;
+            sample.weights[3] = 255;
+            return sample;
+        });
+        EXPECT_EQ(work.step(), 16);
+        EXPECT_TRUE(work.done());
+        return work.result();
+    };
+    const auto result = generate();
+    EXPECT_EQ(result, generate());
+    ASSERT_EQ(result.cosmetic.size(), 16u);
+    std::vector<Column> tiles;
+    for (int x = 0; x < 2; ++x) {
+        for (int z = 0; z < 2; ++z) {
+            tiles.push_back(Tile(x, z, 7, 0.84f));
+        }
+    }
+    ScopedPass cpu, gpu;
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        ASSERT_NO_FATAL_FAILURE(Initialize(*pass, pass == &gpu.pass()));
+        ASSERT_TRUE(pass->load_scatter_set(palette, &atlas, 42, {}, nullptr, &result));
+        pass->use_rendered_ground();
+        for (const auto& tile : tiles) {
+            Flat(*pass, tile);
+        }
+        Rebuild(*pass, tiles, 1);
+    }
+    const auto records = GpuRecords();
+    ASSERT_TRUE(gpu.pass().gpu_scatter_active());
+    ASSERT_EQ(records.size(), result.cosmetic.size());
+    ExpectSame(cpu.pass().instances(), records);
+    std::multiset<std::pair<int, int>> expected, actual;
+    for (const auto& site : result.cosmetic) {
+        expected.emplace(site.x, site.z);
+    }
+    for (const auto& record : records) {
+        actual.emplace(static_cast<int>(record.pos[0]), static_cast<int>(record.pos[2]));
+    }
+    EXPECT_EQ(actual, expected);
+}
+
+TEST_F(GroundCoverTest, EcotopeOptOutPreservesLegacyInstances) {
+    using namespace Luminumbra::World;
+    const auto rules = EcotopeRules::Load({}, atlas, {}, {});
+    const auto empty = rules.client(42, {0, 0, 1, 1}, {});
+    EXPECT_TRUE(empty.done());
+    EXPECT_FALSE(empty.result().replacesCover);
+    const auto tile = Tile(0, 0, 7, 0.84f);
+    ScopedPass legacy, current;
+    for (auto* pass : {&legacy.pass(), &current.pass()}) {
+        ASSERT_NO_FATAL_FAILURE(Initialize(*pass, false));
+        const auto* overlay = pass == &legacy.pass() ? nullptr : &empty.result();
+        ASSERT_TRUE(pass->load_scatter_set(palette, &atlas, 42, {}, nullptr, overlay));
+        pass->use_rendered_ground();
+        Flat(*pass, tile);
+        Rebuild(*pass, {tile}, 1);
+    }
+    ASSERT_FALSE(legacy.pass().instances().empty());
+    ExpectSame(legacy.pass().instances(), current.pass().instances());
+}
 
 TEST(GroundCoverTable, MatchesAdmittedPartLodsAndRustleBindingsInAtlasOrder) {
     const auto atlasFile = root / "data/common/atlas_biomes.json";
