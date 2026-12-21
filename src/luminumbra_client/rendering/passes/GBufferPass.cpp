@@ -264,6 +264,10 @@ void GBufferPass::select_body_view(entt::entity owner,
     m_bodyPass = pass;
 }
 
+bool GBufferPass::aiming_down_sights() const {
+    return m_bodyFrame && m_bodyPass == BodyPass::Local && m_bodyFrame->aiming_down_sights;
+}
+
 void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                                          entt::registry& registry,
                                          bool impostors) {
@@ -609,9 +613,10 @@ LodChoice GBufferPass::prop_level(const CachedStaticProp& prop,
     if (prop.authoredTree)
         return {SelectTreeLod(distance, AuthoredTreeLodConfig(atlas)), -1};
     const auto legacy = SelectStaticPropLod(distance);
-    if (!prop.lodChain || !*prop.lodChain)
+    if (!prop.lodChain || !prop.lodChain->has_value()) {
         return {legacy, -1};
-    const auto& chain = **prop.lodChain;
+    }
+    const auto& chain = prop.lodChain->value();
     return SelectMeshLod(view,
                          distance,
                          prop.maxScale,
@@ -647,8 +652,13 @@ void GBufferPass::register_cached_mesh(const std::string& key, std::unique_ptr<M
     if (mesh) {
         m_meshCache[key] = std::move(mesh);
         if (const auto it = m_mesh_preparation->chains.find(key);
-            it != m_mesh_preparation->chains.end())
+            it != m_mesh_preparation->chains.end()) {
+            if (it->second.has_value() && it->second->held) {
+                m_heldDirty = true;
+            }
             it->second.reset();
+        }
+        m_heldPlanned = false;
         ++m_mesh_preparation->generation;
         m_staticPropIndexValid = false;
         m_resolveMemo.clear();
@@ -812,8 +822,11 @@ GBufferPass::prepare_meshes(entt::registry& registry,
         if (!resident && task.payload) {
             resident = MeshLoader::Adopt(*task.payload);
             if (resident) {
-                if (task.chain)
+                if (task.chain.has_value()) {
                     preparation.chains[pending.key] = task.chain;
+                    m_heldDirty = m_heldDirty || task.chain->held;
+                }
+                m_heldPlanned = false;
                 ++preparation.generation;
             }
         }
@@ -1026,7 +1039,12 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     // An isolated or refused frame must not redraw either source of glass.
     m_static_glass = {};
     m_runtime_glass.clear();
+    m_heldGlassTriangles = 0;
     GBufferDrawStats stats;
+    const bool heldPlanned = std::exchange(m_heldPlanned, false);
+    if (heldPlanned) {
+        stats.held_items = m_heldStats;
+    }
     // Direct pass hosts need not populate ctx.registry. Never let a missing
     // or retired offscreen target fall through to a window draw.
     auto* resources = ctx.registry ? ctx.registry : m_gbuffer.owner;
@@ -1107,6 +1125,12 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             prepare_static_props(registry, ctx.frozen_replay);
         geometry_pass_chunks(ctx, input, stage, camera, fp, stats);
 
+        // Direct hosts without shadows still share the main cap. A frozen
+        // comparison reuses exactly the production view's admitted levels.
+        if (!heldPlanned && !ctx.frozen_replay) {
+            prepare_held_items(ctx, registry);
+            stats.held_items = TrimHeldItems({}, m_heldMain, m_heldAiming);
+        }
         // Pass 2: Render all instanced static meshes
         geometry_pass_static_meshes(ctx, input, stage, registry, camera, fp, stats, caller);
         if (authored) {
@@ -1431,6 +1455,10 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
             history.emplace(cp.entity, std::pair{cp.baseMeshHash, cp.previousLod});
     }
     m_staticPropCache.clear();
+    m_heldMain.clear();
+    m_heldShadows.clear();
+    m_heldDirty = true;
+    m_heldPlanned = false;
     m_mesh_preparation->roots = {};
     m_staticPropIndexValid = false;
     m_impostorBatches.clear();
@@ -1449,8 +1477,8 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
             return it->second;
         const std::uint32_t idx = static_cast<std::uint32_t>(m_propMeshPaths.size());
         m_propMeshPaths.push_back(p);
-        std::array<std::string, kTreeLodCount> lodPaths;
-        for (int lod = 0; lod < kTreeLodCount; ++lod)
+        std::array<std::string, kStaticPropLodCount> lodPaths;
+        for (int lod = 0; lod < kStaticPropLodCount; ++lod)
             lodPaths[static_cast<std::size_t>(lod)] = LodMeshPath(p, lod);
         m_propLodPaths.push_back(std::move(lodPaths));
         pathIntern.emplace(p, idx);
@@ -1594,6 +1622,128 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
     // The per-frame loop records each resolved slot once, so this never grows there.
     m_resolvedAnchorSlots.reserve(m_anchorChunks.size());
     m_staticPropCachePopulation = registry.view<const Components::StaticMeshComponent>().size();
+}
+
+const Mesh* GBufferPass::held_mesh(const CachedStaticProp& prop, int level) const {
+    const auto& path = m_propLodPaths[prop.pathIndex][static_cast<std::size_t>(level)];
+    const auto found = m_meshCache.find(path);
+    return found == m_meshCache.end() ? nullptr : found->second.get();
+}
+
+bool GBufferPass::held_visible(const HeldItemDraw& draw, const glm::vec4* planes) const {
+    if (draw.level < 0) {
+        return false;
+    }
+    const auto& prop = m_staticPropCache[draw.prop];
+    const auto* mesh = held_mesh(prop, draw.level);
+    if (!mesh) {
+        return false;
+    }
+    const auto center = prop.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.f);
+    const float radius = mesh->boundingSphere.w * prop.maxScale + (mesh->hasWind ? .1f : 0.f);
+    for (int i = 0; i < 6; ++i) {
+        if (glm::dot(center, planes[i]) < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool GBufferPass::prepare_held_items(const RenderContext& ctx, entt::registry& registry) {
+    prepare_static_props(registry, ctx.frozen_replay);
+    m_heldPlanned = false;
+    auto view = ctx.lod_view;
+    view.aimingDownSights = view.aimingDownSights || aiming_down_sights();
+    m_heldAiming = view.aimingDownSights;
+    m_heldShadows.clear();
+    // Role metadata can arrive after the instance cache. Reindex only on a
+    // role or population change, never scan the world for each shadow layer.
+    if (m_heldDirty) {
+        m_heldMain.clear();
+        for (std::size_t i = 0; i < m_staticPropCache.size(); ++i) {
+            auto& prop = m_staticPropCache[i];
+            prop.heldSlot = SIZE_MAX;
+            if (prop.lodChain && prop.lodChain->has_value() && prop.lodChain->value().held) {
+                m_heldMain.push_back({.prop = i});
+            }
+        }
+        // Stable across registry storage compaction and cache rebuilds.
+        std::sort(m_heldMain.begin(), m_heldMain.end(), [&](const auto& a, const auto& b) {
+            return m_staticPropCache[a.prop].entity < m_staticPropCache[b.prop].entity;
+        });
+        for (std::size_t i = 0; i < m_heldMain.size(); ++i) {
+            m_staticPropCache[m_heldMain[i].prop].heldSlot = i;
+        }
+        m_heldDirty = false;
+    }
+    for (auto& draw : m_heldMain) {
+        const auto& prop = m_staticPropCache[draw.prop];
+        for (int level = 0; level < kStaticPropLodCount; ++level) {
+            const auto* mesh = held_mesh(prop, level);
+            draw.triangles[static_cast<std::size_t>(level)] = mesh ? mesh->indexCount / 3u : 0;
+        }
+        const auto distance = glm::length(prop.position - ctx.camera->Position);
+        draw.select(prop_level(prop, distance, false, view).level);
+        if (!held_visible(draw, ctx.frustum_planes)) {
+            draw.level = -1;
+        }
+    }
+    return has_held_items();
+}
+
+void GBufferPass::plan_held_shadows(std::span<const bool> active,
+                                    std::span<const glm::mat4> matrices) {
+    m_heldShadows.clear();
+    for (std::size_t layer = std::min(active.size(), matrices.size()); layer > 0; --layer) {
+        const auto index = layer - 1;
+        if (!active[index]) {
+            continue;
+        }
+        glm::vec4 planes[6];
+        PassGl::ExtractFrustumPlanes(matrices[index], planes, PassGl::ClipDepth::NegativeOneToOne);
+        for (auto draw : m_heldMain) {
+            draw.cascade = static_cast<int>(index);
+            draw.select_shadow();
+            if (held_visible(draw, planes)) {
+                m_heldShadows.push_back(draw);
+            }
+        }
+    }
+    m_heldStats = TrimHeldItems(m_heldShadows, m_heldMain, m_heldAiming);
+    m_heldPlanned = true;
+}
+
+void GBufferPass::draw_held_casters(Shader& caster, const ShadowCasterView& view) {
+    const auto albedo = m_instances.caster_texture(view.static_model_texture_array);
+    if (!Rhi::bind_casters(caster.handle(), m_instances.handle(), view.time_seconds, albedo)) {
+        return;
+    }
+    auto& encoder = Rhi::current_device().graphics();
+    for (const auto& draw : m_heldShadows) {
+        if (draw.cascade != view.cascade || draw.level < 0) {
+            continue;
+        }
+        const auto& prop = m_staticPropCache[draw.prop];
+        const auto* mesh = held_mesh(prop, draw.level);
+        if (!mesh) {
+            continue;
+        }
+        const auto* texture = albedo && view.static_model_tex
+                                  ? view.static_model_tex(m_propMeshPaths[prop.materialPathIndex])
+                                  : nullptr;
+        const Rhi::InstanceBatch batch{
+            m_instances.handle(), mesh->geometry(), mesh->indexCount, {&prop.model, 1}};
+        if (encoder.draw_casters({caster.handle(),
+                                  albedo,
+                                  batch,
+                                  texture && texture->alphaTest ? 3 : 0,
+                                  texture ? texture->albedoLayer : -1,
+                                  mesh->hasWind ? 1.f : 0.f,
+                                  texture && texture->doubleSided})) {
+            m_heldStats.shadow_triangles += draw.cost();
+        }
+    }
+    Rhi::finish_casters();
 }
 
 GBufferPass::ResolvedStaticProps::iterator GBufferPass::resolve_static_prop_lod(
@@ -1803,6 +1953,12 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         if (!ctx.frozen_replay)
             cp.previousLod = choice.history;
         int lod = choice.level;
+        if (cp.heldSlot != SIZE_MAX) {
+            lod = m_heldMain[cp.heldSlot].level;
+            if (lod < 0) {
+                continue;
+            }
+        }
         // This atlas covers only the authored species. All other trees retain mesh LOD2;
         // never fall back to the old LOD3 cross-card when no usable atlas covers them.
         if (cp.impostorTree && !authoredTree) {
@@ -1898,6 +2054,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             batch.canopyLevel = cp.canopy ? lod : 0;
             batch.mesh = mesh; // acknowledge only after the allocating string assignments
         }
+        batch.held = cp.heldSlot != SIZE_MAX;
         batch.active = true;
         if (batch.selection.Select(propIndex)) {
             batch.mats.resize(batch.selection.size() - 1);
@@ -1919,6 +2076,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     const bool cull_was_enabled = caller.cull_enabled;
     // A debug surface replay traverses the same batches again.
     m_runtime_glass.clear();
+    m_heldGlassTriangles = 0;
     const auto submitBatch = [&](const InstanceBatchCached& batch) {
         const std::vector<glm::mat4>& matrices = batch.mats;
         Mesh* mesh = batch.mesh;
@@ -1995,6 +2153,15 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         if (mesh->material.alpha_mode == Authoring::LMeshAlphaMode::Blend) {
             // Forward glass samples the opaque snapshot. Writing its depth here
             // would both hide the background and reject the later glass draw.
+            if (batch.held) {
+                // The forward glass encoder skips singular normal transforms.
+                for (const auto& model : matrices) {
+                    const auto determinant = glm::determinant(glm::mat3(model));
+                    if (std::isfinite(determinant) && determinant != 0) {
+                        m_heldGlassTriangles += mesh->indexCount / 3u;
+                    }
+                }
+            }
             m_runtime_glass.push_back({mesh->geometry(),
                                        mesh->indexCount,
                                        mesh->material,
@@ -2022,8 +2189,11 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                      .leaf_surface = !texture && bush,
                                      .cull = cull_was_enabled && !two_sided,
                                      .split_ids = capture != nullptr,
-                                     .identity = Rhi::ParameterWriter(join)}))
+                                     .identity = Rhi::ParameterWriter(join)})) {
             refuse();
+        } else if (batch.held) {
+            stats.held_items.main_triangles += (mesh->indexCount / 3u) * matrices.size();
+        }
     };
     // Draw nearer canopy bands first so their depth occludes the more
     // distant crowns. Visit only the batches, preserving instance order
