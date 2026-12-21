@@ -1,0 +1,52 @@
+{
+  "schema": "luminumbra.audio_bank_manifest.v1",
+  "bank_id": "synthetic_env",
+  "tier": "client_cosmetic",
+  "description": "Public synthetic environmental audio bank manifest fixture.",
+  "bus": "sfx",
+  "sample_rate": 48000,
+  "streaming": false,
+  "events": {
+    "meadow_ambience": {
+      "files": ["samples/tone_440.wav"],
+      "bus": "ambient",
+      "gain": 0.35,
+      "looping": true,
+      "is_3d": true,
+      "min_distance_m": 2.0,
+      "max_distance_m": 40.0,
+      "attenuation_model": "linear",
+      "acoustic_profile_id": "clearing"
+    },
+    "weather_wind": {
+      "files": ["samples/tone_wind.wav"],
+      "bus": "ambient",
+      "gain": 0.4,
+      "looping": true,
+      "is_3d": false,
+      "acoustic_profile_id": "clearing"
+    },
+    "weather_rain": {
+      "files": ["samples/tone_rain.wav"],
+      "bus": "ambient",
+      "gain": 0.55,
+      "looping": true,
+      "is_3d": false,
+      "acoustic_profile_id": "clearing"
+    },
+    "thunder_clap": {
+      "files": ["samples/tone_thunder.wav"],
+      "bus": "events",
+      "gain": 0.7,
+      "looping": false,
+      "is_3d": false,
+      "pitch_variation": 0.08,
+      "strategy": "random",
+      "acoustic_profile_id": "clearing"
+    }
+  },
+  "acoustic_profiles": ["profiles/clearing.acoustic.json"],
+  "ambient_layers": ["layers/meadow_bed.ambient.json"],
+  "weather_loop_sets": ["weather/temperate.weather.json"],
+  "thunder_profiles": ["thunder/distant_storm.thunder.json"]
+}
