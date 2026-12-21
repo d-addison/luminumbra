@@ -1456,6 +1456,7 @@ add_executable(pass_context_test
     rendering/foliage_invalidation_test.cpp
     # Hi-Z depth pyramid: CPU reference unit tests and the GPU-vs-CPU bit-exact check.
     rendering/hiz_pyramid_test.cpp
+    rendering/instance_submission_test.cpp
 )
 
 add_dependencies(pass_context_test world_content_fixture canopy_fixture)
@@ -1768,8 +1769,9 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts"
     )
     target_include_directories(rhi_pilot_flip_test PRIVATE
-../src
-../src/luminumbra_client
+        ../include
+        ../src
+        ../src/luminumbra_client
         # The GL/Vk engine targets propagate only their own interface/ dirs; the
         # shared public headers (RefCntAutoPtr.hpp etc.) live under Common/Platforms,
         # reached via the FetchContent source dir set by cmake/diligent.cmake.
@@ -1778,6 +1780,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         "${diligentcore_SOURCE_DIR}/Platforms/Basic/interface"
     )
     target_link_libraries(rhi_pilot_flip_test PRIVATE
+        entt
         gtest_main
         glfw
         glad

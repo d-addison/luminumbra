@@ -8,7 +8,9 @@
 #include "../SurfaceWeatherFrame.h"
 #include "../rhi/DrawResources.h"
 #include "../rhi/GBufferDraw.h"
+#include "../rhi/ReadPixels.h"
 #include "DebugViewPass.h"
+#include "InstanceCullPass.h"
 #include "ShadowPass.h"
 #include "StaticDrawPass.h"
 #include "core/Profiler.h"
@@ -499,6 +501,26 @@ struct GBufferPass::MeshPreparation {
     FarTileVisibility::Roots roots;
 };
 
+struct GBufferPass::IndirectProps {
+    InstanceCullPass pass;
+    Hiz::Pyramid cpu_depth;
+    glm::mat4 cpu_view{1.f};
+    u64 cpu_frame = 0;
+    std::vector<CullInstance> items;
+    std::vector<CullGroup> groups;
+    std::vector<CullBin> bins;
+    std::vector<InstanceBatchCached> batches;
+    std::vector<int> history;
+    std::vector<bool> selected, owned;
+    std::uint64_t generation = 0;
+    bool resident = false;
+    bool measured = false;
+
+    std::span<int> snapshot() {
+        return measured ? std::span<int>(history) : std::span<int>{};
+    }
+};
+
 GBufferPass::GBufferPass()
     : m_mesh_preparation(std::make_unique<MeshPreparation>())
     , m_treeCasterIndex(std::make_unique<TreeShadowCasterIndex>()) {}
@@ -871,6 +893,12 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
     }
 }
 
+void GBufferPass::prewarm_instance_culling(const std::filesystem::path& root) {
+    if (!m_indirect)
+        m_indirect = std::make_unique<IndirectProps>();
+    m_indirect->pass.prewarm(root);
+}
+
 void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_path) {
     std::string instanced_vert_path = (root_path / "res/shaders/instanced_mesh.vert").string();
     std::string gbuffer_frag_path = (root_path / "res/shaders/g_buffer.frag").string();
@@ -958,6 +986,8 @@ void GBufferPass::destroy_gbuffer(RenderResourceRegistry& registry) {
 
 void GBufferPass::destroy_instanced_static_mesh() {
     m_runtime_glass.clear();
+    recover_instance_history();
+    m_indirect.reset();
     m_instances.reset();
 }
 
@@ -1432,6 +1462,7 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
     // Publish the acknowledgement last. A partial rebuild must be retried even
     // when the component population and event revision have not changed again.
     m_staticPropCachePopulation = SIZE_MAX;
+    recover_instance_history();
     if (preparation.staticProps.lock() != *events)
         m_staticPropCache.clear();
     build_static_prop_cache(registry);
@@ -1853,6 +1884,205 @@ bool sphere_culled_by_frustum(const glm::vec3& center, float radius, const glm::
 }
 } // namespace
 
+// Transfer history only when the cache changes ownership or the CPU takes
+// over. Steady-state submission never waits for a count or a level readback.
+void GBufferPass::recover_instance_history() {
+    if (!m_indirect || !m_indirect->resident)
+        return;
+    auto& gpu = *m_indirect;
+    gpu.resident = false;
+    // If the newest copy is still in flight use the last completed bands.
+    InstanceSubmissionStats ignored;
+    gpu.pass.collect(gpu.snapshot(), ignored);
+    if (gpu.history.size() == m_staticPropCache.size()) {
+        for (std::size_t i = 0; i < gpu.history.size(); ++i) {
+            if (gpu.owned[i])
+                m_staticPropCache[i].previousLod = gpu.history[i];
+        }
+    }
+}
+
+bool GBufferPass::prepare_instance_bins(const RenderContext& ctx,
+                                         const GBufferPassInput& input,
+                                         const Rhi::GBufferBegin& stage,
+                                         std::span<const std::size_t> candidates,
+                                         CullView view,
+                                         InstanceSubmissionStats& stats) {
+    // Amortize the pyramid and compute setup over at least one workgroup.
+    if (candidates.size() < 64 || candidates.size() > kStaticInstanceCapacity ||
+        m_staticPropCache.size() > std::numeric_limits<u32>::max())
+        return false;
+    if (!m_indirect)
+        m_indirect = std::make_unique<IndirectProps>();
+    auto& gpu = *m_indirect;
+    if (!input.gpu_instances || gpu.generation != m_mesh_preparation->generation)
+        recover_instance_history();
+    gpu.generation = m_mesh_preparation->generation;
+    if (!gpu.resident) {
+        gpu.measured = false;
+        gpu.selected.assign(m_staticPropCache.size(), false);
+    } else {
+        for (const auto& item : gpu.items)
+            gpu.selected[item.slot] = false;
+    }
+    gpu.items.clear();
+    gpu.groups.clear();
+    gpu.bins.clear();
+    gpu.batches.clear();
+
+    // Resolve each mesh/material family once. Missing levels can alias the
+    // same physical mesh, in which case all of them append into one bin.
+    const auto family = [&](const CachedStaticProp& cp) -> u32 {
+        std::array<Mesh*, kStaticPropLodCount> meshes{};
+        std::array<std::string, kStaticPropLodCount> paths;
+        for (int level = 0; level < kStaticPropLodCount; ++level) {
+            const auto& resolved = resolve_static_prop_lod(ctx, input, cp, level)->second;
+            if (!resolved.first || !resolved.first->indexCount ||
+                resolved.first->material.alpha_mode == Authoring::LMeshAlphaMode::Blend)
+                return UINT32_MAX;
+            const auto i = static_cast<std::size_t>(level);
+            meshes[i] = resolved.first;
+            paths[i] = resolved.second;
+        }
+        const auto id = static_cast<u32>(gpu.groups.size());
+        auto& group = gpu.groups.emplace_back();
+        for (std::size_t i = 0; i < meshes.size(); ++i) {
+            auto& level = group.levels[i];
+            const auto* mesh = meshes[i];
+            level.sphere = mesh->boundingSphere;
+            level.indices = mesh->indexCount;
+            level.wind = mesh->hasWind ? .1f : 0.f;
+            if (cp.lodChain && cp.lodChain->has_value()) {
+                const auto& chain = cp.lodChain->value();
+                group.hero = chain.hero;
+                level.deviation = chain.deviation[i];
+                gpu.measured = true;
+            }
+            // Unweighted foliage can sway by up to a tenth of its local
+            // height. Include this in the occlusion envelope even at low scale.
+            const float height = std::abs(level.sphere.y) + level.sphere.w;
+            const float sway = mesh->hasWind ? level.wind : .1f * height;
+            group.wind = std::max(group.wind, sway);
+            group.radius = std::max(group.radius,
+                                    glm::length(glm::vec3(level.sphere)) + level.sphere.w);
+            const auto first = std::find(meshes.begin(), meshes.end(), mesh);
+            const auto earlier = static_cast<std::size_t>(first - meshes.begin());
+            if (earlier < i) {
+                level.bin = group.levels[earlier].bin;
+                continue;
+            }
+            level.bin = static_cast<u32>(gpu.bins.size());
+            gpu.bins.emplace_back();
+            auto& batch = gpu.batches.emplace_back();
+            batch.mesh = meshes[i];
+            batch.drawPath = std::move(paths[i]);
+            batch.basePath = m_propMeshPaths[cp.materialPathIndex];
+            batch.materialId = cp.materialId;
+        }
+        return id;
+    };
+    std::unordered_map<u64, u32> families;
+    std::vector<u32> sizes;
+    for (const auto slot : candidates) {
+        const auto& cp = m_staticPropCache[slot];
+        // Atlas/coverage decisions, held budgets and glass ordering remain
+        // under their existing owners.
+        if (cp.authoredTree || cp.impostorTree || cp.heldSlot != SIZE_MAX ||
+            !static_prop_supported(ctx, cp))
+            continue;
+        const auto key = (u64{cp.pathIndex} << 32) | cp.materialId;
+        auto [it, inserted] = families.try_emplace(key);
+        if (inserted) {
+            it->second = family(cp);
+            sizes.resize(gpu.groups.size());
+        }
+        const auto id = it->second;
+        if (id == UINT32_MAX)
+            continue;
+        ++sizes[id];
+        auto surface = cp.surface;
+        if (surface.story.flags & Props::StoryState::decay)
+            surface.story =
+                Props::CosmeticDecay(cp.placement_tick, ctx.world_tick, cp.surface.story);
+        gpu.items.push_back({cp.model, surface, cp.maxScale, id, static_cast<u32>(slot)});
+        gpu.selected[slot] = true;
+    }
+    if (gpu.items.empty())
+        return false;
+    const auto depth = stage.resources.texture("gbuffer_depth");
+    if (!input.gpu_instances) {
+        // Only explicit counter captures read the terrain back. Ordinary CPU
+        // fallback lets the depth test reject covered fragments without a stall.
+        const auto width = ctx.internal_w();
+        const auto height = ctx.internal_h();
+        std::vector<float> pixels(static_cast<std::size_t>(width) * height);
+        if (!Rhi::read_pixels(Rhi::TextureSlice{stage.resources, depth},
+                              {0, 0, {width, height}},
+                              Rhi::PixelFormat::Depth32F,
+                              std::as_writable_bytes(std::span(pixels))))
+            return false;
+        auto current = Hiz::BuildReference(pixels, width, height);
+        view.use_hiz = ctx.frame_index == gpu.cpu_frame + 1 && !gpu.cpu_depth.extents.empty() &&
+                       gpu.cpu_depth.extents.front() == Hiz::Extent{width, height};
+        view.previous = gpu.cpu_view;
+        for (const auto& item : gpu.items) {
+            const auto& group = gpu.groups[item.group];
+            auto& previous = m_staticPropCache[item.slot].previousLod;
+            const auto choice = CullInstanceCpu(
+                view, group, item, previous, stats.completed, &gpu.cpu_depth, &current);
+            previous = choice.history;
+            if (choice.level >= 0) {
+                const auto level = static_cast<std::size_t>(choice.level);
+                auto& batch = gpu.batches[group.levels[level].bin];
+                batch.mats.push_back(item.model);
+                batch.surfaces.push_back(item.surface);
+            }
+        }
+        gpu.cpu_depth = std::move(current);
+        gpu.cpu_view = view.current;
+        gpu.cpu_frame = ctx.frame_index;
+        stats.candidates = gpu.items.size();
+        stats.has_readback = true;
+        stats.source_frame = ctx.frame_index;
+        return true;
+    }
+    if (!gpu.resident) {
+        gpu.history.clear();
+        for (const auto& prop : m_staticPropCache)
+            gpu.history.push_back(prop.previousLod);
+        gpu.owned.assign(gpu.history.size(), false);
+    }
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        for (const auto& level : gpu.groups[i].levels)
+            gpu.bins[level.bin].capacity = sizes[i];
+    }
+    u32 first = 0;
+    for (auto& bin : gpu.bins) {
+        bin.first = first;
+        first += bin.capacity;
+    }
+    gpu.pass.terrain(view,
+                     {depth, ctx.internal_w(), ctx.internal_h(), &stage.resources},
+                     input.root_path,
+                     ctx.frame_index);
+    const auto seed = gpu.resident ? std::span<const int>{} : std::span<const int>(gpu.history);
+    if (!gpu.pass.dispatch(input.root_path,
+                           view,
+                           gpu.items,
+                           gpu.groups,
+                           gpu.bins,
+                           seed,
+                           gpu.pass.prior_depth(),
+                           gpu.pass.current_depth()))
+        return false;
+    for (const auto& item : gpu.items)
+        gpu.owned[item.slot] = true;
+    gpu.resident = true;
+    stats.candidates = gpu.items.size();
+    gpu.pass.observe(ctx.frame_index, stats, gpu.snapshot(), input.capture_instance_counts);
+    return true;
+}
+
 void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                               const GBufferPassInput& input,
                                               const Rhi::GBufferBegin& stage,
@@ -1898,12 +2128,6 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                        capture || surface,
                                        Rhi::GBufferProducer::Static,
                                        Rhi::static_samples(*m_gbuffer.owner, input)};
-    auto& encoder = Rhi::current_device().graphics();
-    if (!encoder.bind_gbuffer(pipeline)) {
-        refuse();
-        return;
-    }
-    uniforms.Reset();
     const glm::mat4 static_view = camera.GetViewMatrix();
     const glm::vec2 static_taau_jit = ctx.taau_jitter_ndc; //  TAAU (0 when off)
     glm::mat4 static_proj = ctx.gbuffer_projection;
@@ -1915,6 +2139,31 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         static_proj[2][0] += static_taau_jit.x;
         static_proj[2][1] += static_taau_jit.y;
     }
+    prepare_static_props(registry, ctx.frozen_replay);
+    // Group by the resolved mesh after per-instance selection. Keep material
+    // lookup on the base path so every level retains its bark/leaf textures.
+    const glm::vec3 cameraPos = camera.Position;
+    const bool impostorsOn = input.tree_impostor_enabled;
+    const auto& candidates = static_prop_candidates(ctx, input, cameraPos, frustum_planes);
+    CullView cull;
+    std::copy_n(frustum_planes, cull.planes.size(), cull.planes.begin());
+    cull.camera = cameraPos;
+    cull.current = static_proj * static_view;
+    cull.focal = ctx.lod_view.focalPixels;
+    cull.bias = ctx.lod_view.policy.bias;
+    cull.coarse_heroes = ctx.lod_view.policy.coarsePlacedHeroes;
+    const bool binned = (input.gpu_instances || input.capture_instance_counts) && !capture &&
+                        !surface && !ctx.frozen_replay &&
+                        prepare_instance_bins(ctx, input, stage, candidates, cull, stats.instances);
+    if (!binned && !ctx.frozen_replay)
+        recover_instance_history();
+    auto& encoder = Rhi::current_device().graphics();
+    if (!encoder.bind_gbuffer(pipeline)) {
+        release_anchor_chunks();
+        refuse();
+        return;
+    }
+    uniforms.Reset();
     shader->setMat4("projection", static_proj);
     shader->setMat4("view", static_view);
     shader->setMat4("u_prev_view_proj",
@@ -1944,12 +2193,6 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     shader->setFloat("u_windStrength", 0.0f); // per-group override below
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
     SetSpecularAntialiasing(*shader, m_specular_aa);
-    prepare_static_props(registry, ctx.frozen_replay);
-    // Group by the resolved mesh after per-instance selection. Keep material
-    // lookup on the base path so every level retains its bark/leaf textures.
-    const glm::vec3 cameraPos = camera.Position;
-    const bool impostorsOn = input.tree_impostor_enabled;
-    const auto& candidates = static_prop_candidates(ctx, input, cameraPos, frustum_planes);
     if (auto* probe = PerfLeverProbe::current) {
         probe->prop_population = m_staticPropCache.size();
         probe->prop_candidates = candidates.size();
@@ -1962,6 +2205,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     for (auto& atlas : m_impostorBatches)
         atlas.selection.Begin();
     for (const std::size_t propIndex : candidates) {
+        if (binned && m_indirect->selected[propIndex])
+            continue;
         const CachedStaticProp& cp = m_staticPropCache[propIndex];
         const float dist = glm::length(cp.position - cameraPos);
         const bool authoredTree = cp.authoredTree;
@@ -2086,10 +2331,11 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     // A debug surface replay traverses the same batches again.
     m_runtime_glass.clear();
     m_heldGlassTriangles = 0;
-    const auto submitBatch = [&](const InstanceBatchCached& batch) {
+    const auto submitBatch = [&](const InstanceBatchCached& batch,
+                                 const Rhi::InstanceIndirect* args = nullptr) {
         const std::vector<glm::mat4>& matrices = batch.mats;
         Mesh* mesh = batch.mesh;
-        if (!mesh || matrices.empty())
+        if (!mesh || (!args && matrices.empty()))
             return;
         // Set when the mesh identity cannot be recorded: the draw is still submitted,
         // carrying an unsupported (path-less) identity so the scene is unchanged.
@@ -2198,12 +2444,25 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                      .leaf_surface = !texture && bush,
                                      .cull = cull_was_enabled && !two_sided,
                                      .split_ids = capture != nullptr,
-                                     .identity = Rhi::ParameterWriter(join)})) {
+                                     .identity = Rhi::ParameterWriter(join),
+                                     .indirect = args})) {
             refuse();
-        } else if (batch.held) {
-            stats.held_items.main_triangles += (mesh->indexCount / 3u) * matrices.size();
+        } else if (args) {
+            ++stats.instances.indirect_calls;
+        } else {
+            const auto batches =
+                (matrices.size() + kStaticInstanceCapacity - 1) / kStaticInstanceCapacity;
+            stats.instances.direct_calls += capture ? matrices.size() : batches;
+            if (batch.held)
+                stats.held_items.main_triangles += (mesh->indexCount / 3u) * matrices.size();
         }
     };
+    if (binned) {
+        for (u32 bin = 0; bin < m_indirect->batches.size(); ++bin) {
+            const auto args = m_indirect->pass.indirect(bin);
+            submitBatch(m_indirect->batches[bin], input.gpu_instances ? &args : nullptr);
+        }
+    }
     // Draw nearer canopy bands first so their depth occludes the more
     // distant crowns. Visit only the batches, preserving instance order
     // and the retained streams. The unbound path stays a single pass.

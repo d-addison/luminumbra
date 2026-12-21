@@ -959,11 +959,18 @@ void snapshot_authority() {
 void far_render_observations() {
     SampleRing ring(2);
     ring.append(8).far_render = {5, 3, 1, 2, 3, 12};
+    ring.at(8).instances = {8192, 2, 0, true, 6, {100, 5, 120, 20}};
     ring.append(9);
     json report;
     add_far_world_reporting(report, ring);
     add_distributions(report, ring);
     const auto& rows = report.at("frame_samples");
+    require(rows.at(0).at("instance_indirect_calls") == 2);
+    require(rows.at(0).at("instance_direct_calls") == 0);
+    const auto& completed = rows.at(0).at("instance_culling");
+    require(completed.at("source_frame") == 6 && completed.at("visible") == 100);
+    require(completed.at("hiz_tested") == 120 && completed.at("hiz_rejected") == 20);
+    require(rows.at(1).at("instance_culling").is_null());
     for (const auto& [key, value] : std::map<std::string, double>{{"cpu_far_session_ms", 5},
                                                                   {"cpu_far_wait_ms", 3},
                                                                   {"cpu_far_pump_ms", 1},

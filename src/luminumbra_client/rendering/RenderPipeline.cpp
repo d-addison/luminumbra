@@ -1598,6 +1598,7 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
                                    m_taau_jitter_ndc);
+    ctx.frame_index = m_far_world_frame;
     ctx.lod_view = LodView::FromProjection(static_cast<float>(m_screen_height),
                                            m_frame_prepared.projection[1][1],
                                            m_lod_policy,
@@ -3972,6 +3973,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
                 m_last_render_pass_stats.far_mdi_indices = result.mdi_indices;
                 return result;
             };
+        gbuffer_input.gpu_instances = !m_far_world_paired;
         gbuffer_input.root_path = m_root_path;
         gbuffer_input.static_model_texture_array = static_model_texture_array();
         gbuffer_input.static_model_normal_array = static_model_normal_array();
@@ -3991,6 +3993,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         if (gstats.refusal != FarWorldRefusal::None)
             m_frame_far_selection.refusal = gstats.refusal;
         // Held totals already include every scheduled depth layer.
+        m_last_render_pass_stats.instances = gstats.instances;
         m_last_render_pass_stats.held_items = gstats.held_items;
         m_last_render_pass_stats.terrain_visible_chunks = gstats.terrain_visible_chunks;
         m_last_render_pass_stats.terrain_draws += gstats.terrain_draws;
@@ -4529,6 +4532,10 @@ void RenderPipeline::prewarm_lazy_programs() {
         {"lightning_overlay",
          [](RenderPipeline& pipeline, const RenderContext& context) {
              pipeline.m_lighting_pass->prewarm_lightning_overlay(context);
+         }},
+        {"instance_cull,hiz_pyramid",
+         [](RenderPipeline& pipeline, const RenderContext&) {
+             pipeline.m_gbuffer_pass->prewarm_instance_culling(pipeline.m_root_path);
          }},
         {"luminance_reduce",
          [](RenderPipeline& pipeline, const RenderContext& context) {

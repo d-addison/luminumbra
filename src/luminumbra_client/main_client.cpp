@@ -8599,6 +8599,8 @@ int main(int argc, char* argv[]) {
                                                   : measured_samples->append(frame_id);
                 const auto far_state = renderPipeline.far_world_reporting_state();
                 frame_sample.far_render = far_render;
+                frame_sample.instances = s.instances;
+                frame_sample.prop_submit_ms = s.cpu_static_prop_ms;
                 auto& far_sample = frame_sample.far_world;
                 far_sample.requested_mode =
                     Luminumbra::Rendering::FarWorldModeName(far_state.selection.requested);

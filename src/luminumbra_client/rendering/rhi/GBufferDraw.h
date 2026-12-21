@@ -68,6 +68,11 @@ struct InstanceBatch {
     std::span<const Mat4> matrices;
 };
 
+struct InstanceIndirect {
+    BufferHandle items, commands, counts;
+    u32 instances = 0, first = 0, capacity = 0, bin = 0;
+};
+
 struct InstanceDraw {
     const GBufferProgram& pipeline;
     InstanceBatch batch;
@@ -78,6 +83,7 @@ struct InstanceDraw {
     int alpha_test;
     bool flat, leaf_surface, cull, split_ids;
     ParameterWriter identity;
+    const InstanceIndirect* indirect = nullptr;
 };
 
 struct CasterDraw {

@@ -11,6 +11,7 @@
 #include "FarWorldSelection.h"
 #include "GBufferInstanceData.h"
 #include "HeldItemBudget.h"
+#include "InstanceSubmissionStats.h"
 #include "StaticModelTex.h"        // namespace-scope StaticModelTex (the lookup return)
 #include "TerrainSubmit.h"         // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "luminumbra/core/Types.h" // u32
@@ -80,6 +81,8 @@ struct GBufferPassInput {
     // The primary pair above is variant zero. Additional pairs follow manifest order.
     std::span<const Rhi::ImpostorImages> tree_variant_images{};
     int tree_impostor_grid = 0;
+    bool gpu_instances = true;
+    bool capture_instance_counts = false; // synchronous diagnostic capture only
     float tree_impostor_radius = 0.0f;
     glm::vec3 tree_impostor_center{0.0f};
 };
@@ -102,6 +105,7 @@ struct GBufferDrawStats {
     std::size_t authored_draws = 0;
     std::size_t authored_indices = 0;
     HeldItemStats held_items{};
+    InstanceSubmissionStats instances{};
 };
 
 // ----------------------------------------------------------------------------

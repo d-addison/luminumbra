@@ -1541,7 +1541,9 @@ class ProgramCreationCoverage(unittest.TestCase):
         ('rendering/passes/LuminanceMeterPass.cpp', 'LuminanceMeterPass::ensure_reduce_program'):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
         ('rendering/passes/HizPyramidPass.cpp', 'HizPyramidPass::ensure_program'):
-            ("exempt", 'Disabled by default and not yet wired into RenderPipeline; prewarm() builds the program ahead of the first frame once a later slice enables it.'),
+            ("prewarm", 'm_gbuffer_pass->prewarm_instance_culling('),
+        ('rendering/passes/InstanceCullPass.cpp', 'InstanceCullPass::prepare'):
+            ("prewarm", 'm_gbuffer_pass->prewarm_instance_culling('),
         ('rendering/rhi/gl/DiagnosticTargets.cpp', 'GBufferDiagnosticCapture::variant'):
             ("exempt", 'Opt-in diagnostic ids variant; developer diagnostics are off by default.'),
         ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::SurfaceState::variant'):
@@ -2532,6 +2534,7 @@ class FrameAttributionWiring(unittest.TestCase):
         for path, members in (
             ("rendering/Shader.h", ("m_program",)),
             ("rendering/passes/HizPyramidPass.h", ("m_program",)),
+            ("rendering/passes/InstanceCullPass.h", ("m_program",)),
             ("rendering/passes/FoliagePass.h", ("m_compute_prog", "m_prefix_prog")),
             ("rendering/passes/FroxelPass.h", ("m_inject_program", "m_integrate_program")),
             ("rendering/passes/LuminanceMeterPass.h", ("m_reduce_program",)),

@@ -35,6 +35,7 @@ class JobSystem;
 
 namespace Luminumbra::Rendering {
 
+struct CullView;
 class Camera;
 enum class BodyPass;
 struct BodyViewFrame;
@@ -123,6 +124,7 @@ public:
     GBufferPass();
     ~GBufferPass();
 
+    void prewarm_instance_culling(const std::filesystem::path& root);
     void init_geometry_shader(const std::filesystem::path& root_path);
     void init_instanced_static_mesh(const std::filesystem::path& root_path);
     // non-instanced skinned draw stage (skinned_mesh.vert +
@@ -283,6 +285,15 @@ private:
     std::map<std::string, std::unique_ptr<Mesh>> m_meshCache;
     std::map<std::string, std::unique_ptr<Mesh>> m_skinnedMeshCache;
     Rhi::InstanceStreams m_instances;
+    struct IndirectProps;
+    std::unique_ptr<IndirectProps> m_indirect;
+    void recover_instance_history();
+    bool prepare_instance_bins(const RenderContext& ctx,
+                                const GBufferPassInput& input,
+                                const Rhi::GBufferBegin& stage,
+                                std::span<const std::size_t> candidates,
+                                CullView view,
+                                InstanceSubmissionStats& stats);
     std::unique_ptr<Shader> m_tree_impostor_shader;
     struct ImpostorBatch {
         std::vector<ImpostorInstance> instances;

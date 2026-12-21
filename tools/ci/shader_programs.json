@@ -10,7 +10,7 @@
   "stage_files": {
     "vert": ["basic.vert", "decal_box.vert", "foliage.vert", "fullscreen_tri.vert", "g_buffer.vert", "glass_oit.vert", "instanced_mesh.vert", "lighting_pass.vert", "lightning_overlay.vert", "loading_hologram.vert", "loading_visual.vert", "magical_particles.vert", "plant_procgen.vert", "rml.vert", "shadow_map.vert", "shadow_tint.vert", "skinned_mesh.vert", "skybox.vert", "ssao.vert", "static_asset.vert", "tree_impostor.vert", "volumetric_lighting.vert", "water.vert"],
     "frag": ["basic.frag", "caustics_generator.frag", "cloud_composite.frag", "debug_view.frag", "decal_box.frag", "foliage.frag", "g_buffer.frag", "glass_oit.frag", "glass_oit_resolve.frag", "god_rays.frag", "lighting_pass.frag", "lightning_overlay.frag", "loading_hologram.frag", "loading_visual.frag", "magical_particles.frag", "plant_procgen.frag", "post.frag", "rml.frag", "scent_decal.frag", "shadow_map.frag", "shadow_tint.frag", "skybox.frag", "ssao.frag", "ssao_bilateral_upsample.frag", "ssao_blur.frag", "ssao_gtao.frag", "static_asset.frag", "taau_resolve.frag", "tree_impostor.frag", "volumetric_lighting.frag", "water.frag", "waterfall.frag", "weather_system.frag"],
-    "comp": ["froxel_inject.comp", "froxel_integrate.comp", "grass_compact_prefix.comp", "grass_scatter.comp", "hiz_pyramid.comp", "luminance_reduce.comp", "plant_scale.comp"],
+    "comp": ["froxel_inject.comp", "froxel_integrate.comp", "grass_compact_prefix.comp", "grass_scatter.comp", "hiz_pyramid.comp", "instance_cull.comp", "luminance_reduce.comp", "plant_scale.comp"],
     "geom": ["magical_particles.geom"]
   },
   "includes": ["config_constants.gen.glsl", "far_world_position.glsl", "gbuffer_finish.glsl", "prop_variation.glsl", "specular_aa.glsl", "static_wear.glsl", "surface_weather.glsl"],
@@ -90,6 +90,7 @@
     {"name": "grass_compact_prefix", "stages": ["grass_compact_prefix.comp"], "registered": false, "layouts": [], "variants": ["measure_work"]},
     {"name": "grass_scatter", "stages": ["grass_scatter.comp"], "registered": false, "layouts": [], "variants": []},
     {"name": "hiz_pyramid", "stages": ["hiz_pyramid.comp"], "registered": false, "layouts": [], "variants": []},
+    {"name": "instance_cull", "stages": ["instance_cull.comp"], "registered": false, "layouts": [], "variants": []},
     {"name": "luminance_reduce", "stages": ["luminance_reduce.comp"], "registered": false, "layouts": [], "variants": []},
     {"name": "plant_scale", "stages": ["plant_scale.comp"], "registered": false, "layouts": [], "variants": []}
   ],
