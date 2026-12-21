@@ -91,11 +91,17 @@ if(MSVC)
 else()
     target_compile_options(meshoptimizer PRIVATE -ffp-contract=off)
 endif()
-add_library(kit_lod STATIC kit/KitLod.cpp kit/KitLodDeviation.cpp kit/KitLodManifest.cpp
+add_library(lod_deviation STATIC kit/KitLodDeviation.cpp)
+target_include_directories(lod_deviation PUBLIC kit PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(lod_deviation PRIVATE glm)
+luminumbra_configure_first_party_target(lod_deviation)
+luminumbra_pin_fp_determinism(lod_deviation)
+
+add_library(kit_lod STATIC kit/KitLod.cpp kit/KitLodManifest.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_client/app/WorldContentKit.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp")
 target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
-target_link_libraries(kit_lod PRIVATE glm meshoptimizer nlohmann_json::nlohmann_json)
+target_link_libraries(kit_lod PRIVATE lod_deviation glm meshoptimizer nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(kit_lod)
 luminumbra_pin_fp_determinism(kit_lod)
 

@@ -884,6 +884,38 @@ submitted triangles per visible instance. A reference scene fails the
 quality gate when that average exceeds **800**. This is a deterministic count,
 not a timing.
 
+#### Placed cluster imports
+
+`BuildClusterProxy` takes placed static draws and a triangle ceiling. It sorts
+by instance, node and primitive, transforms vertices into cluster-local metres
+and welds coincident positions within each primitive. Each primitive gets at
+least one triangle of the budget. The importer uses `meshoptimizer` separately
+on each primitive to keep material boundaries intact, then merges the results
+into one indexed mesh. A single nearest-filtered palette holds base colour,
+roughness and metallic values. The bake uses flat face normals and omits
+fine wear and normal maps.
+
+The recorded `max_deviation_m` is the largest per-primitive bidirectional
+surface deviation measured by the kit LOD sampler, including an allowance
+for position rounding. `ClusterProxy::Bytes` writes the error, transform,
+bounds, vertices, indices, sidedness and palette in little-endian order.
+The resulting content digest identifies the immutable render resource.
+
+`ClusterLod` groups placed kit instances, including building and rock parts,
+in 32 m cells centred on multiples of 32 m. The default ceiling is the
+smaller of 600 triangles and half the source count. Single instances,
+mixed sidedness, non-opaque or emissive materials and failed reductions
+keep their original draws. Selection uses the distance to the nearest point
+of the source bounds and the live 2 px rule with 10% hysteresis. An exact
+zero-error reduction can switch immediately outside those bounds.
+
+After simulation, the client imports the latest immutable placement snapshot
+before selecting draws. To replace a broken part, publish its fracture draws
+under the same ground ID through `KitGroundDraws::Track`. Replacement,
+movement and removal discard the previous selection and synchronously rebuild
+the affected cells. Unchanged cells retain their history. The original parts
+continue to own interaction, collision and saved state.
+
 ### Wind attribute {#prop-kit-wind}
 
 Plant, tree and grass parts carry wind weights as the glTF custom vertex

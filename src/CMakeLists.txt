@@ -41,6 +41,7 @@ target_include_directories(luminumbra_client SYSTEM PUBLIC
     ${CMAKE_SOURCE_DIR}/vendor
 )
 
+target_link_libraries(luminumbra_client PRIVATE lod_deviation)
 target_link_libraries(luminumbra_client PUBLIC
     luminumbra_matlib
     meshoptimizer
