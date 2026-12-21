@@ -1077,6 +1077,24 @@ target_link_libraries(mixer_model_test PRIVATE
     gtest_main
 )
 
+# Pure C++20 voice management, ducking, limiter, and mix preset policy tests
+# (src/luminumbra_client/audio/VoiceMixPolicy.h — dependency-free, CPU-only,
+# no miniaudio, no audio device, no GL).
+add_executable(voice_mix_policy_test
+    audio/voice_mix_policy_test.cpp
+)
+
+target_include_directories(voice_mix_policy_test PRIVATE
+../src
+../src/luminumbra_client
+)
+
+target_link_libraries(voice_mix_policy_test PRIVATE
+    gtest_main
+)
+
+luminumbra_configure_first_party_target(voice_mix_policy_test)
+
 # The prop audio mixer compiles once for both the frame state and feedback tests.
 add_library(prop_audio_test_support STATIC ../src/luminumbra_client/audio/PropAudio.cpp)
 target_include_directories(prop_audio_test_support PRIVATE ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
@@ -3422,6 +3440,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     octa_impostor_test
     # mixer/ducking envelope math (CPU-only, GL-free).
     mixer_model_test
+    # voice management and stylised/cinematic mix policy (CPU-only, GL-free).
+    voice_mix_policy_test
     # day/night soundscape + reverb mapping math
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
@@ -3603,6 +3623,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             NO_PRETTY_VALUES
             TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS
             PROPERTIES TIMEOUT 1800)
+    elseif(_lum_gtest_target STREQUAL voice_mix_policy_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES LABELS "audio" TIMEOUT 30)
     elseif(_lum_gtest_target IN_LIST LUMINUMBRA_GL_GTEST_TARGETS)
         # GL tests read attached shader sources and inject link failures, which a
         # program binary cache hit skips, and must not write the user's cache
