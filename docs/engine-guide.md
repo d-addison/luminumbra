@@ -901,6 +901,8 @@ Audio coverage includes synthetic silent-WAV bank fixtures for manifest paths,
 event references and species calls, mixer/environment math, volume readback math,
 and physics-backed occlusion tests. These tests do not establish the fidelity of
 external recordings, device playback or a complete reverb implementation.
+Environmental audio authoring packs use the `client_cosmetic` JSON schemas and
+validator documented in [audio-authoring-schemas.md](audio-authoring-schemas.md).
 
 ## Headless server
 

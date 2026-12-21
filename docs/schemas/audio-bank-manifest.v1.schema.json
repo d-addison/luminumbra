@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra audio bank manifest",
+  "description": "Client-cosmetic authoring audio bank manifest referencing validated pack-local assets and companion environmental audio definitions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "bank_id", "tier", "bus", "sample_rate", "streaming", "events"],
+  "properties": {
+    "schema": {"const": "luminumbra.audio_bank_manifest.v1"},
+    "bank_id": {"$ref": "#/$defs/id"},
+    "tier": {"const": "client_cosmetic"},
+    "description": {"type": "string", "minLength": 1, "maxLength": 512},
+    "bus": {"$ref": "#/$defs/bus"},
+    "sample_rate": {"$ref": "#/$defs/sample_rate"},
+    "streaming": {"type": "boolean"},
+    "events": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["files", "bus", "gain", "looping", "is_3d"],
+        "properties": {
+          "files": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {"$ref": "#/$defs/relative_path"}
+          },
+          "bus": {"$ref": "#/$defs/bus"},
+          "gain": {"type": "number", "minimum": 0, "maximum": 2},
+          "looping": {"type": "boolean"},
+          "is_3d": {"type": "boolean"},
+          "pitch_variation": {"type": "number", "minimum": 0, "maximum": 1},
+          "strategy": {"enum": ["random", "sequential"]},
+          "min_distance_m": {"type": "number", "minimum": 0, "maximum": 10000},
+          "max_distance_m": {"type": "number", "minimum": 0, "maximum": 10000},
+          "attenuation_model": {"enum": ["linear", "inverse", "exponential"]},
+          "acoustic_profile_id": {"$ref": "#/$defs/id"}
+        }
+      }
+    },
+    "acoustic_profiles": {"$ref": "#/$defs/manifest_list"},
+    "ambient_layers": {"$ref": "#/$defs/manifest_list"},
+    "weather_loop_sets": {"$ref": "#/$defs/manifest_list"},
+    "thunder_profiles": {"$ref": "#/$defs/manifest_list"}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "bus": {"enum": ["master", "music", "sfx", "ambient", "events", "ui"]},
+    "relative_path": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[a-z0-9_][a-z0-9_./-]{0,254}$"},
+    "sample_rate": {"enum": [8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000]},
+    "manifest_list": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/relative_path"}
+    }
+  }
+}
