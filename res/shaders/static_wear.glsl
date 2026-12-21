@@ -35,7 +35,7 @@ float wearNoise(vec3 x) {
                mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
 }
 
-void applyStaticWear(vec3 worldPos, vec3 variation, inout vec3 albedo, inout float roughness,
+void applyStaticWear(vec3 variation, inout vec3 albedo, inout float roughness,
                      inout float metallic, inout float ao) {
     float convex = wearData.x;
     float concave = wearData.y;
@@ -60,7 +60,9 @@ void applyStaticWear(vec3 worldPos, vec3 variation, inout vec3 albedo, inout flo
     albedo = mix(albedo, albedo * u_wearGrimeColor, grime);
     roughness = clamp(roughness + u_wearSurface.w * grime, 0.0, 1.0);
     ao = mix(ao, ao * cavity, u_wearLayer.z);
+}
 
+void applyMacroTint(vec3 worldPos, inout vec3 albedo) {
     // World-space macro tint: luminance mottling plus a small warm/cool shift,
     // at most 1.5 * macro_amplitude per channel.
     if (u_wearLayer.w > 0.0) {

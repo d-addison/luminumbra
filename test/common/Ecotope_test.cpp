@@ -10,6 +10,7 @@
 #include <fstream>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace {
@@ -64,7 +65,155 @@ protected:
     EcotopeRules Compile(const std::vector<std::string>& files) const {
         return EcotopeRules::Compile(files, biomes, pools, Classify);
     }
+
+    EcotopeRules Script(const std::string& source) const {
+        const std::array paths{std::filesystem::path("rules.luau")};
+        const auto read = [&](const std::filesystem::path&, std::string& bytes) {
+            bytes = source;
+            return true;
+        };
+        return EcotopeRules::Load(paths, biomes, pools, Classify, read);
+    }
+
+    void Refuses(const std::string& source, const std::string& diagnostic) const {
+        SCOPED_TRACE(source.substr(0, 100));
+        try {
+            Script(source);
+            FAIL() << "admitted invalid Luau rules";
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string(error.what()).find(diagnostic), std::string::npos)
+                << error.what();
+        }
+    }
 };
+
+TEST_F(EcotopeTest, LuauAndJsonShipIdenticalFilesAndAuthorityRevisions) {
+    const std::array mixed{fixtures / "ecotope_cover.json", fixtures / "ecotope.luau"};
+    const auto built = EcotopeRules::Load(mixed, biomes, pools, Classify);
+    const std::array paths{fixtures / "ecotope.json", fixtures / "ecotope_cover.json"};
+    const auto json = EcotopeRules::Load(paths, biomes, pools, Classify);
+    const auto files = built.canonicalFiles();
+    ASSERT_EQ(files.size(), 2u);
+    EXPECT_EQ(files.front(), sim.dump());
+    EXPECT_EQ(files.back(), cover.dump());
+    EXPECT_TRUE(std::ranges::equal(files, json.canonicalFiles()));
+    const auto shipped = EcotopeRules::Compile(files, biomes, pools, Classify);
+    EXPECT_TRUE(std::ranges::equal(files, shipped.canonicalFiles()));
+    EXPECT_EQ(built.authorityIdentity(), json.authorityIdentity());
+    EXPECT_EQ(built.authorityIdentity(), shipped.authorityIdentity());
+    Rules(sim).front()["density"] = 1.0;
+    const auto reformatted = Compile({sim.dump(4)});
+    ASSERT_EQ(reformatted.canonicalFiles().size(), 1u);
+    EXPECT_EQ(reformatted.canonicalFiles().front(), files.front());
+    EXPECT_EQ(built.authorityIdentity(), reformatted.authorityIdentity());
+    constexpr EcotopeWindow window{-1, 0, 2, 1};
+    const auto sites = Finish(built.server(17, window, Forest));
+    ASSERT_FALSE(sites.authority.empty());
+    EXPECT_EQ(sites, Finish(json.server(17, window, Forest)));
+    EXPECT_EQ(sites, Finish(shipped.server(17, window, Forest)));
+}
+
+TEST_F(EcotopeTest, LuauSeededRulesAreRepeatableAndPreservePredicates) {
+    const std::string source = R"(
+        local rules = {
+            ecotope.rule { pass = 0, pool = "logs", at = {-1, 1}, attempts = 1,
+                           density = 1, writes = {"near:log"} },
+        }
+        for i = 2, 3 do
+            rules[i] = ecotope.rule {
+                pass = 4, pool = "mushrooms", attempts = i,
+                density = ecotope.random(seed, i),
+                excludes = {{pool = "logs", radius_m = 2}},
+                falloff = {{field = "near:log", radius_m = 80}},
+            }
+        end
+        return ecotope.file {
+            id = "deadwood", kit_id = "atlas", tier = "sim_data",
+            ecotopes = {{id = "floor", biome = "woodland", channel = 3,
+                         cultures = {}, rules = rules}},
+        }
+    )";
+    const auto first = Script("local seed = 41\n" + source);
+    const auto second = Script("local seed = 41\n" + source);
+    const auto changed = Script("local seed = 42\n" + source);
+    ASSERT_EQ(first.canonicalFiles().size(), 1u);
+    EXPECT_TRUE(std::ranges::equal(first.canonicalFiles(), second.canonicalFiles()));
+    EXPECT_EQ(first.authorityIdentity(), second.authorityIdentity());
+    EXPECT_NE(first.authorityIdentity(), changed.authorityIdentity());
+    auto document = Json::parse(first.canonicalFiles().front());
+    const auto& rules = Rules(document);
+    ASSERT_EQ(rules.size(), 3u);
+    EXPECT_EQ(rules.front().at("at"), Json::array({-1, 1}));
+    EXPECT_NE(rules.at(1).at("density"), rules.at(2).at("density"));
+    EXPECT_EQ(rules.at(1).at("excludes").at(0).at("pool"), "logs");
+    EXPECT_EQ(rules.at(1).at("falloff").at(0).at("radius_m"), 80);
+}
+
+TEST_F(EcotopeTest, LuauRejectsAmbientAccessEvenWhenUnused) {
+    std::string valid;
+    ASSERT_TRUE(ReadWorldgenFile(fixtures / "ecotope.luau", valid));
+    for (const auto* expression : {"os.time()",
+                                   "os.clock()",
+                                   "time",
+                                   "io.open",
+                                   "math.random",
+                                   "_G",
+                                   "getfenv",
+                                   "setfenv",
+                                   "require",
+                                   "loadstring",
+                                   "debug",
+                                   "world",
+                                   "sample_energy_field"}) {
+        Refuses(std::string("local unused = ") + expression + "\n" + valid,
+                "forbidden Luau global");
+    }
+    Refuses("escaped = 1\n" + valid, "forbidden Luau global");
+    Refuses("ecotope.rule = nil\n" + valid, "readonly");
+    Refuses("for k in {} do end\n" + valid, "numeric for");
+    Refuses("ecotope.random()\n" + valid, "explicit seed");
+    Refuses("ecotope.random(0.5, 1)\n" + valid, "unsigned 32-bit");
+}
+
+TEST_F(EcotopeTest, LuauRejectsRunawayScriptsAndMalformedResults) {
+    Refuses("local n = 0 while n < 300000 do n += 1 end return n", "instruction budget");
+    Refuses("local s = 'abcd' for i = 1, 21 do s = s .. s end return s", "memory budget");
+    Refuses(std::string(65537, ' '), "64 KiB");
+    Refuses("return {", "syntax error");
+    Refuses("return {}, {}", "exactly one");
+    Refuses("local t = {} t[1] = t return t", "cyclic");
+    Refuses("return { [2] = 10 }", "sparse");
+    Refuses("return { density = 0/0 }", "non-finite");
+    Refuses("return { f = ecotope.rule }", "unsupported");
+    Refuses("return { [1.5] = 10 }", "list index");
+    Refuses(R"(
+        local list = {}
+        local text = 'abcdefghijklmnop'
+        for i = 1, 64 do list[i] = text end
+        local rows = {}
+        for i = 1, 64 do rows[i] = list end
+        return rows
+    )",
+            "64 KiB");
+}
+
+TEST_F(EcotopeTest, LuauUsesSharedKitTierAndScheduleAdmission) {
+    std::string valid;
+    ASSERT_TRUE(ReadWorldgenFile(fixtures / "ecotope.luau", valid));
+    const auto edited = [&](const std::string& before, const std::string& after) {
+        auto source = valid;
+        source.replace(source.find(before), before.size(), after);
+        return source;
+    };
+    Refuses(edited("logs", "unknown"), "unknown variation_set pool");
+    Refuses(edited("sim_data", "client_cosmetic"), "tier mismatch");
+    Refuses(edited("pass = 2", "pass = 4"), "earlier pass");
+    Refuses(edited("density = 1", "density = 2"), "density out of range");
+    Refuses(edited("attempts = 40", "attempts = 64"), "64 candidates");
+    Refuses(edited("channel = 3", "channel = 3.5"), "invalid ecotope channel");
+    const std::array duplicate{fixtures / "ecotope.luau", fixtures / "ecotope.json"};
+    EXPECT_THROW(EcotopeRules::Load(duplicate, biomes, pools, Classify), std::invalid_argument);
+}
 
 TEST_F(EcotopeTest, MushroomsRequireLogsAcrossOneSquareKilometre) {
     const std::array paths{fixtures / "ecotope.json"};

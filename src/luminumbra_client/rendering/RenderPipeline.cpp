@@ -402,7 +402,7 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
     if (m_started)
         throw std::logic_error("canopy replacement requires startup");
     const auto& parts = kit.speciesVariants.at(anchor);
-    if (parts.size() != trees.size() || parts.size() < 3 || parts.size() > 5)
+    if (parts.size() != trees.size() || parts.empty() || parts.size() > 5)
         throw std::invalid_argument("missing canopy variants for " + anchor);
     decltype(m_canopies) ordered;
     for (const auto& part : parts) {

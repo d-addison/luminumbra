@@ -11,7 +11,9 @@ import zlib
 CLASS_KEY = "luminumbra_material_class"
 BASIS = "KHR_texture_basisu"
 DIRECT = "EXT_luminumbra_texture_bc"
-TABLE = json.loads(Path(__file__).with_name("kit_finish.json").read_bytes())
+_table = Path(__file__).with_name("kit_finish.json")
+TABLE = json.loads(__loader__.get_data(str(_table))
+                   if hasattr(globals().get("__loader__"), "archive") else _table.read_bytes())
 
 
 def extensions(document):
