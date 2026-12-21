@@ -442,7 +442,7 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
                 if info["format"] not in {"static": ("LMSH", "LMS3", "LMS4", "LMS5"), "skinned": ("LMS2",)}[profile]:
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
-                    clip_info(clip.read_bytes(), info["joint_ids"])
+                    clip_info(clip.read_bytes(), info["joint_ids"], info.get("morph"))
                 if finishes is not None:
                     table = output.with_suffix(".finishes.json")
                     subprocess.run([processor, directory / name, table, "--kit"], check=True)

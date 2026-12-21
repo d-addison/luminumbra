@@ -555,7 +555,7 @@ bool valid_surface_layout(GLuint program) {
 
 struct BatchLocations {
     GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind,
-        has_wind, flat, leaf;
+        has_wind, flat, leaf, kit, base_factor, emission, cutoff;
     bool valid_surface;
 };
 
@@ -784,6 +784,10 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
                               get("u_hasWind"),
                               get("u_forceFlat"),
                               get("u_leafSurface"),
+                              get("u_kitFlags"),
+                              get("u_kitBaseFactor"),
+                              get("u_kitEmission"),
+                              get("u_kitCutoff"),
                               valid_surface_layout(name)};
     });
     if (!loc.valid_surface)
@@ -803,6 +807,29 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     glUniform1i(loc.has_wind, mesh.wind != 0);
     glUniform1i(loc.flat, draw.flat);
     glUniform1i(loc.leaf, draw.leaf_surface);
+    const auto& surface = draw.compiled_material;
+    const bool compiled = surface != Authoring::LMeshMaterial{};
+    const bool mask = surface.alpha_mode == Authoring::LMeshAlphaMode::Mask;
+    const int flags =
+        (compiled ? 1 : 0) | (mask ? 2 : 0) | (mesh.base ? 4 : 0) | (mesh.emission ? 8 : 0);
+    glUniform1i(loc.kit, flags);
+    if (flags) {
+        glUniform4fv(loc.base_factor, 1, surface.base_color.data());
+        glUniform4f(loc.emission,
+                    surface.emissive[0],
+                    surface.emissive[1],
+                    surface.emissive[2],
+                    surface.emission_intensity);
+        glUniform1f(loc.cutoff, surface.alpha_cutoff);
+        if (mesh.base) {
+            glBindTextureUnit(7, mesh.base);
+            glBindSampler(7, 0);
+        }
+        if (mesh.emission) {
+            glBindTextureUnit(8, mesh.emission);
+            glBindSampler(8, 0);
+        }
+    }
     set_cull(draw.cull);
     for (std::size_t offset = 0; offset < batch.matrices.size();
          offset += kStaticInstanceCapacity) {

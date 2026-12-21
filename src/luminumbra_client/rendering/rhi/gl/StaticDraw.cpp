@@ -126,19 +126,11 @@ bool valid_program(GLuint program, bool diagnostic) {
 
 constexpr GLuint base_unit = 5, data_unit = 6;
 struct GlState {
-    GLint program{}, vao{}, front_face{}, active{}, array_buffer{}, unpack_buffer{};
+    GLint program{}, vao{}, front_face{}, active{}, array_buffer{};
     GLboolean blend{}, framebuffer_srgb{};
     RasterState raster;
     GLuint draw_framebuffer{};
-    static constexpr auto unpack_names = std::to_array<GLenum>({GL_UNPACK_ALIGNMENT,
-                                                                GL_UNPACK_ROW_LENGTH,
-                                                                GL_UNPACK_SKIP_ROWS,
-                                                                GL_UNPACK_SKIP_PIXELS,
-                                                                GL_UNPACK_IMAGE_HEIGHT,
-                                                                GL_UNPACK_SKIP_IMAGES,
-                                                                GL_UNPACK_SWAP_BYTES,
-                                                                GL_UNPACK_LSB_FIRST});
-    std::array<GLint, 8> unpack_values{};
+    Gl::TextureUnpack unpack;
     std::array<GLint, 6> textures{};
     std::array<GLint, data_unit + 1> samplers{};
     GLint library_base{}, library_data{};
@@ -157,12 +149,6 @@ struct GlState {
         // These bindings remain unknown after the preceding mesh subpasses,
         // including lazy uploads and diagnostic shader selection.
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_buffer);
-        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
-        for (size_t i = 0; i < unpack_names.size(); ++i) {
-            glGetIntegerv(unpack_names[i], &unpack_values[i]);
-            glPixelStorei(unpack_names[i], i == 0 ? 1 : 0);
-        }
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
         glGetIntegerv(GL_CURRENT_PROGRAM, &program);
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
         glGetIntegerv(GL_FRONT_FACE, &front_face);
@@ -193,9 +179,6 @@ struct GlState {
         AttributedGl::UseProgram(glUseProgram, static_cast<GLuint>(program));
         glBindVertexArray(static_cast<GLuint>(vao));
         glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(array_buffer));
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack_buffer));
-        for (size_t i = 0; i < unpack_names.size(); ++i)
-            glPixelStorei(unpack_names[i], unpack_values[i]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_framebuffer);
         raster.Restore();
         glFrontFace(static_cast<GLenum>(front_face));

@@ -277,6 +277,7 @@ public:
 
     struct RenderPassFrameStats {
         HeldItemStats held_items{};
+        ModelDetailFrame model_detail;
         size_t snapshot_count = 0;
         size_t culling_hierarchy_rebuilds = 0;
         size_t culling_hierarchy_chunks = 0;

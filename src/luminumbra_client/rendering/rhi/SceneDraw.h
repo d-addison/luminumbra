@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GraphicsDevice.h"
+#include "luminumbra_common/animation/MorphMesh.h"
 
 #include <array>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <utility>
 
 namespace Luminumbra::Rendering {
+struct MeshMaps;
 struct Vertex;
 struct SkinnedVertex;
 
@@ -30,9 +32,12 @@ public:
 
     static SceneGeometry upload(std::span<const Vertex>,
                                 std::span<const u32> indices = {},
-                                std::span<const std::array<std::uint8_t, 4>> wind = {});
-    static SceneGeometry
-    upload(std::span<const SkinnedVertex>, u32 joint_count, std::span<const u32> indices = {});
+                                std::span<const std::array<std::uint8_t, 4>> wind = {},
+                                const MeshMaps* maps = nullptr);
+    static SceneGeometry upload(std::span<const SkinnedVertex>,
+                                u32 joint_count,
+                                std::span<const u32> indices = {},
+                                std::span<const luminumbra::animation::MorphDelta> morph = {});
     static SceneGeometry generated(u32 vertices);
     GeometryHandle handle() const {
         return handle_;
