@@ -23,6 +23,12 @@ optional per-vertex baked wear channel described [below](@ref static-mesh-wear).
 MASK, BLEND and emissive materials use LMS4 (`--bake-wear` cannot be combined
 with an LMS4 material/glass trailer).
 
+Static `--kit` geometry with [wind weights](@ref prop-kit-wind) uses LMS5.
+The index buffer is followed by four normalized bytes per vertex for trunk,
+branch, flutter and phase. The exact length is `28 + 36 * vertices + 4 * indices`.
+The wind and baked wear formats have distinct magic values and cannot be
+combined in a single mesh.
+
 LMS4 retains the 28-byte header and LMSH geometry offsets. A 40-byte record
 after the indices holds a 32-bit alpha mode (0 OPAQUE, 1 MASK, 2 BLEND) and
 nine floats for base RGBA, cutoff, linear emissive RGB and intensity in [0, 8]
@@ -37,6 +43,27 @@ indices follow for base colour, metallic-roughness, emission, thickness and
 transmission. Each index is stored plus one, with zero indicating no map.
 All maps use a single UV set. Older exact-size readers reject the trailer.
 Existing extension-free files retain their original bytes.
+
+At runtime, visible BLEND instances skip opaque depth writes and enter the
+weighted glass pass. Standalone meshes use the compiled base colour, coverage
+and emission factors. The source texture indices identify maps in the original
+glTF file. The runtime mesh loader has no image bindings for them, so use a
+static prefab for textured glass.
+
+With a `GLS1` trailer, roughness widens the blur of the lit opaque snapshot.
+The index of refraction and transformed thickness control the sample offset.
+The transmitted colour is multiplied by
+`attenuationColor ^ (worldThickness / attenuationDistance)` per channel.
+Omitting the distance disables absorption. Transmission blends this result
+with the tinted surface contribution before the Fresnel highlight. Base alpha
+controls coverage independently. Without the trailer, BLEND instances use
+the legacy glass tint and highlight.
+
+**Known OIT limitation.** A transparent object behind a pane is absent from
+the opaque snapshot. Its image cannot be refracted, blurred or tinted through
+that pane. Overlapping glass shares the same snapshot and contributes to a
+weighted average. Use opaque or masked geometry for details that must appear
+in the refraction.
 
 Selected primitives with differing compiled material records cannot share a
 single output. Use `--primitive N` for each part. This zero-based index counts

@@ -17,8 +17,9 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from fixtures.make_fixtures import generate, make_document, write_glb
-from kit_check import run
-from kit_contract import canonical, digest
+from kit_check import native_load, run
+from kit_contract import Refusal, canonical, digest
+from test_part_admission import surface, texture
 
 
 def frame(x=0):
@@ -236,7 +237,8 @@ class OfflineKitParity(unittest.TestCase):
         self.root = self.tmp / "export"
         self.root.mkdir()
 
-    def check(self, rule=None, *, source=None, profile="auto", pins=None, world=None):
+    def check(self, rule=None, *, source=None, profile="auto", pins=None, world=None, strict=False,
+              admission="mod", matlib=None):
         args = argparse.Namespace(
             input=source or self.root,
             profile=profile,
@@ -245,6 +247,9 @@ class OfflineKitParity(unittest.TestCase):
             mode="release" if pins else "candidate",
             capabilities=False,
             world=world,
+            strict=strict,
+            admission=admission,
+            matlib=matlib,
         )
         status, result = run(args)
         if self.native:
@@ -258,6 +263,85 @@ class OfflineKitParity(unittest.TestCase):
         else:
             self.assertGreater(result["counts"]["glbs"], 0)
         return result
+
+    def test_species_variants(self):
+        doc = atlas(self.root)
+        self.assertTrue(any("fern" in warning for warning in self.check()["warnings"]))
+        self.check("kit.variants", strict=True)
+        doc["schema"] = "luminumbra.asset_kit.v2"
+        fern = next(part for part in doc["parts"] if part["id"] == "fern")
+        for count in (1, 2, 6, 4):
+            names = ["fern"] + [f"fern_{i}" for i in range(1, count)]
+            doc["parts"] = [dict(fern, id=name, sound_id=f"sound_{name}") for name in names]
+            doc["species_variants"] = {"fern": names}
+            write(self.root / "kit.json", doc)
+            result = self.check("kit.variants" if count == 6 else None)
+            if count < 3:
+                self.assertIn("fern", result["warnings"][0])
+                self.check("kit.variety", admission="first-party")
+
+    def test_official_list_refuses_one_unbalanced_mod(self):
+        doc = atlas(self.root)
+        doc["schema"] = "luminumbra.asset_kit.v2"
+        doc["parts"] = doc["parts"][:5]
+        doc["parts"][0]["lods"].append(dict(level=1, glb="far.glb"))
+        write(self.root / "kit.json", doc)
+        good = self.tmp / "balanced"
+        good.mkdir()
+        for path in self.root.iterdir():
+            (good / path.name).write_bytes(path.read_bytes())
+        sidecar = json.loads((HERE.parents[1] / "test/fixtures/world_content/variation_sets.json")
+                             .read_bytes())
+        sidecar["sets"] = sidecar["sets"][:1]
+        row = sidecar["sets"][0]
+        row.update(id="rocks", pool=[dict(part="stone", weight=8), dict(part="sand", weight=2)])
+        sidecar["bindings"] = {"cover": {"forest": "rocks"}}
+        write(self.root / "variation_sets.json", sidecar)
+        reason = "pool rocks part stone exceeds 60% of total weight (about 80%)"
+        self.assertEqual(self.check()["warnings"], [reason])
+        for policy in ("first-party", "official-server-list"):
+            result = self.check("kit.variety", admission=policy)
+            self.assertEqual(result["findings"][0]["location"]["reason"], reason)
+        command = [sys.executable, "-I", "-B", HERE / "kit_check.py", "--input", good,
+                   self.root, "--admission", "official-server-list"]
+        result = subprocess.run(command, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        first, second = json.loads(result.stdout)["kits"]
+        self.assertEqual(first["findings"], [])
+        self.assertEqual(second["findings"][0]["location"]["reason"], reason)
+        row["pool"][0]["weight"] = 3
+        write(self.root / "variation_sets.json", sidecar)
+        result = subprocess.run(command, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        sidecar["bindings"] = {"vignette_slots": {"bank": "rocks", "beach": "rocks"}}
+        row["pool"].pop()
+        write(self.root / "variation_sets.json", sidecar)
+        result = self.check("kit.variety", admission="official-server-list")
+        self.assertEqual([item["location"]["reason"] for item in result["findings"]], [
+            "vignette_slots bank needs at least 2 positive weights",
+            "vignette_slots beach needs at least 2 positive weights",
+            "pool rocks part stone exceeds 60% of total weight (about 100%)",
+        ])
+
+    def test_packaged_library_variety(self):
+        import make_matlib_seed
+        import test_matlib
+
+        library = self.tmp / "library"
+        pin = make_matlib_seed.generate(library)
+        options = [library, pin, test_matlib.REGISTRY]
+        doc = atlas(self.root)
+        doc["schema"] = "luminumbra.asset_kit.v2"
+        doc["parts"] = doc["parts"][:5]
+        doc["parts"][0]["lods"].append(dict(level=1, glb="far.glb"))
+        test_matlib.write_part(self.root / "near.glb", [test_matlib.surface(pin)])
+        doc["glbs"]["near.glb"] = signature(self.root / "near.glb")
+        write(self.root / "kit.json", doc)
+        report = self.check(matlib=options)
+        reason = "material wood_raw shared by 5 parts needs macro tint"
+        self.assertEqual(report["warnings"], [reason])
+        self.copied(report, "--matlib", *options)
+        self.check("kit.variety", admission="first-party", matlib=options)
 
     def test_legacy(self):
         doc = atlas(self.root)
@@ -512,6 +596,102 @@ class OfflineKitParity(unittest.TestCase):
             self.check(rule)
         (self.root / "materials.json").unlink()
         self.check("file.missing")
+
+    def test_prop_detail(self):
+        fixture = HERE.parents[1] / "test/fixtures/world_content/prop_kit.json"
+        kit = json.loads(fixture.read_bytes())
+        part = kit["parts"][0]
+        part["prop"].pop("fracture")
+        part.update(detail_role="held", detail_tier="hero")
+        path = self.root / "manifest.json"
+        write(self.root / "materials.json", ["steel", "wood_dry"])
+        for lod in part["lods"]:
+            lod["max_deviation_m"] = 0.005
+            doc, data = make_document(skinned=False)
+            doc["materials"] = [surface()]
+            doc["meshes"][0]["primitives"][0]["material"] = 0
+            write_glb(self.root / lod["glb"], *texture((doc, data), "baseColorTexture",
+                                                       [(150, 150, 150)] * 4096))
+        kit["glbs"] = {p.name: signature(p) for p in self.root.glob("*.glb")}
+        write(path, kit)
+        result = self.check(profile="asset_kit.v2")
+        self.copied(result)
+        for tier, rule in (("default", "texture budget exceeded tin_cup LOD0 limit 2048"),
+                           ("bad", "invalid detail_tier tin_cup")):
+            part["detail_tier"] = tier
+            write(path, kit)
+            self.check(rule)
+        part["detail_tier"] = "hero"
+        for value in (0.001, 0, -1, None, True):
+            part["lods"][1]["max_deviation_m"] = value
+            write(path, kit)
+            self.check("invalid max_deviation_m tin_cup LOD1")
+        part["lods"][1]["max_deviation_m"] = 0.01
+        for token in (b"NaN", b"Infinity", b"-Infinity", b"1e999"):
+            raw = canonical(kit).replace(b"0.005", token)
+            path.write_bytes(raw)
+            self.check("json.invalid")
+            # The common delivery parser rejects these before dispatch to the native loader.
+            if self.native:
+                with self.assertRaisesRegex(Refusal, "^json.invalid$"):
+                    native_load(self.native, "manifest", raw)
+
+    def test_rig_texture(self):
+        rig = example(self.root)
+        rig["detail_role"] = "held"
+        doc, data = carrier()
+        doc["materials"] = [surface()]
+        doc["meshes"][0]["primitives"][0]["material"] = 0
+        path = self.root / "solid.glb"
+        write_glb(path, *texture((doc, data), "baseColorTexture", [(150, 150, 150)] * 4096))
+        rig["glbs"][path.name] = signature(path)
+        write(self.root / "rig.json", rig)
+        self.check("piece.texture")
+        rig["detail_tier"] = "hero"
+        write(self.root / "rig.json", rig)
+        self.check()
+
+    def test_rig_detail(self):
+        rig = example(self.root)
+        rig["pieces"][1]["lods"][0]["glb"] = "large.glb"
+        for role, tier, cap in (("placed", "default", 12000), ("placed", "hero", 24000),
+                                ("held", "default", 30000), ("held", "hero", 60000)):
+            rig.update(detail_role=role, detail_tier=tier)
+            for total in (cap, cap + 1):
+                with self.subTest(role=role, tier=tier, total=total):
+                    doc, data = make_document(skinned=True)
+                    # Two instances of the rigid mesh and one morph draw also contribute.
+                    count = total - 3
+                    doc["bufferViews"][3].update(byteOffset=len(data), byteLength=6 * count)
+                    doc["accessors"][3]["count"] = 3 * count
+                    path = self.root / "large.glb"
+                    write_glb(path, doc, data + struct.pack("<3H", 0, 1, 2) * count)
+                    rig["glbs"][path.name] = signature(path)
+                    write(self.root / "rig.json", rig)
+                    report = self.check(None if total == cap else "piece.triangles")
+                    if total == cap:
+                        self.assertEqual(report["normalized"]["rig"]["triangles"], [cap, 4, 4, 4])
+                    else:
+                        self.assertEqual(report["findings"][0]["location"]["limit"], cap)
+
+    def test_rig_detail_fields(self):
+        rig = example(self.root)
+        path = self.root / "rig.json"
+        for key, value in (("detail_role", "scatter"), ("detail_tier", "high")):
+            rig[key] = value
+            write(path, rig)
+            self.check("rig." + key)
+            del rig[key]
+        lods = rig["pieces"][0]["lods"]
+        lods[0]["max_deviation_m"] = 0.1
+        for value in (0, -1, 0.01, True, None, 0.1):
+            lods[2]["max_deviation_m"] = value
+            write(path, rig)
+            result = self.check(None if value == 0.1 else "piece.max_deviation_m")
+            if value == 0.1:
+                pieces = result["normalized"]["manifest"]["pieces"]
+                solid = next(piece for piece in pieces if piece["id"] == "solid")
+                self.assertEqual(solid["lods"][2]["max_deviation_m"], value)
 
     def test_contact_clock(self):
         rig = example(self.root)

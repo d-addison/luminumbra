@@ -30,6 +30,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/HangWatchdog.h"
 #include "app/InputCallbacks.h"
 #include "app/KitBrowserPanel.h"
+#include "app/KitGroundDraws.h"
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
 #include "app/QualificationBake.h"
@@ -41,6 +42,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/RuntimeRoot.h"
 #include "app/RuntimeStateRecorder.h"
 #include "app/SessionExit.h"
+#include "app/TraceEvents.h"
 #include "app/TraversalSoak.h"
 #include "app/WindowModeControls.h"
 #include "audio/AudioManagerFactory.h"
@@ -2804,6 +2806,7 @@ int main(int argc, char* argv[]) {
     auto envAudio = std::make_unique<Luminumbra::Client::EnvironmentalAudioSystem>(
         dynamic_cast<Luminumbra::Client::MiniaudioManager*>(audioManager.get()));
     envAudio->ConfigureDayNightBeds("ambient_birds", "ambient_night");
+    envAudio->LoadSoundscape(root_dir / "data/audio/soundscape.json");
 
     // UI hot reload: watches data/ui and reloads the active document on.rml/.rcss edits
     // (opt-in via --ui-hot-reload, so the 1s filesystem poll is off during normal/gate runs).
@@ -3293,6 +3296,9 @@ int main(int argc, char* argv[]) {
     bool entry_water_prepared = false;
     bool timelapse_mode_prepared = false;
     bool timelapse_presentation_ready = false;
+    Luminumbra::Client::TraceEvents trace_events;
+    const bool traces_enabled =
+        Luminumbra::Core::ReadEnvironment("LUMIN_TRACE_FIELDS").value_or("1") != "0";
     auto finish_world_entry = [&](bool staged_entry = false) {
         entry_presentation_gate = {};
         timelapse_presentation_gate = {};
@@ -3308,6 +3314,23 @@ int main(int argc, char* argv[]) {
         g_procgen.live.load(FoliageDirectory(root_dir) / "scatter_set.json");
         g_app.worldDressing = {};
         g_app.foragers = {};
+        trace_events = {};
+        renderPipeline.UpdateGroundTraces(trace_events.mirror);
+        const auto& world_type = gameSession->GetMetadata().worldType;
+        if (traces_enabled && !world_type.empty() &&
+            world_type.find_first_of("/\\:") == std::string::npos &&
+            world_type.find("..") == std::string::npos) {
+            nlohmann::json ecotope;
+            bool missing = false;
+            if (Luminumbra::Persistence::ReadSavedJson(
+                    root_dir / "worlds/atlas/ecotopes" / (world_type + ".json"),
+                    Luminumbra::Persistence::SavedInputLimits::kPresetBytes,
+                    ecotope,
+                    missing,
+                    false) &&
+                !missing)
+                trace_events.seed(ecotope);
+        }
         g_app.weather = {};
         // Thunder and the flash from the previous world must not carry over.
         g_app.audio.Reset(audioManager.get());
@@ -4170,19 +4193,25 @@ int main(int argc, char* argv[]) {
     AuthoringPreview authoringPreview;
     // Place spawns the game item whose render reference names the pinned part, through the
     // ground object path, with the same rules as any other ground spawn.
+    KitGroundDraws kitGround;
+    std::uint64_t placedGroundId = 0;
     const auto placeKitItem = luminumbra::game::PlaceKitItems(
         [&] { return luminumbra::game::KitItemJoin::Load(root_dir); },
         [&](const luminumbra::game::ItemDefinition& item, const glm::dvec3& at) {
-            return gameSession && gameSession->SpawnGroundObject(item.type,
-                                                                 Luminumbra::Vec3(glm::vec3(at)),
-                                                                 item.despawn_after,
-                                                                 item.payload) != 0;
+            if (!gameSession)
+                return false;
+            placedGroundId = gameSession->SpawnGroundObject(
+                item.type, Luminumbra::Vec3(glm::vec3(at)), item.despawn_after, item.payload);
+            return placedGroundId != 0;
         },
         [](const std::string& reason) {
             LUMINUMBRA_CORE_WARN("Kit browser placement refused: {}", reason);
         });
-    KitBrowserPanel kitBrowser(root_dir, [placeKitItem](const KitPlacement& request) {
-        return placeKitItem({request.bundle, request.part, request.pin, request.position});
+    KitBrowserPanel kitBrowser(root_dir, [&](const KitPlacement& request) {
+        if (!placeKitItem({request.bundle, request.part, request.pin, request.position}))
+            return false;
+        kitGround.Track(placedGroundId, request);
+        return true;
     });
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
@@ -4786,6 +4815,8 @@ int main(int argc, char* argv[]) {
             g_camera->Zoom = g_systemConfig.user().fov; // user.video.fov
             if (g_app.loading.world_render_data_initialized) {
                 renderPipeline.clear_all_chunk_data();
+                if (auto* foliage = renderPipeline.foliage())
+                    foliage->set_landmark_volumes({});
             }
             g_app.loading.world_render_data_initialized = true;
         }
@@ -5927,10 +5958,14 @@ int main(int argc, char* argv[]) {
                                                             : gameStateManager.GetCurrentState();
 
         try {
-            kitBrowser.BeginFrame(renderPipeline,
-                                  currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
-                                      developerConsole.Widgets().Visible("assets.kits"),
-                                  currentState == GameState::IN_GAME && g_app.capture.scene_active);
+            kitBrowser.BeginFrame(
+                renderPipeline,
+                currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
+                    developerConsole.Widgets().Visible("assets.kits"),
+                currentState == GameState::IN_GAME && g_app.capture.scene_active,
+                kitGround.Snapshot(currentState == GameState::IN_GAME && gameSession
+                                       ? &gameSession->GetGroundObjects()
+                                       : nullptr));
         } catch (const std::exception& error) {
             LUMINUMBRA_CORE_ERROR("Kit preview refused: {}", error.what());
             exit_code = 2;
@@ -6756,6 +6791,13 @@ int main(int argc, char* argv[]) {
                         dparams.tree_palette_count = g_procgen.treePaletteCount;
                         dparams.rock_palette_count = g_procgen.rockPaletteCount;
                         dparams.bush_palette_count = g_procgen.bushPaletteCount;
+                        if (const auto* foliage = renderPipeline.foliage())
+                            dparams.landmarks = foliage->landmark_volumes();
+                        if (dparams.landmarks) {
+                            dparams.tree_height_m = renderPipeline.tree_height_bound();
+                            dparams.rock_tops = g_procgen.rockTops;
+                            dparams.bush_tops = g_procgen.bushTops;
+                        }
                         dparams.compute_wildlife = pending->wildlife_ok;
                         {
                             // Full control: ambient spawn count/speeds from systems.json
@@ -7267,6 +7309,21 @@ int main(int argc, char* argv[]) {
                             particles->set_wind(glm::vec3(0.0f));
                         }
                     }
+                    // Snapshot completed simulation events once, before scatter and decals.
+                    if (traces_enabled) {
+                        const auto tick = gameSession->GetSimulationTickCount();
+                        std::optional<Luminumbra::Vec3> feet;
+                        if (g_playerController &&
+                            g_playerController->GetMovementMode() ==
+                                Luminumbra::Client::MovementMode::Walking &&
+                            gameSession->GetPhysicsSystem() &&
+                            gameSession->GetPhysicsSystem()->is_player_grounded())
+                            feet = g_playerController->GetPosition();
+                        trace_events.observe<Luminumbra::Components::CreatureComponent>(
+                            gameSession->GetRegistry(), tick, feet);
+                        trace_events.mirror.publish(tick);
+                        renderPipeline.UpdateGroundTraces(trace_events.mirror);
+                    }
                     // Apply functional foliage QA after all camera/time overrides.
                     // Normal play, other scenarios and --play-paths retain the common path.
                     if (!scenario_runner || timelapse_waiting ||
@@ -7301,7 +7358,10 @@ int main(int argc, char* argv[]) {
                                             ppp,
                                             gameSession->GetRegistry(),
                                             g_procgen.sunDir,
-                                            g_procgen.season);
+                                            g_procgen.season,
+                                            g_camera ? &g_camera->Position : nullptr,
+                                            g_camera ? renderPipeline.lod_view(*g_camera)
+                                                     : Luminumbra::Rendering::LodView{});
                         rb_rebake_ms = std::chrono::duration<double, std::milli>(
                                            std::chrono::steady_clock::now() - _fb0)
                                            .count();
@@ -7391,7 +7451,10 @@ int main(int argc, char* argv[]) {
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
                     try {
-                        kitBrowser.Submit(renderPipeline, *g_camera);
+                        // Simulation may settle or remove a member after BeginFrame.
+                        kitBrowser.Submit(renderPipeline,
+                                          *g_camera,
+                                          kitGround.Snapshot(&gameSession->GetGroundObjects()));
                     } catch (const std::exception& error) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
                         exit_code = 2;

@@ -2,9 +2,13 @@
 
 #include "GraphicsDevice.h"
 #include "StaticDraw.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 
 #include <array>
 #include <memory>
+#include <span>
+#include <string>
+#include <vector>
 
 namespace Luminumbra::Rendering {
 struct GlassPaneItem;
@@ -57,6 +61,28 @@ struct GlassPaneBindings {
     std::array<int, 3> locations{};
 };
 
+// The visible instance streams may be restored by replay before accumulation.
+// Keep the selected transforms and material together until the next G-buffer pass.
+struct RuntimeGlassBatch {
+    GeometryHandle geometry;
+    u32 indices;
+    Authoring::LMeshMaterial material;
+    Authoring::LMeshGlass optics;
+    std::vector<Mat4> models;
+    std::string mesh_path;
+    std::string generated_mesh;
+    u32 lod;
+};
+
+struct GlassMeshes {
+    StaticGlass authored{};
+    std::span<const RuntimeGlassBatch> runtime{};
+
+    explicit operator bool() const {
+        return authored || !runtime.empty();
+    }
+};
+
 struct GlassAccum {
     const RenderResourceRegistry& resources;
     TargetHandle targets;
@@ -72,7 +98,7 @@ struct GlassAccum {
     Vec3 camera;
     // Only a diagnostic capture needs the source paths for a variant.
     Shader* diagnostic_source = nullptr;
-    StaticGlass meshes{};
+    GlassMeshes meshes{};
 };
 
 struct GlassResolve {

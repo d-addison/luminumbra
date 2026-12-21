@@ -5,6 +5,9 @@
 #include "luminumbra_common/HashCheckpoint.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 
+#include <optional>
+#include <stdexcept>
+
 using Luminumbra::Server::AuthoritativeStateEqual;
 using Luminumbra::Server::CaptureGroundObjects;
 using Luminumbra::Server::CaptureScentBits;
@@ -15,10 +18,25 @@ using Luminumbra::Server::HeavyOwnerCapture;
 using Luminumbra::Server::HeavyOwnerDifference;
 using Luminumbra::Server::MeshEqual;
 using Luminumbra::Server::ScentDifference;
+using Luminumbra::Server::TerrainEditRoster;
 
 namespace fs = std::filesystem;
 
 namespace {
+nlohmann::json EditStages(const TerrainEditRoster& edits) {
+    const auto stage = [](const Luminumbra::Server::TerrainEditCheckpoint& point) {
+        return nlohmann::json{{"world_hash", point.world_hash},
+                              {"sub_hashes", {{"terrain", point.terrain}}},
+                              {"sdf", point.samples.sdf},
+                              {"materials", point.samples.materials}};
+    };
+    return {{"center", {edits.center.x, edits.center.y, edits.center.z}},
+            {"initial", stage(edits.initial)},
+            {"dig", stage(edits.dig)},
+            {"fill", stage(edits.fill)},
+            {"material", stage(edits.material)}};
+}
+
 // ---------------------------------------------------------------------------
 //  heavy-mode oracle (Factorio "heavy mode", research Area 2 takeaway 5):
 // tick N, SAVE, LOAD into a FRESH session, then resimulate M further ticks in
@@ -142,6 +160,7 @@ int RunHeavy(const ServerCliOptions& options,
     Luminumbra::Server::ServerWorldRunnerConfig cfgOrig = RunnerConfigFrom(options);
     cfgOrig.world_id.clear();
     cfgOrig.world_name = "Heavy Original";
+    cfgOrig.heavy_snapshot = true;
     cfgOrig.autosave_interval_ticks = 0; // explicit save below; no autosave noise
 
     // Both runners and the full snapshot share this fresh world's save directory.
@@ -152,6 +171,23 @@ int RunHeavy(const ServerCliOptions& options,
         return 1;
     }
     save_cleanup.Arm(original.Session()->GetWorldSaveDir());
+    std::optional<TerrainEditRoster> edits;
+    nlohmann::json terrain_samples;
+    if (options.edited_terrain) {
+        edits = original.ApplyTerrainEdits();
+    }
+    const auto check_terrain =
+        [&](const char* stage, Luminumbra::Server::ServerWorldRunner& runner, std::uint64_t tick) {
+            if (!edits.has_value()) {
+                return;
+            }
+            const auto observed = edits->Observe(*runner.Session());
+            if (runner.TickCount() != tick || observed != edits->material.samples) {
+                throw std::runtime_error(std::string("Edited terrain diverged at ") + stage);
+            }
+            terrain_samples[stage] = {
+                {"tick", tick}, {"sdf", observed.sdf}, {"materials", observed.materials}};
+        };
     const auto pre_save_ticks = original.RunFixedTicks(options.ticks);
     if (pre_save_ticks.region_fault || pre_save_ticks.ticks_executed != options.ticks) {
         LUMINUMBRA_CORE_ERROR("heavy: incomplete run before snapshot at tick {}",
@@ -174,6 +210,7 @@ int RunHeavy(const ServerCliOptions& options,
         return 1;
     }
     const HeavyHashes orig_at_save = CaptureHashes(original);
+    check_terrain("original_at_save", original, options.ticks);
     const HeavyOwnerCapture orig_at_save_owners =
         CaptureOwners(original, profile.owner_continuation);
 
@@ -181,6 +218,7 @@ int RunHeavy(const ServerCliOptions& options,
     Luminumbra::Server::ServerWorldRunnerConfig cfgLoad = RunnerConfigFrom(options);
     cfgLoad.world_id = world_id;
     cfgLoad.world_name = "Heavy Loaded";
+    cfgLoad.heavy_snapshot = true;
     cfgLoad.autosave_interval_ticks = 0;
 
     Luminumbra::Server::ServerWorldRunner loaded(std::move(cfgLoad), profile);
@@ -189,6 +227,7 @@ int RunHeavy(const ServerCliOptions& options,
         return 1;
     }
     const HeavyHashes loaded_at_load = CaptureHashes(loaded);
+    check_terrain("loaded_at_load", loaded, options.ticks);
     const HeavyOwnerCapture loaded_at_load_owners =
         CaptureOwners(loaded, profile.owner_continuation);
     const std::size_t cursor_at_load =
@@ -210,6 +249,9 @@ int RunHeavy(const ServerCliOptions& options,
     const HeavyHashes orig_final = CaptureHashes(original);
     const HeavyOwnerCapture orig_final_owners = CaptureOwners(original, profile.owner_continuation);
     const HeavyHashes loaded_final = CaptureHashes(loaded);
+    const auto final_tick = options.ticks + options.heavy_resim;
+    check_terrain("original_final", original, final_tick);
+    check_terrain("loaded_final", loaded, final_tick);
     const HeavyOwnerCapture loaded_final_owners = CaptureOwners(loaded, profile.owner_continuation);
 
     // The loaded session, immediately after load, must match the original at
@@ -414,6 +456,13 @@ int RunHeavy(const ServerCliOptions& options,
         {"passed", passed},
     };
 
+    if (edits.has_value()) {
+        artifact["generated_by"] = "luminumbra_server_app --edited-terrain";
+        artifact["edited_terrain"] = EditStages(*edits);
+        for (const auto& [name, samples] : terrain_samples.items()) {
+            artifact.at(name).update(samples);
+        }
+    }
     if (profile.owner_continuation) {
         artifact["roundtrip_owner_difference"] = roundtrip_owner_difference;
         artifact["resim_owner_difference"] = resim_owner_difference;
@@ -479,6 +528,9 @@ int RunHeavy(const ServerCliOptions& options,
 } catch (const Luminumbra::Persistence::AuthorityCaptureRefused& error) {
     LUMINUMBRA_CORE_ERROR("heavy: authority hash capture refused (status={}); oracle aborted",
                           static_cast<int>(error.status()));
+    return 1;
+} catch (const std::runtime_error& error) {
+    LUMINUMBRA_CORE_ERROR("heavy: {}", error.what());
     return 1;
 }
 

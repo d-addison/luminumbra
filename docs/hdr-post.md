@@ -12,7 +12,7 @@ linear contributions, and debug views still replace the presented frame.
 Use the existing final stage for a mandatory post draw, including offscreen
 output. Apply additive bloom, the selected manual or automatic exposure, the
 existing fitted ACES curve, luminance contrast, saturation, split tone, warmth,
-gamma and optional display LUT exactly once. Preserve alpha. The studio also
+gamma and optional display LUT exactly once. Present the world as opaque. The studio also
 needs a post draw because it reads lighting directly today. Use its neutral
 grade and preserve its uncovered background and coverage mask. The dome keeps
 its authored, luminance-preserving tint on the fitted curve. It then writes the
@@ -21,8 +21,12 @@ encodes near 7.2 scene units, so the solar core feeds the bloom. The reduced
 resolution dome keeps that display colour, so its bilinear upsample filters
 stars as the full resolution dome shows them. The composite then writes the
 radiance for the current exposure, which also keeps a reused dome correct.
-Texels whose reversed-Z G-buffer depth is the cleared value zero skip the
-cinematic grade and the display floor. They get exposure, the fitted curve,
+Only uncovered dome texels at cleared reversed-Z depth skip the cinematic
+grade and the display floor. Both dome paths write HDR alpha one. Water reduces
+it by its coverage and surviving particles, including rain and additive sprites,
+set it to zero. Atmospheric overlays preserve alpha. TAAU carries the nearest
+current texel's alpha through the resolve. Post reads it at the depth texel so
+upscaling cannot spread the mark. Uncovered sky gets exposure, the fitted curve,
 gamma and the LUT, so the stars and moon keep their authored look. Sky light does
 not consume surface exposure. The dome and the aerial in-scatter divide out the
 presented exposure, so night stars keep their level and distant terrain still
@@ -66,6 +70,19 @@ has the following consumers. All color data is linear.
 | 5 | Optional RGBA16F | Independent RGB emission and authored flag |
 | 6 | Capture only | Diagnostic IDs |
 | Depth | D32F | Reversed Z |
+
+The static draw multiplies the emissive factor by strength, glow intensity and
+pulse. The emission mask scales this RGB value. World geometry writes zero to
+alpha. Ordinary static surfaces add one to the field response, giving an alpha
+tag in [1, 2]. Packed kit finishes replace that tag with a code starting at 256
+and keep the RGB emission.
+
+Bloom uses the peak channel of the lit scene before exposure. With a full mask,
+unit red emission and no other lighting or field gain, intensities of 0.5 and 1
+extract zero. At 1.25, 1.5 and 2 the quadratic knee extracts 0.03125, 0.125 and
+0.5 respectively. With bloom enabled, post adds 0.08 times the filtered result
+before exposure and tone mapping. A small contribution can still fall below
+the display floor.
 
 Reserve a four-bit shading model separate from the physical material ID and
 one 32-bit payload of four normalized bytes in RGBA order. Round to nearest

@@ -6728,14 +6728,20 @@ CaptureAuthorityHashes(const WorldStreamingState& state,
         return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
     }
     const auto cursor = water_sim_cursor.value();
-    const std::string streamed =
-        want_streamed ? ComputeWorldStreamingStateHash(state, cursor, work) : std::string();
+    WorldStreamingStateSubHashes sub;
+    std::string streamed;
+    if (want_streamed && want_sub) {
+        sub = ComputeWorldStreamingStateSubHashes(state, cursor, requested, work, &streamed);
+    } else {
+        streamed =
+            want_streamed ? ComputeWorldStreamingStateHash(state, cursor, work) : std::string();
+        if (want_sub)
+            sub = ComputeWorldStreamingStateSubHashes(state, cursor, requested, work);
+    }
     const std::string chunk =
         want_chunk ? (regional_digests ? HashAuthorityRegions(*regional_digests, cursor) : streamed)
                    : std::string();
-    WorldStreamingStateSubHashes sub;
     if (want_sub) {
-        sub = ComputeWorldStreamingStateSubHashes(state, cursor, requested, work);
         if (RequestsSubHash(requested, AuthoritySubHashMask::Entities) &&
             !entity_snapshot_json.empty()) {
             sub.entities = StableChecksum(entity_snapshot_json);

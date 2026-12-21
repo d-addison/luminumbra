@@ -3,6 +3,7 @@
 #include "../../../include/luminumbra/core/Types.h"
 #include "audio/IAudioManager.h"
 #include "audio/PropAudio.h"
+#include "audio/Soundscape.h"
 #include "rendering/Landmarks.h"
 
 #include <glm/glm.hpp>
@@ -29,6 +30,7 @@ struct PendingThunder {
 
 // App-owned history for one world presentation. Reset on replacement, clear or menu exit.
 struct FrameAudioState {
+    AudioModel::SoundscapeState soundscape;
     PropAudio::Queue props;
     Rendering::LandmarkHum hum;
     float traversalCue = 0;

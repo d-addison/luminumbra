@@ -7,6 +7,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools/assets"))
 import prepare_kit_browser as browser
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kit_materials
 from luminumbra_author.contracts import canonical, digest, parse_json
 from luminumbra_author.prefab import encode_glb
 
@@ -36,6 +38,8 @@ def stage(root, processor):
     del manifest["parts"][0]["prop"]["fracture"]
     manifest["parts"].append(dict(manifest["parts"][0], id="glass_cup",
                                   lods=[{"level": 0, "glb": "glass.glb"}]))
+    manifest["parts"][0]["prop"] = dict(manifest["parts"][0]["prop"],
+                                        variation={"tint": 0.125, "dirt": 0.5, "edge_wear": 0.25})
     manifest["glbs"] = {name: digest(data) for name, data in files.items()}
     files["manifest.json"] = canonical(manifest)
     members = {name: dict(size=len(data), sha256=digest(data)) for name, data in files.items()}
@@ -55,6 +59,7 @@ def stage(root, processor):
     (library / "manifests" / reviewed.name).write_bytes(reviewed.read_bytes())
     (library / "manifests" / f"{key}.json").write_bytes(files["manifest.json"])
     browser.prepare(library, installed, root / "cache", processor)
+    kit_materials.stage(root / "materials", processor)
 
 
 if __name__ == "__main__":

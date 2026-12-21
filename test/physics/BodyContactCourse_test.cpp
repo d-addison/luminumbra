@@ -1,6 +1,7 @@
 // Headless courses through the shared step, including the terrain split used by the heightfield.
 #include "luminumbra_common/body/BodyStep.h"
 #include "luminumbra_common/body/HeldMotion.h"
+#include "luminumbra_common/core/SimulationClock.h"
 #include "luminumbra_common/net/BodyPrediction.h"
 
 #include <gtest/gtest.h>
@@ -463,5 +464,89 @@ TEST(BodySweepCourse, TerrainTransitionsReplayFromAuthoritativeSlope) {
     EXPECT_EQ(result.replayed, 40u);
     EXPECT_EQ(predicted.owner(), authority.entries().front().ledger.state());
     EXPECT_EQ(HashRegistry(predicted.group()), HashRegistry(authority));
+}
+
+TEST(BodySweepCourse, TerrainSlopeCorrectionReplaysUphillAndIdleAcrossFrameRates) {
+    const auto terrain = Terrain([](int x) { return 0.75f * static_cast<float>(x - 8); }, 5, 11);
+    BodyRegistry authority;
+    ASSERT_TRUE(authority.Add({Start(kLeft, 8000, 200), Capsule()}));
+    StepHooks hooks;
+    hooks.candidates =
+        [&](const BodyKey&, const BodyState& state, CandidateSet& set, WorkBudget& budget) {
+            return terrain.Gather(state, set, budget);
+        };
+
+    // Record an independent fixed-tick server trace. Send a mid-climb correction
+    // after the client has already stopped, leaving both motion and rest to replay.
+    std::vector<BodyIntentV1> inputs;
+    std::vector<std::uint64_t> hashes;
+    std::vector<std::uint8_t> correction;
+    std::array<std::int64_t, 3> anchor{};
+    constexpr std::uint32_t corrected_tick = 25;
+    for (std::uint32_t tick = 1; tick <= 90; ++tick) {
+        auto& cmd = inputs.emplace_back();
+        cmd.key = kLeft;
+        cmd.tick = tick;
+        cmd.command_sequence = tick;
+        cmd.session_epoch = 1;
+        cmd.control_epoch = 2;
+        if (tick > 10 && tick <= 40) {
+            cmd.axes[static_cast<std::size_t>(BodyAxis::Strafe)] = kAxisMax;
+            cmd.pace = 16384; // 1 m/s
+        }
+        ASSERT_EQ(authority.entries().front().ledger.Admit(cmd).status, AdmitStatus::Accepted);
+        const auto step = StepBodies(authority, tick, hooks);
+        ASSERT_EQ(step.status, StepStatus::Published) << tick;
+        ASSERT_EQ(step.published.size(), 1u);
+        const auto& state = step.published.front().state;
+        ASSERT_NE(step.published.front().state_hash, 0u);
+        hashes.push_back(HashRegistry(authority));
+        if (tick >= 10) {
+            ASSERT_EQ(state.support.kind, SupportKind::Terrain) << tick;
+        }
+        if (tick == corrected_tick)
+            correction = net::EncodeBodyCorrection(authority, 1, terrain.revision);
+        if (tick == 40) {
+            anchor = state.position_mm;
+            ASSERT_GT(anchor[0], 8500);
+            ASSERT_GT(anchor[1], 400);
+        } else if (tick > 40) {
+            ASSERT_EQ(state.position_mm, anchor);
+            ASSERT_EQ(state.velocity_mm_s, (std::array<std::int32_t, 3>{}));
+        }
+    }
+    ASSERT_FALSE(correction.empty());
+
+    for (int hz : {20, 30, 60, 120, 144}) {
+        SCOPED_TRACE(hz);
+        BodyRegistry local;
+        ASSERT_TRUE(local.Add({Start(kLeft, 8060, 245), Capsule()}));
+        net::BodyPrediction predicted(local, kLeft, 1, [&](std::uint64_t) { return terrain; });
+        luminumbra::core::SimulationClock clock;
+        std::size_t next = 0;
+        bool corrected = false;
+        for (int frame = 0; frame <= 3 * hz && next < inputs.size(); ++frame) {
+            auto due = clock.advance(1.0 / hz);
+            for (; due > 0 && next < inputs.size(); --due) {
+                ASSERT_EQ(predicted.RecordInput(inputs[next]), net::PredictionStatus::Predicted);
+                if (corrected) {
+                    ASSERT_EQ(HashRegistry(predicted.group()), hashes[next]) << next;
+                }
+                ++next;
+            }
+            if (!corrected && next >= 45) {
+                const auto result = predicted.Reconcile(corrected_tick, correction, true);
+                ASSERT_EQ(result.status, net::PredictionStatus::Replayed);
+                EXPECT_NE(result.error_mm[0], 0);
+                EXPECT_NE(result.error_mm[1], 0);
+                EXPECT_EQ(result.replayed, next - corrected_tick);
+                ASSERT_EQ(HashRegistry(predicted.group()), hashes[next - 1]);
+                corrected = true;
+            }
+        }
+        EXPECT_TRUE(corrected);
+        EXPECT_EQ(next, inputs.size());
+        EXPECT_EQ(predicted.owner(), authority.entries().front().ledger.state());
+    }
 }
 } // namespace

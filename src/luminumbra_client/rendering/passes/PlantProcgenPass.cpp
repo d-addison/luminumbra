@@ -2,14 +2,19 @@
 #include "../DiagnosticDrawTable.h"
 #include "../GBufferTargets.h"
 #include "../SurfaceWeatherFrame.h"
+#include "core/Log.h"
 #include "core/Profiler.h"
+#include "luminumbra_common/core/CaptureContentPaths.h"
 
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
+#include "rendering/rhi/Compute.h"
 
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <optional>
+#include <sstream>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 
@@ -20,6 +25,29 @@ void PlantProcgenPass::init_shader(const std::filesystem::path& root_path) {
     const std::string vert = (root_path / "res/shaders/plant_procgen.vert").string();
     const std::string frag = (root_path / "res/shaders/plant_procgen.frag").string();
     m_shader = std::make_unique<Shader>(vert.c_str(), frag.c_str());
+
+    m_scale_program.reset();
+    Filesystem::ContentInput input(root_path / "res/shaders/plant_scale.comp");
+    if (!input) {
+        LUMINUMBRA_CORE_WARN("Missing plant scale kernel, using CPU composition");
+        return;
+    }
+    std::ostringstream source;
+    source << input.rdbuf();
+    auto result = CreateCachedComputeProgram(source.str());
+    if (!result.program ||
+        !Rhi::prepare_compute(result.program.handle(),
+                              {.name = "plant_scale",
+                               .buffers = {{0, Rhi::Access::Read, sizeof(Vec3)},
+                                           {1, Rhi::Access::Read, sizeof(Rhi::PlantScale)},
+                                           {2, Rhi::Access::Write, sizeof(Vertex)}},
+                               .constants = {{"u_liveBase", Rhi::ValueType::Uint}}})) {
+        LUMINUMBRA_CORE_WARN("Plant scale kernel unavailable, using CPU composition: {}",
+                             result.log);
+        return;
+    }
+    result.program.label("shader.plant_scale");
+    m_scale_program = std::move(result.program);
 }
 
 void PlantProcgenPass::init_buffers() {
@@ -32,12 +60,14 @@ void PlantProcgenPass::destroy_buffers() {
 
 void PlantProcgenPass::reset_shader() {
     m_shader.reset();
+    m_scale_program.reset();
 }
 
 void PlantProcgenPass::set_plants(const std::vector<Vertex>& vertices,
                                   const std::vector<std::uint32_t>& indices,
-                                  std::uint64_t signature) {
-    m_draw.set_plants(vertices, indices, signature);
+                                  std::uint64_t signature,
+                                  std::span<const Vec3> live_offsets) {
+    m_draw.set_plants(vertices, indices, signature, live_offsets);
 }
 
 void PlantProcgenPass::execute(const RenderContext& ctx, const Camera& camera) {
@@ -80,11 +110,7 @@ void PlantProcgenPass::execute(const RenderContext& ctx, const Camera& camera) {
         draw_shader->setMat3("u_normalViewMatrix", glm::mat3(view));
         draw_shader->setFloat("u_time", ctx.time_seconds); // render-only leaf sway
         draw_shader->setFloat("u_windStrength", 1.0f);
-        // This pass now draws ONLY the gameplay marker octahedra (creatures / foragers /
-        // crystals). Make them self-luminous beacons so they read as glowing motes in dark
-        // caves where there is no sky light. Packed into gNormalMaterial.b; the lighting
-        // pass adds an albedo-tinted glow faded by daylight. (Default uniform is 0.0, so
-        // the G-buffer is pixel-identical whenever this is not set.)
+        // Only marker vertices receive the emissive glow in the fragment shader.
         draw_shader->setFloat("u_markerEmissive", 0.55f);
 
         if (auto* capture = GBufferDiagnosticCapture::Current()) {

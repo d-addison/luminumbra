@@ -184,14 +184,22 @@ def _read_metadata(project, asset_id, generation_id, pins):
     _require(type(inputs) is dict and 1 <= len(inputs) <= 130 and
              all(_matches(HEX64, value) for value in inputs.values()), 'Invalid source hash metadata')
     outputs = manifest['outputs']
-    _require(type(outputs) is dict and 2 <= len(outputs) <= 129 and 'prefab.json' in outputs,
+    _require(type(outputs) is dict and 2 <= len(outputs) <= 129 + ('vignette.json' in outputs)
+             and 'prefab.json' in outputs,
              'Invalid prefab output inventory')
     total = 0
     for name, entry in outputs.items():
-        _require(name == 'prefab.json' or _matches(MEMBER, name), 'Invalid prefab output path')
+        _require(name in ('prefab.json', 'vignette.json') or _matches(MEMBER, name),
+                 'Invalid prefab output path')
         _require(type(entry) is dict and _matches(HEX64, entry.get('sha256')) and
                  _unsigned(entry.get('bytes'), MAX_OUTPUT) and entry['bytes'] > 0,
                  'Invalid prefab output hash or byte count')
+        if name == 'vignette.json':
+            _fields(entry, ('format', 'schema', 'bytes', 'sha256'))
+            raw = _read_regular(directory / name, MAX_DOCUMENT)
+            _require(entry['format'] == 'VIGNETTE' and entry['schema'] == 'luminumbra.vignette.v1'
+                     and len(raw) == entry['bytes'] and hashlib.sha256(raw).hexdigest() == entry['sha256'],
+                     'Invalid vignette metadata or hash')
         total += entry['bytes']
     _require(total <= MAX_OUTPUT, 'Prefab output byte budget exceeded')
     entry = outputs['prefab.json']

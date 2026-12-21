@@ -1,6 +1,8 @@
 #include "../PlantDraw.h"
 #include "../../GBufferTargets.h"
 #include "../../RenderContext.h"
+#include "Compute.h"
+#include "FrameBuffers.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
 
@@ -16,24 +18,22 @@ constexpr auto max_count = std::numeric_limits<GLsizei>::max();
 constexpr std::array<SceneColor, 4> outputs{};
 
 struct Store {
-    GLuint name = 0;
-    GLsizeiptr capacity = 0;
+    StorageBuffer buffer;
+    std::size_t capacity = 0;
 
-    bool upload(std::span<const std::byte> bytes) {
-        // Use the array target even for indices so no caller VAO is edited.
-        const auto size = static_cast<GLsizeiptr>(bytes.size());
-        glBindBuffer(GL_ARRAY_BUFFER, name);
-        if (size > capacity) {
-            glBufferData(GL_ARRAY_BUFFER, size, bytes.data(), GL_STATIC_DRAW);
-            GLint64 allocated = 0;
-            glGetBufferParameteri64v(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &allocated);
-            if (allocated != size)
-                return false;
-            capacity = size;
-        } else {
-            glBufferSubData(GL_ARRAY_BUFFER, 0, size, bytes.data());
-        }
+    bool upload(std::span<const std::byte> bytes,
+                const char* label,
+                BufferUsage usage = BufferUsage::Storage) {
+        if (bytes.size() <= capacity)
+            return buffer.update(0, bytes.size(), bytes.data());
+        if (!buffer.allocate(bytes.size(), label, usage, bytes.data()))
+            return false;
+        capacity = bytes.size();
         return true;
+    }
+
+    GLuint name() const {
+        return Gl::buffer_name(buffer.handle());
     }
 };
 
@@ -41,7 +41,10 @@ struct Store {
 
 struct PlantDraw::Storage {
     GLuint vao = 0;
-    Store vertices, indices;
+    Store vertices, indices, offsets;
+    StorageBuffer changes;
+    u32 live_base = 0, live_count = 0;
+    GLint64 block_limit = 0;
     SceneGeometry geometry;
     RenderResourceRegistry external;
 
@@ -49,10 +52,6 @@ struct PlantDraw::Storage {
         geometry = {};
         if (vao)
             glDeleteVertexArrays(1, &vao);
-        if (indices.name)
-            glDeleteBuffers(1, &indices.name);
-        if (vertices.name)
-            glDeleteBuffers(1, &vertices.name);
     }
 };
 
@@ -61,32 +60,20 @@ PlantDraw::~PlantDraw() = default;
 
 void PlantDraw::init_buffers() {
     auto next = std::make_unique<Storage>();
-    glGenVertexArrays(1, &next->vao);
-    glGenBuffers(1, &next->vertices.name);
-    glGenBuffers(1, &next->indices.name);
-    if (!next->vao || !next->vertices.name || !next->indices.name)
+    glCreateVertexArrays(1, &next->vao);
+    if (!next->vao)
         return;
-    glBindVertexArray(next->vao);
+    glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &next->block_limit);
     Gl::label_gl_object(GL_VERTEX_ARRAY, next->vao, "plant_procgen.vao");
-    glBindBuffer(GL_ARRAY_BUFFER, next->vertices.name);
-    Gl::label_gl_object(GL_BUFFER, next->vertices.name, "plant_procgen.vbo");
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, next->indices.name);
-    Gl::label_gl_object(GL_BUFFER, next->indices.name, "plant_procgen.ebo");
-    const auto attribute = [](GLuint location, GLint lanes, std::size_t offset) {
-        glEnableVertexAttribArray(location);
-        glVertexAttribPointer(location,
-                              lanes,
-                              GL_FLOAT,
-                              GL_FALSE,
-                              sizeof(PlantVertex),
-                              reinterpret_cast<const void*>(offset));
+    const auto attribute = [&](GLuint location, GLint lanes, GLuint offset) {
+        glEnableVertexArrayAttrib(next->vao, location);
+        glVertexArrayAttribFormat(next->vao, location, lanes, GL_FLOAT, GL_FALSE, offset);
+        glVertexArrayAttribBinding(next->vao, location, 0);
     };
     attribute(0, 3, offsetof(PlantVertex, pos));
     attribute(1, 3, offsetof(PlantVertex, normal));
     attribute(2, 2, offsetof(PlantVertex, uv));
     attribute(3, 3, offsetof(PlantVertex, color));
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
     destroy_buffers();
     storage_ = std::move(next);
 }
@@ -98,11 +85,10 @@ void PlantDraw::destroy_buffers() {
 }
 
 std::vector<PlantVertex> PlantDraw::read_vertex_store() const {
-    if (!storage_ || !storage_->vertices.name)
+    if (!storage_ || !storage_->vertices.name())
         return {};
-    std::vector<PlantVertex> mesh(static_cast<std::size_t>(storage_->vertices.capacity) /
-                                  sizeof(PlantVertex));
-    glGetNamedBufferSubData(storage_->vertices.name,
+    std::vector<PlantVertex> mesh(storage_->vertices.capacity / sizeof(PlantVertex));
+    glGetNamedBufferSubData(storage_->vertices.name(),
                             0,
                             static_cast<GLsizeiptr>(mesh.size() * sizeof(PlantVertex)),
                             mesh.data());
@@ -111,7 +97,8 @@ std::vector<PlantVertex> PlantDraw::read_vertex_store() const {
 
 void PlantDraw::set_plants(std::span<const PlantVertex> vertices,
                            std::span<const u32> indices,
-                           u64 signature) {
+                           u64 signature,
+                           std::span<const Vec3> live_offsets) {
     if (count_ && signature_ == signature)
         return;
     signature_ = signature;
@@ -120,20 +107,70 @@ void PlantDraw::set_plants(std::span<const PlantVertex> vertices,
         return;
     // Retire the previous range even on clear or refusal. Keep both stores.
     storage_->geometry = {};
+    storage_->live_count = 0;
     if (vertices.empty() || indices.empty() || vertices.size() > max_count / sizeof(PlantVertex) ||
         indices.size() > max_count / sizeof(u32) ||
         std::ranges::any_of(indices, [&](u32 index) { return index >= vertices.size(); }))
         return;
-    const bool complete = storage_->vertices.upload(std::as_bytes(vertices)) &&
-                          storage_->indices.upload(std::as_bytes(indices));
+    const bool complete = storage_->vertices.upload(
+                              std::as_bytes(vertices), "plant_procgen.vbo", BufferUsage::Vertex) &&
+                          storage_->indices.upload(std::as_bytes(indices), "plant_procgen.ebo");
+    // Preserve the pass's existing exit binding without editing the caller's VAO.
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     if (!complete)
         return;
+    glVertexArrayVertexBuffer(storage_->vao, 0, storage_->vertices.name(), 0, sizeof(PlantVertex));
+    glVertexArrayElementBuffer(storage_->vao, storage_->indices.name());
     const auto count = static_cast<u32>(indices.size());
     storage_->geometry =
         Gl::Resources::borrow_indexed(storage_->vao, static_cast<u32>(vertices.size()), count);
-    if (storage_->geometry.handle())
-        count_ = count;
+    if (!storage_->geometry.handle())
+        return;
+    count_ = count;
+
+    // The full upload is drawable even if the optional compute stores cannot
+    // be allocated. In that case the next edit uses CPU composition again.
+    if (live_offsets.empty() || live_offsets.size() > vertices.size() ||
+        storage_->vertices.capacity > static_cast<std::size_t>(storage_->block_limit) ||
+        !storage_->offsets.upload(std::as_bytes(live_offsets), "plant_procgen.offsets"))
+        return;
+    if (!storage_->changes.handle() &&
+        !storage_->changes.allocate(kMaxChanges * sizeof(PlantScale), "plant_procgen.changes"))
+        return;
+    storage_->live_base = static_cast<u32>(vertices.size() - live_offsets.size());
+    storage_->live_count = static_cast<u32>(live_offsets.size());
+}
+
+bool PlantDraw::scale_plants(ProgramHandle program,
+                             std::span<const PlantScale> changes,
+                             u64 signature) {
+    static_assert(sizeof(PlantVertex) == 11 * sizeof(float));
+    static_assert(sizeof(PlantScale) == 6 * sizeof(float));
+    static_assert(sizeof(Vec3) == 3 * sizeof(float));
+    if (!program || !count_ || !storage_ || changes.empty() || changes.size() > kMaxChanges)
+        return false;
+    u32 end = 0;
+    for (const auto& change : changes) {
+        if (!change.count || change.first < end || change.first >= storage_->live_count ||
+            change.count > storage_->live_count - change.first)
+            return false;
+        end = change.first + change.count;
+    }
+    if (!storage_->changes.update(0, changes.size_bytes(), changes.data()))
+        return false;
+    const BufferView buffers[]{{storage_->offsets.buffer.handle()},
+                               {storage_->changes.handle()},
+                               {storage_->vertices.buffer.handle(),
+                                NextUse::Vertex | NextUse::Storage | NextUse::CopySource}};
+    const ComputeValue constants[]{storage_->live_base};
+    if (!current_device().graphics().dispatch({.program = program,
+                                               .x = static_cast<u32>(changes.size()),
+                                               .buffers = buffers,
+                                               .constants = constants,
+                                               .exit = ComputeExit::UnbindBuffers}))
+        return false;
+    signature_ = signature;
+    return true;
 }
 
 std::optional<SceneDraw>

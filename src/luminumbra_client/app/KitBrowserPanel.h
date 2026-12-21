@@ -1,7 +1,9 @@
 #pragma once
 
+#include "app/EcotopePreviewPanel.h"
 #include "app/KitBrowser.h"
 #include "app/RegisterDeveloperWidgets.h"
+#include "rendering/ClusterLod.h"
 
 namespace Luminumbra::Rendering {
 class Camera;
@@ -14,17 +16,25 @@ class KitBrowserPanel {
 public:
     KitBrowserPanel(std::filesystem::path root, KitBrowser::Placement place);
     DeveloperWidgetService Widget(Debug::AvailabilityFn available);
-    void BeginFrame(Rendering::RenderPipeline& renderer, bool visible, bool sceneCapture);
-    void Submit(Rendering::RenderPipeline& renderer, const Rendering::Camera& camera);
+    void BeginFrame(Rendering::RenderPipeline& renderer,
+                    bool visible,
+                    bool sceneCapture,
+                    const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed);
+    void Submit(Rendering::RenderPipeline& renderer,
+                const Rendering::Camera& camera,
+                std::shared_ptr<const Rendering::StaticDrawSnapshot> current);
 
 private:
     void Load();
-    void Draw();
+    void Draw(const Debug::Availability& world);
     void Stop();
     void Restore(Rendering::RenderPipeline& renderer);
 
     std::filesystem::path root;
     KitBrowser browser;
+    EcotopePreviewPanel region;
+    bool worldPreview = false;
+    Rendering::ClusterLod ground;
     std::string kit, part, message;
     std::size_t level = 0;
     float yaw = 0;

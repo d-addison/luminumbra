@@ -62,10 +62,10 @@ struct SkinScene : DeferredScene {
     GLuint skin = 0;
     entt::entity visible{};
     unsigned draws = 0;
-    explicit SkinScene(TestSupport::MigrationCapture& output)
+    explicit SkinScene(TestSupport::MigrationCapture& output, bool withLods = false)
         : DeferredScene(output) {
         pass.init_skinned_mesh(input.root_path);
-        luminumbra::test::WriteTwoBoneMesh(asset.Path());
+        luminumbra::test::WriteTwoBoneMesh(asset.Path(), withLods);
         // Rotate the off-centre sphere onto the camera axis. The second
         // actor's origin passes this plane, but its rotated sphere does not.
         planes[0] = {0, 1, 0, 1.25f};
@@ -233,6 +233,40 @@ TEST(RhiMigration, SkinPaletteAndBounds) {
     EXPECT_EQ(scene.pass.joint_palette_ssbo(), 0u);
     EXPECT_FALSE(glIsBuffer(buffer));
     capture.finish(scene.draws, 0, "slot0/exact/rotated/greater/ids/vao0/fbo0", glGetError());
+}
+
+TEST(GBufferDraw, SkinLodSwitchesGeometryAndUploadsOnlyRetainedMatrices) {
+    luminumbra_shieldrt::HiddenGlContext context("skin-lod");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                         luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(output, true);
+    scene.resize(1);
+    scene.select(FarWorldMode::Legacy);
+    scene.camera.Position = glm::vec3(0.0f);
+    scene.ctx.skinned_textures = {scene.skin};
+    const auto bones = SkinScene::pose(true);
+    scene.entities.get<Player>(scene.visible).palette = bones;
+    const auto buffer = scene.pass.joint_palette_ssbo();
+    ASSERT_NE(buffer, 0u);
+    for (const float depth : {3.f, 14.f, 30.f, 120.f, 3.f}) {
+        SCOPED_TRACE(depth);
+        scene.entities.get<Components::TransformComponent>(scene.visible).position.z = -depth;
+        std::array<float, 33> expected{};
+        expected.fill(-19.f);
+        glNamedBufferSubData(buffer, 0, sizeof(expected), expected.data());
+        const auto stats =
+            scene.pass.execute(scene.ctx, scene.entities, scene.input, {.cull_enabled = GL_TRUE});
+        EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+        EXPECT_EQ(stats.skinned_draws, 1u);
+        EXPECT_EQ(stats.skinned_indices, depth < 10 ? 6u : 3u);
+        std::copy_n(bones.begin(), depth < 10 ? 32 : 16, expected.begin());
+        std::array<float, 33> actual{};
+        glGetNamedBufferSubData(buffer, 0, sizeof(actual), actual.data());
+        EXPECT_EQ(actual, expected);
+        EXPECT_EQ(scene.entities.get<Player>(scene.visible).palette, bones);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
 }
 
 TEST(GBufferDraw, RefusesInvalidSkinsBeforeWritingOrJoining) {

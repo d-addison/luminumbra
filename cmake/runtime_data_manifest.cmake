@@ -7,6 +7,7 @@
 set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "audio/music.bank.json"
     "audio/sfx_main.bank.json"
+    "audio/soundscape.json"
     "common/albedo_calibration_reference.json"
     "common/archetypes/grovestrider.json"
     "common/atlas_biomes.json"

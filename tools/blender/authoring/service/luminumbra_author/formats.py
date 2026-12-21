@@ -129,18 +129,54 @@ def texture_info(data):
             "mip_levels": count, "bytes": len(data)}
 
 
+def skin_lods(reader, parents, base_triangles):
+    roles = ("player", "npc", "large_creature", "hero_creature", "creature", "mob")
+    role, levels = reader.take("2I")
+    require(role < len(roles) and levels in (4, 5), "output.skin", "Invalid body LOD header.")
+    cap, target = (50000, 8000) if role < 4 else (35000, 5600)
+    require(base_triangles <= cap and parents[0] == -1 and -1 not in parents[1:],
+            "output.skin", "Invalid body skeleton or LOD0 triangle count.")
+    retained = set(range(len(parents)))
+    triangles = [base_triangles]
+    for level in range(1, levels):
+        bones, vertices, indices = reader.take("3I")
+        limit = cap * (100, 60, 35, 20)[level] // 100 if level < 4 else target
+        require(0 < bones <= (128, 96, 64, 32, 24)[level] and 0 < vertices <= indices
+                and indices % 3 == 0 and indices // 3 <= min(limit, triangles[-1]),
+                "output.skin", "Invalid body LOD counts.")
+        triangles.append(indices // 3)
+        slots = list(reader.take(f"{bones}I"))
+        current = set(slots)
+        require(slots == sorted(current) and current <= retained and 0 in current
+                and all(parents[j] in current for j in slots[1:]),
+                "output.skin", "Invalid retained palette.")
+        retained = current
+        for _ in range(vertices):
+            finite(reader.take("8f"))
+            lanes = reader.take("8B")
+            require(max(lanes[:4]) < bones and sum(lanes[4:]) == 255
+                    and sum(w > 0 for w in lanes[4:]) <= (4, 4, 2, 1, 1)[level],
+                    "output.weights", "Invalid LOD influences.")
+        for _ in range(indices):
+            require(reader.take("I")[0] < vertices, "output.index", "Invalid LOD index.")
+    reader.extent(0)
+    require((triangles[3] > target) == (levels == 5), "output.skin", "Invalid last LOD.")
+    return {"role": roles[role], "triangles": triangles}
+
+
 def mesh_info(data):
     reader = Reader(data)
     magic, = reader.take("4s")
-    require(magic in (b"LMSH", b"LMS2", b"LMS3", b"LMS4"), "output.format", "Unknown mesh format.")
+    require(magic in (b"LMSH", b"LMS2", b"LMS3", b"LMS4", b"LMS5"), "output.format", "Unknown mesh format.")
     skinned = magic == b"LMS2"
     # LMS3 is LMSH plus four wear bytes per vertex after the indices.
-    wear = magic == b"LMS3"
+    # LMS5 uses the same offsets for the normalized four-byte wind stream.
+    vertex_trailer = magic in (b"LMS3", b"LMS5")
     # LMS4 is LMSH plus a 40-byte material record and an optional 56-byte GLS1 trailer.
     material = magic == b"LMS4"
     if skinned:
         version, vertices, indices, joints = reader.take("4I")
-        require(version == 1 and 1 <= joints <= 256, "output.skin", "Unsupported LMS2 palette.")
+        require(version in (1, 2) and 1 <= joints <= 256, "output.skin", "Unsupported LMS2 palette.")
     else:
         vertices, indices = reader.take("2I")
         joints = 0
@@ -148,9 +184,13 @@ def mesh_info(data):
     finite(sphere)
     require(sphere[3] >= 0 and vertices > 0 and indices > 0 and indices % 3 == 0,
             "output.mesh", "Invalid mesh counts or bounding sphere.")
-    size = vertices * (40 if skinned else 36 if wear else 32) + indices * 4 + joints * 112 + (40 if material else 0)
+    vertex_bytes = 40 if skinned else 36 if vertex_trailer else 32
+    size = vertices * vertex_bytes + indices * 4 + joints * 112 + (40 if material else 0)
     optical = material and len(data) - reader.at == size + 56
-    reader.extent(size + (56 if optical else 0))
+    if skinned and version == 2:
+        require(vertices <= indices <= 150000 and joints <= 128, "output.skin", "Invalid body counts.")
+    else:
+        reader.extent(size + (56 if optical else 0))
     for _ in range(vertices):
         finite(reader.take("8f"))
         if skinned:
@@ -159,7 +199,7 @@ def mesh_info(data):
                     "output.weights", "Invalid compiled influence indices/weights.")
     for _ in range(indices):
         require(reader.take("I")[0] < vertices, "output.index", "Mesh index is out of bounds.")
-    for _ in range(vertices if wear else 0):
+    for _ in range(vertices if vertex_trailer else 0):
         reader.take("4B")
     if material:
         mode, *factors, intensity = reader.take("I9f")
@@ -172,19 +212,24 @@ def mesh_info(data):
                     and (distance == 0 or .001 <= distance <= 1000) and all(0 <= v <= 1 for v in rest[:4]),
                     "output.glass", "Invalid compiled glass optics.")
     names = set()
+    parents = []
     for index in range(joints):
         name, parent = reader.take("Ii")
         require(name not in names and -1 <= parent < index,
                 "output.hierarchy", "Invalid joint identity or parent ordering.")
         names.add(name)
+        parents.append(parent)
         bind = reader.take("16f")
         pose = reader.take("10f")
         finite(bind + pose)
         require((bind[3], bind[7], bind[11], bind[15]) == (0, 0, 0, 1)
                 and sum(x * x for x in pose[3:7]) > 0,
                 "output.bind", "Invalid inverse bind or local rotation.")
-    return {"format": magic.decode(), "vertices": vertices, "triangles": indices // 3,
+    info = {"format": magic.decode(), "vertices": vertices, "triangles": indices // 3,
             "joints": joints, "joint_ids": sorted(names), "bytes": len(data)}
+    if skinned and version == 2:
+        info["body"] = skin_lods(reader, parents, indices // 3)
+    return info
 
 
 def clip_info(data, joint_ids):

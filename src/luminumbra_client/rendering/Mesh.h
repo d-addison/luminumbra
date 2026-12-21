@@ -43,9 +43,12 @@ public:
     }
 
     uint32_t indexCount = 0;
+    bool hasWind = false;
     // Non-zero only for skinned (LMS2) meshes: the joint palette uploaded to
     // the skinning SSBO must carry exactly this many mat4s.
     uint32_t jointCount = 0;
+    std::vector<uint32_t> jointSlots;
+    std::vector<std::unique_ptr<Mesh>> skinLods;
     Authoring::LMeshMaterial material;
     Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
     glm::vec4 boundingSphere;    // x, y, z, radius
@@ -55,6 +58,7 @@ public:
 // Payload storage is bounded by the validated file's exact vertex/index counts.
 struct MeshPayload {
     std::vector<Vertex> vertices;
+    std::vector<Authoring::WindWeights> wind;
     std::vector<SkinnedVertex> skinnedVertices;
     std::vector<uint32_t> indices;
     glm::vec4 boundingSphere{0.0f};
@@ -62,6 +66,8 @@ struct MeshPayload {
     Authoring::LMeshMaterial material;
     Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
     std::string resolvedPath;
+    std::vector<uint32_t> jointSlots;
+    std::vector<MeshPayload> skinLods;
 
     std::size_t upload_bytes() const;
 };

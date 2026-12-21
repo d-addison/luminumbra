@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -19,7 +20,15 @@ struct PlantVertex {
     Vec3 color;
 };
 
-// The two stores retain their high-water capacities across replacements.
+// One disjoint range of the live suffix of the plant batch. Position updates
+// always start from the original offsets, even after many graze/rest cycles.
+struct PlantScale {
+    u32 first, count;
+    Vec3 root;
+    float scale;
+};
+
+// The stores retain their high-water capacities across replacements.
 // Only the current upload can supply a draw range.
 class PlantDraw {
 public:
@@ -27,7 +36,12 @@ public:
     ~PlantDraw();
     void init_buffers();
     void destroy_buffers();
-    void set_plants(std::span<const PlantVertex>, std::span<const u32>, u64 signature);
+    void set_plants(std::span<const PlantVertex>,
+                    std::span<const u32>,
+                    u64 signature,
+                    std::span<const Vec3> live_offsets = {});
+    static constexpr std::size_t kMaxChanges = 256;
+    [[nodiscard]] bool scale_plants(ProgramHandle, std::span<const PlantScale>, u64 signature);
     u64 signature() const {
         return signature_;
     }

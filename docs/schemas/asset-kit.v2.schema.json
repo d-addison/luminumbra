@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Luminumbra asset kit (v2)",
-  "description": "Superset of luminumbra.asset_kit.v1: adds the placeable prop kind and an optional bundle record. Version 1 manifests remain valid under asset-kit.v1.schema.json and are unchanged. Cross-field rules (orthonormal frames, simple footprint polygon, centroid inside the footprint hull, non-degenerate hulls, material and GLB resolution, bundle merging) are enforced by the engine loader and tools/assets/asset_kit.py, not by this structural schema.",
+  "description": "Superset of luminumbra.asset_kit.v1: adds species variants, the placeable prop kind and an optional bundle record. Version 1 manifests remain valid under asset-kit.v1.schema.json and are unchanged. Cross-field rules (orthonormal frames, simple footprint polygon, centroid inside the footprint hull, non-degenerate hulls, material and GLB resolution, bundle merging) are enforced by the engine loader and tools/assets/asset_kit.py, not by this structural schema.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -46,6 +46,23 @@
         }
       }
     },
+    "tree_species": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/id"}
+    },
+    "species_variants": {
+      "description": "Each vegetation species is keyed by its first scatter part. Every scatter part belongs to exactly one ordered list in its bundle.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 5,
+        "uniqueItems": true,
+        "items": {"$ref": "#/$defs/id"}
+      }
+    },
     "glbs": {
       "type": "object",
       "minProperties": 1,
@@ -72,6 +89,14 @@
       }
     }
   },
+  "if": {
+    "properties": {
+      "parts": {
+        "contains": {"properties": {"kind": {"const": "scatter"}}}
+      }
+    }
+  },
+  "then": {"required": ["species_variants"]},
   "$defs": {
     "id": {
       "type": "string",
@@ -106,7 +131,7 @@
     "lods": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 4,
+      "maxItems": 5,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -118,11 +143,25 @@
           "level": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 3
+            "maximum": 4
           },
           "glb": {
             "$ref": "#/$defs/glb"
+          },
+          "max_deviation_m": {
+            "description": "Maximum deviation from LOD0 in metres. Declared values must be finite and non-decreasing by level.",
+            "type": "number",
+            "exclusiveMinimum": 0
           }
+        }
+      }
+    },
+    "shortLods": {
+      "$ref": "#/$defs/lods",
+      "maxItems": 4,
+      "items": {
+        "properties": {
+          "level": { "maximum": 3 }
         }
       }
     },
@@ -149,12 +188,23 @@
           "$ref": "#/$defs/id"
         },
         "lods": {
-          "$ref": "#/$defs/lods"
+          "$ref": "#/$defs/shortLods"
         }
       }
     },
     "propPart": {
       "type": "object",
+      "if": {
+        "properties": {
+          "prop": {
+            "required": ["morph"],
+            "properties": { "morph": { "const": true } }
+          }
+        }
+      },
+      "then": {
+        "properties": { "lods": { "$ref": "#/$defs/shortLods" } }
+      },
       "additionalProperties": false,
       "required": [
         "id",
@@ -172,6 +222,14 @@
         },
         "lods": {
           "$ref": "#/$defs/lods"
+        },
+        "detail_role": {
+          "enum": ["placed", "held"],
+          "default": "placed"
+        },
+        "detail_tier": {
+          "enum": ["default", "hero"],
+          "default": "default"
         },
         "prop": {
           "$ref": "#/$defs/prop"
@@ -400,6 +458,16 @@
         "material_id": {
           "$ref": "#/$defs/id",
           "description": "Default physical material, resolved against luminumbra.physical_materials.v1."
+        },
+        "variation": {
+          "type": "object",
+          "description": "Per-instance presentation amplitudes. Omitted channels are zero.",
+          "additionalProperties": false,
+          "properties": {
+            "tint": {"type": "number", "minimum": 0, "maximum": 0.25, "default": 0},
+            "dirt": {"type": "number", "minimum": 0, "maximum": 1, "default": 0},
+            "edge_wear": {"type": "number", "minimum": 0, "maximum": 1, "default": 0}
+          }
         },
         "material_slots": {
           "type": "object",

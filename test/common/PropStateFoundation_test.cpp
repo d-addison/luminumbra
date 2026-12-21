@@ -51,6 +51,54 @@ Delta Next(const State& s) {
     return d;
 }
 
+TEST(PropProjection, StoryRoundTripsWithoutBakingClientTimeIntoAuthority) {
+    const auto defaults = FixtureDefaults();
+    auto state = Fixture();
+    EXPECT_EQ(StoryState::Quantize(0), 0);
+    EXPECT_EQ(StoryState::Quantize(.5f), 128);
+    EXPECT_EQ(StoryState::Quantize(1), 255);
+    EXPECT_THROW(static_cast<void>(StoryState::Quantize(-1)), std::invalid_argument);
+    state.tick = 73;
+    auto& root = state.roots.front();
+    root.creation.birth_tick = state.tick;
+    const auto plain = Canonical(state);
+    ASSERT_FALSE(plain.empty());
+    root.story = {20, 81, 17, 254, 128, StoryState::decay};
+    const auto encoded = Canonical(state);
+    ASSERT_EQ(encoded.size(), plain.size() + 8);
+    const auto before = Digest(encoded);
+    Checkpoint saved;
+    ASSERT_TRUE(Compact(state, defaults, saved));
+    State restored;
+    ASSERT_TRUE(Resolve(saved, defaults, state.identity, restored));
+    ASSERT_EQ(restored.roots, state.roots);
+    const auto client = restored.roots.front().Placement();
+    EXPECT_EQ(client.At(72), root.story);
+    EXPECT_EQ(client.At(73 + 1799), root.story);
+    const auto aged = client.At(73 + 5400);
+    EXPECT_EQ(aged, (StoryState{21, 84, 17, 254, 128, StoryState::decay}));
+    EXPECT_EQ(client.At(UINT64_MAX), (StoryState{255, 255, 17, 254, 128, StoryState::decay}));
+    EXPECT_EQ(client.At(73), root.story);
+    EXPECT_EQ(Digest(Canonical(restored)), before);
+    Checkpoint after;
+    ASSERT_TRUE(Compact(restored, defaults, after));
+    EXPECT_EQ(after.pages, saved.pages);
+    EXPECT_EQ(after.index, saved.index);
+
+    auto change = Next(restored);
+    change.changes.front().story = StoryState{.damage = 255};
+    ASSERT_TRUE(Apply(restored, EncodeDelta(change), defaults));
+    EXPECT_EQ(restored.roots.front().story.FractureWeight(), 1.f);
+    change = Next(restored);
+    change.changes.front().story = StoryState{};
+    ASSERT_TRUE(Apply(restored, EncodeDelta(change), defaults));
+    EXPECT_EQ(restored.roots.front().Placement().At(UINT64_MAX), StoryState{});
+    root.story.reserved = 1;
+    EXPECT_TRUE(Canonical(state).empty());
+    root.story = {.flags = 128};
+    EXPECT_TRUE(Canonical(state).empty());
+}
+
 TEST(PropProjection, CanonicalPagesRegionsAndIdentity) {
     const auto defaults = FixtureDefaults();
     auto s = Fixture();

@@ -1,5 +1,6 @@
 #version 450 core
 #include "gbuffer_finish.glsl"
+#include "prop_variation.glsl"
 #include "specular_aa.glsl"
 #include "static_wear.glsl"
 #include "surface_weather.glsl"
@@ -18,8 +19,9 @@ in vec3 worldPosition;
 in vec3 worldNormal;
 in vec3 viewPosition;
 in vec2 rawUv;
-layout(binding = 5) uniform sampler2DArray u_matlib;
-uniform int u_matlibFirst; // One-based. Zero selects the original 2D samplers.
+layout(binding = 5) uniform sampler2DArray u_matlibBase;
+layout(binding = 6) uniform sampler2DArray u_matlibData;
+uniform int u_matlibEntry; // One-based. Zero selects the original 2D samplers.
 uniform vec2 u_matlibStrip;
 uniform sampler2D u_baseColor;
 uniform sampler2D u_metallicRoughness;
@@ -31,6 +33,8 @@ uniform mat3 u_normalView;
 uniform vec4 u_baseFactor;
 uniform vec3 u_emissiveFactor;
 uniform float u_glowResponse;
+uniform vec3 u_propStory;
+uniform vec4 u_propMarks;
 uniform float u_metallicFactor;
 uniform float u_roughnessFactor;
 uniform float u_normalScale;
@@ -48,13 +52,13 @@ vec2 octahedral(vec3 n) {
     vec2 signNotZero = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
     return n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * signNotZero;
 }
-vec3 libraryMap(int role) {
-    vec3 uv = vec3(rawUv, float(u_matlibFirst - 1 + role));
+vec3 libraryMap(sampler2DArray tiles, int layer) {
+    vec3 uv = vec3(rawUv, float(layer));
     if (u_matlibStrip.y < 1.0) {
         uv.y = u_matlibStrip.x + clamp(uv.y, 0.0, 1.0) * u_matlibStrip.y;
-        return textureLod(u_matlib, uv, 0.0).rgb;
+        return textureLod(tiles, uv, 0.0).rgb;
     }
-    return texture(u_matlib, uv).rgb;
+    return texture(tiles, uv).rgb;
 }
 
 // The two unused static normal bytes plus eight exact integer bits in the
@@ -64,10 +68,24 @@ uint quantize(float value, uint top) {
     return uint(round(clamp(value, 0.0, 1.0) * float(top)));
 }
 
-vec3 brushAxis(vec3 normal) {
+vec3 brushAxis(vec3 normal, inout float strength) {
     vec3 dx = dFdx(worldPosition), dy = dFdy(worldPosition);
     vec2 du = dFdx(rawUv), dv = dFdy(rawUv);
     vec3 t = dx * dv.y - dy * du.y;
+    vec3 v = dy * du.x - dx * dv.x;
+
+    // Longitude collapses at a UV pole. Fade to isotropic before normalizing
+    // the spinning tangent. Both partials carry the same UV determinant, so
+    // their ratio is independent of distance, scale and camera orientation.
+    float aspect = length(t) / max(length(v), 1e-16);
+    // A flat strip or cylinder can also have stretched UVs, but its normals
+    // sweep no solid angle. Compensate for the shrinking U span when
+    // measuring that angle so even finely tessellated caps fade out.
+    float uvArea = abs(du.x * dv.y - du.y * dv.x);
+    float normalArea = length(cross(dFdx(worldNormal), dFdy(worldNormal)));
+    float curved = smoothstep(0.0, .1, normalArea / max(uvArea * aspect, 1e-16));
+    strength *= mix(1.0, smoothstep(.20, .80, aspect), curved);
+
     t -= normal * dot(normal, t);
     if (dot(t,t) < 1e-16) {
         vec3 axis = abs(normal.z) < .9 ? vec3(0,0,1) : vec3(0,1,0);
@@ -75,7 +93,7 @@ vec3 brushAxis(vec3 normal) {
     }
     t = normalize(t);
     vec3 b = cross(normal, t);
-    if (dot(b, dy * du.x - dx * dv.x) < 0.0) b = -b;
+    if (dot(b, v) < 0.0) b = -b;
     float angle = u_finishLayer.y;
     return t * cos(angle) + b * sin(angle);
 }
@@ -98,7 +116,7 @@ void writeFinish(vec3 normal) {
     } else if (u_finishKind == 5) {
         bits |= quantize(layer.x, 255u) << 8;
     } else if (u_finishKind == 7) { // Brushed: octahedral tangent and strength
-        vec2 axis = octahedral(u_normalView * brushAxis(normal)) * .5 + .5;
+        vec2 axis = octahedral(u_normalView * brushAxis(normal, layer.x)) * .5 + .5;
         bits = quantize(layer.x, 255u) | (quantize(axis.x, 255u) << 8)
              | (quantize(axis.y, 255u) << 16);
     }
@@ -110,15 +128,19 @@ void writeFinish(vec3 normal) {
 }
 
 void main() {
-    bool sharedTile = u_matlibFirst != 0;
-    vec4 base = (sharedTile ? vec4(libraryMap(0), 1.0) : texture(u_baseColor, sampleUv(0))) * u_baseFactor;
-    vec3 mr = sharedTile ? libraryMap(2) : texture(u_metallicRoughness, sampleUv(1)).rgb;
+    bool sharedTile = u_matlibEntry != 0;
+    int entry = u_matlibEntry - 1;
+    vec4 base = (sharedTile ? vec4(libraryMap(u_matlibBase, entry), 1.0)
+                            : texture(u_baseColor, sampleUv(0))) * u_baseFactor;
+    vec3 mr = sharedTile ? libraryMap(u_matlibData, 2 * entry + 1)
+                         : texture(u_metallicRoughness, sampleUv(1)).rgb;
     vec3 normal = normalize(worldNormal);
     // Derive tangent orientation from the compiler-selected RAW UVs. Texture
     // offset/rotation/scale only controls sampling, never the surface tangent basis.
     float texelLength = 1.0;
     if (u_hasNormal != 0) {
-        vec3 tangentNormal = (sharedTile ? libraryMap(1) : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
+        vec3 tangentNormal = (sharedTile ? libraryMap(u_matlibData, 2 * entry)
+                                         : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
         // BC5 kit normals store XY only, so their rebuilt Z is unit length and
         // only the screen-space term of specular AA widens them.
         if (!sharedTile && u_hasNormal == 2)
@@ -144,13 +166,26 @@ void main() {
     // Derivatives run before the alpha-mask discard so the quad stays complete.
     float roughness = filteredRoughness(mr.g * u_roughnessFactor, normal, texelLength,
                                         u_hasNormal != 0);
-    if (u_mask != 0 && base.a < u_alphaCutoff) discard;
+    vec3 worldDx = dFdx(worldPosition), worldDy = dFdy(worldPosition);
     gPosition = viewPosition;
     gNormalMaterial = vec4(octahedral(normalize(u_normalView * normal)) * .5 + .5, 0.0, 0.0);
     vec3 albedo = base.rgb;
     float metallic = mr.b * u_metallicFactor;
     float ao = mix(1.0, sharedTile ? mr.r : texture(u_occlusion, sampleUv(3)).r, u_occlusionStrength);
-    applyStaticWear(worldPosition, albedo, roughness, metallic, ao);
+    vec3 variation = propWear(u_propVariation, u_propStory);
+    tintProp(variation, albedo);
+    propStamps(rawUv, u_propStory, u_propMarks, albedo, roughness);
+    if (u_wearActive != 0 && u_hasWearBake) {
+        applyStaticWear(variation, albedo, roughness, metallic, ao);
+    } else if (variation.y > 0.0 || variation.z > 0.0) {
+        float edge = u_hasWearBake ? wearData.x : propBevel(worldDx, worldDy, worldNormal);
+        float dirt = u_hasWearBake ? max(wearData.y, 1.0 - wearData.z) : 1.0 - 0.5 * ao;
+        applyPropPatina(variation, edge, dirt, albedo, roughness);
+    }
+    if (u_wearActive != 0) applyMacroTint(worldPosition, albedo);
+    float side = u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0;
+    propDeposits(worldPosition, side * normalize(worldNormal).y, ao, metallic,
+                 u_propStory, u_propMarks, albedo, roughness);
     gAlbedoRoughness = vec4(albedo, roughness);
     gMetallicAO = vec2(metallic, ao);
     applySurfaceWeather(gAlbedoRoughness, worldPosition,
@@ -162,6 +197,7 @@ void main() {
                             authoredTag(SurfaceFinish(0u, 0u)) + u_glowResponse);
     // A finish tag replaces the glow response lane; finish materials keep the authored factor.
     if (u_finishKind != 0) writeFinish(normal);
+    if (u_mask != 0 && base.a < u_alphaCutoff) discard;
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
 #endif

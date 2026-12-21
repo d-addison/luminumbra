@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -619,7 +620,7 @@ class NamedPassWiring(unittest.TestCase):
         self.assertTrue(impostors.strip().startswith('PassGl::ScopedDebugGroup impostor_group("tree_impostors")'))
         adapter = read(CLIENT / 'rendering/rhi/gl/GBufferDraw.cpp')
         self.assertIn('m_instances.create()', block(geometry, 'void GBufferPass::init_instanced_static_mesh('))
-        for label in ('static_mesh.instance_matrices', 'static_mesh.instance_tints',
+        for label in ('static_mesh.instance_matrices', 'static_mesh.instance_surfaces',
                       'tree_impostors.instances', 'tree_impostors.vao'):
             self.assertIn(f'"{label}"', block(adapter, 'void InstanceStreams::create('))
         for call in ("glDrawElementsInstanced", "glDrawElementsInstancedBaseInstance",
@@ -1649,7 +1650,7 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertIn("m_authored_draws =", block(source, "void set_authored_static_draws("))
         panel = mask_cpp(read(ROOT / panel_file))
         # Feeding happens in Submit only; Restore clears the draws again.
-        self.assertIn("renderer.set_authored_static_draws(frame.draws);",
+        self.assertIn("renderer.set_authored_static_draws(std::move(draws));",
                       block(panel, "void KitBrowserPanel::Submit("))
         self.assertIn("renderer.set_authored_static_draws({});",
                       block(panel, "void KitBrowserPanel::Restore("))
@@ -1659,9 +1660,11 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertIn('Core::ReadEnvironment("LUMIN_KIT_PREVIEW")', read(ROOT / panel_file))
         main = compact(read(CLIENT / "main_client.cpp"))
         self.assertEqual(main.count("kitBrowser.BeginFrame("), 1)
-        self.assertIn("kitBrowser.BeginFrame(renderPipeline, currentState == GameState::IN_GAME && "
+        self.assertIn("kitBrowser.BeginFrame( renderPipeline, currentState == GameState::IN_GAME && "
                       "DeveloperUiAllowed(g_app) && developerConsole.Widgets().Visible(\"assets.kits\"), "
-                      "currentState == GameState::IN_GAME && g_app.capture.scene_active);", main)
+                      "currentState == GameState::IN_GAME && g_app.capture.scene_active, "
+                      "kitGround.Snapshot(currentState == GameState::IN_GAME && gameSession ? "
+                      "&gameSession->GetGroundObjects() : nullptr));", main)
 
     def test_scanner_masks_literals_and_attributes_lambdas_and_constructor_members(self):
         source = r'''// std::make_unique<Shader>(ignored);
@@ -4232,7 +4235,8 @@ class CloudRenderingWiring(unittest.TestCase):
         shader = read(ROOT / "res/shaders/taau_resolve.frag")
         main = block(shader, "void main()")
         early = block(main, "if (u_history_valid == 0 || skyDepth <= 0.0)")
-        self.assertIn("FragColor = vec4(curr, 1.0)", early)
+        self.assertIn("float domeMask = texelFetch(u_current, texel, 0).a;", main)
+        self.assertIn("FragColor = vec4(curr, domeMask)", early)
         self.assertIn("return;", early)
         self.assertLess(main.index("texture(u_sceneDepth"), main.index("texture(u_history"))
         self.assertLess(main.index("texture(u_sceneDepth"), main.index("vec3 mean"))
@@ -4264,7 +4268,7 @@ class CloudRenderingWiring(unittest.TestCase):
                          "skyDepth = max(skyDepth, texture(u_sceneDepth, depthUV).r);")
         bypass = re.search(r"if \((u_history_valid == 0 \|\| [^\n]+)\)", main).group(1)
         early = block(main, "if (" + bypass + ")")
-        self.assertEqual(compact(early), "FragColor = vec4(curr, 1.0); return;")
+        self.assertEqual(compact(early), "FragColor = vec4(curr, domeMask); return;")
         self.assertLess(main.index(scan), main.index(early))
         # Evaluate the production bypass after the pinned max-depth reduction.
         # Cover every neighbour (including diagonals), tiny positive depths, and
@@ -4739,6 +4743,16 @@ class TerrainMaterialWiring(unittest.TestCase):
                 interface = lambda value: compact(re.sub(r"//[^\n]*", "", value))
                 self.assertEqual(interface(block(source, "out VS_OUT")),
                                  interface(block(self.fragment, "in VS_OUT")))
+                self.assertIn("flat vec3 PropVariation;", fragment_interface)
+                variation = "aPropVariation" if name == "instanced_mesh.vert" else "vec3(0.0)"
+                self.assertIn(f"vs_out.PropVariation = {variation};", source)
+                self.assertIn("flat vec3 PropStory;", fragment_interface)
+                self.assertIn("flat vec4 PropMarks;", fragment_interface)
+                instanced = name == "instanced_mesh.vert"
+                story = "aPropStory" if instanced else "vec3(0.0)"
+                marks = "vec4(aPropMarks, aInstanceMatrix[3].y)" if instanced else "vec4(0.0)"
+                self.assertIn(f"vs_out.PropStory = {story};", source)
+                self.assertIn(f"vs_out.PropMarks = {marks};", source)
                 self.assertIn("vec4 GroundWeights;", fragment_interface)
                 self.assertIn("float DeepslateWeight;", fragment_interface)
                 if name != "g_buffer.vert":
@@ -5541,8 +5555,11 @@ class ParticleContributorTests(unittest.TestCase):
             end = draw.index(contents, start) + len(contents) + 1
             draw = draw[:start] + draw[end:]
         original = re.sub(r"\s+", "", host + draw)
+        # Only the lighting target uses particle coverage for the display grade.
+        self.assertIn('apply_particle_blend(draw.target == draw.resources.fbo("lighting_fbo"));',
+                      draw)
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "574692483743fcf8e32d03788499efa7fc155f80435f1964c6a437d56f33944f")
+                         "b5881e26c32e5c54671770d3038a366a6df3f0836ccec3c052af63d3a9dacb08")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
@@ -5709,6 +5726,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
     def test_both_bake_consumers_validate_before_publishing(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")
         render = block(source, "RenderAtlas(const std::string&")
+        self.assertIn("MeshLoader::Read(ImpostorBakeMeshPath(full), true)", render)
         adapter = read(CLIENT / "rendering/rhi/gl/AtlasBake.cpp")
         bake = block(adapter, "BakedAtlas Gl::bake_atlas(")
         self.assertEqual(len(re.findall(r"glGetTextureImage\(\s*out\.albedo", bake)), 1)
@@ -5772,13 +5790,18 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         self.assertIn("const bool impostorsOn = input.tree_impostor_enabled;", draw)
         self.assertIn("if (impostorsOn && authoredTree && lod == 3 && cp.impostorTree)", draw)
         self.assertIn("if (cp.impostorTree && !authoredTree) { lod = std::min(lod, 2); }", draw)
-        # Authored-tree LOD selection goes through tree_level, which keeps the
-        # refusal: without a usable atlas both the legacy config and a bound
-        # canopy clamp to mesh levels.
-        self.assertIn("int lod = tree_level(cp, dist, impostorsOn);", draw)
+        # The measured and fallback paths must both exclude the impostor
+        # when its atlas was refused.
+        self.assertIn("const auto choice = prop_level(cp, dist, impostorsOn, ctx.lod_view);", draw)
+        self.assertIn("int lod = choice.level;", draw)
         level = compact(block(read(CLIENT / "rendering/passes/GBufferPass.cpp"),
-                              "int GBufferPass::tree_level("))
-        self.assertIn("return m_canopy->select(distance, prop.maxScale, atlas);", level)
+                              "LodChoice GBufferPass::prop_level("))
+        self.assertIn("const auto& tree = *prop.canopy;", level)
+        self.assertIn("const auto levels = atlas ? tree.deviation.size() : tree.meshes.size();",
+                      level)
+        self.assertIn("return SelectMeshLod(view, distance, prop.maxScale, "
+                      "std::span(tree.deviation).first(levels), "
+                      "tree.select(distance, prop.maxScale, atlas), prop.previousLod);", level)
         self.assertIn("AuthoredTreeLodConfig(atlas)", level)
         canopy = compact(block(read(CLIENT / "rendering/Canopy.h"), "int select("))
         self.assertIn("return atlas ? level : std::min(level, 2);", canopy)
@@ -6546,12 +6569,14 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         offsets = [grade.index(term) for term in order]
         self.assertEqual(offsets, sorted(offsets))
         main = block(post, "void main()")
-        # Cleared sky depth gets exposure and the curve only; everything else is graded.
+        # Only uncovered dome at cleared depth bypasses the grade.
         order = ["color *= u_exposure", "2.51 * color", "texelFetch(u_sceneDepth",
                  "if (skyDome) {", "color = gradeForDisplay(color);", "texture(u_lookLut"]
         offsets = [main.index(term) for term in order]
         self.assertEqual(offsets, sorted(offsets))
         self.assertIn(".r == 0.0;", main)
+        self.assertIn("skyDome = clearedDepth && texelFetch(u_scene, depthTexel, 0).a == 1.0;",
+                      main)
         host = read(CLIENT / "rendering/passes/PostPass.h")
         self.assertNotIn("FinalBlitPass{}", host)
         self.assertIn('"u_bloomStage"', host)
@@ -6566,6 +6591,58 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         preview = read(CLIENT / "rendering/static_preview/StaticRenderer.cpp")
         self.assertLess(preview.index("impl.post.execute("), preview.index("glReadPixels("))
 
+    def test_display_probes_run_the_production_post_shader(self):
+        directory = ROOT / "test/rendering"
+        probes = {
+            "FarWorldFogGl_test.cpp": (
+                "ProductionMistUsesSkyLightAndNightExtinctionIsNeutral",
+                "ProductionMoonlitGroundIsDimAndKeepsMaterialChroma",
+                "GrassDoesNotBrightenOrFlashGreenWhenTheSunSets",
+            ),
+            "render_smoke_test.cpp": (
+                "class SkyDomeProbe", "struct ControlledSkyCapture",
+                "EmissiveCalibrationMonotonic", "RoughAmbientReflectionMatchesIntegratedGgx",
+                "ReversedDepthCloudMaskPreservesDistantGeometry",
+            ),
+            "render_capture_test.cpp": (
+                "ExposureScalesLuminanceMonotonicOnGpu", "TwilightVeilPreservesGroundRatio",
+                "BlackSurfacesKeepTheDisplayFloorWhileClearedSkyStaysBlack",
+                "MoonlitSurfaceHasNavigableLumaAndMoonlessFloor",
+                "MoonlitDarkSoilStaysReadableThroughAstronomicalTwilight",
+            ),
+        }
+        # Inspect raw GLSL strings too. Renaming a replica must not evade the guard.
+        replica = (r"\b(?:NeutralDisplay(?:Level)?|GradedDisplay|CinematicGrade|probeDisplay|"
+                   r"kExposureFrag|DisplayGreySurfaceLuma|curvedToe|gradeLuma)\b|"
+                   r"\b2\.(?:51|43)f?\b|\b1(?:\.0?)?f?\s*/\s*2\.2f?\b|3\.5f?\s*/\s*255|"
+                   r"\b1\.30f\s*,\s*1\.42f")
+        for name, sites in probes.items():
+            source = read(directory / name)
+            with self.subTest(file=name):
+                self.assertIsNone(re.search(replica, source))
+                self.assertIn('#include "DisplayProbe.h"', source)
+                self.assertIn("PostPass::cinematic_defaults()", source)
+                for site in sites:
+                    with self.subTest(site=site):
+                        body = mask_cpp(block(source, site))
+                        self.assertIn("DisplayProbe", body)
+                        self.assertRegex(body, r"\.(pixel|present|bytes)\(|PresentedLuma\(display,")
+        capture = read(directory / "render_capture_test.cpp")
+        self.assertIn("display.pixel(", block(capture, "float PresentedLuma("))
+        helper = read(directory / "DisplayProbe.h")
+        self.assertNotRegex(helper, replica)
+        init = block(helper, "explicit DisplayProbe(")
+        self.assertIn("program_ = ProbeShaders::LinkProgram(", init)
+        self.assertIn('"res/shaders/post.frag"', init)
+        draw = block(helper, "void draw(")
+        for token in ("glUseProgram(program_)", "setGrade(program_, grade)",
+                      "glDrawArrays(GL_TRIANGLES, 0, 3)", "glReadPixels("):
+            self.assertIn(token, draw)
+        for uniform in ("u_scene", "u_lookLut", "u_sceneDepth", "u_skyDomeUngraded",
+                        "u_exposure", "u_saturation", "u_contrast", "u_lightWarmth",
+                        "u_shadowTint", "u_highlightTint", "u_splitToneStrength"):
+            self.assertIn(f'"{uniform}"', helper)
+
     def test_gbuffer_finish_codec_preserves_legacy_channels(self):
         static = read(ROOT / "res/shaders/static_asset.frag")
         self.assertIn('#include "gbuffer_finish.glsl"', static)
@@ -6575,6 +6652,33 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             self.assertIn("filteredRoughness(", source)
         self.assertIn("specularOcclusion(", self.lighting)
         self.assertIn("diagnosticSpecular + ambientSpecular * skyVis", self.lighting)
+
+    def test_authored_glow_bloom_knee_preserves_binary16_steps(self):
+        storage = read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp")
+        self.assertIn("&GBuffer::authored_texture, GL_COLOR_ATTACHMENT5, GL_RGBA16F,",
+                      compact(storage))
+        self.assertIn("gAuthoredSurface = vec4(0.0);", self.fragment)
+        post = read(ROOT / "res/shaders/post.frag")
+        constants = dict(re.findall(r"const float BLOOM_(THRESHOLD|KNEE) = ([0-9.]+);", post))
+        threshold, knee = float(constants["THRESHOLD"]), float(constants["KNEE"])
+
+        def half(value):
+            return struct.unpack("<e", struct.pack("<e", value))[0]
+
+        def extract(peak):
+            over = max(0, half(peak) - threshold)
+            return half(over ** 2 / (4 * knee) if over < 2 * knee else over - knee)
+
+        self.assertEqual([extract(x) for x in (.5, 1, 1.25, 1.5, 2)],
+                         [0, 0, .03125, .125, .5])
+        # Binary16 has ten fraction bits. Check every representable source in
+        # (1, 2] before spatial filtering, gain and display quantization.
+        previous = 0
+        for step in range(1, 1025):
+            peak = 1 + step / 1024
+            kept = extract(peak)
+            self.assertGreater(kept, previous, peak)
+            previous = kept
 
     def test_off_shader_bytes_keep_the_fixed_production_oracles(self):
         def without_guard(source, guard):
@@ -6590,9 +6694,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x3a7b4fc66cedb1b9)
+                         0x2203abaac558c6a7)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x63ed5c52112bfb96)
+                         0xbeafb6ab11ca64e8)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -7050,7 +7154,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
         import hashlib
         for name, expected in (
                 ("plant_procgen", "928d599df7e233bd8382ab41b4349145b89574b671c84a4d37d30f71eecff172"),
-                ("scent_decal", "00536af5f2a9d77d493e4ebbe4accfd3bf0301d9882e9c36a5cba1a75d4d755e")):
+                ("scent_decal", "9e009e1033839c634a2bdaa6547a4d6844e884bcb823370ccbfc743f9b7d9df4")):
             path = f"res/shaders/{name}.frag"
             source = read(ROOT / path)
             self.assertEqual(hashlib.sha256(self.without_diagnostics(source).encode()).hexdigest(),
@@ -7060,8 +7164,8 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
 
     def test_disabled_submissions_preserve_original_uniforms_and_draw_arguments(self):
         # Pin the entire immediate writer, including both diagnostic and ordinary paths.
-        for name, expected in (("PlantProcgenPass", 0xe3221074e12d5be0),
-                               ("GroundDecalPass", 0x89f53aa5090b2348)):
+        for name, expected in (("PlantProcgenPass", 0x64a031196ac79a17),
+                               ("GroundDecalPass", 0x60310e8c103e3c5c)):
             source = read(CLIENT / f"rendering/passes/{name}.cpp")
             draw = "{" + block(source, f"void {name}::execute(") + "}"
             digest = 14695981039346656037
@@ -7975,7 +8079,11 @@ class PassCallerStateContract(unittest.TestCase):
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")
         self.assertEqual(pipeline.count("set_tree_caster_draw("), 1)
         roster = block(pipeline, "void RenderPipeline::enumerate_shaders(")
-        enabled_roster = compact(block(roster, "if (m_shadow_pass->tree_casters_enabled())"))
+        enabled_roster = compact(block(
+            roster, "if (m_shadow_pass->tree_casters_enabled() || m_gbuffer_pass->has_held_items())"))
+        self.assertIn("shadow_input.held_items = m_gbuffer_pass.get();", stage)
+        self.assertIn("m_last_render_pass_stats.held_items = gstats.held_items;",
+                      block(pipeline, "void RenderPipeline::execute_stage_gbuffer("))
         self.assertIn('visit("shadow_caster", m_shadow_pass->caster_shader().get());', enabled_roster)
         for binding in ("draw_shadow_casters(", "tree_caster_camera()", "tree_caster_time()",
                         "return static_model_tex(path)",
@@ -8045,6 +8153,9 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertNotIn("aOrigin", caster)
         self.assertIn("layout (location = 3) in mat4 aInstanceMatrix", caster)
         self.assertIn("windSway(undisplaced, u_time)", caster)
+        for stage in (visible, caster):
+            self.assertIn("layout (location = 8) in vec4 aWind", stage)
+            self.assertIn("uniform bool u_hasWind", stage)
         fragment = read(ROOT / "res/shaders/shadow_map.frag")
         leaf = compact(block(fragment, "if (u_alphaTest == 2)"))
         visible_leaf = compact(block(read(ROOT / "res/shaders/g_buffer.frag"),

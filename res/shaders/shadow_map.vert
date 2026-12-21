@@ -14,11 +14,16 @@ uniform mat4 u_model;
 
 void main()
 {
-    mat4 skin =
-        aWeights.x * u_jointMatrices[aJoints.x] +
-        aWeights.y * u_jointMatrices[aJoints.y] +
-        aWeights.z * u_jointMatrices[aJoints.z] +
-        aWeights.w * u_jointMatrices[aJoints.w];
+    mat4 skin = aWeights.x * u_jointMatrices[aJoints.x];
+    if (aWeights.y > 0.0) {
+        skin += aWeights.y * u_jointMatrices[aJoints.y];
+    }
+    if (aWeights.z > 0.0) {
+        skin += aWeights.z * u_jointMatrices[aJoints.z];
+    }
+    if (aWeights.w > 0.0) {
+        skin += aWeights.w * u_jointMatrices[aJoints.w];
+    }
     casterUV = vec2(0.0);
     gl_Position = u_lightSpaceMatrix * (u_model * (skin * vec4(aPos, 1.0)));
 }
@@ -26,14 +31,26 @@ void main()
 #ifndef LUMIN_BODY_CASTER
 layout (location = 2) in vec2 aUV;
 layout (location = 3) in mat4 aInstanceMatrix;
+layout (location = 8) in vec4 aWind; // normalized trunk, branch, flutter, phase
 out vec2 casterUV;
 uniform mat4 u_lightSpaceMatrix;
 uniform float u_time = 0.0;
 uniform float u_windStrength = 0.0;
+uniform bool u_hasWind = false;
 
 vec3 windSway(vec3 base, float t)
 {
     if (u_windStrength <= 0.0) return base;
+    if (u_hasWind) {
+        // Sample one gust at the instance origin so an R-only tuft bends together.
+        float gust = dot(aInstanceMatrix[3].xz, vec2(0.15, 0.13));
+        float branch = gust + aWind.a * 6.28318530718;
+        float bend = 0.060 * aWind.r * sin(t * 1.3 + gust);
+        float sway = 0.018 * aWind.g * sin(t * 2.7 + branch);
+        float flutter = 0.007 * aWind.b * sin(t * 10.1 + branch);
+        base.xz += vec2(1.0, 0.6) * ((bend + sway + flutter) * u_windStrength);
+        return base;
+    }
     float swayHeight = max(aPos.y, 0.0);
     float phase = base.x * 0.15 + base.z * 0.13;
     float sway = (sin(t * 1.3 + phase) * 0.06 +

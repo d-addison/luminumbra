@@ -92,7 +92,8 @@ class CaptureValidationTest(unittest.TestCase):
         self.capture['profile'] = 'static-perspective-oit-v2'
         self.pin()
         self.refuse('resource set')
-        for name in ('glass_oit.vert', 'glass_oit.frag', 'volumetric_lighting.vert', 'glass_oit_resolve.frag'):
+        for name in ('glass_oit.vert', 'glass_oit.frag', 'volumetric_lighting.vert', 'glass_oit_resolve.frag',
+                          'prop_variation.glsl', 'static_wear.glsl'):
             self.capture['resources'][name] = '7'*64
         self.pin()
         self.assertTrue(self.check()['passed'])

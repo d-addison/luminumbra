@@ -46,7 +46,7 @@ void GroundDecalPass::update_scent(const ScentFieldRenderMirror& mirror) {
     m_draw.update_scent(mirror);
 }
 
-void GroundDecalPass::execute(const RenderContext& ctx) {
+void GroundDecalPass::execute(const RenderContext& ctx, bool traces) {
     LUMIN_PROFILE_ZONE_N("GL GroundDecalPass.execute");
     if (!active() || !m_shader || !m_shader->IsValid())
         return;
@@ -58,7 +58,7 @@ void GroundDecalPass::execute(const RenderContext& ctx) {
 
     Shader* draw_shader = m_shader.get();
     std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;
-    auto draw = m_draw.prepare(ctx, draw_shader->handle(), diagnostic_attachment);
+    auto draw = m_draw.prepare(ctx, draw_shader->handle(), diagnostic_attachment, traces);
     if (!draw.has_value())
         return;
     if (auto* capture = GBufferDiagnosticCapture::Current()) {
@@ -77,16 +77,22 @@ void GroundDecalPass::execute(const RenderContext& ctx) {
         draw_shader->setVec2("u_scentWorldOrigin", m_draw.origin());
         draw_shader->setFloat("u_scentInvWorldSpan", m_draw.inverse_span());
         draw_shader->setFloat("u_scentScale", m_scent_scale);
+        draw_shader->setInt("u_traceMode", traces ? 1 : 0);
 
         if (auto* capture = GBufferDiagnosticCapture::Current()) {
-            capture->write_current({.mesh_path = {},
-                                    .shader_variant = "scent_decal",
-                                    .chunk = {},
-                                    .lod = 0,
-                                    .ownership = DiagnosticOwnership::Live,
-                                    .pass = DiagnosticPass::Forward,
-                                    .provenance = DiagnosticProvenance::Mesh,
-                                    .generated_mesh = "scent-decal/fullscreen-triangle"});
+            DiagnosticSubmission submission{.mesh_path = {},
+                                            .shader_variant = "scent_decal",
+                                            .chunk = {},
+                                            .lod = 0,
+                                            .ownership = DiagnosticOwnership::Live,
+                                            .pass = DiagnosticPass::Forward,
+                                            .provenance = DiagnosticProvenance::Mesh,
+                                            .generated_mesh = "scent-decal/fullscreen-triangle"};
+            if (traces) {
+                submission.shader_variant = "ground_traces";
+                submission.generated_mesh = "trace-decal/fullscreen-triangle";
+            }
+            capture->write_current(submission);
         }
     };
     draw->write = Rhi::ParameterWriter(write);

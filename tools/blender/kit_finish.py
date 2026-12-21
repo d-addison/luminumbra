@@ -9,7 +9,11 @@ import struct
 import zlib
 
 CLASS_KEY = "luminumbra_material_class"
-TABLE = json.loads(Path(__file__).with_name("kit_finish.json").read_bytes())
+BASIS = "KHR_texture_basisu"
+DIRECT = "EXT_luminumbra_texture_bc"
+_table = Path(__file__).with_name("kit_finish.json")
+TABLE = json.loads(__loader__.get_data(str(_table))
+                   if hasattr(globals().get("__loader__"), "archive") else _table.read_bytes())
 
 
 def extensions(document):
@@ -101,6 +105,18 @@ def lookup(doc, key, index):
     return items[index]
 
 
+def embedded(validator, source, mime):
+    doc = validator.document
+    image = lookup(doc, "images", source)
+    require("uri" not in image and image.get("mimeType") == mime, f"expected embedded {mime}")
+    view = lookup(doc, "bufferViews", image.get("bufferView"))
+    start, length = view.get("byteOffset", 0), view.get("byteLength")
+    require(view.get("buffer") == 0 and type(start) is int and type(length) is int
+            and start >= 0 and length > 0 and start + length <= len(validator.binary),
+            "invalid image buffer view")
+    return validator.binary[start:start + length]
+
+
 def wrap(i, size, mode):
     if mode == 33071:
         return min(size - 1, max(0, i))
@@ -119,19 +135,10 @@ class Texture:
         sampler = lookup(doc, "samplers", texture["sampler"]) if "sampler" in texture else {}
         self.s, self.t = sampler.get("wrapS", 10497), sampler.get("wrapT", 10497)
         require(all(v in (33071, 33648, 10497) for v in (self.s, self.t)), "invalid wrap mode")
-        if info["index"] in validator.basis_images:
-            self.width, self.height, self.channels, self.pixels = validator.basis_images[info["index"]]
-            self.used = bytearray(self.width * self.height)
-            self.grid = (self.attribute, self.width, self.height, self.s, self.t)
-            return
-        image = lookup(doc, "images", texture.get("source"))
-        require("uri" not in image and image.get("mimeType") == "image/png", "expected embedded PNG")
-        view = lookup(doc, "bufferViews", image.get("bufferView"))
-        start, length = view.get("byteOffset", 0), view.get("byteLength")
-        require(view.get("buffer") == 0 and type(start) is int and type(length) is int
-                and start >= 0 and length > 0 and start + length <= len(validator.binary),
-                "invalid image buffer view")
-        self.width, self.height, self.channels, self.pixels = png(validator.binary[start:start + length])
+        decoded = validator.ktx_images.get(info["index"])
+        if decoded is None:
+            decoded = png(embedded(validator, texture.get("source"), "image/png"))
+        self.width, self.height, self.channels, self.pixels = decoded
         self.used = bytearray(self.width * self.height)
         self.grid = (self.attribute, self.width, self.height, self.s, self.t)
 

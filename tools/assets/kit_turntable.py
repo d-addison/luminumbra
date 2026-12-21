@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -62,11 +63,10 @@ def prepare(doc):
     for i, material in enumerate(materials):
         key = f"material{i}"
         name = material.get("name", key)
-        if material.get("alphaMode") == "BLEND":
-            raise ValueError(f"{name}: glass requires mesh OIT, cannot substitute an opaque draw")
         extras = material.get("extras")
         extras = extras if isinstance(extras, dict) else {}
-        finish = extras.get(kit_finish.CLASS_KEY, kit_finish.TABLE["default"])
+        default = "glass" if material.get("alphaMode") == "BLEND" else kit_finish.TABLE["default"]
+        finish = extras.get(kit_finish.CLASS_KEY, default)
         roughness = material.get("pbrMetallicRoughness", {}).get("roughnessFactor", 1)
         result[key] = {"name": name, "index": i, "finish": finish, "roughness_factor": roughness}
         material["extras"] = {**extras, "luminumbra.material_id": key}
@@ -100,6 +100,17 @@ def compile_prefab(work, processor, doc, binary):
 
 
 def check_response(material):
+    if material["finish"] == "glass":
+        transmission = material.get("glass_transmission_rgb")
+        delta = material.get("glass_rendered_delta")
+        # Allow quantization error when the RGB slopes are recovered from 8-bit captures.
+        if (not isinstance(transmission, list) or len(transmission) != 3
+                or not all(type(v) in (int, float) and math.isfinite(v) and -.05 <= v <= 1.05
+                           for v in transmission)
+                or type(delta) not in (int, float) or not math.isfinite(delta)
+                or not 1 / 255 < delta <= 1):
+            raise ValueError(f"{material['name']}: missing glass response")
+        return
     peak, off = material["specular_peak"], material["specular_off_axis"]
     # Even fully rough GGX retains a broad lobe. Glossy metals concentrate
     # considerably more energy at the mirror angle.
@@ -112,6 +123,84 @@ def check_response(material):
         raise ValueError(f"{material['name']}: excessive matte highlight")
 
 
+def run_renderer(label, command):
+    env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe",
+               MESA_LOADER_DRIVER_OVERRIDE="swrast", __GLX_VENDOR_LIBRARY_NAME="mesa",
+               LP_NUM_THREADS="2", MESA_GLTHREAD="false", XDG_SESSION_TYPE="x11")
+    env.pop("WAYLAND_DISPLAY", None)
+    if not env.get("DISPLAY"):
+        command[:0] = ["xvfb-run", "-a", "-s", "-screen 0 1280x720x24 -noreset"]
+    # xvfb-run combines diagnostics and stdout on some distributions.
+    run = subprocess.run(command, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    if run.returncode:
+        raise ValueError(f"{label}: capture exited {run.returncode}: {run.stdout.strip()}")
+
+
+def compare_part(source, work, previews, processor, renderer, part, levels):
+    """Use the verified LOD0 sphere for every camera, including displaced candidates."""
+    rows = []
+    bindings = {}
+    with (work / levels[0]["mesh"]).open("rb") as mesh:
+        sphere = struct.unpack_from("<4f", mesh.read(28), 12)
+    for level in levels:
+        row = level.copy()
+        rows.append(row)
+        if row["generated"]:
+            row["draws"] = [{**draw, **bindings[draw["material"]]} for draw in row["draws"]]
+            continue
+        doc, binary = validate_glb.parse_glb_bytes(
+            (source / row["material_glb"]).read_bytes(), kit=True, processor=processor,
+            json_loader=contracts.parse_json)
+        # The static prefab profile renders at rest, with no wind or response stream.
+        for mesh in doc["meshes"]:
+            for primitive in mesh["primitives"]:
+                for name in ("_WIND", "COLOR_0", "TANGENT"):
+                    primitive["attributes"].pop(name, None)
+        original_count = len(doc.get("materials", ()))
+        materials = prepare(doc)
+        if row["level"] == 0:
+            for key, material in materials.items():
+                index = material["index"]
+                pbr = doc["materials"][index].get("pbrMetallicRoughness", {})
+                # The kit compiler bakes the base colour UV transform into LMSH.
+                extensions = pbr.get("baseColorTexture", {}).get("extensions", {})
+                bindings[index if index < original_count else -1] = dict(
+                    material_id=key, baked_uv="KHR_texture_transform" in extensions)
+        project = previews / str(row["level"])
+        project.mkdir()
+        generation, digest = compile_prefab(project, processor, doc, binary)
+        row["prefab"] = dict(project=str(project.resolve()), generation=generation, digest=digest)
+    contracts.atomic_json(work / "visual-input.json", dict(sphere=sphere, rows=rows))
+    run_renderer(part, [renderer, "--lod", library.ROOT, work])
+    result = contracts.parse_json((work / "visual-output.json").read_bytes())
+    if ([r["level"] for r in result["levels"]] != [r["level"] for r in levels[1:]]
+            or any(len(r["views"]) != 8 for r in result["levels"])):
+        raise ValueError(f"{part}: incomplete LOD visual report")
+    return result
+
+
+def compare_lods(source, work, processor, renderer, compiled, output):
+    parts = {}
+    failures = []
+    for part, levels in sorted(compiled["parts"].items()):
+        with tempfile.TemporaryDirectory(dir=work) as previews:
+            result = compare_part(source, work, Path(previews), processor, renderer, part, levels)
+        parts[part] = result
+        for row in result["levels"]:
+            if row["passed"] is not True:
+                failures.append(f"{part} LOD{row['level']} view {row['worst_view']}: "
+                                f"silhouette {row['silhouette_px']} px (limit {result['pixel_limit']}), "
+                                f"RGB MAE {row['rgb_mae']:.3f} (limit {result['rgb_mae_limit']}), "
+                                f"reference pixels {sum(v['reference_pixels'] for v in row['views'])}")
+    report = dict(schema="luminumbra.kit_lod_visual.v1", kit_id=compiled["kit_id"],
+                  asset_kit_sha256=compiled["asset_kit_sha256"], parts=parts, passed=not failures)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    contracts.atomic_json(output, report)
+    if failures:
+        raise ValueError(f"LOD visual regression ({output}): " + ", ".join(failures))
+
+
 def capture(path, output, processor, renderer):
     try:
         doc, binary = read_source(path)
@@ -119,18 +208,7 @@ def capture(path, output, processor, renderer):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
             generation, digest = compile_prefab(work, processor, doc, binary)
-            env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe",
-                       MESA_LOADER_DRIVER_OVERRIDE="swrast", __GLX_VENDOR_LIBRARY_NAME="mesa",
-                       LP_NUM_THREADS="2", MESA_GLTHREAD="false", XDG_SESSION_TYPE="x11")
-            env.pop("WAYLAND_DISPLAY", None)
-            command = [renderer, library.ROOT, work, generation, digest]
-            if not env.get("DISPLAY"):
-                command[:0] = ["xvfb-run", "-a", "-s", "-screen 0 1280x720x24 -noreset"]
-            # xvfb-run combines diagnostics and stdout on some distributions.
-            run = subprocess.run(command, env=env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True)
-            if run.returncode:
-                raise ValueError(f"{path.name}: capture exited {run.returncode}: {run.stdout.strip()}")
+            run_renderer(path.name, [renderer, library.ROOT, work, generation, digest])
             result = contracts.parse_json((work / "capture.json").read_bytes())
             pixels = (work / "frames.rgb").read_bytes()
     except contracts.Refusal as error:
@@ -149,13 +227,13 @@ def capture(path, output, processor, renderer):
             raise ValueError(f"{path.name}: insufficient frame coverage in {rig}")
     responses = result.pop("responses")
     result["materials"] = []
+    if not responses or set(responses) - materials.keys():
+        raise ValueError("missing material binding")
     for key, source in materials.items():
         if key in responses:
-            material = {**source, **responses[key]}
+            material = {**responses[key], **source}
             check_response(material)
             result["materials"].append(material)
-    if not responses or len(result["materials"]) != len(responses):
-        raise ValueError("missing material binding")
     output.mkdir(parents=True, exist_ok=True)
     for index, (frame, (rig, elevation, azimuth)) in enumerate(zip(frames, VIEWS, strict=True)):
         frame["file"] = f"{rig}-{elevation}-{azimuth:03d}.png"

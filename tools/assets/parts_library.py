@@ -26,7 +26,7 @@ import kit_lods
 import asset_kit
 from luminumbra_author.contracts import file_digest, parse_json
 from luminumbra_author.formats import clip_info, mesh_info
-from validate_glb import Validator, parse_glb_bytes, report_for_path
+from validate_glb import Validator, parse_glb_bytes, report_for_path, validate_wind_lods
 
 LIBRARY = ROOT / "parts-library"
 # Production kits are game content and ship as luminumbra-game releases. Only
@@ -265,7 +265,31 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
 TEXTURE_BYTES = ("source_bytes", "ktx2_bytes", "rgba8_bytes", "desktop_bytes")
 
 
-def texture_counts(output):
+def check_direct_textures(index, expected):
+    # The sidecar and its index can agree even if a processor re-encoded the PNG.
+    # Compare each material slot to the image hashed during GLB admission.
+    bindings = index.get("bindings")
+    if not isinstance(bindings, list):
+        raise ValueError("missing direct BC bindings")
+    selected = {}
+    for binding in bindings:
+        if (not isinstance(binding, dict) or type(binding.get("material")) is not int
+                or not isinstance(binding.get("role"), str) or type(binding.get("map")) is not int
+                or not 0 <= binding["map"] < len(index["maps"])):
+            raise ValueError("invalid direct BC binding")
+        key = binding["material"], binding["role"]
+        if key in selected:
+            raise ValueError("duplicate direct BC binding")
+        selected[key] = index["maps"][binding["map"]]
+    fields = ("image", "kind", "source_bytes", "sha256")
+    for source in expected:
+        row = selected.get((source["material"], source["role"]))
+        if (not row or row["ktx2_bytes"] != source["source_bytes"]
+                or any(row.get(field) != source[field] for field in fields)):
+            raise ValueError("compiled direct BC texture differs from embedded source")
+
+
+def texture_counts(output, direct=()):
     index = parse_json(Path(f"{output}.textures.json").read_bytes())
     if (not isinstance(index, dict) or index.get("schema") != "luminumbra.kit_textures.v1"
             or not isinstance(index.get("maps"), list)):
@@ -284,11 +308,14 @@ def texture_counts(output):
             if key != "source_bytes" or row["image"] not in sources:
                 totals[key] += row[key]
         sources.add(row["image"])
+    if direct:
+        check_direct_textures(index, direct)
     return totals
 
 
 def validate_parts(kit, directory, processor, library=None):
     profiles = {}
+    wind_glbs = set()
     for name in kit.members:
         if name == MANIFEST:
             continue
@@ -296,14 +323,26 @@ def validate_parts(kit, directory, processor, library=None):
         report, status = report_for_path(directory / name, profile=profile, matlib=library, processor=processor)
         if status:
             raise ValueError(f"{name}: {report['findings']}")
-        if name in kit.morphs:
-            profiles[name] = "morph", None
-        else:
-            profiles[name] = report["profile"], report.get("finishes")
+        if report.get("wind"):
+            wind_glbs.add(name)
+        detected = "morph" if name in kit.morphs else report["profile"]
+        profiles[name] = (detected, report.get("finishes"), report.get("direct_textures"),
+                          report.get("body"))
+    if wind_glbs:
+        validate_wind_lods(parse_json((directory / MANIFEST).read_bytes())["parts"], wind_glbs)
     return profiles
 
 
-def admit(kit, directory, checker, processor, library_args=None):
+def admit(kit, directory, checker, processor, library_args=None, *, strict=False,
+          renderer=None, lod_reports=None):
+    manifest = parse_json((directory / MANIFEST).read_bytes())
+    # Only apply the migration gate to the requested bundle. A legacy kit
+    # elsewhere in the reviewed catalog must not block a strict v2 import.
+    if strict:
+        materials = None
+        if manifest["schema"] == asset_kit.SCHEMA_V2:
+            materials = asset_kit.material_ids(ROOT / "data/common/physical_materials.json")
+        asset_kit.load_manifest(manifest, strict=True, materials=materials)
     library = None
     options = []
     if library_args:
@@ -313,9 +352,15 @@ def admit(kit, directory, checker, processor, library_args=None):
         options = ["--matlib", *library_args]
     profiles = validate_parts(kit, directory, processor, library)
 
-    manifest = parse_json((directory / MANIFEST).read_bytes())
     compiled = None
-    if manifest["schema"] == "luminumbra.asset_kit.v2":
+    totals = dict.fromkeys(TEXTURE_BYTES, 0)
+
+    def count_maps(output, direct):
+        for key, count in texture_counts(output, direct).items():
+            totals[key] += count
+
+    if (manifest["schema"] == asset_kit.SCHEMA_V2
+            and all(part["kind"] == "prop" for part in manifest["parts"])):
         # Standalone prop bundles use LoadAssetKit and its canonical manifest
         # pin. The processor compiles all render levels in one clean directory.
         if kit.part_sound is not None:
@@ -327,10 +372,33 @@ def admit(kit, directory, checker, processor, library_args=None):
                 subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
                                 ROOT / "data/common/physical_materials.json"], check=True)
                 compiled = kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
+                if renderer is not None:
+                    from kit_turntable import compare_lods
+                    reports = lod_reports if lod_reports is not None else directory.parent / "lod-reports"
+                    compare_lods(directory, Path(work), processor, renderer, compiled,
+                                 reports / f"{kit.name}.json")
+                for levels in compiled["parts"].values():
+                    for level in levels:
+                        if not level["generated"]:
+                            _, _, direct, _ = profiles[level["material_glb"]]
+                            if direct:
+                                count_maps(Path(work) / level["mesh"], direct)
             # Fracture GLBs still go through individual compilation and readback.
             for part in manifest["parts"]:
                 for lod in part["lods"]:
                     profiles.pop(lod["glb"], None)
+        else:
+            # Mixed and morph-only deliveries bypass the static LOD compiler.
+            from kit_geometry import indexed_triangles, texture_edge
+            measurements = {}
+            for part in manifest["parts"]:
+                for lod in part["lods"]:
+                    name = lod["glb"]
+                    if name not in measurements:
+                        doc, data = parse_glb_bytes((directory / name).read_bytes(), kit=True,
+                                                    processor=processor)
+                        measurements[name] = indexed_triangles(doc), texture_edge(doc, data)
+                    asset_kit.check_detail(part, lod["level"], *measurements[name])
     else:
         if checker is None:
             raise ValueError("Atlas admission requires --checker world_content_kit_test")
@@ -338,8 +406,9 @@ def admit(kit, directory, checker, processor, library_args=None):
         if kit.part_sound is not None:
             command.extend(kit.part_sound)
         subprocess.run(command, check=True)
-    totals = dict.fromkeys(TEXTURE_BYTES, 0)
-    for name, (profile, finishes) in profiles.items():
+    # Mixed morph bundles compile static members individually.
+    tails = {lod["glb"] for part in manifest.get("parts", ()) for lod in part["lods"] if lod["level"] == 4}
+    for name, (profile, finishes, direct, body) in profiles.items():
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.
         with tempfile.TemporaryDirectory(dir=directory.parent) as work:
@@ -353,14 +422,19 @@ def admit(kit, directory, checker, processor, library_args=None):
                     expected, _ = lmor(Validator(source, *decoded, "morph"))
                     if file_digest(output) != expected:
                         raise ValueError("compiled morph digest mismatch")
+                    if direct:
+                        count_maps(output, direct)
                     print(f"{name}: LMOR")
                     continue
                 info = mesh_info(output.read_bytes())
+                if info.get("body") != body:
+                    raise ValueError("compiled body role or triangle chain differs from source")
+                if name in tails and not 1 <= info["triangles"] <= asset_kit.LOD4_MAX_TRIANGLES:
+                    raise ValueError(f"{name}: LOD4 triangle budget")
                 # Library-bound parts sample shared tiles and write no texture index.
-                if library is None or Path(f"{output}.textures.json").exists():
-                    for key, count in texture_counts(output).items():
-                        totals[key] += count
-                if info["format"] not in {"static": ("LMSH", "LMS3", "LMS4"), "skinned": ("LMS2",)}[profile]:
+                if direct or library is None or Path(f"{output}.textures.json").exists():
+                    count_maps(output, direct)
+                if info["format"] not in {"static": ("LMSH", "LMS3", "LMS4", "LMS5"), "skinned": ("LMS2",)}[profile]:
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
                     clip_info(clip.read_bytes(), info["joint_ids"])
@@ -392,10 +466,15 @@ def main():
         command.add_argument("--archive", type=Path, help="verify a local ZIP even on cache hits")
         command.add_argument("--offline", action="store_true")
         if action == "admit":
+            command.add_argument("--strict", action="store_true", help="reject small species groups")
             command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
             command.add_argument("--checker", type=Path, help="world_content_kit_test binary, required for Atlas")
+            command.add_argument("--renderer", type=Path, help="gate static LOD chains with kit_turntable")
+            command.add_argument("--lod-reports", type=Path, help="directory for LOD visual reports")
         command.add_argument("--processor", type=Path, required=action == "admit", help="asset_processor binary")
     args = parser.parse_args()
+    if args.action == "admit" and args.lod_reports and not args.renderer:
+        parser.error("--lod-reports requires --renderer")
     if args.action == "pack":
         pack(args.source, args.output)
         print(f"{args.output.name} {args.output.stat().st_size} {file_digest(args.output)}")
@@ -411,7 +490,8 @@ def main():
                           processor=args.processor)
         print(f"Verified {name} at {directory}", flush=True)
         if args.action == "admit":
-            compiled = admit(kit, directory, args.checker, args.processor, args.matlib)
+            compiled = admit(kit, directory, args.checker, args.processor, args.matlib,
+                             strict=args.strict, renderer=args.renderer, lod_reports=args.lod_reports)
             if compiled is not None:
                 print(json.dumps(compiled, sort_keys=True, separators=(",", ":")))
 
