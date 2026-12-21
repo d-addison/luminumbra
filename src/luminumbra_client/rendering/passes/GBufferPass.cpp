@@ -59,6 +59,7 @@
 #include <utility> // std::pair for the LOD-resolve helper return
 
 #include "luminumbra_common/animation/AnimationRuntime.h"
+#include "luminumbra_common/animation/SkinLod.h"
 
 namespace Luminumbra::Rendering {
 
@@ -281,8 +282,15 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
             !PlanBodyDraw(*m_bodyFrame, BodyPass::Shadow, mesh->jointCount, mesh->indexCount)
                  .palette.empty() &&
             m_bodyFrame->palette.size() * sizeof(float) <= m_palette.capacity_bytes()) {
-            if (m_bodyShader->IsValid())
+            if (m_bodyShader->IsValid()) {
                 m_bodyCaster = mesh;
+                m_bodyCasterLevel =
+                    ctx.camera
+                        ? luminumbra::animation::SelectSkinLod(
+                              glm::distance(ctx.camera->Position, glm::vec3(m_bodyFrame->model[3])),
+                              mesh->skinLods.size())
+                        : 0;
+            }
         }
     }
     if (!ctx.camera || ctx.frozen_replay)
@@ -2090,11 +2098,42 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 .count();
 }
 
+namespace {
+
+// Only full-mesh draws may change topology. The first-person interior range is
+// authored against LOD0 and stays on that mesh.
+const Mesh*
+SkinDrawMesh(const Mesh* base, size_t level, BodyDrawPlan& plan, std::vector<float>& reduced) {
+    if (level > base->skinLods.size() ||
+        plan.palette.size() != static_cast<size_t>(base->jointCount) * 16) {
+        return nullptr;
+    }
+    if (!level) {
+        return base;
+    }
+    const auto* lod = base->skinLods[level - 1].get();
+    if (!luminumbra::animation::GatherSkinPalette(plan.palette, lod->jointSlots, reduced)) {
+        return nullptr;
+    }
+    plan.palette = reduced;
+    plan.ranges = {};
+    plan.ranges.front() = {0, lod->indexCount};
+    return lod;
+}
+
+} // namespace
+
 void GBufferPass::draw_shadow_casters(const glm::mat4& light_space) {
-    if (!m_bodyCaster || !m_bodyShader)
+    if (!m_bodyCaster || !m_bodyShader) {
         return;
-    const auto plan = PlanBodyDraw(
+    }
+    auto plan = PlanBodyDraw(
         *m_bodyFrame, BodyPass::Shadow, m_bodyCaster->jointCount, m_bodyCaster->indexCount);
+    std::vector<float> reduced;
+    const auto* caster = SkinDrawMesh(m_bodyCaster, m_bodyCasterLevel, plan, reduced);
+    if (!caster) {
+        return;
+    }
     std::array<Rhi::IndexRange, plan.ranges.size()> ranges;
     std::ranges::transform(plan.ranges, ranges.begin(), [](const BodyIndexRange& range) {
         return Rhi::IndexRange{range.first, range.count};
@@ -2104,10 +2143,10 @@ void GBufferPass::draw_shadow_casters(const glm::mat4& light_space) {
     // palette that already fits, so the shared upload never grows here.
     const auto& model = m_bodyFrame->model;
     (void)Rhi::current_device().graphics().draw_skinned_caster({m_bodyShader->handle(),
-                                                                m_bodyCaster->geometry(),
+                                                                caster->geometry(),
                                                                 m_palette.handle(),
-                                                                m_bodyCaster->indexCount,
-                                                                m_bodyCaster->jointCount,
+                                                                caster->indexCount,
+                                                                caster->jointCount,
                                                                 plan.palette,
                                                                 light_space,
                                                                 model,
@@ -2191,17 +2230,18 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
     SetSpecularAntialiasing(*shader, m_specular_aa);
 
+    std::vector<float> reduced;
     for (auto entity : view) {
         auto const& transform = view.get<const Components::TransformComponent>(entity);
         auto const& mesh_info = view.get<const Components::SkinnedMeshComponent>(entity);
         auto const& player = view.get<const anim::AnimationPlayerComponent>(entity);
 
-        Mesh* mesh = lookup_mesh(mesh_info.meshPath, true, ctx.frozen_replay, input.root_path);
-        if (!mesh || mesh->jointCount == 0)
+        const Mesh* mesh =
+            lookup_mesh(mesh_info.meshPath, true, ctx.frozen_replay, input.root_path);
+        if (!mesh || mesh->jointCount == 0) {
             continue;
+        }
 
-        // Skip actors whose current pose belongs to a different skeleton.
-        const std::size_t expected_floats = static_cast<std::size_t>(mesh->jointCount) * 16u;
         const bool body = m_bodyFrame && entity == m_bodyOwner;
         BodyDrawPlan plan;
         if (body) {
@@ -2210,20 +2250,30 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             plan.palette = player.palette;
             plan.ranges.front() = {0, mesh->indexCount};
         }
-        if (plan.palette.size() != expected_floats)
-            continue;
 
         glm::mat4 model = glm::translate(glm::mat4(1.0f), transform.position);
         model *= glm::mat4_cast(transform.rotation);
         model = glm::scale(model, transform.scale);
-        if (body)
+        if (body) {
             model = m_bodyFrame->model;
+        }
         // Bind-pose bounds share the draw's complete model transform, with
         // the existing animation-sway padding applied to the world radius.
         if (!body &&
             InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
-                                 frustum_planes))
+                                 frustum_planes)) {
             continue;
+        }
+        const bool local = body && m_bodyPass == BodyPass::Local && !m_bodyFrame->third_person;
+        const auto level =
+            local || mesh->skinLods.empty()
+                ? 0
+                : anim::SelectSkinLod(glm::distance(camera.Position, glm::vec3(model[3])),
+                                      mesh->skinLods.size());
+        mesh = SkinDrawMesh(mesh, level, plan, reduced);
+        if (!mesh) {
+            continue;
+        }
         const auto identity = [&](Rhi::ProgramHandle) {
             if (capture) {
                 capture->write(
@@ -2233,7 +2283,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                                            ? "skinned_mesh_ladder"
                                            : "skinned_mesh",
                      .chunk = {},
-                     .lod = 0,
+                     .lod = static_cast<uint32_t>(level),
                      .ownership = DiagnosticOwnership::Live,
                      .pass = DiagnosticPass::GBuffer,
                      .provenance = DiagnosticProvenance::Mesh});

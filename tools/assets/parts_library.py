@@ -326,7 +326,8 @@ def validate_parts(kit, directory, processor, library=None):
         if report.get("wind"):
             wind_glbs.add(name)
         detected = "morph" if name in kit.morphs else report["profile"]
-        profiles[name] = detected, report.get("finishes"), report.get("direct_textures")
+        profiles[name] = (detected, report.get("finishes"), report.get("direct_textures"),
+                          report.get("body"))
     if wind_glbs:
         validate_wind_lods(parse_json((directory / MANIFEST).read_bytes())["parts"], wind_glbs)
     return profiles
@@ -370,7 +371,7 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
                 for levels in compiled["parts"].values():
                     for level in levels:
                         if not level["generated"]:
-                            _, _, direct = profiles[level["material_glb"]]
+                            _, _, direct, _ = profiles[level["material_glb"]]
                             if direct:
                                 count_maps(Path(work) / level["mesh"], direct)
             # Fracture GLBs still go through individual compilation and readback.
@@ -398,7 +399,7 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         subprocess.run(command, check=True)
     # Mixed morph bundles compile static members individually.
     tails = {lod["glb"] for part in manifest.get("parts", ()) for lod in part["lods"] if lod["level"] == 4}
-    for name, (profile, finishes, direct) in profiles.items():
+    for name, (profile, finishes, direct, body) in profiles.items():
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.
         with tempfile.TemporaryDirectory(dir=directory.parent) as work:
@@ -417,6 +418,8 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
                     print(f"{name}: LMOR")
                     continue
                 info = mesh_info(output.read_bytes())
+                if info.get("body") != body:
+                    raise ValueError("compiled body role or triangle chain differs from source")
                 if name in tails and not 1 <= info["triangles"] <= asset_kit.LOD4_MAX_TRIANGLES:
                     raise ValueError(f"{name}: LOD4 triangle budget")
                 # Library-bound parts sample shared tiles and write no texture index.

@@ -47,6 +47,8 @@ public:
     // Non-zero only for skinned (LMS2) meshes: the joint palette uploaded to
     // the skinning SSBO must carry exactly this many mat4s.
     uint32_t jointCount = 0;
+    std::vector<uint32_t> jointSlots;
+    std::vector<std::unique_ptr<Mesh>> skinLods;
     Authoring::LMeshMaterial material;
     Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
     glm::vec4 boundingSphere;    // x, y, z, radius
@@ -64,6 +66,8 @@ struct MeshPayload {
     Authoring::LMeshMaterial material;
     Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
     std::string resolvedPath;
+    std::vector<uint32_t> jointSlots;
+    std::vector<MeshPayload> skinLods;
 
     std::size_t upload_bytes() const;
 };

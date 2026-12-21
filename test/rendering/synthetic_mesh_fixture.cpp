@@ -279,10 +279,13 @@ void GenerateMissingAssets(const std::filesystem::path& root) {
 
 } // namespace
 
-void WriteTwoBoneMesh(const std::filesystem::path& path) {
+void WriteTwoBoneMesh(const std::filesystem::path& path, bool withLods) {
     using namespace luminumbra::animation;
-    constexpr Lms2Header header{
-        .vertexCount = 4, .indexCount = 6, .jointCount = 2, .boundingSphere = {4, 0, 0, 1.5f}};
+    const Lms2Header header{.version = withLods ? kLms2LodVersion : kLms2Version,
+                            .vertexCount = 4,
+                            .indexCount = 6,
+                            .jointCount = 2,
+                            .boundingSphere = {4, 0, 0, 1.5f}};
     // Different blends on the two edges make both palette entries observable.
     constexpr std::array<SkinnedVertexData, 4> vertices{{
         {{3, -1, 0}, {0, 0, 1}, {0, 0}, {0, 1, 0, 0}, {223, 32, 0, 0}},
@@ -302,6 +305,21 @@ void WriteTwoBoneMesh(const std::filesystem::path& path) {
     write(vertices);
     write(indices);
     write(joints);
+    if (withLods) {
+        write(std::to_array<uint32_t>({0, 4}));
+        const auto triangle = std::to_array<uint32_t>({0, 1, 2});
+        for (int level = 1; level <= 3; ++level) {
+            write(std::to_array<uint32_t>({1, 3, 3, 0}));
+            for (const auto index : triangle) {
+                auto vertex = vertices[index];
+                vertex.joints[0] = vertex.joints[1] = 0;
+                vertex.weights[0] = 255;
+                vertex.weights[1] = 0;
+                write(vertex);
+            }
+            write(triangle);
+        }
+    }
     file.close();
 }
 

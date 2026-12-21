@@ -253,6 +253,7 @@ add_library(asset_import_test_support STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/MorphMesh.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/BodyPalette.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/RigCompanion.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
 target_include_directories(asset_import_test_support PRIVATE ../src)
@@ -272,8 +273,7 @@ luminumbra_pin_fp_determinism(morph_asset_test)
 add_executable(client_body_kit_test
     authoring/BodyRootPath_test.cpp
     rendering/BodyPalette_test.cpp
-    ../src/luminumbra_client/app/BodyKit.cpp
-    ../src/luminumbra_common/animation/BodyPalette.cpp)
+    ../src/luminumbra_client/app/BodyKit.cpp)
 target_include_directories(client_body_kit_test PRIVATE ../src)
 target_link_libraries(client_body_kit_test PRIVATE gtest_main nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(client_body_kit_test)
