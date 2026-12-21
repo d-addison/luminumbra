@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "c74771a1d9ed7aba66bfd6476a7dc9cf2d74e8169a121a0efbae89898eeab1bf",
+  "reason": "Full-tree strict diagnostics deferred to CI strict-diagnostics matrix; local verification ran Release build, CTest unit suites, software-GL renders, and Python contract suites."
+}
