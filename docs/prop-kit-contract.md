@@ -1033,11 +1033,20 @@ role’s indices when present.
 
 ### Variety {#prop-kit-variety}
 
-Each v2 plant or tree species declares **3 to 5 distinct scatter part IDs**
-in the top-level `species_variants` object. A four-part example follows.
+Declare ordered lists of one to five distinct scatter part IDs in the v2
+`species_variants` object. Aim for three to five variants per tree and at
+least two for other scatter. The optional `tree_species` array identifies
+tree anchors. Each must occur once and resolve in the same bundle. Omitting
+the array keeps the three-variant minimum for every vegetation group.
 
 ```json
-{"species_variants": {"fern": ["fern", "fern_b", "fern_c", "fern_d"]}}
+{
+  "species_variants": {
+    "rock": ["rock", "rock_b"],
+    "oak": ["oak", "oak_b", "oak_c"]
+  },
+  "tree_species": ["oak"]
+}
 ```
 
 The key is the first part ID. Biome scatter bindings and plant profiles
@@ -1047,11 +1056,37 @@ belongs to exactly one list in its bundle. The list order is significant.
 Admission checks ownership and references before checking the content pin.
 Prop-only and surface-only manifests need no lists.
 
-The closed v1 format still admits single-part species during producer migration.
-The loader records a warning for each in `WorldContentKit::warnings`. Both
-`tools/assets/asset_kit.py` and the offline checker report these warnings.
-Use `--strict` on either checker or on `parts_library.py admit` to refuse them.
-The C++ equivalent is `KitLoadOptions::strictVariants`. V2 always enforces the limits.
+**Admission policy** comes from the caller. Both checkers default to `--admission mod`
+and report variety warnings. Use `--admission first-party` for project assets or
+`--admission official-server-list` for listed mods. Either policy rejects a kit
+with any variety finding. Release receipt checks remain independent of this choice.
+Malformed groups, unresolved references and repeated IDs always fail.
+
+| Source | Variety check |
+| --- | --- |
+| Scatter groups | At least two variants, or three for trees. A v1 scatter part counts as one. |
+| [Variation sets](@ref prop-kit-variation-sets) | Each cover key and vignette slot needs two positive weights. Canopy keys need three. |
+| All weighted pools | A part may carry at most 60% of the total, inclusive. Check a shared pool once and report each short binding separately. |
+| [Library materials](@ref prop-kit-matlib) | Enable macro tint above four distinct parts per material ID. Slots, strips, LODs and fracture meshes of a part count once across the merged kit. |
+
+Supply `--glb-dir` to `tools/assets/asset_kit.py`. It reads `variation_sets.json`
+in that directory when present. Use `--variations FILE` for a separate sidecar.
+For the offline checker, include the optional `variation_sets.json` in the delivery
+and its receipt. Supply `--matlib DIR SHA256 REGISTRY` for library references.
+Check every complete kit in a listing together. A failure in any input rejects the set.
+
+```sh
+python3 -I -B tools/blender/kit_check.py --admission official-server-list --input grove shore
+```
+
+Set `KitLoadOptions::admission` to `KitAdmission::FirstParty` or
+`KitAdmission::OfficialServerList` for the same checks in C++. Resolve
+`hasMacroTint` against the slot's pinned library and strip. An absent resolver
+counts as disabled. Mod warnings appear in `WorldContentKit::warnings`.
+`ValidateOfficialModSet` checks the currently bound pools of previously loaded
+mods. A rejected sidecar replacement preserves the previous bindings and warnings.
+The narrower `--strict` and `KitLoadOptions::strictVariants` options still reject
+undersized species groups, including legacy singletons.
 
 The renderer chooses the zero-based slot with
 `DeterministicRng::mix(seed ^ 0x56415249414E5401) % count`. The choice consumes
@@ -1145,6 +1180,7 @@ Never reassign an ID. The schema tag changes for incompatible formats.
 | `texels_per_m`, `repeat_m` | Positive density and horizontal repeat distance. Their product must match the edge within 1%. A square tile repeats at that distance on both axes. |
 | `maps` | Digests keyed by `base_color`, `normal`, `orm` and optionally `height`. Files are named `<id>.<key>.rgb8` except `<id>.height.r8`. |
 | `strips` (optional) | Makes the entry a trim sheet. Give 1–32 bands in increasing row order, each with a unique `id`, zero-based `first_row` and `rows` of at least two. Partition the entire height without gaps or overlaps. |
+| `macro_amplitude` (optional) | World-space tint strength from 0 through 0.5. A positive value enables tint for the whole tile or trim sheet without a wear bake. Zero or omission disables it. |
 
 Supply tightly packed headerless bytes, top row first, no padding. Base RGB
 is sRGB. Normal is linear tangent-space XYZ encoded as 0–255 for −1 to +1

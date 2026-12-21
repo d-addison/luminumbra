@@ -381,9 +381,14 @@ class SpeciesVariantTests(unittest.TestCase):
         return manifest
 
     def test_species_count_and_inclusive_limits(self):
-        for count in (1, 2, 6):
-            with self.subTest(count=count), self.assertRaisesRegex(ak.KitError, "oak.*3 to 5"):
+        for count in (1, 2):
+            with self.subTest(count=count), self.assertWarnsRegex(UserWarning, "oak.*3 to 5"):
                 ak.load_manifest(self.kit(count))
+            for admission in ("first-party", "official-server-list"):
+                with self.assertRaisesRegex(ak.KitError, "oak.*3 to 5"):
+                    ak.load_manifest(self.kit(count), admission=admission)
+        with self.assertRaisesRegex(ak.KitError, "oak.*1 to 5"):
+            ak.load_manifest(self.kit(6))
         for count in (3, 4, 5):
             with self.subTest(count=count), warnings.catch_warnings():
                 warnings.simplefilter("error")
@@ -411,6 +416,149 @@ class SpeciesVariantTests(unittest.TestCase):
         kit["species_variants"]["oak"].pop()
         with self.assertRaisesRegex(ak.KitError, "oak_3"):
             ak.load_manifest(kit)
+
+
+class VarietyAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "kit"
+        self.root.mkdir()
+        self.doc = SpeciesVariantTests.kit(3)
+        self.doc["parts"] = [
+            dict(self.doc["parts"][0], id=name, sound_id=f"sound_{name}", kind="surface")
+            for name in ("rock", "pebble", "sand", "soil", "stone")
+        ]
+        del self.doc["species_variants"]
+        for name in self.doc["glbs"]:
+            write_glb(self.root / name, *make_document(skinned=False))
+        self.sidecar = ak.read_manifest(FIXTURES / "variation_sets.json")
+        self.sidecar["sets"] = self.sidecar["sets"][:1]
+        self.row = self.sidecar["sets"][0]
+        self.row.update(
+            id="rocks", pool=[dict(part="rock", weight=8), dict(part="pebble", weight=2)]
+        )
+        self.sidecar["bindings"] = {"cover": {"forest": "rocks"}}
+        self.library = None
+        self.library_args = []
+
+    def compare(self, expected):
+        glbs = {name: (self.root / name).read_bytes() for name in self.doc["glbs"]}
+        self.doc["glbs"] = {name: ak.sha256_hex(data) for name, data in glbs.items()}
+        raw = json.dumps(self.doc, sort_keys=True, separators=(",", ":")).encode()
+        (self.root / "manifest.json").write_bytes(raw)
+        if self.sidecar:
+            path = self.root / "variation_sets.json"
+            path.write_text(json.dumps(self.sidecar), encoding="utf-8")
+        for policy in ("mod", "first-party", "official-server-list"):
+            with self.subTest(policy=policy, expected=expected):
+                failed = bool(expected) and policy != "mod"
+                messages = []
+                try:
+                    kit = ak.load_manifest(self.doc, glbs, library=self.library, admission=policy,
+                                           warning_sink=messages)
+                    if self.sidecar:
+                        ak.load_variation_sets(kit, json.dumps(self.sidecar), warning_sink=messages)
+                except ak.KitError as error:
+                    self.assertTrue(failed, error)
+                    messages = str(error).splitlines()
+                else:
+                    self.assertFalse(failed, "accepted a kit with blocking variety findings")
+                self.assertEqual(messages, expected)
+                if CHECKER:
+                    command = [CHECKER, "--variety", self.root, ak.sha256_hex(raw), policy]
+                    result = subprocess.run(command + self.library_args, text=True,
+                                            capture_output=True)
+                    self.assertEqual(result.returncode, int(failed), result.stderr)
+                    self.assertEqual(result.stderr.splitlines(), messages)
+
+    def test_rock_weight_and_inclusive_limit(self):
+        self.compare(["pool rocks part rock exceeds 60% of total weight (about 80%)"])
+        command = [sys.executable, "-I", "-B", HERE / "asset_kit.py", self.root / "manifest.json",
+                   "--glb-dir", self.root, "--admission", "first-party"]
+        result = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("about 80%", result.stderr)
+        self.row["pool"][0]["weight"] = 3
+        self.compare([])
+        result = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.row["pool"][0]["weight"] = 3.01
+        self.compare(["pool rocks part rock exceeds 60% of total weight"])
+
+    def test_each_short_binding_and_shared_weight_finding(self):
+        self.sidecar["bindings"].update(canopy={"oak": "rocks"},
+                                        vignette_slots={"river": "rocks", "bank": "rocks"})
+        self.row["pool"].pop()
+        expected = [
+            "cover forest needs at least 2 positive weights",
+            "canopy oak needs at least 3 positive weights",
+            "vignette_slots bank needs at least 2 positive weights",
+            "vignette_slots river needs at least 2 positive weights",
+            "pool rocks part rock exceeds 60% of total weight (about 100%)",
+        ]
+        self.compare(expected)
+        self.row["pool"].append(dict(part="pebble", weight=0))
+        self.compare(expected)
+        self.row["pool"][1]["weight"] = 8
+        self.compare(["canopy oak needs at least 3 positive weights"])
+        self.row["pool"].append(dict(part="sand", weight=8))
+        self.compare([])
+
+    def test_tree_species(self):
+        self.sidecar = None
+        self.doc = SpeciesVariantTests.kit(2)
+        self.doc["tree_species"] = ["oak"]
+        self.compare(["species oak needs 3 to 5 variants, found 2"])
+
+    def test_non_tree_scatter(self):
+        self.sidecar = None
+        for count in (1, 2):
+            self.doc = SpeciesVariantTests.kit(count)
+            self.doc["tree_species"] = []
+            self.compare(["scatter oak needs at least 2 variants"] if count == 1 else [])
+        for invalid in (["missing"], ["oak", "oak"], "oak"):
+            self.doc["tree_species"] = invalid
+            with self.assertRaisesRegex(ak.KitError, "invalid tree_species"):
+                ak.load_manifest(self.doc)
+
+    def test_library_sharing_counts_parts_across_lods_and_strips(self):
+        import make_matlib_seed
+        import matlib
+        import test_matlib
+
+        self.sidecar = None
+        directory = self.root.parent / "library"
+        make_matlib_seed.generate(directory)
+        path = directory / "matlib.json"
+        doc = ak.read_manifest(path)
+        for amplitude in (0, 0.06):
+            doc["materials"][1]["macro_amplitude"] = amplitude
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            pin = ak.sha256_hex(path.read_bytes())
+            self.library = pin, matlib.load(directory, pin, test_matlib.REGISTRY)[1]
+            self.library_args = [directory, pin]
+            rows = [test_matlib.surface(pin, "wood_trim", strip=strip)
+                    for strip in ("rail", "bead")]
+            for name in self.doc["glbs"]:
+                test_matlib.write_part(self.root / name, rows)
+            last = self.doc["parts"].pop()
+            self.compare([])
+            self.doc["parts"].append(last)
+            reason = "material wood_trim shared by 5 parts needs macro tint"
+            self.compare([] if amplitude else [reason])
+            glbs = {name: (self.root / name).read_bytes() for name in self.doc["glbs"]}
+            parts = self.doc["parts"]
+            bundles = [
+                ak.load_manifest(dict(self.doc, parts=group, bundle=dict(index=i, count=2)),
+                                 glbs, library=self.library, admission="first-party")
+                for i, group in enumerate((parts[:2], parts[2:]))
+            ]
+            if amplitude:
+                self.assertEqual(len(ak.merge_bundles(bundles)["parts"]), 5)
+            else:
+                with self.assertRaisesRegex(ak.KitError, "wood_trim shared by 5 parts"):
+                    ak.merge_bundles(bundles)
 
 
 class VariationSetTests(unittest.TestCase):
@@ -462,7 +610,7 @@ class SchemaTests(unittest.TestCase):
 
     def test_species_arrays_have_unique_bounded_ids(self) -> None:
         ids = self.schema["properties"]["species_variants"]["additionalProperties"]
-        self.assertEqual((ids["minItems"], ids["maxItems"]), (3, 5))
+        self.assertEqual((ids["minItems"], ids["maxItems"]), (1, 5))
         self.assertTrue(ids["uniqueItems"])
         self.assertEqual(ids["items"], {"$ref": "#/$defs/id"})
 

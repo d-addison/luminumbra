@@ -304,13 +304,19 @@ def lmor(validator):
     return h.hexdigest(), bounds
 
 
-def sdk_piece(doc, binary, morph):
-    validator = Validator(Path("member.glb"), doc, binary)
+def validate_piece(doc, binary, morph, library):
+    profile = "kit" if library else "ordinary"
+    validator = Validator(Path("member.glb"), doc, binary, profile, library)
     validator.validate(static_morph=morph)
     if validator.findings:
         first = validator.findings[0]
         vertex = first["location"]["vertex"]
         raise Refusal(first["rule_id"], **({"vertex": vertex} if vertex is not None else {}))
+    return validator
+
+
+def sdk_piece(doc, binary, morph, library=None):
+    validator = validate_piece(doc, binary, morph, library)
     draws = [[] for _ in doc["meshes"]]
     budget = 64 * MIB
     for mesh, _, row in validator.mesh_primitives:
