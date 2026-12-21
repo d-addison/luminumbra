@@ -1120,6 +1120,16 @@ target_include_directories(soundscape_test PRIVATE ../include ../src)
 target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
 
+# GL-free, device-free acoustic material table and dynamic-body classification.
+add_executable(acoustic_material_table_test
+    audio/acoustic_material_table_test.cpp
+    ../src/luminumbra_client/audio/AcousticMaterialTable.cpp
+)
+target_compile_definitions(acoustic_material_table_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(acoustic_material_table_test PRIVATE ../include ../src)
+target_link_libraries(acoustic_material_table_test PRIVATE gtest_main nlohmann_json)
+luminumbra_configure_first_party_target(acoustic_material_table_test)
+
 # world-dressing placement determinism. Compiles the
 # extracted client-side WorldDressing.cpp directly (it depends only on
 # luminumbra_common's DeterministicRng / plant-genome / creature-build headers +
@@ -3427,6 +3437,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
     soundscape_test
+    acoustic_material_table_test
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).
