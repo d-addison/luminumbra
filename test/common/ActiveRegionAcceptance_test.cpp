@@ -317,8 +317,10 @@ TEST(ActiveRegionAcceptance, PropVariationLeavesAuthorityAndSaveBytesUnchanged) 
         const auto baseline =
             control.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
         const auto actual = varied.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
-        ASSERT_TRUE(baseline.capture);
-        ASSERT_TRUE(actual.capture);
+        if (!baseline.capture.has_value() || !actual.capture.has_value()) {
+            FAIL() << "missing authority capture";
+            return;
+        }
         ASSERT_FALSE(baseline.capture->composite.empty());
         EXPECT_EQ(actual.capture->composite, baseline.capture->composite);
         const auto save = fixture.path() / ("plain-" + std::to_string(seed));
