@@ -34,6 +34,7 @@
 #include "SurfaceWeatherFrame.h"
 #include "TerrainStreamRing.h"
 #include "TerrainSubmit.h"       // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TexturePool.h"
 #include "TransientTargetPool.h" // transient render-target plan + diagnostic
 #include "UploadBudget.h"
 #include "core/AssetManager.h"
@@ -414,6 +415,7 @@ public:
         size_t static_model_texture_bytes = 0;
         size_t tree_impostor_texture_bytes = 0;
         size_t estimated_vram_bytes = 0;
+        TexturePoolMeter texture_pool{};
         bool started = false;
         bool geometry_shader_ok = false;
         bool lighting_shader_ok = false;
@@ -526,6 +528,8 @@ public:
     bool apply_graphics(const luminumbra::core::ResolvedGraphics& resolved);
     // Narrow const diagnostic of the values the passes actually receive.
     GraphicsRuntimeConfig graphics_runtime_config() const;
+    void set_texture_memory(std::uint64_t capacity, bool nvx);
+    TexturePoolMeter texture_pool_meter() const;
     LodView lod_view(const Camera& camera) const;
     // Select the presented body for this view. A null frame clears the selection.
     void
@@ -1914,6 +1918,11 @@ private:
     // compute programs and volumes and reads this value through RenderContext.
     int m_volumetric_quality = kDefaultVolumetricQuality;
 
+    std::uint64_t m_texture_capacity = 0;
+    std::uint64_t m_texture_available = 0;
+    int m_texture_pool_mib = 0;
+    TexturePoolConfig m_texture_pool;
+    unsigned m_terrain_first_mip = 0;
     u32 m_terrainTextureArray = 0;
     // Per-material triplanar normal-map array. Same layer order as the
     // albedo array; layer indices come from the material LUT normal_layer

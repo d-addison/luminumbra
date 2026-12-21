@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../TexturePool.h"
 #include "../rhi/StaticDraw.h"
 #include "PassDepthState.h"
 
@@ -17,6 +18,7 @@ struct StaticDrawStats {
     std::size_t draws = 0, indices = 0;
     std::size_t uploaded_meshes = 0, uploaded_textures = 0;
     std::size_t updated_instances = 0;
+    TextureResidency residency{};
     Rhi::StaticGlass glass; // Prepared here, submitted after lighting by GlassOitPass.
 };
 
@@ -36,6 +38,8 @@ struct StaticCallerState {
     // caller the static preview host keeps the defaults.
     SpecularAntialiasing specular_aa{};
     std::uint64_t world_tick = 0;
+    TexturePoolConfig texture_pool{};
+    bool replay = false;
 };
 
 // Production material-aware static geometry stage. Draws into the existing

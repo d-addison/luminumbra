@@ -24,6 +24,8 @@ layout(binding = 6) uniform sampler2DArray u_matlibData;
 uniform int u_matlibEntry; // One-based. Zero selects the original 2D samplers.
 uniform vec2 u_matlibStrip;
 uniform sampler2D u_baseColor;
+uniform bool u_mipDebug = false;
+uniform float u_firstMip;
 uniform sampler2D u_metallicRoughness;
 uniform sampler2D u_normalMap;
 uniform sampler2D u_occlusion;
@@ -190,6 +192,13 @@ void main() {
     applySurfaceWeather(gAlbedoRoughness, worldPosition,
                         normalize(worldNormal).y * (u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0),
                         ao, u_surfaceResponse, 1.0, false);
+    if (u_mipDebug) {
+        float mip = sharedTile ? (u_matlibStrip.y < 1.0 ? 0.0
+                                                         : textureQueryLod(u_matlibBase, rawUv).x)
+                               : textureQueryLod(u_baseColor, sampleUv(0)).x;
+        float t = clamp(floor(max(mip, 0.0) + u_firstMip) / 8.0, 0.0, 1.0);
+        gAlbedoRoughness.rgb = vec3(t, 1.0 - abs(2.0 * t - 1.0), 1.0 - t);
+    }
     // The first static profile has no temporal history; its caller refuses TAAU.
     gMotionVector = vec2(0.0);
     gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor,
