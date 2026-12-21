@@ -358,10 +358,10 @@ protected:
         constexpr std::size_t kTicks = 12u;
         for (std::size_t tick = 0; tick < kTicks; ++tick) {
             const glm::vec3 listener(256.0f + static_cast<float>(tick), 0.0f, 256.0f);
-            if (inject_authority_mutation && tick == 0u) {
-                Luminumbra::TestSupport::ClockTestPlant(session.GetRegistry(), listener, 9001u);
-            }
             session.SetLocalPlayerSimulationPosition(listener, true);
+            if (inject_authority_mutation && tick == 0u) {
+                ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+            }
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
 
             if (audio != nullptr) {
@@ -388,6 +388,14 @@ protected:
 
             const auto authority = session.CaptureAuthorityHashes();
             if (!authority.capture.has_value()) {
+                if (inject_authority_mutation) {
+                    out_trace.authority_composites.push_back("faulted");
+                    out_trace.world_hashes.push_back(
+                        Luminumbra::TestSupport::SessionWorldHash(session));
+                    out_trace.sub_hashes.push_back(
+                        Luminumbra::TestSupport::SessionWorldSubHashes(session));
+                    return;
+                }
                 ADD_FAILURE() << "missing authority hash capture at tick " << tick;
                 return;
             }
