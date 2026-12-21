@@ -1,0 +1,451 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra frozen reference workloads",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "issue",
+    "parent_issue",
+    "milestone",
+    "purpose",
+    "machine",
+    "renderer",
+    "settings",
+    "capture_recipe",
+    "gpu_timings",
+    "oblique_foliage_overdraw",
+    "poses",
+    "weather",
+    "workloads"
+  ],
+  "properties": {
+    "schema": {"const": "luminumbra.reference_workloads.v1"},
+    "issue": {"type": "integer", "const": 2659},
+    "parent_issue": {"type": "integer", "const": 2246},
+    "milestone": {"type": "string", "const": "v0.8.0"},
+    "purpose": {"type": "string", "minLength": 1},
+    "machine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "os",
+        "cpu",
+        "gpu",
+        "driver",
+        "renderer_backend",
+        "compiler",
+        "build_type"
+      ],
+      "properties": {
+        "source": {"type": "string", "minLength": 1},
+        "os": {"type": "string", "minLength": 1},
+        "cpu": {"type": "string", "minLength": 1},
+        "gpu": {"type": "string", "minLength": 1},
+        "driver": {"type": "string", "minLength": 1},
+        "renderer_backend": {"const": "OpenGL"},
+        "compiler": {"type": "string", "minLength": 1},
+        "build_type": {"const": "Release"}
+      }
+    },
+    "renderer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "qualified_renderer",
+        "context",
+        "require_hardware_gl",
+        "disallow_software_gl",
+        "disallow_mesa_d3d12",
+        "disallow_synchronous_readback",
+        "required_identity_fields"
+      ],
+      "properties": {
+        "qualified_renderer": {"type": "string", "minLength": 1},
+        "context": {"const": "OpenGL 4.5 core"},
+        "require_hardware_gl": {"const": true},
+        "disallow_software_gl": {"const": true},
+        "disallow_mesa_d3d12": {"const": true},
+        "disallow_synchronous_readback": {"const": true},
+        "required_identity_fields": {
+          "type": "array",
+          "minItems": 4,
+          "uniqueItems": true,
+          "items": {"enum": ["vendor", "renderer", "version", "software"]}
+        }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "settings_schema_version",
+        "graphics",
+        "perf_profile",
+        "render_scale",
+        "framebuffer",
+        "isolation_layers",
+        "wireframe",
+        "vsync",
+        "frame_cap",
+        "hidden_window",
+        "audio",
+        "ui",
+        "no_menu_backdrop"
+      ],
+      "properties": {
+        "settings_schema_version": {"type": "integer", "const": 2},
+        "graphics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["base_preset", "preset_revision", "overrides"],
+          "properties": {
+            "base_preset": {"const": "high"},
+            "preset_revision": {"type": "integer", "const": 5},
+            "overrides": {
+              "type": "object",
+              "maxProperties": 0
+            }
+          }
+        },
+        "perf_profile": {"const": "quality"},
+        "render_scale": {"type": "number", "const": 1.0},
+        "framebuffer": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "integer", "minimum": 1, "maximum": 16384}
+        },
+        "isolation_layers": {"type": "null"},
+        "wireframe": {"const": false},
+        "vsync": {"const": false},
+        "frame_cap": {"type": "integer", "const": 0},
+        "hidden_window": {"const": true},
+        "audio": {"const": false},
+        "ui": {"const": false},
+        "no_menu_backdrop": {"const": true}
+      }
+    },
+    "capture_recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "visual_routes_source",
+        "scene_matrix_source",
+        "seed",
+        "deterministic_seed_required",
+        "fresh_world_per_endpoint",
+        "benchmark_schema",
+        "paired_runs",
+        "alternating_order",
+        "warmup_frames",
+        "measured_frames",
+        "required_flags",
+        "benchmark_arguments",
+        "pass_timing_arguments",
+        "survey_arguments",
+        "required_outputs"
+      ],
+      "properties": {
+        "visual_routes_source": {"type": "string", "minLength": 1},
+        "scene_matrix_source": {"type": "string", "minLength": 1},
+        "seed": {"type": "integer", "const": 424242},
+        "deterministic_seed_required": {"const": true},
+        "fresh_world_per_endpoint": {"const": true},
+        "benchmark_schema": {"const": "v3"},
+        "paired_runs": {"type": "integer", "minimum": 3},
+        "alternating_order": {"const": true},
+        "warmup_frames": {"type": "integer", "minimum": 1, "maximum": 18000},
+        "measured_frames": {"type": "integer", "minimum": 1, "maximum": 18000},
+        "required_flags": {
+          "type": "array",
+          "minItems": 4,
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^--[a-z0-9-]+$"}
+        },
+        "benchmark_arguments": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "pass_timing_arguments": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "survey_arguments": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "required_outputs": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "gpu_timings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "benchmark_schema",
+        "source_frame_join",
+        "require_gpu_timers_supported",
+        "disallow_missing_samples",
+        "disallow_zero_only_passes",
+        "warmup_frames",
+        "measured_frames",
+        "frame_budget_ms",
+        "required_frame_fields",
+        "required_passes",
+        "required_gpu_stages",
+        "required_statistics",
+        "pass_attribution",
+        "benchmark_validator"
+      ],
+      "properties": {
+        "benchmark_schema": {"const": "luminumbra.render_benchmark.v3"},
+        "source_frame_join": {"const": true},
+        "require_gpu_timers_supported": {"const": true},
+        "disallow_missing_samples": {"const": true},
+        "disallow_zero_only_passes": {"const": true},
+        "warmup_frames": {"type": "integer", "minimum": 1, "maximum": 18000},
+        "measured_frames": {"type": "integer", "minimum": 1, "maximum": 18000},
+        "frame_budget_ms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["p95_max", "p99_max", "max_regression_pct"],
+          "properties": {
+            "p95_max": {"type": "number", "exclusiveMinimum": 0},
+            "p99_max": {"type": "number", "exclusiveMinimum": 0},
+            "max_regression_pct": {"type": "number", "exclusiveMinimum": 0}
+          }
+        },
+        "required_frame_fields": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "required_passes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "required_gpu_stages": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "required_statistics": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "pass_attribution": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["files", "validator"],
+          "properties": {
+            "files": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"type": "string", "minLength": 1}
+            },
+            "validator": {"type": "string", "minLength": 1}
+          }
+        },
+        "benchmark_validator": {"type": "string", "minLength": 1}
+      }
+    },
+    "oblique_foliage_overdraw": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workload",
+        "endpoint_index",
+        "pose",
+        "method",
+        "targets",
+        "diagnostic_view_mode",
+        "separate_from_timing_run",
+        "recipe_doc",
+        "required_fields"
+      ],
+      "properties": {
+        "workload": {"const": "forest"},
+        "endpoint_index": {"type": "integer", "minimum": 0},
+        "pose": {"type": "string", "minLength": 1},
+        "method": {"type": "string", "minLength": 1},
+        "targets": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": {"enum": ["ground_cover", "instanced_trees"]}
+        },
+        "diagnostic_view_mode": {"type": "integer", "const": 37},
+        "separate_from_timing_run": {"const": true},
+        "recipe_doc": {"type": "string", "minLength": 1},
+        "required_fields": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "poses": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ground", "elevated", "high", "cave_air", "waterfall_0"],
+      "properties": {
+        "ground": {"$ref": "#/$defs/explicit_pose"},
+        "elevated": {"$ref": "#/$defs/explicit_pose"},
+        "high": {"$ref": "#/$defs/explicit_pose"},
+        "cave_air": {"$ref": "#/$defs/explicit_pose"},
+        "waterfall_0": {"$ref": "#/$defs/survey_pose"}
+      }
+    },
+    "weather": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clear", "rain"],
+      "properties": {
+        "clear": {"$ref": "#/$defs/weather_state"},
+        "rain": {"$ref": "#/$defs/weather_state"}
+      }
+    },
+    "workloads": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["forest", "coast", "falls", "cave"],
+      "properties": {
+        "forest": {"$ref": "#/$defs/workload"},
+        "coast": {"$ref": "#/$defs/workload"},
+        "falls": {"$ref": "#/$defs/workload"},
+        "cave": {"$ref": "#/$defs/workload"}
+      }
+    }
+  },
+  "$defs": {
+    "explicit_pose": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "pos", "yaw", "pitch", "fov"],
+      "properties": {
+        "kind": {"const": "explicit"},
+        "pos": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number"}
+        },
+        "yaw": {"type": "number"},
+        "pitch": {"type": "number", "minimum": -90, "maximum": 90},
+        "fov": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180}
+      }
+    },
+    "survey_pose": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "source",
+        "survey_label",
+        "selector",
+        "rank",
+        "target",
+        "downstream_m",
+        "up_m",
+        "fov"
+      ],
+      "properties": {
+        "kind": {"const": "survey_derived"},
+        "source": {"type": "string", "minLength": 1},
+        "survey_label": {"type": "string", "minLength": 1},
+        "selector": {"type": "string", "minLength": 1},
+        "rank": {"type": "integer", "minimum": 0},
+        "target": {"type": "string", "minLength": 1},
+        "downstream_m": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["base", "per_drop_m"],
+          "properties": {
+            "base": {"type": "number", "exclusiveMinimum": 0},
+            "per_drop_m": {"type": "number", "minimum": 0}
+          }
+        },
+        "up_m": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["base", "per_drop_m", "minimum_ground_clearance"],
+          "properties": {
+            "base": {"type": "number", "exclusiveMinimum": 0},
+            "per_drop_m": {"type": "number", "minimum": 0},
+            "minimum_ground_clearance": {"type": "number", "minimum": 0}
+          }
+        },
+        "fov": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180}
+      }
+    },
+    "weather_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "intensity"],
+      "properties": {
+        "type": {"enum": ["none", "rain", "snow", "fog", "storm"]},
+        "intensity": {"type": "number", "minimum": 0.0, "maximum": 1.0}
+      }
+    },
+    "endpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pose", "weather", "role"],
+      "properties": {
+        "pose": {"type": "string", "minLength": 1},
+        "weather": {"type": "string", "minLength": 1},
+        "role": {"type": "string", "minLength": 1},
+        "overdraw": {"type": "string", "minLength": 1},
+        "overdraw_targets": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"enum": ["ground_cover", "instanced_trees"]}
+        }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "preset",
+        "preset_revision",
+        "seed",
+        "time_of_day",
+        "source_frame_gpu_timings",
+        "oblique_foliage_overdraw",
+        "endpoints"
+      ],
+      "properties": {
+        "preset": {"type": "string", "pattern": "^[a-z0-9_-]+$"},
+        "preset_revision": {"type": "integer", "const": 9},
+        "seed": {"type": "integer", "const": 424242},
+        "time_of_day": {"type": "number", "minimum": 0.0, "exclusiveMaximum": 1.0},
+        "source_frame_gpu_timings": {"const": true},
+        "oblique_foliage_overdraw": {"type": "boolean"},
+        "endpoints": {
+          "type": "array",
+          "minItems": 3,
+          "items": {"$ref": "#/$defs/endpoint"}
+        }
+      }
+    }
+  }
+}
