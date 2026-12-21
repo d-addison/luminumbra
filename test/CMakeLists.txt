@@ -1221,6 +1221,21 @@ target_include_directories(foliage_ground_work_test PRIVATE ../src)
 target_link_libraries(foliage_ground_work_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(foliage_ground_work_test)
 
+# GL-free, game-free sample field-to-effect consumer and hygiene checks.
+add_executable(sample_field_effect_test rendering/sample_field_effect_test.cpp)
+target_compile_definitions(sample_field_effect_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(sample_field_effect_test PRIVATE ../src)
+target_link_libraries(sample_field_effect_test PRIVATE
+    gtest_main
+    Luminumbra::SimulationClock
+    Luminumbra::Fields
+)
+luminumbra_configure_first_party_target(sample_field_effect_test)
+luminumbra_pin_fp_determinism(sample_field_effect_test)
+gtest_discover_tests(sample_field_effect_test PROPERTIES LABELS "rendering" TIMEOUT 30)
+
 target_include_directories(foliage_cache_prune_test PRIVATE
 ../src
 ../src/luminumbra_client
