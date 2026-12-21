@@ -326,13 +326,15 @@ def validate_parts(kit, directory, processor, library=None):
         if report.get("wind"):
             wind_glbs.add(name)
         detected = "morph" if name in kit.morphs else report["profile"]
-        profiles[name] = detected, report.get("finishes"), report.get("direct_textures")
+        profiles[name] = (detected, report.get("finishes"), report.get("direct_textures"),
+                          report.get("body"))
     if wind_glbs:
         validate_wind_lods(parse_json((directory / MANIFEST).read_bytes())["parts"], wind_glbs)
     return profiles
 
 
-def admit(kit, directory, checker, processor, library_args=None, *, strict=False):
+def admit(kit, directory, checker, processor, library_args=None, *, strict=False,
+          renderer=None, lod_reports=None):
     manifest = parse_json((directory / MANIFEST).read_bytes())
     # Only apply the migration gate to the requested bundle. A legacy kit
     # elsewhere in the reviewed catalog must not block a strict v2 import.
@@ -367,10 +369,15 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
                 subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
                                 ROOT / "data/common/physical_materials.json"], check=True)
                 compiled = kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
+                if renderer is not None:
+                    from kit_turntable import compare_lods
+                    reports = lod_reports if lod_reports is not None else directory.parent / "lod-reports"
+                    compare_lods(directory, Path(work), processor, renderer, compiled,
+                                 reports / f"{kit.name}.json")
                 for levels in compiled["parts"].values():
                     for level in levels:
                         if not level["generated"]:
-                            _, _, direct = profiles[level["material_glb"]]
+                            _, _, direct, _ = profiles[level["material_glb"]]
                             if direct:
                                 count_maps(Path(work) / level["mesh"], direct)
             # Fracture GLBs still go through individual compilation and readback.
@@ -398,7 +405,7 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         subprocess.run(command, check=True)
     # Mixed morph bundles compile static members individually.
     tails = {lod["glb"] for part in manifest.get("parts", ()) for lod in part["lods"] if lod["level"] == 4}
-    for name, (profile, finishes, direct) in profiles.items():
+    for name, (profile, finishes, direct, body) in profiles.items():
         # A fresh directory prevents both stale output and collisions between
         # identically named LODs in different producer subdirectories.
         with tempfile.TemporaryDirectory(dir=directory.parent) as work:
@@ -417,6 +424,8 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
                     print(f"{name}: LMOR")
                     continue
                 info = mesh_info(output.read_bytes())
+                if info.get("body") != body:
+                    raise ValueError("compiled body role or triangle chain differs from source")
                 if name in tails and not 1 <= info["triangles"] <= asset_kit.LOD4_MAX_TRIANGLES:
                     raise ValueError(f"{name}: LOD4 triangle budget")
                 # Library-bound parts sample shared tiles and write no texture index.
@@ -457,8 +466,12 @@ def main():
             command.add_argument("--strict", action="store_true", help="reject legacy single-part species")
             command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
             command.add_argument("--checker", type=Path, help="world_content_kit_test binary, required for Atlas")
+            command.add_argument("--renderer", type=Path, help="gate static LOD chains with kit_turntable")
+            command.add_argument("--lod-reports", type=Path, help="directory for LOD visual reports")
         command.add_argument("--processor", type=Path, required=action == "admit", help="asset_processor binary")
     args = parser.parse_args()
+    if args.action == "admit" and args.lod_reports and not args.renderer:
+        parser.error("--lod-reports requires --renderer")
     if args.action == "pack":
         pack(args.source, args.output)
         print(f"{args.output.name} {args.output.stat().st_size} {file_digest(args.output)}")
@@ -474,7 +487,8 @@ def main():
                           processor=args.processor)
         print(f"Verified {name} at {directory}", flush=True)
         if args.action == "admit":
-            compiled = admit(kit, directory, args.checker, args.processor, args.matlib, strict=args.strict)
+            compiled = admit(kit, directory, args.checker, args.processor, args.matlib,
+                             strict=args.strict, renderer=args.renderer, lod_reports=args.lod_reports)
             if compiled is not None:
                 print(json.dumps(compiled, sort_keys=True, separators=(",", ":")))
 

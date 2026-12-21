@@ -22,6 +22,8 @@ GLB_VERSION = 2
 JSON_CHUNK = 0x4E4F534A
 BIN_CHUNK = 0x004E4942
 MAX_JOINTS_PER_SKELETON = 128
+BODY_ROLES = ("player", "npc", "large_creature", "hero_creature", "creature", "mob")
+BODY_INFLUENCES = (4, 4, 2, 1, 1)
 WEIGHT_SUM_TOLERANCE = 1.0e-4
 
 # Validation profiles. "ordinary" is the asset processor's mesh profile.
@@ -113,6 +115,11 @@ class Validator:
         self._decoded_accessors: dict[int, list[tuple[float | int, ...]]] = {}
         self._accessor_failures: set[int] = set()
         self.has_wind = False
+        self.body_role = None
+        self.body_levels = {}
+        self.body_triangles = []
+        self._body_counts = {}
+        self._scene_nodes = None
         self.mesh_primitives: list[tuple[int, int, dict[str, Any]]] = []
 
     def add(
@@ -159,6 +166,7 @@ class Validator:
         )
         skins = self.document.get("skins", [])
         skinned = bool(skins) or has_skin_attributes
+        self._body_profile(skinned)
 
         if self.profile == "kit":
             self.has_wind = any(
@@ -182,6 +190,8 @@ class Validator:
 
         if skinned:
             self._validate_skin_profile(skins)
+            if self.body_role is not None:
+                self._check_body_chain()
         elif self.profile != "morph":
             self._validate_static_scene()
         self._validate_animations(skinned, skins)
@@ -190,6 +200,59 @@ class Validator:
         if self.profile == "morph":
             self._validate_morph_document(skinned)
         return "skinned" if skinned else "static"
+
+    def _body_profile(self, skinned: bool) -> None:
+        asset = self.document.get("asset", {})
+        extras = asset.get("extras") if isinstance(asset, dict) else None
+        tagged = isinstance(extras, dict) and "body_role" in extras
+        if tagged:
+            if not skinned or extras["body_role"] not in BODY_ROLES:
+                self.add("skin.lod.role", "body_role requires a supported skinned role")
+                return
+            self.body_role = extras["body_role"]
+        meshes = self.document.get("meshes")
+        if not isinstance(meshes, list):
+            return
+        for index, mesh in enumerate(meshes):
+            fields = mesh.get("extras") if isinstance(mesh, dict) else None
+            fields = fields if isinstance(fields, dict) else {}
+            if not tagged and "body_lod" not in fields:
+                continue
+            level = fields.get("body_lod")
+            if not tagged or type(level) is not int or not 0 <= level <= 4:
+                self.add("skin.lod.level", "supply body_role and integer body_lod 0 through 4",
+                         mesh=index)
+            else:
+                self.body_levels[index] = level
+
+    def _check_body_chain(self) -> None:
+        nodes = self.document.get("nodes")
+        if not isinstance(nodes, list):
+            self.add("skin.lod.chain", "missing body instances")
+            return
+        totals = {}
+        for index, node in enumerate(nodes):
+            if self._scene_nodes is not None and index not in self._scene_nodes:
+                continue
+            mesh = node.get("mesh") if isinstance(node, dict) else None
+            if type(mesh) is int and mesh in self.body_levels:
+                level = self.body_levels[mesh]
+                totals[level] = totals.get(level, 0) + self._body_counts.get(mesh, 0)
+        small = self.body_role in ("creature", "mob")
+        cap, target = (35000, 5600) if small else (50000, 8000)
+        levels = 5 if totals.get(3, 0) > target else 4
+        if set(totals) != set(range(levels)):
+            self.add("skin.lod.chain", f"{self.body_role} requires LOD0 through LOD{levels - 1}")
+            return
+        self.body_triangles = [totals[level] for level in range(levels)]
+        previous = cap
+        for level, count in enumerate(self.body_triangles):
+            limit = cap * (100, 60, 35, 20)[level] // 100 if level < 4 else target
+            limit = min(previous, limit)
+            if not 0 < count <= limit:
+                self.add("skin.lod.triangles",
+                         f"{self.body_role} LOD{level} has {count} triangles, limit {limit}")
+            previous = count
 
     def _validate_static_scene(self) -> None:
         nodes = self.document.get("nodes", [])
@@ -446,6 +509,9 @@ class Validator:
         else:
             index_accessor = self._accessor(indices, mesh_index, primitive_index, "INDICES")
 
+        if mesh_index in self.body_levels:
+            count = self._count(index_accessor) or 0
+            self._body_counts[mesh_index] = self._body_counts.get(mesh_index, 0) + count // 3
         self._check_accessor_shape(position, "VEC3", {5126}, "POSITION", **context)
         self._check_accessor_shape(normal, "VEC3", {5126}, "NORMAL", **context)
         self._check_accessor_shape(texcoord, "VEC2", {5126}, texcoord_name, **context)
@@ -961,6 +1027,9 @@ class Validator:
                     vertex=vertex,
                     attribute="WEIGHTS_0",
                 )
+            elif sum(value > 0 for value in floats) > BODY_INFLUENCES[self.body_levels.get(mesh, 0)]:
+                self.add("skin.lod.influences", "too many positive weights for this detail level",
+                         mesh=mesh, primitive=primitive, vertex=vertex, attribute="WEIGHTS_0")
             elif abs(sum(floats) - 1.0) > WEIGHT_SUM_TOLERANCE:
                 self.add(
                     "skin.weights_normalized",
@@ -1111,6 +1180,7 @@ class Validator:
                     children = node.get("children") if isinstance(node, dict) else None
                     if isinstance(children, list):
                         pending.extend(child for child in children if isinstance(child, int))
+                self._scene_nodes = in_scene
                 if not expanded <= in_scene:
                     self.add("skin.scene", "all joint ancestors must belong to the selected scene")
         return len(expanded)
@@ -1429,6 +1499,8 @@ def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
         "validation_profile": validator.profile,
         "findings": validator.findings,
     }
+    if validator.body_role is not None:
+        report["body"] = {"role": validator.body_role, "triangles": validator.body_triangles}
     if validator.has_wind:
         report["wind"] = True
     # Check every slot when a kit uses a layered surface or authored emission.

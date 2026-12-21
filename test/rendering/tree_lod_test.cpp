@@ -14,6 +14,7 @@
 //   * Visible-triangle BUDGET: a representative scattered grove draws strictly
 //     fewer triangles with LOD on than the all-LOD0 baseline.
 
+#include "luminumbra_client/rendering/HeldItemBudget.h"
 #include "luminumbra_client/rendering/MeshLod.h"
 #include "luminumbra_client/rendering/TreeLod.h"
 
@@ -250,6 +251,62 @@ TEST(MeshLod, BiasAndPlacedHeroShiftDoNotAccumulate) {
         EXPECT_EQ(SelectMeshLod(view, d, 1, errors, 0, -1).level, 2);
         EXPECT_EQ(SelectMeshLod(view, 1000, 1, errors, 0, 0, false, true).level, 3);
     }
+}
+
+TEST(MeshLod, HeldHeroTierAndAimOnlyOverrideTheDraw) {
+    const auto low = LodPolicy::ForPreset(GraphicsPreset::Low);
+    const auto normal = LodView::FromProjection(400, 1, low);
+    const auto aiming = LodView::FromProjection(400, 2, low, true);
+    const std::array errors{0.f, 1.f, 2.f, 3.f};
+    const auto close = SelectMeshLod(normal, 1, 1, errors, 0, -1, true, true);
+    EXPECT_EQ(close.level, 1);
+    EXPECT_EQ(close.history, 0);
+    EXPECT_EQ(SelectMeshLod(normal, 1, 1, errors, 0, -1, true).level, 0);
+    const auto distantChoice = SelectMeshLod(aiming, 1000, 1, errors, 3, -1, true, true);
+    EXPECT_EQ(distantChoice.level, 0);
+    EXPECT_EQ(distantChoice.history, 3);
+    EXPECT_EQ(SelectMeshLod(aiming, 1000, 1, errors, 3, -1).level, 3);
+    const std::array<float, kStaticPropLodCount> unknown{};
+    EXPECT_EQ(SelectMeshLod(normal, 1, 1, unknown, 0, -1, true, true).level, 1);
+    EXPECT_EQ(SelectMeshLod(aiming, 1000, 1, unknown, 4, -1, true).level, 0);
+}
+
+TEST(HeldItemBudget, ExhaustsCheaperShadowsBeforeMainAndSkipsMissingLevels) {
+    HeldItemDraw hero{.triangles = {60'000, 36'000, 21'000, 12'000}, .level = 0};
+    std::array mainView{hero, hero};
+    hero.select_shadow();
+    std::array shadows{hero, hero, hero, hero};
+    const auto stats = TrimHeldItems(shadows, mainView, false);
+    for (const auto& draw : shadows) {
+        EXPECT_EQ(draw.level, 3);
+    }
+    EXPECT_EQ(stats.shadow_trimmed, 36'000u);
+    EXPECT_EQ(stats.main_trimmed, 24'000u);
+    EXPECT_EQ(stats.omitted_draws, 0u);
+    EXPECT_EQ(mainView.front().level, 1);
+    EXPECT_EQ(mainView.back().level, 0);
+    EXPECT_EQ(mainView.front().cost() + mainView.back().cost() + 4 * shadows.front().cost(),
+              144'000u);
+}
+
+TEST(HeldItemBudget, AimPreservesDetailAndOnlyOmitsDrawsWhenNecessary) {
+    const HeldItemDraw hero{.triangles = {60'000, 36'000}, .level = 0};
+    std::array mainView{hero, hero};
+    std::array shadows{hero};
+    shadows.front().select_shadow();
+    ASSERT_EQ(shadows.front().level, 1);
+    const auto stats = TrimHeldItems(shadows, mainView, true);
+    EXPECT_EQ(stats.shadow_trimmed, 36'000u);
+    EXPECT_EQ(stats.main_trimmed, 0u);
+    EXPECT_EQ(stats.omitted_draws, 1u);
+    EXPECT_EQ(shadows.front().level, -1);
+    EXPECT_EQ(mainView.front().level, 0);
+    EXPECT_EQ(mainView.back().level, 0);
+
+    std::array crowded{hero, hero, hero};
+    EXPECT_EQ(TrimHeldItems({}, crowded, true).omitted_draws, 1u);
+    EXPECT_EQ(crowded.front().level, -1);
+    EXPECT_EQ(crowded.back().level, 0);
 }
 
 TEST(MeshLod, MissingDeviationRetainsInclusiveLegacyBands) {

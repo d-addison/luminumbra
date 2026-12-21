@@ -80,6 +80,8 @@ enum class DecalQuality : std::uint8_t;
 } // namespace Luminumbra::Materials
 
 namespace Luminumbra::Rendering {
+enum class BodyPass;
+struct BodyViewFrame;
 struct Canopy;
 struct CanopySource;
 struct StaticDrawSnapshot;
@@ -274,6 +276,7 @@ public:
     };
 
     struct RenderPassFrameStats {
+        HeldItemStats held_items{};
         size_t snapshot_count = 0;
         size_t culling_hierarchy_rebuilds = 0;
         size_t culling_hierarchy_chunks = 0;
@@ -525,6 +528,9 @@ public:
     // Narrow const diagnostic of the values the passes actually receive.
     GraphicsRuntimeConfig graphics_runtime_config() const;
     LodView lod_view(const Camera& camera) const;
+    // Select the presented body for this view. A null frame clears the selection.
+    void
+    select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
 
     //   (ADDITIVE offscreen render-target redirect for the
     // create-world live preview diorama). When an offscreen target is set, the
