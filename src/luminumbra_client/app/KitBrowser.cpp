@@ -35,7 +35,7 @@ std::span<const std::uint8_t> Bytes(const std::string& bytes) {
     return {reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()};
 }
 
-WorldContentKit Admit(const fs::path& directory, const Json& pin, const fs::path& data) {
+WorldContentKit ReadPinnedKit(const fs::path& directory, const Json& pin, const fs::path& data) {
     const auto& members = pin.at("members");
     std::map<std::string, std::string> storage;
     KitGlbs glbs;
@@ -77,6 +77,38 @@ WorldContentKit Admit(const fs::path& directory, const Json& pin, const fs::path
 
 bool Digest(const std::string& text) {
     return text.size() == 64 && text.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+std::uint64_t SumBytes(std::uint64_t a, std::uint64_t b) {
+    // Even an unrepresentable request must stay over budget.
+    return a + std::min(b, UINT64_MAX - a);
+}
+
+fs::path LibraryPack(const fs::path& cache, const std::string& pin) {
+    const auto pack = cache / "matlib" / pin;
+    if (fs::is_symlink(pack.parent_path()) || fs::is_symlink(pack))
+        throw std::invalid_argument("matlib.inventory: unexpected directory link");
+    return pack;
+}
+
+void MeasureKit(BrowserKit& kit, const fs::path& cache) {
+    for (const auto& [name, usage] : kit.manifest.glbUsage) {
+        kit.glbBytes = SumBytes(kit.glbBytes, usage.glbBytes);
+        kit.textureBytes = SumBytes(kit.textureBytes, usage.textureBytes);
+    }
+    // A single linked LOD can bring in the entire shared array. Charge it once per kit.
+    std::set<std::string> packs;
+    for (const auto& [name, slots] : kit.manifest.librarySlots) {
+        for (const auto& slot : slots) {
+            if (!Digest(slot.pin))
+                throw std::invalid_argument("matlib.pin: invalid digest for " + name);
+            if (packs.insert(slot.pin).second) {
+                const auto pack = LibraryPack(cache, slot.pin);
+                const auto bytes = Rendering::MaterialLibrary::TextureBytes(pack, slot.pin);
+                kit.textureBytes = SumBytes(kit.textureBytes, bytes);
+            }
+        }
+    }
 }
 
 BrowserLod Receipt(const Json& index, const WorldContentKit& kit, const std::string& name) {
@@ -147,6 +179,30 @@ ShowFinishes(const Rendering::StaticDrawSnapshot& snapshot, const BrowserLod& lo
 }
 } // namespace
 
+bool KitResidency::Admit(const std::string& key, const BrowserKit& kit) {
+    const auto bytes = SumBytes(kit.glbBytes, kit.textureBytes);
+    ++attempted.kits;
+    attempted.bytes = SumBytes(attempted.bytes, bytes);
+    std::string reason;
+    if (loaded.kits >= maxKits)
+        reason = "kit count limit";
+    else if (bytes > maxKitBytes)
+        reason = "per-kit byte limit";
+    else if (bytes > maxBytes - loaded.bytes)
+        reason = "session byte limit";
+    if (!reason.empty()) {
+        ++refused.kits;
+        refused.bytes = SumBytes(refused.bytes, bytes);
+        diagnostics.emplace(key, "Refused " + key + " (" + kit.manifest.kitId + "): " + reason);
+        return false;
+    }
+    ++loaded.kits;
+    loaded.bytes += bytes;
+    peak.kits = std::max(peak.kits, loaded.kits);
+    peak.bytes = std::max(peak.bytes, loaded.bytes);
+    return true;
+}
+
 KitBrowser::KitBrowser(Placement callback)
     : place(std::move(callback)) {}
 
@@ -158,6 +214,9 @@ void KitBrowser::Load(const fs::path& library,
     const auto bundles = Json::parse(Read(library / "bundles.json"));
     const auto index = Json::parse(Read(cache / "index.json"));
     std::map<std::string, BrowserKit> next;
+    KitResidency report;
+    report.peak = residency.peak;
+    // Json objects use sorted keys. A refusal never displaces an earlier admission.
     for (const auto& [key, pin] : pins.items()) {
         const auto digest = bundles.at(key).at("sha256").get<std::string>();
         if (key.empty() || key.front() == '.' ||
@@ -169,30 +228,38 @@ void KitBrowser::Load(const fs::path& library,
             continue;
         if (fs::is_symlink(installed / key) || fs::is_symlink(directory))
             throw std::invalid_argument("Unexpected kit directory link");
-        auto& kit = next[key];
-        kit.manifest = Admit(directory, pin, data);
-        kit.pin = pin.at("members").at("manifest.json").at("sha256").get<std::string>();
+        BrowserKit kit;
+        try {
+            kit.manifest = ReadPinnedKit(directory, pin, data);
+            kit.pin = pin.at("members").at("manifest.json").at("sha256").get<std::string>();
+            MeasureKit(kit, cache);
+        } catch (const std::invalid_argument& error) {
+            throw std::invalid_argument("Kit " + key + ": " + error.what());
+        }
+        if (!report.Admit(key, kit))
+            continue;
         for (const auto& [id, part] : kit.manifest.parts)
             for (const auto& name : part.lodGlbs)
                 if (!kit.lods.contains(name))
                     kit.lods.emplace(name, Receipt(index, kit.manifest, name));
+        next.emplace(key, std::move(kit));
     }
     Clear();
     project = cache;
     registry = data / "physical_materials.json";
     libraries.clear();
     kits.swap(next);
+    residency = std::move(report);
 }
 
 std::shared_ptr<const Rendering::StaticDrawSnapshot>
 KitBrowser::LoadLibraryPart(const BrowserLod& lod,
                             const std::vector<KitLibrarySlot>& slots,
                             const std::optional<KitProp>& prop) {
-    const auto pack = project / "matlib" / lod.libraryPin;
+    const auto pack = LibraryPack(project, lod.libraryPin);
     const auto source = project / "parts" / lod.source;
     const auto directory = source / lod.bindings;
-    if (fs::is_symlink(pack.parent_path()) || fs::is_symlink(pack) ||
-        fs::is_symlink(source.parent_path()) || fs::is_symlink(source) || fs::is_symlink(directory))
+    if (fs::is_symlink(source.parent_path()) || fs::is_symlink(source) || fs::is_symlink(directory))
         throw std::invalid_argument("matlib.inventory: unexpected directory link");
     auto& library = libraries[lod.libraryPin];
     if (!library)
@@ -225,6 +292,9 @@ void KitBrowser::Select(const std::string& key,
                         const std::string& part,
                         std::size_t level,
                         std::uint64_t seed) {
+    const auto refusal = residency.diagnostics.find(key);
+    if (refusal != residency.diagnostics.end())
+        throw std::invalid_argument(refusal->second);
     const auto& kit = kits.at(key);
     const auto& entry = kit.manifest.parts.at(part);
     const auto& name = entry.lodGlbs.at(level);

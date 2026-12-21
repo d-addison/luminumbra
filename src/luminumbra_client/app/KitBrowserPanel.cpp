@@ -4,6 +4,7 @@
 #include "rendering/Camera.h"
 #include "rendering/RenderPipeline.h"
 
+#include <cinttypes>
 #include <cmath>
 #include <imgui.h>
 
@@ -74,10 +75,20 @@ void KitBrowserPanel::Draw() {
     try {
         if (!loaded || ImGui::Button("Reload pinned kits"))
             Load();
-        if (browser.Kits().empty()) {
+        const auto& report = browser.Residency();
+        const auto totals = [](const char* label, const KitTotals& value) {
+            ImGui::Text("%s  %zu kits  %" PRIu64 " bytes", label, value.kits, value.bytes);
+        };
+        totals("Attempted", report.attempted);
+        totals("Loaded", report.loaded);
+        totals("Refused", report.refused);
+        totals("Peak", report.peak);
+        for (const auto& [key, reason] : report.diagnostics)
+            ImGui::TextWrapped("%s", reason.c_str());
+        if (report.attempted.kits == 0) {
             ImGui::TextWrapped(
                 "Fetch a pinned bundle and run tools/assets/prepare_kit_browser.py.");
-        } else {
+        } else if (!browser.Kits().empty()) {
             if (ImGui::BeginCombo("Bundle", kit.empty() ? "Select a bundle" : kit.c_str())) {
                 for (const auto& [key, entry] : browser.Kits()) {
                     if (ImGui::Selectable(key.c_str(), kit == key)) {
@@ -94,6 +105,9 @@ void KitBrowserPanel::Draw() {
                 ImGui::Text("Kit %s  /  %zu parts",
                             bundle.manifest.kitId.c_str(),
                             bundle.manifest.parts.size());
+                ImGui::Text("GLBs  %" PRIu64 " bytes  /  Textures  %" PRIu64 " bytes",
+                            bundle.glbBytes,
+                            bundle.textureBytes);
                 bool change = false;
                 if (ImGui::BeginCombo("Part", part.empty() ? "Select a part" : part.c_str())) {
                     for (const auto& [id, entry] : bundle.manifest.parts) {

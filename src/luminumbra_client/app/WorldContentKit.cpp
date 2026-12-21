@@ -378,11 +378,9 @@ std::size_t Index(const Json& value) {
     return value.get<std::size_t>();
 }
 
-// Profile validation owns pixel decoding. Admission only needs the largest map axis.
-std::uint32_t TextureEdge(const Json& doc, Bytes binary) {
-    std::uint32_t edge = 0;
-    if (!doc.contains("images"))
-        return edge;
+// Profile validation owns pixel decoding. Reserve the uncompressed fallback without
+// allocating any pixels, including the tail of non-square mip chains.
+void MeasureTextures(const Json& doc, Bytes binary, KitGlbUsage& usage) {
     for (const auto& image : doc.at("images")) {
         const auto& view = doc.at("bufferViews").at(Index(image.at("bufferView")));
         const auto start = view.contains("byteOffset") ? Index(view.at("byteOffset")) : 0;
@@ -396,12 +394,20 @@ std::uint32_t TextureEdge(const Json& doc, Bytes binary) {
         const bool isPng = header.starts_with(png);
         Require(isPng || (length >= 28 && header.starts_with("\xabKTX 20\xbb\r\n\x1a\n")),
                 "invalid map");
-        const auto width = Word(data, isPng ? 16 : 20, isPng);
-        const auto height = Word(data, isPng ? 20 : 24, isPng);
+        auto width = Word(data, isPng ? 16 : 20, isPng);
+        auto height = Word(data, isPng ? 20 : 24, isPng);
         Require(width && height, "invalid map");
-        edge = std::max({edge, width, height});
+        usage.textureEdge = std::max({usage.textureEdge, width, height});
+        for (;;) {
+            const auto pixels = static_cast<std::uint64_t>(width) * height;
+            Require(pixels <= (UINT64_MAX - usage.textureBytes) / 4, "texture size overflow");
+            usage.textureBytes += pixels * 4;
+            if (width == 1 && height == 1)
+                break;
+            width = std::max(1u, width / 2);
+            height = std::max(1u, height / 2);
+        }
     }
-    return edge;
 }
 
 // Mesh accessors describe local draws. Traverse the selected scene to charge every instance,
@@ -459,12 +465,7 @@ std::uint64_t IndexedTriangles(const Json& doc) {
     return total;
 }
 
-struct Measurement {
-    std::uint64_t triangles;
-    std::uint32_t edge;
-};
-
-Measurement Measure(Bytes bytes, const std::string& name) try {
+std::uint64_t MeasureTriangles(Bytes bytes, const std::string& name) try {
     Require(bytes.size() >= 28 && Word(bytes, 0) == 0x46546c67 && Word(bytes, 4) == 2 &&
                 Word(bytes, 8) == bytes.size() && Word(bytes, 16) == 0x4e4f534a,
             "invalid GLB");
@@ -473,31 +474,31 @@ Measurement Measure(Bytes bytes, const std::string& name) try {
     const auto doc = Parse({reinterpret_cast<const char*>(bytes.data() + 20), size});
     const auto bin = bytes.subspan(20 + size);
     Require(Word(bin, 4) == 0x004e4942 && Word(bin, 0) == bin.size() - 8, "invalid GLB");
-    return {IndexedTriangles(doc), TextureEdge(doc, bin.subspan(8))};
+    return IndexedTriangles(doc);
 } catch (const std::exception&) {
     throw std::invalid_argument("invalid detail GLB " + name);
 }
 
 void CheckDetails(const Json& parts, const WorldContentKit& kit, const KitGlbs& glbs) {
-    std::map<std::string, Measurement> cache;
+    std::map<std::string, std::uint64_t> cache;
     for (const auto& row : parts) {
         const auto& id = row.at("id").get_ref<const std::string&>();
         const auto& part = kit.parts.at(id);
         for (std::size_t level = 0; level < part.lodGlbs.size(); ++level) {
             const auto& name = part.lodGlbs[level];
             if (!cache.contains(name))
-                cache.emplace(name, Measure(glbs.at(name), name));
-            const auto& measurement = cache.at(name);
+                cache.emplace(name, MeasureTriangles(glbs.at(name), name));
+            const auto triangles = cache.at(name);
             const auto where = id + " LOD" + std::to_string(level) + " limit ";
             if (part.prop || level == 4) {
                 const auto cap = part.TriangleLimit(level);
-                Require(measurement.triangles <= cap && (level != 4 || measurement.triangles > 0),
+                Require(triangles <= cap && (level != 4 || triangles > 0),
                         "triangle budget exceeded " + where + std::to_string(cap));
             }
             if (part.held || !part.hero) {
                 // Placed sets use density, with the 4k threshold reserved for heroes.
                 const auto edge = part.held ? (part.hero ? 4096U : 2048U) : 4096U - 1;
-                Require(measurement.edge <= edge,
+                Require(kit.glbUsage.at(name).textureEdge <= edge,
                         "texture budget exceeded " + where + std::to_string(edge));
             }
         }
@@ -535,21 +536,26 @@ void LoadSpecies(WorldContentKit& kit, const Json& manifest, bool strict) {
     }
 }
 
-std::vector<KitLibrarySlot> LibrarySlots(std::span<const std::uint8_t> bytes) {
+std::vector<KitLibrarySlot> InspectGlb(Bytes bytes, KitGlbUsage& usage) {
+    usage.glbBytes = bytes.size();
     // Opaque inventory members have no GLB material table. Geometry and scene
     // validation remain with the kit profile and the native importer.
     const std::string_view glb(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     if (!glb.starts_with("glTF"))
         return {};
     Require(bytes.size() >= 20 && glb.substr(16, 4) == "JSON", "matlib.glb");
-    std::uint32_t length = 0;
-    for (unsigned i = 0; i < 4; ++i)
-        length |= static_cast<std::uint32_t>(bytes[12 + i]) << (8 * i);
+    const auto length = Word(bytes, 12);
     Require(length <= bytes.size() - 20, "matlib.glb");
     auto text = glb.substr(20, length);
     while (text.ends_with('\0'))
         text.remove_suffix(1);
     const auto document = Parse(text);
+    if (document.contains("images")) {
+        const auto bin = bytes.subspan(20 + length);
+        Require(bin.size() >= 8 && Word(bin, 4) == 0x004e4942 && Word(bin, 0) == bin.size() - 8,
+                "invalid texture data");
+        MeasureTextures(document, bin.subspan(8), usage);
+    }
     if (!document.contains("materials"))
         return {};
     const auto& rows = document.at("materials");
@@ -617,7 +623,9 @@ void LoadParts(WorldContentKit& kit,
             const auto it = glbs->find(name);
             Require(it != glbs->end() && !it->second.empty() && digest == Sha256(it->second),
                     "GLB digest mismatch " + name);
-            auto slots = LibrarySlots(it->second);
+            KitGlbUsage usage;
+            auto slots = InspectGlb(it->second, usage);
+            kit.glbUsage.emplace(name, usage);
             if (!slots.empty())
                 kit.librarySlots.emplace(name, std::move(slots));
         } else {
@@ -867,6 +875,7 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
             Require(inserted || it->second == digest, "bundle GLB digest conflict " + name);
         }
         merged.speciesVariants.insert(bundle.speciesVariants.begin(), bundle.speciesVariants.end());
+        merged.glbUsage.insert(bundle.glbUsage.begin(), bundle.glbUsage.end());
         merged.librarySlots.insert(bundle.librarySlots.begin(), bundle.librarySlots.end());
         for (const auto& [id, part] : bundle.parts) {
             Require(merged.parts.emplace(id, part).second, "duplicate part " + id);
