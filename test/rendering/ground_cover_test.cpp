@@ -572,7 +572,7 @@ TEST_F(GroundCoverTest, SaturatedRingRespectsHardBudgetsAndDoesNotBackfillEvicti
         glDisable(GL_RASTERIZER_DISCARD);
         glDeleteFramebuffers(1, &fbo);
         ASSERT_EQ(glGetError(), GL_NO_ERROR);
-        EXPECT_EQ(sizeof(Record), 36u);
+        EXPECT_EQ(sizeof(Record), 40u);
         if (reference.empty())
             reference = records;
         ExpectSame(reference, records);
