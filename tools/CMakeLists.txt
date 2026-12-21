@@ -362,6 +362,10 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py")
     set_tests_properties(SoakDriftCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
     add_test(
+        NAME V1SoakBarContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_v1_soak_bar.py")
+    set_tests_properties(V1SoakBarContract PROPERTIES LABELS "perf;tools" TIMEOUT 30)
+    add_test(
         NAME QualificationPlanPython
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_plan_qualification.py")
