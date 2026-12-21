@@ -436,6 +436,8 @@ TEST(ClusteredLights, SceneLightBudgetCapEnforcedWithExplicitRefusalReason) {
 
     // Negative control: lifting max_scene_lights above 72 accepts all lights without refusal.
     config.max_scene_lights = 128;
+    config.max_lights_per_cluster = 128;
+    config.max_total_index_entries = 8u * 6u * 8u * 128u;
     const ClusterLightBudgetResult uncapped = BuildClusteredLightGrid(config, view, proj, lights);
     EXPECT_EQ(uncapped.accepted_lights.size(), 72u);
     EXPECT_EQ(uncapped.rejected_count, 0u);
