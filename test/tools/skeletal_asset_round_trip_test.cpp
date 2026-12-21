@@ -9,6 +9,7 @@
 #include "../support/UniqueTempPath.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -23,6 +24,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -32,6 +34,7 @@
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 
+int asset_processor_main(int argc, char* argv[]);
 void process_gltf(const std::string& input_path, const std::string& output_path);
 bool process_gltf_checked(const std::string& input_path, const std::string& output_path);
 
@@ -332,7 +335,289 @@ FindTrack(const AnimClipAsset& clip, uint32_t nameHash, AnimTargetType targetTyp
     return nullptr;
 }
 
+std::filesystem::path MorphFixture() {
+    return std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "test/fixtures/skinned_morph.glb";
+}
+
+bool CompileMorph(const std::filesystem::path& input,
+                  const std::filesystem::path& output,
+                  bool emitLods = true) {
+    auto arguments = std::to_array<std::string>(
+        {"asset_processor", input.string(), output.string(), "--skinned-morph", "--emit-lods"});
+    std::vector<char*> argv;
+    for (auto& argument : arguments) {
+        argv.push_back(argument.data());
+    }
+    if (!emitLods) {
+        argv.pop_back();
+    }
+    return asset_processor_main(static_cast<int>(argv.size()), argv.data()) == 0;
+}
 } // namespace
+
+TEST(SkinnedMorph, RoundTripPreservesNamesDeltasDefaultsAndLods) {
+    namespace anim = luminumbra::animation;
+    const TempDirectory temp;
+    const auto output = temp.path() / "creature.lmesh";
+    EXPECT_FALSE(process_gltf_checked(MorphFixture().string(), output.string()));
+    ASSERT_TRUE(CompileMorph(MorphFixture(), output));
+    ASSERT_TRUE(CompileMorph(MorphFixture(), temp.path() / "second.lmesh"));
+    for (const std::string suffix : {".lmesh", ".lod1.lmesh", ".lod2.lmesh", ".Bite.lanim"}) {
+        const auto bytes = ReadAllBytes(temp.path() / ("creature" + suffix));
+        ASSERT_FALSE(bytes.empty());
+        EXPECT_EQ(bytes, ReadAllBytes(temp.path() / ("second" + suffix)));
+        if (suffix.ends_with(".lanim")) {
+            continue;
+        }
+        SkinnedMeshAsset mesh;
+        ASSERT_TRUE(LoadSkinnedMeshAsset((temp.path() / ("creature" + suffix)).string(), mesh));
+        EXPECT_EQ(mesh.header.version, anim::kLms2MorphVersion);
+        EXPECT_EQ(mesh.header.version, 3u);
+        EXPECT_EQ(mesh.role, UINT32_MAX);
+        EXPECT_TRUE(mesh.lods.empty());
+        ASSERT_EQ(mesh.vertices.size(), 3u);
+        EXPECT_EQ(mesh.indices.size(), 3u);
+        ASSERT_EQ(mesh.morphTargets.size(), 2u);
+        EXPECT_STREQ(mesh.morphTargets[0].name.data(), "Jaw");
+        EXPECT_STREQ(mesh.morphTargets[1].name.data(), "Fold");
+        EXPECT_FLOAT_EQ(mesh.morphTargets[0].weight, 0.25f);
+        EXPECT_FLOAT_EQ(mesh.morphTargets[1].weight, 0.75f);
+        ASSERT_EQ(mesh.morphDeltas.size(), 6u);
+        for (size_t v = 0; v < mesh.vertices.size(); ++v) {
+            EXPECT_EQ(mesh.vertices[v].weights[0], 255);
+            EXPECT_FLOAT_EQ(mesh.morphDeltas[v].position[0], 0.25f);
+            EXPECT_FLOAT_EQ(mesh.morphDeltas[v].normal[0], 1.0f);
+            EXPECT_FLOAT_EQ(mesh.morphDeltas[v + 3].position[2], -0.5f);
+            EXPECT_FLOAT_EQ(mesh.morphDeltas[v + 3].normal[0], 0.0f);
+        }
+    }
+}
+
+TEST(SkinnedMorph, AuthoredLevelsKeepCompactPalettesAndDistinctDeltas) {
+    namespace anim = luminumbra::animation;
+    const TempDirectory temp;
+    const auto input = temp.path() / "chain.glb";
+    const auto output = temp.path() / "chain.lmesh";
+    const auto fixture = ReadAllBytes(MorphFixture());
+    ASSERT_GT(fixture.size(), 20u);
+    uint32_t jsonSize = 0;
+    std::memcpy(&jsonSize, fixture.data() + 12, sizeof(jsonSize));
+    ASSERT_LT(jsonSize, fixture.size() - 20);
+    const auto* start = fixture.data() + 20;
+    auto doc = nlohmann::json::parse(start, start + jsonSize);
+    doc["asset"]["extras"]["body_role"] = "creature";
+    doc["meshes"][0]["extras"]["body_lod"] = 0;
+    doc["nodes"][1]["name"] = "finger";
+    for (int level = 1; level <= 3; ++level) {
+        auto geometry = doc["meshes"][0];
+        geometry["extras"]["body_lod"] = level;
+        auto node = doc["nodes"][2];
+        node["mesh"] = level;
+        doc["meshes"].push_back(geometry);
+        doc["nodes"].push_back(node);
+        doc["scenes"][0]["nodes"].push_back(level + 2);
+    }
+    // LOD3 moves the jaw by a full unit along X instead of a quarter unit.
+    doc["meshes"][3]["primitives"][0]["targets"][0]["POSITION"] = 8;
+    const auto writeSource = [&]() {
+        auto json = doc.dump();
+        while (json.size() % 4 != 0) {
+            json.push_back(' ');
+        }
+        const auto length = static_cast<uint32_t>(fixture.size() - jsonSize + json.size());
+        const auto chunk = static_cast<uint32_t>(json.size());
+        std::ofstream file(input, std::ios::binary);
+        file.write(fixture.data(), 8);
+        file.write(reinterpret_cast<const char*>(&length), sizeof(length));
+        file.write(reinterpret_cast<const char*>(&chunk), sizeof(chunk));
+        file.write("JSON", 4);
+        file.write(json.data(), static_cast<std::streamsize>(json.size()));
+        file.write(start + jsonSize, static_cast<std::streamsize>(fixture.size() - 20 - jsonSize));
+        file.close();
+        return static_cast<bool>(file);
+    };
+    ASSERT_TRUE(writeSource());
+    EXPECT_FALSE(CompileMorph(input, output));
+    ASSERT_TRUE(CompileMorph(input, output, false));
+    SkinnedMeshAsset mesh;
+    ASSERT_TRUE(LoadSkinnedMeshAsset(output.string(), mesh));
+    ASSERT_EQ(mesh.header.version, 3u);
+    ASSERT_EQ(mesh.role, 4u);
+    ASSERT_EQ(mesh.joints.size(), 2u);
+    ASSERT_EQ(mesh.lods.size(), 3u);
+    ASSERT_EQ(mesh.morphTargets.size(), 2u);
+    ASSERT_EQ(mesh.morphDeltas.size(), 6u);
+    EXPECT_FLOAT_EQ(mesh.morphDeltas.front().position[0], 0.25f);
+    EXPECT_FLOAT_EQ(mesh.header.boundingSphere[0], 1.0f);
+    for (size_t i = 0; i < mesh.lods.size(); ++i) {
+        const auto& lod = mesh.lods[i];
+        EXPECT_EQ(lod.slots, std::vector<uint32_t>{0});
+        ASSERT_EQ(lod.vertices.size(), 3u);
+        ASSERT_EQ(lod.morphDeltas.size(), 6u);
+        EXPECT_FLOAT_EQ(lod.morphDeltas.front().position[0], i == 2 ? 1.0f : 0.25f);
+        EXPECT_FLOAT_EQ(lod.morphDeltas.back().position[2], -0.5f);
+    }
+
+    const auto published = ReadAllBytes(output);
+    doc["meshes"][1]["extras"]["targetNames"] = {"Fold", "Jaw"};
+    ASSERT_TRUE(writeSource());
+    EXPECT_FALSE(CompileMorph(input, output, false));
+    EXPECT_EQ(ReadAllBytes(output), published);
+
+    // The v3 prefix up to the target count is a complete v2 body chain.
+    const auto trailer =
+        sizeof(uint32_t) + 2 * sizeof(anim::SkinMorphTarget) + 4 * 6 * sizeof(anim::MorphDelta);
+    ASSERT_GT(published.size(), trailer + sizeof(anim::Lms2Header));
+    auto bytes = published;
+    const auto writeOutput = [&]() {
+        std::ofstream file(output, std::ios::binary);
+        file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        file.close();
+        return static_cast<bool>(file);
+    };
+    // Split the final vertex's weight while retaining its byte sum and valid slots.
+    const auto lastWeights = bytes.size() - trailer - 3 * sizeof(uint32_t) - 4;
+    bytes[lastWeights] = static_cast<char>(128);
+    bytes[lastWeights + 1] = 127;
+    ASSERT_TRUE(writeOutput());
+    EXPECT_FALSE(LoadSkinnedMeshAsset(output.string(), mesh));
+    bytes = published;
+    bytes.resize(bytes.size() - trailer);
+    ASSERT_TRUE(writeOutput());
+    EXPECT_FALSE(LoadSkinnedMeshAsset(output.string(), mesh));
+    EXPECT_EQ(mesh.morphTargets.size(), 2u);
+    const uint32_t version = 2;
+    std::memcpy(bytes.data() + 4, &version, sizeof(version));
+    ASSERT_TRUE(writeOutput());
+    ASSERT_TRUE(LoadSkinnedMeshAsset(output.string(), mesh));
+    EXPECT_EQ(mesh.header.version, anim::kLms2LodVersion);
+    EXPECT_EQ(mesh.lods.size(), 3u);
+    EXPECT_TRUE(mesh.morphTargets.empty());
+    EXPECT_TRUE(mesh.morphDeltas.empty());
+
+    bytes = published;
+    const float invalid = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(bytes.data() + bytes.size() - sizeof(invalid), &invalid, sizeof(invalid));
+    ASSERT_TRUE(writeOutput());
+    EXPECT_FALSE(LoadSkinnedMeshAsset(output.string(), mesh));
+    EXPECT_EQ(mesh.header.version, 2u);
+}
+
+TEST(SkinnedMorph, ClipSamplesQuantizedWeightsAlongsideJoints) {
+    namespace anim = luminumbra::animation;
+    const TempDirectory temp;
+    const auto output = temp.path() / "creature.lmesh";
+    ASSERT_TRUE(CompileMorph(MorphFixture(), output));
+    SkinnedMeshAsset mesh;
+    AnimClipAsset asset;
+    ASSERT_TRUE(LoadSkinnedMeshAsset(output.string(), mesh));
+    ASSERT_TRUE(LoadAnimClipAsset((temp.path() / "creature.Bite.lanim").string(), asset));
+    ASSERT_EQ(asset.header.version, anim::kLanimMorphVersion);
+    ASSERT_EQ(asset.tracks.size(), 2u);
+    const auto skeleton = anim::BuildSkeleton(mesh);
+    const auto defaults = std::to_array<uint8_t>({64, 191, 0, 0});
+    EXPECT_EQ(anim::MakeBindPose(skeleton).morphWeights, defaults);
+    for (int run = 0; run < 3; ++run) {
+        auto clip = anim::BuildClip(asset);
+        const auto sample = [&](float time) {
+            return anim::SamplePose(skeleton, clip, time);
+        };
+        EXPECT_EQ(sample(0).morphWeights, std::to_array<uint8_t>({0, 255, 0, 0}));
+        EXPECT_EQ(sample(0.25f).morphWeights, defaults);
+        EXPECT_EQ(sample(0.5f).morphWeights, std::to_array<uint8_t>({128, 128, 0, 0}));
+        EXPECT_EQ(sample(0.75f).morphWeights, std::to_array<uint8_t>({191, 64, 0, 0}));
+        EXPECT_EQ(sample(1).morphWeights, std::to_array<uint8_t>({255, 0, 0, 0}));
+        const auto middle = sample(0.5f);
+        ASSERT_FALSE(middle.joints.empty());
+        EXPECT_FLOAT_EQ(middle.joints.front().translation[1], 0.5f);
+        entt::registry registry;
+        auto& player = registry.emplace<anim::AnimationPlayerComponent>(registry.create());
+        player.skeleton = &skeleton;
+        player.clip = &clip;
+        anim::SamplePosesOnTick(registry, 0.5);
+        EXPECT_EQ(player.pose.morphWeights, middle.morphWeights);
+        EXPECT_EQ(player.palette.size(), skeleton.joints.size() * 16);
+        EXPECT_EQ(anim::BlendPoses(sample(0), sample(1), 0.5f).morphWeights, middle.morphWeights);
+        auto neutral = middle;
+        neutral.morphWeights = {};
+        EXPECT_NE(anim::PoseChecksum(middle), anim::PoseChecksum(neutral));
+        clip.tracks.back().interpolation = anim::AnimInterpolation::Step;
+        EXPECT_EQ(sample(0.75f).morphWeights, sample(0).morphWeights);
+        EXPECT_EQ(sample(1).morphWeights[0], 255);
+        clip.tracks.back().jointNameHash ^= 1u;
+        EXPECT_EQ(sample(1).morphWeights, defaults);
+    }
+}
+
+TEST(SkinnedMorph, RefusalsPreservePublishedMeshAndClip) {
+    const TempDirectory temp;
+    const auto output = temp.path() / "creature.lmesh";
+    const auto clipPath = temp.path() / "creature.Bite.lanim";
+    ASSERT_TRUE(CompileMorph(MorphFixture(), output));
+    const auto original = ReadAllBytes(output);
+    const auto clip = ReadAllBytes(clipPath);
+    const auto source = ReadAllBytes(MorphFixture());
+    ASSERT_GT(source.size(), sizeof(float));
+    const auto broken = temp.path() / "broken.glb";
+    const auto write = [](const auto& path, const auto& bytes) {
+        std::ofstream file(path, std::ios::binary);
+        file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        file.close();
+        return static_cast<bool>(file);
+    };
+    // Equal-length substitutions retain the GLB chunk sizes and all binary offsets.
+    const auto refuse = [&](std::string_view from, std::string_view to) {
+        ASSERT_EQ(from.size(), to.size());
+        std::string damaged(source.begin(), source.end());
+        const auto offset = damaged.find(from);
+        ASSERT_NE(offset, std::string::npos);
+        damaged.replace(offset, from.size(), to);
+        ASSERT_TRUE(write(broken, damaged));
+        EXPECT_FALSE(CompileMorph(broken, output));
+        EXPECT_EQ(ReadAllBytes(output), original);
+        EXPECT_EQ(ReadAllBytes(clipPath), clip);
+    };
+    refuse("targetNames", "targetLabel");
+    refuse(R"("Jaw")", R"("   ")");
+    refuse(R"("skin":0)", R"("skin":1)");
+    refuse(R"("node":2,"path":"weights")", R"("node":0,"path":"weights")");
+    refuse("LINEAR", "BROKEN");
+    refuse(R"("bufferView":7,"componentType":5126,"count":3)",
+           R"("bufferView":7,"componentType":5126,"count":2)");
+    for (const float invalid : {-0.1f, 2.0f, std::numeric_limits<float>::quiet_NaN()}) {
+        auto bytes = source;
+        std::memcpy(bytes.data() + bytes.size() - sizeof(float), &invalid, sizeof(float));
+        ASSERT_TRUE(write(broken, bytes));
+        EXPECT_FALSE(CompileMorph(broken, output));
+        EXPECT_EQ(ReadAllBytes(output), original);
+        EXPECT_EQ(ReadAllBytes(clipPath), clip);
+    }
+    SkinnedMeshAsset mesh;
+    AnimClipAsset asset;
+    ASSERT_TRUE(LoadSkinnedMeshAsset(output.string(), mesh));
+    ASSERT_TRUE(LoadAnimClipAsset(clipPath.string(), asset));
+    auto bytes = original;
+    const uint32_t excess = luminumbra::animation::kMaxSkinMorphs + 1;
+    const auto targetOffset =
+        sizeof(luminumbra::animation::Lms2Header) +
+        mesh.vertices.size() * sizeof(SkinnedVertexData) + mesh.indices.size() * sizeof(uint32_t) +
+        mesh.joints.size() * sizeof(luminumbra::animation::Lms2Joint) + 2 * sizeof(uint32_t);
+    ASSERT_GE(bytes.size(), targetOffset + sizeof(excess));
+    std::memcpy(bytes.data() + targetOffset, &excess, sizeof(excess));
+    ASSERT_TRUE(write(output, bytes));
+    EXPECT_FALSE(LoadSkinnedMeshAsset(output.string(), mesh));
+    bytes = original;
+    bytes.pop_back();
+    ASSERT_TRUE(write(output, bytes));
+    EXPECT_FALSE(LoadSkinnedMeshAsset(output.string(), mesh));
+    EXPECT_EQ(mesh.morphDeltas.size(), 6u);
+    bytes = clip;
+    const float invalid = 2.0f;
+    std::memcpy(bytes.data() + bytes.size() - sizeof(float), &invalid, sizeof(float));
+    ASSERT_TRUE(write(clipPath, bytes));
+    EXPECT_FALSE(LoadAnimClipAsset(clipPath.string(), asset));
+    EXPECT_EQ(asset.tracks.size(), 2u);
+}
 
 TEST(SkeletalAssetRoundTrip, RiggedGltfImportsToLms2AndLanimWithFieldEquality) {
     TempDirectory temp;

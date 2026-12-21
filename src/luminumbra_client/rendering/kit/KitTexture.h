@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <istream>
 #include <luminumbra/rendering/StaticScene.h>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -48,8 +50,11 @@ Transcode(std::span<const std::uint8_t> bytes, MapKind kind, TextureSupport supp
 
 // Load the processor sidecars for one authored material. The identity must
 // include the immutable part generation, just like the static mesh identity.
+using TextureOpener = std::unique_ptr<std::istream> (*)(const std::filesystem::path&);
 void LoadTextures(Rendering::StaticMaterial& material,
                   const std::filesystem::path& mesh,
                   std::size_t materialIndex,
-                  TextureSupport support);
+                  TextureSupport support,
+                  TextureOpener open = nullptr,
+                  bool color_only = false);
 } // namespace Luminumbra::Kit

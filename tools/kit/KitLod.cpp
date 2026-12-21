@@ -275,7 +275,11 @@ bool GenerateLods(const std::string& basePath,
 
     for (auto level = build.firstGenerated; level < meshes.size(); ++level) {
         const auto path = Rendering::LodMeshPath(basePath, static_cast<int>(level));
-        if (!WriteStaticMesh(path, meshes[level].vertices, meshes[level].indices, build.windStream))
+        auto surface = build.surface;
+        if (surface.maps.roles)
+            surface.maps.generated_level = static_cast<std::uint32_t>(level);
+        if (!WriteStaticMesh(
+                path, meshes[level].vertices, meshes[level].indices, build.windStream, surface))
             return false;
         std::cout << "LOD" << level << ": " << build.levels[level].triangles << " triangles, error "
                   << build.levels[level].maxDeviationM << " m\n";

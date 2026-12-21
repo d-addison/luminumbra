@@ -67,7 +67,7 @@ struct Ladder {
         glClearTexImage(lut, 0, GL_RGBA, GL_FLOAT, texel);
         glBindTextureUnit(0, lut);
         for (const auto& sampler : shader.Reflected().samplers)
-            shader.setInt(sampler.name, sampler.name == "u_materialLUT" ? 0 : 1);
+            shader.setInt(sampler.name, sampler.type == SamplerType::Sampler2D ? 0 : 1);
         glCreateVertexArrays(1, &vao);
         glBindVertexArray(vao);
         glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment);

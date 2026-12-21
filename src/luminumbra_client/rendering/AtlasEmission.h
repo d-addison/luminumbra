@@ -23,7 +23,10 @@ struct AtlasEmission {
 
     StaticMaterial material(std::size_t lod, double seconds) const {
         auto result = *levels.at(lod);
+        // The versioned profile owns the absolute intensity, including when
+        // the source material already carries a glTF strength.
         result.emissive = color;
+        result.emissive_strength = 1;
         result.glow_intensity = intensity;
         result.glow_pulse = pulse(seconds);
         result.glow_response = response;
