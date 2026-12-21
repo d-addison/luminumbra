@@ -951,6 +951,14 @@ target_include_directories(sky_deck_metrics_test PRIVATE ../src)
 target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
+# GL-free hardware capability and lighting tier resolution contracts.
+add_executable(lighting_capabilities_test
+    rendering/lighting_capabilities_test.cpp
+    ../src/luminumbra_client/rendering/LightingCapabilities.cpp)
+target_include_directories(lighting_capabilities_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(lighting_capabilities_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(lighting_capabilities_test)
+
 add_executable(sky_band_metrics_test rendering/sky_band_metrics_test.cpp)
 target_include_directories(sky_band_metrics_test PRIVATE ../src)
 target_link_libraries(sky_band_metrics_test PRIVATE gtest_main)
@@ -3407,6 +3415,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     storm_reload_evidence_test
     tree_lod_test
     rendering_defaults_test
+    lighting_capabilities_test
     motion_history_test
     sky_deck_metrics_test
     sky_band_metrics_test
