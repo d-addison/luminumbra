@@ -33,13 +33,14 @@ int Unsigned(const Json& row, const char* key, int low, int high) {
     return value.get<int>();
 }
 
+constexpr auto influenceFields = std::to_array<std::string_view>(
+    {"near:road", "near:log", "near:water", "near:structure", "trodden"});
+
 std::size_t Field(const Json& value) {
-    constexpr std::array<std::string_view, 5> fields{
-        "near:road", "near:log", "near:water", "near:structure", "trodden"};
     const auto name = value.get<std::string>();
-    const auto it = std::find(fields.begin(), fields.end(), name);
-    Require(it != fields.end(), "unknown influence field " + name);
-    return static_cast<std::size_t>(it - fields.begin());
+    const auto it = std::find(influenceFields.begin(), influenceFields.end(), name);
+    Require(it != influenceFields.end(), "unknown influence field " + name);
+    return static_cast<std::size_t>(it - influenceFields.begin());
 }
 
 ModPackage Package(const std::string& id, ModTier tier, std::string_view bytes) {
@@ -110,7 +111,8 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
         const auto start = result->rules.size();
         for (const auto& row : rows) {
             Fields(row, {"id", "biome", "channel", "cultures", "rules"});
-            Require(ids.insert(Id(row, "id")).second, "duplicate ecotope");
+            const auto ecotope = id + "/" + Id(row, "id");
+            Require(ids.insert(ecotope).second, "duplicate ecotope");
             const auto biome = Id(row, "biome");
             const auto& definitions = biomes.biomes();
             const auto found =
@@ -132,6 +134,7 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
             }
             const auto& rules = row.at("rules");
             Require(rules.is_array() && !rules.empty(), "expected ecotope rules");
+            std::size_t index = 0;
             for (const auto& spec : rules) {
                 FieldsOptional(spec,
                                {"pass",
@@ -217,6 +220,16 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
                 conditions("requires", Program::Mode::Require);
                 conditions("excludes", Program::Mode::Exclude);
                 conditions("falloff", Program::Mode::Falloff);
+                rule.description = result->descriptions.size();
+                Names channels;
+                for (const auto field : rule.writes)
+                    channels.emplace(influenceFields.at(field));
+                for (const auto& condition : rule.conditions) {
+                    if (condition.pool.empty())
+                        channels.emplace(influenceFields.at(condition.field));
+                }
+                result->descriptions.push_back(
+                    {ecotope, index++, rule.pool, rule.pass, {channels.begin(), channels.end()}});
                 result->rules.push_back(std::move(rule));
             }
         }
@@ -247,6 +260,12 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
     return admitted;
 } catch (const Json::exception& error) {
     throw std::invalid_argument(std::string("invalid ecotope JSON: ") + error.what());
+}
+
+std::span<const EcotopeRuleInfo> EcotopeRules::descriptions() const {
+    if (!program)
+        return {};
+    return program->descriptions;
 }
 
 void EcotopeRules::Program::link() {

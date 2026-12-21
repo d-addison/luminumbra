@@ -45,8 +45,10 @@ KitBrowserPanel::KitBrowserPanel(std::filesystem::path path, KitBrowser::Placeme
     , browser(std::move(place)) {}
 
 DeveloperWidgetService KitBrowserPanel::Widget(Debug::AvailabilityFn available) {
-    return {std::move(available),
-            [this](Debug::DeveloperFrameAdapter&) { Draw(); },
+    return {{},
+            [this, world = std::move(available)](Debug::DeveloperFrameAdapter&) {
+                Draw(world ? world() : Debug::Availability{});
+            },
             [this](bool visible) {
                 if (!visible)
                     Stop();
@@ -70,7 +72,17 @@ void KitBrowserPanel::Stop() {
     message.clear();
 }
 
-void KitBrowserPanel::Draw() {
+void KitBrowserPanel::Draw(const Debug::Availability& world) {
+    if (ImGui::Checkbox("World preview", &worldPreview))
+        Stop();
+    if (worldPreview) {
+        region.Draw(root);
+        return;
+    }
+    if (!world.available) {
+        ImGui::TextWrapped("Pinned part preview requires a loaded world.");
+        return;
+    }
     try {
         if (!loaded || ImGui::Button("Reload pinned kits"))
             Load();

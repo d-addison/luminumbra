@@ -221,6 +221,45 @@ active cover pass replaces scatter for the supplied snapshot, even when
 it emits no sites. Empty rule lists leave existing scatter and identity
 unchanged.
 
+### Preview a region {#prop-kit-ecotope-preview}
+
+Open the developer console, run `widget show assets.kits` and select
+**World preview**. The default scene is
+`test/fixtures/world_content/ecotope_preview.json`. It brings its own
+biome table, variation pools and part classifications. You can preview it
+without loading a world or fetching kit bundles.
+
+Drag **Seed** or step through adjacent seeds. **Cell XZ** sets the minimum
+corner of a four by four cell region. **Top-down** fits all 128 metres on
+each axis. **Walk** places the eye 1.65 metres above a flat plane. Move
+with **East** and **South** and turn with **Heading**. Zero faces north
+(negative Z). The markers show placement centres. Hover for the part, rule,
+tier and world coordinates. The look-dev rigs tint the sky and ground while
+the rule colours stay fixed.
+
+Use **Solo** to isolate a rule, pass, field or ecotope. A field includes
+both writers and readers. Unchecking a layer hides all its sites, so hiding
+logs still lets you inspect the mushrooms that depend on them. Rule labels
+give the file ID, ecotope ID, zero-based rule index and pool. The preview
+polls the listed rule files every quarter second. A rejected edit leaves
+the last good footprint visible and reports the error until the next valid
+edit.
+
+To preview your own rules, copy the scene, supply the kit's part tiers,
+and set the biome, culture and eight channel weights for the uniform sample.
+Paths in the scene resolve relative to its directory. Enter the scene path
+and choose **Open scene**. Reopen after changing the inventory, sample,
+biome table, pools or list of files. Hosts with spatially varying samples
+can pass their frozen sampler directly in `EcotopePreviewInput`.
+
+With `LUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON`, inspect the same default region
+without a graphics context. The JSON report includes the world seed, every
+site's integer XZ coordinates, selected part and variation seed.
+
+```sh
+luminumbra_prefab_inspect --ecotope test/fixtures/world_content/ecotope_preview.json --seed 17
+```
+
 ## Story vignettes {#prop-kit-vignettes}
 
 The static prefab service turns `slot:<pool>` empties into a
