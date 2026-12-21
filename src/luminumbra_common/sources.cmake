@@ -180,6 +180,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/BiomeTable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Ecotope.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/EcotopePlacement.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/EcotopePreview.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/MaterialRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Chunk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/FarLodStore.cpp

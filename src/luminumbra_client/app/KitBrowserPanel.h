@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/EcotopePreviewPanel.h"
 #include "app/KitBrowser.h"
 #include "app/RegisterDeveloperWidgets.h"
 
@@ -22,12 +23,14 @@ public:
 
 private:
     void Load();
-    void Draw();
+    void Draw(const Debug::Availability& world);
     void Stop();
     void Restore(Rendering::RenderPipeline& renderer);
 
     std::filesystem::path root;
     KitBrowser browser;
+    EcotopePreviewPanel region;
+    bool worldPreview = false;
     std::shared_ptr<const Rendering::StaticDrawSnapshot> ground;
     std::string kit, part, message;
     std::size_t level = 0;

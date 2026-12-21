@@ -69,6 +69,15 @@ struct EcotopeResult {
 
 class EcotopePlacement;
 
+// Indexed in canonical file and declaration order, before pass scheduling.
+struct EcotopeRuleInfo {
+    std::string ecotope; // File ID / ecotope ID
+    std::size_t index{}; // Within the ecotope, even when several rules share one pool.
+    std::string pool;
+    EcotopePass pass{};
+    std::vector<std::string> fields; // Influence channels read or written.
+};
+
 class EcotopeRules {
 public:
     // The pinned kit supplies the classification independently of the rule author.
@@ -98,6 +107,7 @@ public:
                                           EcotopeSampler sample,
                                           std::span<const EcotopeAuthoritySite> sources = {}) const;
     [[nodiscard]] EcotopeWindow clientSourceWindow(EcotopeWindow window) const;
+    [[nodiscard]] std::span<const EcotopeRuleInfo> descriptions() const;
 
 private:
     friend class EcotopePlacement;
@@ -115,6 +125,9 @@ public:
     EcotopePlacement(EcotopePlacement&&) noexcept;
     ~EcotopePlacement();
     [[nodiscard]] bool done() const;
+    // Optional inspection hook for emitted sites. The index addresses descriptions().
+    using Observer = std::function<void(const EcotopeSite&, std::size_t)>;
+    void observe(Observer observer);
     // One bounded scheduling step, returning attempted candidates including rejections.
     int step();
     [[nodiscard]] const EcotopeResult& result() const;
