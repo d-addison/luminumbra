@@ -119,6 +119,7 @@ std::uint64_t MeshLoader::file_read_count() {
 
 std::size_t MeshPayload::upload_bytes() const {
     return vertices.size() * sizeof(Vertex) + skinnedVertices.size() * sizeof(SkinnedVertex) +
+           morphDeltas.size() * sizeof(luminumbra::animation::MorphDelta) +
            wind.size() * sizeof(Authoring::WindWeights) + indices.size() * sizeof(uint32_t);
 }
 
@@ -281,8 +282,11 @@ std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const std::string& path) {
     }
 
     std::size_t uploadBytes = 0;
-    if (!mesh_upload_bytes(
-            asset.vertices.size(), sizeof(SkinnedVertex), asset.indices.size(), uploadBytes)) {
+    if (!mesh_upload_bytes(asset.vertices.size(),
+                           sizeof(SkinnedVertex) +
+                               asset.morphTargets.size() * sizeof(anim::MorphDelta),
+                           asset.indices.size(),
+                           uploadBytes)) {
         LUMINUMBRA_CORE_ERROR("Invalid LMS2 skinned mesh file: {}", resolvedPath.string());
         return nullptr;
     }
@@ -294,6 +298,8 @@ std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const std::string& path) {
                 asset.vertices.size() * sizeof(SkinnedVertex));
     payload->indices = std::move(asset.indices);
     payload->jointCount = asset.header.jointCount;
+    payload->morph = anim::BindMorphTargets(asset.morphTargets);
+    payload->morphDeltas = std::move(asset.morphDeltas);
     payload->boundingSphere = {asset.header.boundingSphere[0],
                                asset.header.boundingSphere[1],
                                asset.header.boundingSphere[2],
@@ -313,10 +319,16 @@ std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
     std::size_t uploadBytes = 0;
     const bool hasWind = !payload.wind.empty();
     const auto windStride = hasWind ? sizeof(Authoring::WindWeights) : 0;
+    namespace anim = luminumbra::animation;
+    if (payload.morph.count > anim::kMaxSkinMorphs || (!skinned && payload.morph.count) ||
+        payload.morphDeltas.size() != count * payload.morph.count) {
+        return nullptr;
+    }
+    const auto skinStride = sizeof(SkinnedVertex) + payload.morph.count * sizeof(anim::MorphDelta);
     if (count == 0 || payload.indices.empty() ||
         (hasWind && (skinned || payload.wind.size() != count)) ||
         !mesh_upload_bytes(count,
-                           skinned ? sizeof(SkinnedVertex) : sizeof(Vertex) + windStride,
+                           skinned ? skinStride : sizeof(Vertex) + windStride,
                            payload.indices.size(),
                            uploadBytes))
         return nullptr;
@@ -324,14 +336,16 @@ std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
         payload.jointCount > luminumbra::animation::kMaxJointsPerSkeleton)
         return nullptr;
     auto geometry =
-        skinned ? Rhi::SceneGeometry::upload(
-                      payload.skinnedVertices, payload.jointCount, payload.indices)
-                : Rhi::SceneGeometry::upload(payload.vertices, payload.indices, payload.wind);
+        skinned
+            ? Rhi::SceneGeometry::upload(
+                  payload.skinnedVertices, payload.jointCount, payload.indices, payload.morphDeltas)
+            : Rhi::SceneGeometry::upload(payload.vertices, payload.indices, payload.wind);
     if (!geometry.handle())
         return nullptr;
     auto mesh = std::make_unique<Mesh>(std::move(geometry));
     mesh->indexCount = static_cast<uint32_t>(payload.indices.size());
     mesh->jointCount = payload.jointCount;
+    mesh->morph = payload.morph;
     mesh->hasWind = hasWind;
     mesh->material = payload.material;
     mesh->glass = payload.glass;

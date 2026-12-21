@@ -261,6 +261,22 @@ void GBufferPass::select_body_view(entt::entity owner,
     m_bodyPass = pass;
 }
 
+namespace {
+glm::vec4 DrawMorphWeights(const Mesh& mesh,
+                           const luminumbra::animation::AnimationPlayerComponent* player) {
+    glm::vec4 result(0.0f);
+    const auto& binding = mesh.morph;
+    const bool matched = player && player->skeleton &&
+                         player->skeleton->morph.count == binding.count &&
+                         player->skeleton->morph.signature == binding.signature;
+    const auto& weights = matched ? player->pose.morphWeights : binding.defaults;
+    for (uint32_t i = 0; i < binding.count; ++i) {
+        result[static_cast<int>(i)] = static_cast<float>(weights[i]) / 255.0f;
+    }
+    return result;
+}
+} // namespace
+
 void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
                                          entt::registry& registry,
                                          bool impostors) {
@@ -279,8 +295,12 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
             !PlanBodyDraw(*m_bodyFrame, BodyPass::Shadow, mesh->jointCount, mesh->indexCount)
                  .palette.empty() &&
             m_bodyFrame->palette.size() * sizeof(float) <= m_palette.capacity_bytes()) {
-            if (m_bodyShader->IsValid())
+            if (m_bodyShader->IsValid()) {
                 m_bodyCaster = mesh;
+                m_bodyMorphWeights = DrawMorphWeights(
+                    *mesh,
+                    registry.try_get<luminumbra::animation::AnimationPlayerComponent>(m_bodyOwner));
+            }
         }
     }
     if (!ctx.camera || ctx.frozen_replay)
@@ -2038,6 +2058,7 @@ void GBufferPass::draw_shadow_casters(const glm::mat4& light_space) {
         return Rhi::IndexRange{range.first, range.count};
     });
     m_bodyShader->use();
+    m_bodyShader->setVec4("u_morphWeights", m_bodyMorphWeights);
     // prepare_shadow_casters admitted this caster outside replay with a
     // palette that already fits, so the shared upload never grows here.
     const auto& model = m_bodyFrame->model;
@@ -2181,6 +2202,8 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         std::ranges::transform(plan.ranges, ranges.begin(), [](const BodyIndexRange& range) {
             return Rhi::IndexRange{range.first, range.count};
         });
+        // Reset every lane on every draw, including ordinary LMS2 after a morph mesh.
+        shader->setVec4("u_morphWeights", DrawMorphWeights(*mesh, &player));
         if (!encoder.draw_skinned({pipeline,
                                    mesh->geometry(),
                                    m_palette.handle(),

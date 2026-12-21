@@ -1632,6 +1632,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 2912,
+      "license": "MIT",
+      "path": "test/fixtures/skinned_morph.glb",
+      "sha256": "a1dd7e9a0a8de5b5ba8a3129acaa6d4cda87146e529049de9ae87cf838b93ab8",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3064,
       "license": "MIT",
       "path": "test/fixtures/smoke_artifact/FixedInputs.h",

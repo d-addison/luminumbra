@@ -54,7 +54,7 @@ struct Buffer {
 struct Geometry {
     GLuint vao = 0;
     bool borrowed = false;
-    Buffer vertices, indices, wind;
+    Buffer vertices, indices, wind, morph;
     u32 vertex_count = 0, index_count = 0;
     u32 min_index = 0, max_index = 0;
 
@@ -85,7 +85,8 @@ GeometryHandle create_geometry(u32 count,
                                std::span<const std::byte> data,
                                GLsizei stride,
                                std::span<const u32> indices,
-                               std::span<const Authoring::WindWeights> wind = {}) {
+                               std::span<const Authoring::WindWeights> wind = {},
+                               std::span<const luminumbra::animation::MorphDelta> morph = {}) {
     if (!wind.empty() && wind.size() != count)
         return {};
     if (!count || count > max_count || indices.size() > max_count)
@@ -111,6 +112,31 @@ GeometryHandle create_geometry(u32 count,
         if (!record->vertices.upload(data, "mesh.vbo") ||
             (!indices.empty() && !record->indices.upload(std::as_bytes(indices), "mesh.ebo")))
             return {};
+        if (!morph.empty()) {
+            using luminumbra::animation::MorphDelta;
+            if (morph.size() % count ||
+                morph.size() / count > luminumbra::animation::kMaxSkinMorphs ||
+                !record->morph.upload(std::as_bytes(morph), "mesh.morph")) {
+                return {};
+            }
+            const auto targets = static_cast<GLuint>(morph.size() / count);
+            for (GLuint t = 0; t < targets; ++t) {
+                const auto offset = static_cast<GLintptr>(size_t(t) * count * sizeof(MorphDelta));
+                glVertexArrayVertexBuffer(
+                    vao, 5 + t, record->morph.name, offset, sizeof(MorphDelta));
+                for (const GLuint location : {5 + t, 9 + t}) {
+                    constexpr auto normalOffset = static_cast<GLuint>(offsetof(MorphDelta, normal));
+                    glEnableVertexArrayAttrib(vao, location);
+                    glVertexArrayAttribBinding(vao, location, 5 + t);
+                    glVertexArrayAttribFormat(vao,
+                                              location,
+                                              3,
+                                              GL_FLOAT,
+                                              GL_FALSE,
+                                              location == 5 + t ? 0u : normalOffset);
+                }
+            }
+        }
         // Retain independent attribute bindings and the legacy exit state.
         glBindVertexArray(vao);
         glBindBuffer(GL_ARRAY_BUFFER, record->vertices.name);
@@ -476,7 +502,8 @@ SceneGeometry SceneGeometry::upload(std::span<const Vertex> vertices,
 }
 SceneGeometry SceneGeometry::upload(std::span<const SkinnedVertex> vertices,
                                     u32 joint_count,
-                                    std::span<const u32> indices) {
+                                    std::span<const u32> indices,
+                                    std::span<const luminumbra::animation::MorphDelta> morph) {
     if (vertices.size() > max_count)
         return {};
     for (const auto& vertex : vertices) {
@@ -492,7 +519,9 @@ SceneGeometry SceneGeometry::upload(std::span<const SkinnedVertex> vertices,
     return SceneGeometry(create_geometry(static_cast<u32>(vertices.size()),
                                          std::as_bytes(vertices),
                                          sizeof(SkinnedVertex),
-                                         indices));
+                                         indices,
+                                         {},
+                                         morph));
 }
 SceneGeometry SceneGeometry::generated(u32 vertices) {
     return SceneGeometry(create_geometry(vertices, {}, 0, {}));

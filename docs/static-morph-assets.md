@@ -100,7 +100,6 @@ fractional/negative weights, exact endpoints, identity remapping, parent shear,
 mirroring, placement, bounds, unchanged repeated encoding and transactional
 refusals. The regular asset and skeletal tests continue to cover existing formats.
 
-This slice does not implement skinned morphs, animated morph-weight tracks,
-retargeting, IK, a service publication profile, renderer integration or a Blender
-preview. Those remain requirements for a complete character baseline. CPU results
-do not establish native driver, visual or performance approval.
+For skinned meshes, clip-driven weights and GPU evaluation, see the
+[skinned morph profile](character-assets.md#skinned-morph-targets).
+Static CPU results do not establish native driver, visual or performance approval.

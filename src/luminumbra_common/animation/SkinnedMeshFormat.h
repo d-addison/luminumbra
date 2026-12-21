@@ -10,9 +10,10 @@
 //   - joints/weights are u8x4 per vertex (weights normalized so they sum to
 //     255 exactly; deterministic largest-remainder quantization),
 //   - at most 256 joints per skeleton (joint indices fit in a u8),
-//   -.lanim tracks are keyed by the FNV-1a 32-bit hash of the joint name.
+//   - LANM tracks use 32-bit FNV-1a over the joint name or ordered morph names.
 
 #include "../core/CaptureContentPaths.h"
+#include "SkinnedMorph.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -38,6 +39,8 @@ inline constexpr uint32_t kLanimMagic =
     (static_cast<uint32_t>('N') << 16) | (static_cast<uint32_t>('M') << 24);
 
 inline constexpr uint32_t kLms2Version = 1;
+inline constexpr uint32_t kLms2MorphVersion = 2;
+inline constexpr uint32_t kLanimMorphVersion = 3;
 inline constexpr uint32_t kLanimLegacyVersion = 1;
 inline constexpr uint32_t kLanimVersion = 2;
 inline constexpr uint32_t kMaxJointsPerSkeleton = 256;
@@ -94,6 +97,7 @@ enum class AnimTargetType : uint32_t {
     Translation = 0,
     Rotation = 1,
     Scale = 2,
+    Weights = 3,
 };
 
 enum class AnimInterpolation : uint32_t {
@@ -107,7 +111,7 @@ struct LanimTrackHeader {
     uint32_t jointNameHash = 0;
     uint32_t targetType = 0; // AnimTargetType
     uint32_t keyCount = 0;
-    uint32_t componentCount = 0; // 3 for T/S, 4 for R
+    uint32_t componentCount = 0; // 3 for T/S, 4 for R, target count for weights
 };
 
 struct LanimTrackHeaderV2 {
@@ -129,6 +133,8 @@ struct SkinnedMeshAsset {
     std::vector<SkinnedVertexData> vertices;
     std::vector<uint32_t> indices;
     std::vector<Lms2Joint> joints;
+    std::vector<SkinMorphTarget> morphTargets;
+    std::vector<MorphDelta> morphDeltas; // target-major in vertex order
 };
 
 struct AnimTrack {
@@ -143,15 +149,27 @@ struct AnimClipAsset {
     std::vector<AnimTrack> tracks;
 };
 
+inline bool ValidTrackShape(uint32_t type, uint32_t components) {
+    if (type == static_cast<uint32_t>(AnimTargetType::Weights)) {
+        return components > 0 && components <= kMaxSkinMorphs;
+    }
+    return type <= static_cast<uint32_t>(AnimTargetType::Scale) &&
+           components == (type == static_cast<uint32_t>(AnimTargetType::Rotation) ? 4u : 3u);
+}
+
 inline bool ValidateAnimTrack(const AnimTrack& track, float duration) {
     const auto& h = track.header;
-    if (h.targetType > static_cast<uint32_t>(AnimTargetType::Scale) || h.keyCount == 0 ||
-        h.componentCount !=
-            (h.targetType == static_cast<uint32_t>(AnimTargetType::Rotation) ? 4u : 3u) ||
+    if (!ValidTrackShape(h.targetType, h.componentCount) || h.keyCount == 0 ||
         static_cast<uint32_t>(track.interpolation) >
             static_cast<uint32_t>(AnimInterpolation::CubicSpline) ||
-        !std::isfinite(duration) || duration < 0)
+        !std::isfinite(duration) || duration < 0) {
         return false;
+    }
+    const bool weights = h.targetType == static_cast<uint32_t>(AnimTargetType::Weights);
+    if (weights && track.interpolation != AnimInterpolation::Linear &&
+        track.interpolation != AnimInterpolation::Step) {
+        return false;
+    }
     const bool cubic = track.interpolation == AnimInterpolation::CubicSpline;
     const uint64_t stride = h.componentCount * (cubic ? 3u : 1u);
     if ((cubic && h.keyCount < 2) || track.times.size() != h.keyCount ||
@@ -172,6 +190,9 @@ inline bool ValidateAnimTrack(const AnimTrack& track, float duration) {
                  std::abs(norm - 1.0) > 1e-3))
                 return false;
         }
+    }
+    if (weights) {
+        return std::ranges::all_of(track.values, ValidMorphWeight);
     }
     return std::all_of(
         track.values.begin(), track.values.end(), [](float value) { return std::isfinite(value); });
@@ -205,18 +226,31 @@ inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out)
     SkinnedMeshAsset candidate;
     auto& h = candidate.header;
     in.read(reinterpret_cast<char*>(&h), sizeof(h));
-    if (!in || h.magic != kLms2Magic || h.version != kLms2Version || h.jointCount == 0 ||
-        h.jointCount > kMaxJointsPerSkeleton || h.vertexCount == 0 || h.indexCount == 0 ||
-        h.indexCount % 3 != 0 || h.boundingSphere[3] < 0)
+    const bool morph = h.version == kLms2MorphVersion;
+    if (!in || h.magic != kLms2Magic || (!morph && h.version != kLms2Version) ||
+        h.jointCount == 0 || h.jointCount > kMaxJointsPerSkeleton || h.vertexCount == 0 ||
+        h.indexCount == 0 || h.indexCount % 3 != 0 || h.boundingSphere[3] < 0) {
         return false;
+    }
     for (const float value : h.boundingSphere)
         if (!std::isfinite(value))
             return false;
-    const uint64_t expected =
-        sizeof(Lms2Header) + uint64_t(h.vertexCount) * sizeof(SkinnedVertexData) +
-        uint64_t(h.indexCount) * sizeof(uint32_t) + uint64_t(h.jointCount) * sizeof(Lms2Joint);
-    if (expected != static_cast<uint64_t>(size))
+    uint64_t expected = sizeof(Lms2Header) + uint64_t(h.vertexCount) * sizeof(SkinnedVertexData) +
+                        uint64_t(h.indexCount) * sizeof(uint32_t) +
+                        uint64_t(h.jointCount) * sizeof(Lms2Joint);
+    uint32_t count = 0;
+    if (morph) {
+        in.read(reinterpret_cast<char*>(&count), sizeof(count));
+        if (!in || count == 0 || count > kMaxSkinMorphs || h.vertexCount > kMorphMaxVertices ||
+            h.indexCount > kMorphMaxIndices) {
+            return false;
+        }
+        expected += sizeof(count) + count * (sizeof(SkinMorphTarget) +
+                                             uint64_t(h.vertexCount) * sizeof(MorphDelta));
+    }
+    if (expected != static_cast<uint64_t>(size)) {
         return false;
+    }
     candidate.vertices.resize(h.vertexCount);
     candidate.indices.resize(h.indexCount);
     candidate.joints.resize(h.jointCount);
@@ -228,6 +262,20 @@ inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out)
             static_cast<std::streamsize>(candidate.joints.size() * sizeof(Lms2Joint)));
     if (!in)
         return false;
+    if (morph) {
+        candidate.morphTargets.resize(count);
+        in.read(reinterpret_cast<char*>(candidate.morphTargets.data()),
+                static_cast<std::streamsize>(count * sizeof(SkinMorphTarget)));
+        if (!in || !ValidMorphTargets(candidate.morphTargets)) {
+            return false;
+        }
+        candidate.morphDeltas.resize(size_t(count) * h.vertexCount);
+        in.read(reinterpret_cast<char*>(candidate.morphDeltas.data()),
+                static_cast<std::streamsize>(candidate.morphDeltas.size() * sizeof(MorphDelta)));
+        if (!in || !std::ranges::all_of(candidate.morphDeltas, ValidMorphDelta)) {
+            return false;
+        }
+    }
     for (const auto& vertex : candidate.vertices) {
         unsigned sum = 0;
         for (size_t lane = 0; lane < 4; ++lane) {
@@ -284,11 +332,14 @@ inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
     AnimClipAsset candidate;
     in.read(reinterpret_cast<char*>(&candidate.header), sizeof(candidate.header));
     if (!in || candidate.header.magic != kLanimMagic ||
-        (candidate.header.version != kLanimVersion &&
+        (candidate.header.version != kLanimMorphVersion &&
+         candidate.header.version != kLanimVersion &&
          candidate.header.version != kLanimLegacyVersion) ||
-        !std::isfinite(candidate.header.duration) || candidate.header.duration < 0)
+        !std::isfinite(candidate.header.duration) || candidate.header.duration < 0) {
         return false;
-    const bool current = candidate.header.version == kLanimVersion;
+    }
+    const bool current = candidate.header.version != kLanimLegacyVersion;
+    bool hasWeights = false;
     const size_t headerSize = current ? sizeof(LanimTrackHeaderV2) : sizeof(LanimTrackHeader);
     if (candidate.header.trackCount > remaining / headerSize)
         return false;
@@ -308,9 +359,15 @@ inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
                 return false;
             track.interpolation = static_cast<AnimInterpolation>(mode);
         }
-        if (!in || track.header.targetType > static_cast<uint32_t>(AnimTargetType::Scale) ||
-            track.header.componentCount != (track.header.targetType == 1 ? 4u : 3u))
+        if (!in || !ValidTrackShape(track.header.targetType, track.header.componentCount)) {
             return false;
+        }
+        if (track.header.targetType == static_cast<uint32_t>(AnimTargetType::Weights)) {
+            if (hasWeights || candidate.header.version != kLanimMorphVersion) {
+                return false;
+            }
+            hasWeights = true;
+        }
         const uint64_t values = uint64_t(track.header.keyCount) * track.header.componentCount *
                                 (track.interpolation == AnimInterpolation::CubicSpline ? 3u : 1u);
         const uint64_t bytes = (uint64_t(track.header.keyCount) + values) * sizeof(float);
@@ -329,8 +386,9 @@ inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
             return false;
         candidate.tracks.push_back(std::move(track));
     }
-    if (remaining != 0)
+    if (remaining != 0 || (candidate.header.version == kLanimMorphVersion && !hasWeights)) {
         return false;
+    }
     out = std::move(candidate);
     return true;
 }

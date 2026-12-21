@@ -216,6 +216,8 @@
   },
   "regression_inputs": {
     "res/shaders/froxel_inject.comp": "8579225e25e0fa6ad760d9ee92e77829609c9e5dd5b24e2f277eeb147a96752a",
+    "res/shaders/skinned_mesh.vert": "ddac15b74bd49b708945c37049e63e4fc15fe78cfa326323d093db3bdc612e45",
+    "res/shaders/shadow_map.vert": "2b7b94d22e25f1c25f8c07f2d038cb742ffcd118b92364bc697f7401095501d4",
     "res/shaders/water.frag": "8c62480441f158dfd9966e145d9418772fd0c5b5206006280ebff4c1951e448b",
     "res/shaders/volumetric_lighting.frag": "573ea438ab00f988b5af191c31875069f32f0eb70a28e38c842cae166087afeb"
   },

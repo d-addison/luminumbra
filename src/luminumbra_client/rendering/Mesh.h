@@ -1,4 +1,5 @@
 #pragma once
+#include "luminumbra_common/animation/SkinnedMorph.h"
 #include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "rhi/SceneDraw.h"
 #include <cstddef>
@@ -47,6 +48,7 @@ public:
     // Non-zero only for skinned (LMS2) meshes: the joint palette uploaded to
     // the skinning SSBO must carry exactly this many mat4s.
     uint32_t jointCount = 0;
+    luminumbra::animation::MorphBinding morph{};
     Authoring::LMeshMaterial material;
     Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
     glm::vec4 boundingSphere;    // x, y, z, radius
@@ -58,9 +60,11 @@ struct MeshPayload {
     std::vector<Vertex> vertices;
     std::vector<Authoring::WindWeights> wind;
     std::vector<SkinnedVertex> skinnedVertices;
+    std::vector<luminumbra::animation::MorphDelta> morphDeltas;
     std::vector<uint32_t> indices;
     glm::vec4 boundingSphere{0.0f};
     uint32_t jointCount = 0;
+    luminumbra::animation::MorphBinding morph{};
     Authoring::LMeshMaterial material;
     Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
     std::string resolvedPath;

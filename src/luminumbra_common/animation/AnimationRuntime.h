@@ -30,6 +30,7 @@ struct JointPose {
 
 struct Pose {
     std::vector<JointPose> joints;
+    MorphWeights morphWeights{};
 };
 
 struct SkeletonJoint {
@@ -41,12 +42,13 @@ struct SkeletonJoint {
 
 struct Skeleton {
     std::vector<SkeletonJoint> joints;
+    MorphBinding morph{};
 };
 
 struct ClipTrack {
     uint32_t jointNameHash = 0;
     AnimTargetType targetType = AnimTargetType::Translation;
-    uint32_t componentCount = 0; // 3 for T/S, 4 for R
+    uint32_t componentCount = 0; // 3 for T/S, 4 for R, target count for weights
     AnimInterpolation interpolation = AnimInterpolation::LegacyLinear;
     std::vector<float> times;  // ascending keyframe times (seconds)
     std::vector<float> values; // keyCount * componentCount; cubic uses triples
