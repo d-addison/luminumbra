@@ -189,6 +189,8 @@ struct StaticDraw {
     bool reverse_front_face = false;
     StaticBounds world_bounds;
     PropVariation variation{};
+    Props::StoryPlacement story{};
+    double story_origin_y = 0; // Shared across all nodes of the placement.
 };
 struct StaticDrawSnapshot {
     std::uint64_t revision = 0;

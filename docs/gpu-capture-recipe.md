@@ -214,10 +214,13 @@ corresponds to the `particle` timing row.
 | `far_lod`, `far_water`, `far_world` | `farlod.region.`, `far_volume_gl_backend.`, `far_volume.tile.`. The handoff renderer's draws run inside `far_world` and reuse backend tile resources |
 | `UI` (HUD and debug overlay), `rml_ui` (menus and HUD), `world_loading`, `impostor_bake`, `Terrain upload` | `ui.`, `world_loading_visualizer.`, `impostor_bake.`, `mesh.`, `terrain.` |
 
-For instanced static meshes, inspect the 24-byte rows in
-`static_mesh.instance_surfaces`. Attribute 7 holds the RGB tint. Attribute 8
-holds the signed paint shift, dirt and edge wear at byte offset 12. Both advance
-once per instance. Authored draws carry the same three values in `u_propVariation`.
+For instanced static meshes, inspect the 32-byte rows in
+`static_mesh.instance_surfaces`. Attribute 7 holds the RGB tint. Attribute 9
+holds the signed paint shift, dirt and edge wear at byte offset 12. Attributes
+10 and 11 read normalized byte triples at offsets 24 and 27 for age, neglect,
+burn, flood line, damage and flags. All four advance once per instance.
+Authored draws use `u_propVariation`, `u_propStory` and `u_propMarks`. The
+last component of `u_propMarks` is the placement's world height in metres.
 
 Registry-owned resources retain their explicit descriptor label, or use
 `resource.` plus the registry key. Linked graphics programs receive `shader.` plus

@@ -55,8 +55,11 @@ inline void UploadSurfaceWeather(const Shader& shader,
                                  std::string_view material) {
     shader.setVec4("u_surfaceHistory", frame ? frame->history : glm::vec4(0));
     shader.setVec3("u_surfaceGrid", frame ? frame->grid : glm::vec3(0));
-    if (!frame)
+    if (!frame) {
+        // Prop deposits still sample sky exposure with zero weather history.
+        shader.setVec4("u_surfaceRoof", glm::vec4(0));
         return;
+    }
     shader.setVec4("u_surfaceResponse", frame->Profile(material));
     shader.setMat4("u_surfaceGround", frame->ground);
     shader.setVec4("u_surfaceRoof", frame->roof);

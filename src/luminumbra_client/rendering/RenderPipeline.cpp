@@ -1607,6 +1607,7 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
     ctx.time_seconds = m_wall_clock_time;
+    ctx.world_tick = m_celestialTick;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;

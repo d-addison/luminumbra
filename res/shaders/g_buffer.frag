@@ -216,6 +216,8 @@ in VS_OUT {
     vec4 GroundWeights; // interpolated Stone, Soil, Grass, Sand coverage
     float DeepslateWeight;
     flat vec3 PropVariation;
+    flat vec3 PropStory;
+    flat vec4 PropMarks;
     vec3 Tint;         // per-instance albedo tint (1,1,1 = no-op)
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway (== WorldPos for static)
     vec3 FarRelativeWorldPos; // ladder-only, unbiased and never view-rotated
@@ -913,12 +915,16 @@ void main()
 
     // Specular AA: widen normal-mapped roughness by the in-pixel normal variance.
     roughness = filteredRoughness(roughness, worldN, normalLength, normalMapped);
-    vec3 variation = fs_in.PropVariation;
+    vec3 variation = propWear(fs_in.PropVariation, fs_in.PropStory);
     tintProp(variation, albedo);
+    propStamps(fs_in.UV, fs_in.PropStory, fs_in.PropMarks, albedo, roughness);
     if (variation.y > 0.0 || variation.z > 0.0) {
         float bevel = propBevel(worldDx, worldDy, fs_in.WorldNormal);
         applyPropPatina(variation, bevel, 1.0 - 0.5 * ao, albedo, roughness);
     }
+    float propSide = u_staticDoubleSided == 1 && !gl_FrontFacing ? -1.0 : 1.0;
+    propDeposits(fs_in.WorldPos, propSide * normalize(fs_in.WorldNormal).y, ao, metallic,
+                 fs_in.PropStory, fs_in.PropMarks, albedo, roughness);
     gAlbedoRoughness = vec4(albedo * fs_in.Tint, roughness);
     if (fs_in.MaterialID != 200u) {
         vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);

@@ -7,15 +7,15 @@
 // `luminumbra.decal_stamps.v1`, documented in docs/schemas). Loading is strict and
 // deterministic: unknown keys, duplicate keys, unsorted or duplicate identifiers, out-of-range
 // values and dangling references are refused with std::invalid_argument and nothing is
-// published. Placement is a pure function of the manifest, the part role, a seed and the part's
-// existing state keys, so stamps need no save data and replicate for free: every peer that holds
-// the same retained part state derives the same stamps. Nothing here feeds world_hash.
+// published. Peers derive the same stamps from the manifest, role, seed, retained state
+// keys and story channels. Placed stamps never enter the save, wire or world hash.
 
 #include "PhysicalMaterial.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <luminumbra/PropStory.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -157,17 +157,19 @@ struct PlacedStamp {
     float rollRad = 0.0f;
     std::array<float, 2> sizeM{};
     float depthM = 0.0f;
+    float weight = 1.0f;
 };
 
-// Deterministic stamps for one part. `activeStates` are the part's retained state keys (for
-// example "worn" or "repaired"); a slot with a state key only applies while that key is present.
+// Retained keys enable matching slots. Story channels can also activate and weight
+// worn damage and repaired slots, leaving unrelated state keys untouched.
 // The result holds at most kMaxStampsPerPart entries ordered by (layer, stamp id, slot) and is a
 // pure function of the arguments: no clock, no global state, no platform-dependent arithmetic.
 [[nodiscard]] std::vector<PlacedStamp>
 PlaceStamps(const DecalManifest& manifest,
             std::string_view role,
             std::uint64_t seed,
-            std::span<const std::string_view> activeStates = {});
+            std::span<const std::string_view> activeStates = {},
+            Props::StoryState story = {});
 
 enum class DecalQuality : std::uint8_t {
     Off,
