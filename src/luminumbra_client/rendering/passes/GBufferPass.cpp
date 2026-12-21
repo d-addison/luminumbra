@@ -2009,21 +2009,6 @@ std::uint64_t SumHeldDrawCosts(const Draws& draws) {
     return total;
 }
 
-glm::mat4 SelectStaticMeshProjection(const RenderContext& ctx,
-                                     const Camera& camera,
-                                     const glm::vec2& taau_jit) {
-    if (ctx.far_world_ladder) {
-        return ctx.gbuffer_projection;
-    }
-    glm::mat4 proj = ReversedZPerspective(glm::radians(camera.Zoom),
-                                          (float)ctx.screen_width / (float)ctx.screen_height,
-                                          camera.GetNearPlane(),
-                                          camera.GetFarPlane());
-    proj[2][0] += taau_jit.x;
-    proj[2][1] += taau_jit.y;
-    return proj;
-}
-
 void UploadStaticFrameUniforms(Shader* shader,
                                const RenderContext& ctx,
                                const GBufferPassInput& input,
@@ -2430,7 +2415,17 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                        Rhi::static_samples(*m_gbuffer.owner, input)};
     const glm::mat4 static_view = camera.GetViewMatrix();
     const glm::vec2 static_taau_jit = ctx.taau_jitter_ndc; //  TAAU (0 when off)
-    const glm::mat4 static_proj = SelectStaticMeshProjection(ctx, camera, static_taau_jit);
+    glm::mat4 static_proj =
+        ctx.far_world_ladder
+            ? ctx.gbuffer_projection
+            : ReversedZPerspective(glm::radians(camera.Zoom),
+                                   (float)ctx.screen_width / (float)ctx.screen_height,
+                                   camera.GetNearPlane(),
+                                   camera.GetFarPlane());
+    if (!ctx.far_world_ladder) {
+        static_proj[2][0] += static_taau_jit.x;
+        static_proj[2][1] += static_taau_jit.y;
+    }
     prepare_static_props(registry, ctx.frozen_replay);
     // Group by the resolved mesh after per-instance selection. Keep material
     // lookup on the base path so every level retains its bark/leaf textures.
