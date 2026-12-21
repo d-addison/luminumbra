@@ -30,6 +30,8 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/fields/EnergyFieldState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fields/FieldPageState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fields/FoliageFieldPages.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/fields/SimulatedTraceField.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/fields/TraceFieldReplication.cpp
 
     # Physical materials (one ID per surface)
     ${CMAKE_CURRENT_LIST_DIR}/materials/DecalStamps.cpp
@@ -137,6 +139,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldPersistenceRoundtrip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SaveTransaction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/TraceFieldPersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SavedWorldCatalog.cpp

@@ -23,7 +23,13 @@ namespace Luminumbra::Client {
 struct TraceEvents {
     Rendering::TraceFieldRenderMirror mirror;
 
+    void bind_simulated(const world::SimulatedTraceField* field) {
+        mirror.bind_simulated(field);
+    }
+
     void seed(const nlohmann::json& ecotope) {
+        if (mirror.simulated_source() != nullptr)
+            return;
         const auto roads = ecotope.find("old_roads");
         if (roads == ecotope.end() || !roads->is_array())
             return;
@@ -57,6 +63,10 @@ struct TraceEvents {
 
     template<typename Creature = void>
     void observe(const entt::registry& registry, std::uint64_t tick, std::optional<Vec3> feet) {
+        if (mirror.simulated_source() != nullptr) {
+            last_tick_ = tick;
+            return;
+        }
         if (last_tick_ == tick)
             return;
         last_tick_ = tick;

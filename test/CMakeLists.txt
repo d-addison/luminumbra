@@ -3030,6 +3030,13 @@ target_compile_definitions(game_session_container_persistence_test PRIVATE
     CONTAINER_KIT_FIXTURE="${CMAKE_SOURCE_DIR}/test/fixtures/prop_containers/container_kit.json")
 luminumbra_configure_first_party_target(game_session_container_persistence_test)
 
+add_executable(simulated_trace_field_test common/SimulatedTraceField_test.cpp)
+target_include_directories(simulated_trace_field_test PRIVATE ../src)
+target_link_libraries(simulated_trace_field_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(simulated_trace_field_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(simulated_trace_field_test)
+
 add_executable(world_persistence_roundtrip_gate_test
     persistence/world_persistence_roundtrip_gate_test.cpp
 )
@@ -3367,6 +3374,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     sdk_services_test
     container_test
     game_session_container_persistence_test
+    simulated_trace_field_test
     prop_foundations_test
     upload_budget_test
     jolt_startup_test

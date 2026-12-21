@@ -81,6 +81,7 @@
 #include "../persistence/SavedEnergyInput.h"
 #include "../persistence/SavedJsonAdmission.h"
 #include "../persistence/SavedWorldCatalog.h"
+#include "../persistence/TraceFieldPersistence.h"
 #include "../persistence/WorldClockAuthority.h"
 #include "../persistence/WorldPersistenceRoundtrip.h" // Persistence::StableChecksum (ComputeScentSubHash)
 #include "../persistence/WorldSaveService.h"
@@ -635,6 +636,7 @@ struct GameSession::LoadedWorldState {
     Ecs::EntityRegistrySnapshot plants;
     luminumbra::ai::CreatureSnapshot creatures;
     Containers::ContainerSnapshot containers;
+    SimulatedTraceField trace_field;
     std::shared_ptr<Persistence::OwnerContinuation> continuation;
     bool FinishBodyAdmission(const WorldPreparationOptions& options,
                              bool resetting_clock,
@@ -2400,6 +2402,8 @@ void GameSession::ResetWorldSystems() {
     ReplaceActiveRegionLedger(ActiveRegionLedger(m_regionSchedulerConfig));
     m_groundObjects.clear();
     m_fieldPages.clear();
+    m_traceField.clear();
+    ClearTraceObserverState();
     m_scentCandidate.reset();
     m_regionalFieldView = nullptr;
     m_scentRecenterPending = false;
@@ -3507,6 +3511,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             }
             m_regionalFieldView = nullptr;
             SyncCreatureRegionsWhen(persistent_creatures);
+            AdvanceSimulatedTraces(current_tick);
         } catch (const std::exception& error) {
             if (!m_activeRegionsEnabled)
                 throw;
@@ -5227,6 +5232,8 @@ void GameSession::SetRegionSchedulerConfig(RegionSchedulerConfig config) {
     ReplaceActiveRegionLedger(ActiveRegionLedger(config));
     m_groundObjects.clear();
     m_fieldPages.clear();
+    m_traceField.clear();
+    ClearTraceObserverState();
     m_scentCandidate.reset();
     m_regionSchedulerOverride = config;
 }
@@ -6421,6 +6428,7 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
                 authority.FoldEcology(luminumbra::ai::ComputeEcologySubHash(m_registry));
             runtime.plant = ComputePlantSubHash();
             runtime.containers = Containers::CanonicalContainerState(m_registry);
+            runtime.trace_fields = Persistence::SerializeTraceField(m_traceField);
         }
         return Persistence::CaptureAuthorityHashes(
             state, cursor, projection, entity_snapshot_json, runtime, parts, requested, work);
@@ -7170,13 +7178,15 @@ struct SavePayloadRemovals {
     bool ground_objects;
     bool creatures;
     bool containers;
+    bool trace_fields;
 };
 
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
-    // Five optional payloads; no world or directory traversal is added here.
-    const std::array<std::pair<bool, fs::path>, 5> members{{
+    // Six optional payloads; no world or directory traversal is added here.
+    const std::array<std::pair<bool, fs::path>, 6> members{{
         {removals.creatures, directory / luminumbra::ai::kCreaturePath},
         {removals.containers, directory / Containers::kContainerStatePath},
+        {removals.trace_fields, directory / Persistence::kTraceFieldStatePath},
         {removals.field_pages, Persistence::WorldSaveService::field_pages_path(directory)},
         {removals.energy, directory / "aether_state.efs"},
         {removals.ground_objects, Persistence::WorldSaveService::ground_objects_path(directory)},
@@ -7301,6 +7311,55 @@ bool PublishContainerMember(const fs::path& save_dir,
         return true;
     return Persistence::WorldSaveService::write_member_bytes(
         save_dir, Containers::kContainerStatePath, bytes, errors);
+}
+
+bool ProtectTraceFieldMember(const fs::path& save_dir,
+                             bool remove,
+                             const std::string& bytes,
+                             std::vector<std::string>* errors) {
+    if (!remove && bytes.empty())
+        return true;
+    auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+    return !transaction || transaction->protect({Persistence::kTraceFieldStatePath}, errors);
+}
+
+bool PublishTraceFieldMember(const fs::path& save_dir,
+                             bool remove,
+                             const std::string& bytes,
+                             std::vector<std::string>* errors) {
+    if (remove)
+        return Persistence::WorldSaveService::remove_member(
+            save_dir, Persistence::kTraceFieldStatePath, errors);
+    if (bytes.empty())
+        return true;
+    return Persistence::WorldSaveService::write_member_bytes(
+        save_dir, Persistence::kTraceFieldStatePath, bytes, errors);
+}
+
+bool LoadTraceFieldMemberForSession(const fs::path& save_dir,
+                                    const std::stop_token& stop,
+                                    SimulatedTraceField& out,
+                                    bool& input_refused,
+                                    std::string& error) {
+    out.clear();
+    const Persistence::SavedInputFile input(save_dir / Persistence::kTraceFieldStatePath);
+    if (input.missing())
+        return true;
+    input_refused = true;
+    std::string bytes;
+    if (!input.read(bytes, Persistence::kMaxTraceFieldBytes, stop)) {
+        if (stop.stop_requested())
+            return false;
+        error = "Saved-input admission refused: unreadable trace field state.";
+        return false;
+    }
+    std::string detail;
+    if (!Persistence::ValidateTraceFieldMemberFraming(bytes, detail, &out)) {
+        error = "Saved-input admission refused: " + detail;
+        return false;
+    }
+    input_refused = false;
+    return true;
 }
 
 // Captures the simulation-pending member for a save. Sets exactly one of the outputs when the
@@ -7439,6 +7498,110 @@ bool GameSession::PrepareContainerSave(const std::filesystem::path& save_dir,
         return false;
     }
     return true;
+}
+
+bool GameSession::PrepareTraceFieldSave(const std::filesystem::path& save_dir,
+                                        std::string& bytes,
+                                        bool& remove) const {
+    try {
+        bytes = Persistence::SerializeTraceField(m_traceField);
+        if (bytes.empty()) {
+            remove = !Persistence::SavedInputFile(save_dir / Persistence::kTraceFieldStatePath)
+                          .missing();
+            return true;
+        }
+        std::string error;
+        if (!Persistence::ValidateTraceFieldMemberFraming(bytes, error)) {
+            LUMINUMBRA_CORE_ERROR("Trace field save refused: {}", error);
+            return false;
+        }
+    } catch (const std::exception& error) {
+        LUMINUMBRA_CORE_ERROR("Trace field save refused: {}", error.what());
+        return false;
+    }
+    return true;
+}
+
+void GameSession::ClearTraceObserverState() {
+    m_traceMoverPrevious.clear();
+    m_traceFireStates.clear();
+    m_traceCaughtEntities.clear();
+}
+
+bool GameSession::RecordTraceStep(Vec3 at, Vec3 travel_dir, TraceActorKind actor) {
+    return m_traceField.stamp_step(at, travel_dir, GetSimulationTickCount(), actor);
+}
+
+bool GameSession::RecordTraceBurn(Vec3 at, std::uint64_t duration_ticks) {
+    return m_traceField.stamp_burn(at, GetSimulationTickCount(), duration_ticks);
+}
+
+bool GameSession::RecordTraceSpill(Vec3 at, Vec3 travel_dir, TraceActorKind actor) {
+    return m_traceField.stamp_spill(at, GetSimulationTickCount(), travel_dir, actor);
+}
+
+void GameSession::ObserveSimulatedTraces(std::span<const std::pair<std::uint64_t, Vec3>> movers) {
+    const std::uint64_t tick = GetSimulationTickCount();
+    for (const auto& [mover_id, position] : movers) {
+        const auto prior = m_traceMoverPrevious.find(mover_id);
+        if (prior != m_traceMoverPrevious.end()) {
+            const Vec3 delta = position - prior->second;
+            const float distance = glm::length(glm::vec2(delta.x, delta.z));
+            if (distance < 4.0f && (std::floor(position.x) != std::floor(prior->second.x) ||
+                                    std::floor(position.z) != std::floor(prior->second.z))) {
+                m_traceField.stamp_step(position, delta, tick, TraceActorKind::Player);
+            }
+        }
+        m_traceMoverPrevious[mover_id] = position;
+    }
+
+    std::map<std::uint64_t, std::uint8_t> current_fires;
+    const auto fires =
+        m_registry
+            .view<const Components::TransformComponent, const Components::CombustibleComponent>();
+    for (const auto entity : fires) {
+        const auto key = static_cast<std::uint64_t>(entt::to_integral(entity));
+        const auto& fuel = fires.get<const Components::CombustibleComponent>(entity);
+        const auto state = fuel.state();
+        current_fires.emplace(key, static_cast<std::uint8_t>(state));
+        const auto prior = m_traceFireStates.find(key);
+        if (prior != m_traceFireStates.end() && prior->second == static_cast<std::uint8_t>(state)) {
+            continue;
+        }
+        const Vec3 pos = fires.get<const Components::TransformComponent>(entity).position;
+        if (state == Components::BurnState::Burning) {
+            m_traceField.stamp_burn(pos, tick, fuel.burn_ticks_remaining);
+        } else if (state == Components::BurnState::Burnt && prior != m_traceFireStates.end()) {
+            m_traceField.stamp_burn(pos, tick, 0);
+        }
+    }
+    m_traceFireStates = std::move(current_fires);
+
+    std::set<std::uint64_t> caught_now;
+    const auto creatures =
+        m_registry
+            .view<const Components::TransformComponent, const Components::CreatureComponent>();
+    for (const auto entity : creatures) {
+        if (!creatures.get<const Components::CreatureComponent>(entity).eaten) {
+            continue;
+        }
+        const auto key = static_cast<std::uint64_t>(entt::to_integral(entity));
+        caught_now.insert(key);
+        if (!m_traceCaughtEntities.contains(key)) {
+            const Vec3 pos = creatures.get<const Components::TransformComponent>(entity).position;
+            m_traceField.stamp_spill(pos, tick, Vec3{0.0f}, TraceActorKind::Blood);
+        }
+    }
+    m_traceCaughtEntities = std::move(caught_now);
+}
+
+void GameSession::AdvanceSimulatedTraces(std::uint64_t tick) {
+    if (!m_traceField.empty()) {
+        (void)m_traceField.advance(tick);
+    }
+    if (m_simulatedTracesEnabled) {
+        ObserveSimulatedTraces({});
+    }
 }
 
 namespace {
@@ -7609,6 +7772,10 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         bool remove_containers = false;
         if (!PrepareContainerSave(save_dir, plant_snapshot, container_bytes, remove_containers))
             return false;
+        std::string trace_bytes;
+        bool remove_traces = false;
+        if (!PrepareTraceFieldSave(save_dir, trace_bytes, remove_traces))
+            return false;
 
         const auto acknowledge =
             Persistence::WorldSaveService::chunk_save_acknowledgement(state.snapshot_chunks());
@@ -7722,6 +7889,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                               m_groundObjects.empty() && m_simulationEventBus.next_sequence() == 0,
             .creatures = remove_creatures,
             .containers = remove_containers,
+            .trace_fields = remove_traces,
         };
         if (!AdmitSavePayloadRemovals(save_dir, removals)) {
             return false;
@@ -7753,6 +7921,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             return false;
         if (!ProtectContainerMember(save_dir, remove_containers, container_bytes, &errors))
             return false;
+        if (!ProtectTraceFieldMember(save_dir, remove_traces, trace_bytes, &errors))
+            return false;
         if (!PublishPendingMember(save_dir, remove_pending, pending_bytes, &errors))
             return false;
         bool ok = true;
@@ -7774,6 +7944,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             ok = PublishCreatureMember(save_dir, remove_creatures, creature_bytes, &errors);
         if (ok)
             ok = PublishContainerMember(save_dir, remove_containers, container_bytes, &errors);
+        if (ok)
+            ok = PublishTraceFieldMember(save_dir, remove_traces, trace_bytes, &errors);
         if (ok && write_fields)
             ok = prepared_fields.publish(save_dir, &errors);
         if (ok && prepared_energy.state.has_value()) {
@@ -8303,6 +8475,8 @@ bool GameSession::ReadPreparedWorldState(
             error.starts_with("inconsistent snapshot: aether_state.efs") ||
             error.find("Corrupt creature authority:") == 0 ||
             error.find("Corrupt container authority:") == 0 ||
+            error.find("Corrupt trace field:") == 0 ||
+            error.find(Persistence::kTraceFieldStatePath) != std::string::npos ||
             error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
             error.find("Corrupt plant authority:") == 0;
         for (const std::string& diagnostic : errors)
@@ -8488,6 +8662,13 @@ bool GameSession::ReadPreparedWorldState(
             }
         }
         state.input_refused = false;
+    }
+
+    if (cancelled())
+        return false;
+    if (!LoadTraceFieldMemberForSession(
+            save_dir, stop, state.trace_field, state.input_refused, error)) {
+        return false;
     }
 
     if (options.active_regions && !options.aether_state &&
@@ -8778,6 +8959,8 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         m_worldSystem->clear_world(m_physicsSystem.get());
     }
     m_fieldPages = std::move(saved.field_pages);
+    m_traceField = std::move(saved.trace_field);
+    ClearTraceObserverState();
     m_renderCalendar = saved.render_calendar;
     const bool replace_weather = m_weatherSchedule || saved.weather_schedule;
     m_weatherSchedule = std::move(saved.weather_schedule);

@@ -456,6 +456,12 @@ bool ReplicationServer::DrainClientInbound(ClientLink& link, FrameReceiveBudget&
             if (DecodeContainerFrame(frame, ReplMessageType::ContainerAck, payload) &&
                 Containers::DecodeContainerAck(payload, ack))
                 Containers::ApplyContainerAck(link.container_acked, ack);
+        } else if (type == ReplMessageType::TraceAck) {
+            std::vector<std::uint8_t> payload;
+            world::TraceAckMsg ack;
+            if (DecodeTraceFrame(frame, ReplMessageType::TraceAck, payload) &&
+                world::DecodeTraceAck(payload, ack))
+                world::ApplyTraceAck(link.trace_acked, ack);
         } else if (IsBodyReplMessageType(type)) {
             DrainBodyFrame(link, type, frame, delivery);
         }
@@ -668,6 +674,35 @@ ReplicationServer::BroadcastContainerDeltas(std::uint64_t server_tick,
 const Containers::AckedRevisions* ReplicationServer::ContainerAcked(std::uint32_t client_id) const {
     const auto it = m_clients.find(client_id);
     return it == m_clients.end() ? nullptr : &it->second.container_acked;
+}
+
+std::size_t ReplicationServer::BroadcastTraceDeltas(std::uint64_t server_tick,
+                                                    const world::SimulatedTraceField& field,
+                                                    const world::TraceReplBudgets& budgets,
+                                                    const TraceInterestFactory& interest_for) {
+    std::size_t sent = 0;
+    for (auto& [client_id, link] : m_clients) {
+        if (!link.transport || link.close_pending || link.closed)
+            continue;
+        const auto interest = interest_for ? interest_for(client_id) : world::TraceInterestFilter{};
+        const auto delta =
+            world::BuildTraceDelta(field, server_tick, link.trace_acked, budgets, interest);
+        if (delta.empty())
+            continue;
+        const auto frame =
+            EncodeTraceFrame(ReplMessageType::TraceDelta, world::EncodeTraceDelta(delta));
+        if (frame.empty() ||
+            frame.size() > std::min(kMaxFramePayloadBytes, link.transport->MaxFramePayloadBytes()))
+            continue;
+        if (link.transport->SendFrame(frame, FrameDelivery::Unreliable))
+            ++sent;
+    }
+    return sent;
+}
+
+const world::TraceAckedRevisions* ReplicationServer::TraceAcked(std::uint32_t client_id) const {
+    const auto it = m_clients.find(client_id);
+    return it == m_clients.end() ? nullptr : &it->second.trace_acked;
 }
 
 std::uint32_t ReplicationServer::AckedSnapshotSeq(std::uint32_t client_id) const {
@@ -1015,6 +1050,10 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
             if (frame.size() <=
                 std::min(kMaxFramePayloadBytes, m_transport->MaxReceiveFramePayloadBytes()))
                 ApplyContainerFrame(frame);
+        } else if (type == ReplMessageType::TraceDelta) {
+            if (frame.size() <=
+                std::min(kMaxFramePayloadBytes, m_transport->MaxReceiveFramePayloadBytes()))
+                ApplyTraceFrame(frame);
         }
         if (m_body && IsBodyReplMessageType(type) &&
             BodyTagIsReliable(type) == (delivery == FrameDelivery::Reliable)) {
@@ -1109,6 +1148,62 @@ void ReplicationClient::SendContainerAck() {
         m_container_ack_removed.erase(id);
 }
 
+void ReplicationClient::ApplyTraceFrame(const std::vector<std::uint8_t>& frame) {
+    std::vector<std::uint8_t> payload;
+    world::TraceDeltaMsg delta;
+    if (!DecodeTraceFrame(frame, ReplMessageType::TraceDelta, payload) ||
+        !world::DecodeTraceDelta(payload, delta) || delta.empty())
+        return;
+    // Deltas are unreliable and can reorder: an older tick must not regress newer state.
+    if (delta.server_tick < m_trace_last_tick)
+        return;
+    std::size_t removed_existing = 0;
+    for (const world::TraceCellKey key : delta.removed)
+        removed_existing += m_trace_mirror.find_cell(key) ? 1u : 0u;
+    std::size_t added = 0;
+    for (const auto& entry : delta.changed)
+        added += m_trace_mirror.find_cell(entry.key) ? 0u : 1u;
+    if (m_trace_mirror.cell_count() - removed_existing + added > world::kMaxAckedTraceCells)
+        return;
+    m_trace_last_tick = delta.server_tick;
+    world::ApplyTraceDelta(m_trace_mirror, delta);
+    for (const auto& entry : delta.changed) {
+        m_trace_ack_removed.erase(entry.key);
+        m_trace_ack_changed[entry.key] = entry.state.revision;
+    }
+    for (const world::TraceCellKey key : delta.removed) {
+        m_trace_ack_changed.erase(key);
+        m_trace_ack_removed.insert(key);
+    }
+}
+
+void ReplicationClient::SendTraceAck() {
+    if (m_trace_ack_changed.empty() && m_trace_ack_removed.empty())
+        return;
+    world::TraceAckMsg ack;
+    for (const auto& [key, revision] : m_trace_ack_changed) {
+        if (ack.changed.size() + ack.removed.size() >= world::kMaxTraceReplRecords)
+            break;
+        ack.changed.emplace_back(key, revision);
+    }
+    for (const world::TraceCellKey key : m_trace_ack_removed) {
+        if (ack.changed.size() + ack.removed.size() >= world::kMaxTraceReplRecords)
+            break;
+        ack.removed.push_back(key);
+    }
+    const auto frame = EncodeTraceFrame(ReplMessageType::TraceAck, world::EncodeTraceAck(ack));
+    if (frame.empty() ||
+        frame.size() > std::min(kMaxFramePayloadBytes, m_transport->MaxFramePayloadBytes()) ||
+        !m_transport->SendFrame(frame, FrameDelivery::Unreliable))
+        return; // Retained: the next pump retries.
+    for (const auto& [key, revision] : ack.changed) {
+        (void)revision;
+        m_trace_ack_changed.erase(key);
+    }
+    for (const world::TraceCellKey key : ack.removed)
+        m_trace_ack_removed.erase(key);
+}
+
 void ReplicationClient::ReleaseBodyReliable() {
     auto released = m_body_results.Take(m_body_sender.control_epoch());
     if (m_prediction) {
@@ -1195,8 +1290,10 @@ void ReplicationClient::PumpInbound() {
             m_ack_pending = false;
         }
     }
-    if (!m_disconnected && !m_disconnect_pending)
+    if (!m_disconnected && !m_disconnect_pending) {
         SendContainerAck();
+        SendTraceAck();
+    }
 }
 
 } // namespace Luminumbra::Net
