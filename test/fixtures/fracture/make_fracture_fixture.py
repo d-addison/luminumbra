@@ -118,7 +118,7 @@ def generate(output_dir: Path, stem: str = "synthetic_wall") -> tuple[Path, Path
     write_glb(glb_path, document, binary)
     sidecar["glb_sha256"] = hashlib.sha256(glb_path.read_bytes()).hexdigest()
     sidecar_path = output_dir / f"{stem}.fracture.json"
-    sidecar_path.write_text(json.dumps(sidecar, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    sidecar_path.write_bytes((json.dumps(sidecar, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return glb_path, sidecar_path
 
 

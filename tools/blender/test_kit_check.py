@@ -533,6 +533,7 @@ class OfflineKitParity(unittest.TestCase):
         kit = json.loads(fixture.read_bytes())
         part = kit["parts"][0]
         part["prop"].pop("fracture")
+        del kit["fracture_sidecars"]
         part.update(detail_role="held", detail_tier="hero")
         path = self.root / "manifest.json"
         write(self.root / "materials.json", ["steel", "wood_dry"])

@@ -68,7 +68,7 @@ CHECKS = (
     "rig.si_micro_units",
     "rig.morph_order_recipes",
 )
-MEMBER = re.compile(r"(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\.(?:glb|json|zip)")
+MEMBER = re.compile(r"(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\.(?:glb|json|zip|fracture\.json)")
 
 
 def sources():
@@ -299,7 +299,8 @@ def admit(args, tmp, warnings):
         candidates = [
             name
             for name in files
-            if name.endswith(".json") and name not in ("receipt.json", "materials.json")
+            if name.endswith(".json") and not name.endswith(".fracture.json")
+            and name not in ("receipt.json", "materials.json")
         ]
         require(len(candidates) == 1, "input.manifest")
         entry = candidates[0]
@@ -308,6 +309,7 @@ def admit(args, tmp, warnings):
     require(
         entry in files
         and entry.endswith(".json")
+        and not entry.endswith(".fracture.json")
         and entry not in ("receipt.json", "materials.json", "parts_set.json"),
         "input.manifest",
     )
@@ -355,7 +357,8 @@ def admit(args, tmp, warnings):
             if part["prop"].get("morph"):
                 for lod in part["lods"]:
                     jobs[lod["glb"]] = "static_morph"
-        expected = {entry, *jobs}
+        sidecars = doc.get("fracture_sidecars", {}) if v2 else {}
+        expected = {entry, *jobs, *sidecars}
         if rig or props:
             expected.add("materials.json")
         if "receipt.json" in files:
@@ -365,6 +368,15 @@ def admit(args, tmp, warnings):
             raise Refusal("file.missing", path=missing[0])
         require(expected == files.keys(), "file.unclaimed")
     hashes.update(doc["glbs"])
+    for name, pin in sorted(sidecars.items()):
+        with location(path=name):
+            data = load_file(files[name], asset_kit.MAX_FRACTURE_BYTES)
+            glb = name.removesuffix(".fracture.json") + ".glb"
+            try:
+                asset_kit.check_fracture_bytes(name, data, pin, hashes[glb])
+            except asset_kit.KitError as error:
+                raise Refusal(str(error)) from None
+            hashes[name] = pin
     require(args.mode != "release" or args.pins is not None, "release.pins")
     if args.mode == "release" or "receipt.json" in files:
         with location(path="receipt.json"):

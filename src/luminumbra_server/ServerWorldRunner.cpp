@@ -1374,6 +1374,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
             report.region_fault_message = fault->message;
             break;
         }
+        m_replication.BroadcastDestruction(m_session->GetRegistry());
         const std::uint64_t simulation_tick =
             m_continuationOptions.owner_continuation ? m_ownerStreamTick
             : m_session->ActiveRegionsEnabled()      ? m_session->GetSimulationTickCount()

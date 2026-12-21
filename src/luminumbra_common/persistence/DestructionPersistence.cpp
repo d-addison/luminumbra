@@ -95,7 +95,6 @@ void put_s16(std::vector<std::uint8_t>& b, std::int16_t v) {
 
 constexpr std::uint8_t kRecordStage = 1;
 constexpr std::uint8_t kRecordSnapshot = 2;
-constexpr std::size_t kStageDeltaBytes = 1 + 8 + 3 + 4 + 4 + 4 + 12 + 6 + 32;
 
 std::size_t snapshot_bytes(const Comp::DestructibleComponent& c, std::size_t count) {
     std::size_t size = 1 + 8 + 1 + (count + 7) / 8;
@@ -401,10 +400,10 @@ void apply_snapshot(Comp::DestructibleComponent& c, const RubbleSnapshot& s) {
 
 ReplicationPacket encode_replication(const std::vector<const Comp::DestructibleComponent*>& objects,
                                      ReplicationCursor& cursor,
-                                     std::size_t budget) {
+                                     std::size_t budget,
+                                     bool stages_only) {
     ReplicationPacket packet;
     std::vector<std::uint64_t> stage_hashes(objects.size());
-    std::vector<std::uint64_t> frag_hashes(objects.size());
     auto stage_hash_of = [](const Comp::DestructibleComponent& c) {
         std::vector<std::uint8_t> tmp;
         const StageDelta d = make_stage_delta(c);
@@ -428,7 +427,6 @@ ReplicationPacket encode_replication(const std::vector<const Comp::DestructibleC
     for (std::size_t i = 0; i < objects.size(); ++i) {
         const auto& c = *objects[i];
         stage_hashes[i] = stage_hash_of(c);
-        frag_hashes[i] = fragments_hash(c);
         auto& sent = cursor.sent[c.stable_id];
         if (sent.sent_stage && sent.stage_hash == stage_hashes[i]) {
             continue;
@@ -452,9 +450,14 @@ ReplicationPacket encode_replication(const std::vector<const Comp::DestructibleC
             put_s16(packet.bytes, d.hit_dir_milli[k]);
         for (int k = 0; k < 4; ++k)
             put(packet.bytes, d.link_cut[k], 8);
+        packet.has_stages = true;
         sent.sent_stage = true;
         sent.stage_hash = stage_hashes[i];
     }
+    // Do not spend a short tail on rubble while another object's stage is deferred.
+    if (stages_only)
+        return packet;
+    const bool defer_snapshots = packet.deferred_records != 0;
     // Pass 2: snapshots for objects that have left the intact stage.
     for (std::size_t i = 0; i < objects.size(); ++i) {
         const auto& c = *objects[i];
@@ -462,11 +465,12 @@ ReplicationPacket encode_replication(const std::vector<const Comp::DestructibleC
             continue;
         }
         auto& sent = cursor.sent[c.stable_id];
-        if (sent.sent_fragments && sent.fragment_hash == frag_hashes[i]) {
+        const auto fragment_hash = fragments_hash(c);
+        if (sent.sent_fragments && sent.fragment_hash == fragment_hash) {
             continue;
         }
         // The stage delta must reach the peer before its snapshot does.
-        if (!sent.sent_stage || sent.stage_hash != stage_hashes[i]) {
+        if (defer_snapshots || !sent.sent_stage || sent.stage_hash != stage_hashes[i]) {
             ++packet.deferred_records;
             continue;
         }
@@ -507,7 +511,7 @@ ReplicationPacket encode_replication(const std::vector<const Comp::DestructibleC
                 put_s32(packet.bytes, f.ang_vel_mrad_s[q]);
         }
         sent.sent_fragments = true;
-        sent.fragment_hash = frag_hashes[i];
+        sent.fragment_hash = fragment_hash;
     }
     return packet;
 }

@@ -21,6 +21,7 @@
 #include "../persistence/SaveWorkCounts.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "../simulation/SimulationEventBus.h"
+#include "../systems/DestructionSystem.h"
 #include "../systems/PollinationSystem.h"
 #include "ActiveRegionLedger.h"
 #include "GroundObjectStore.h"
@@ -266,6 +267,7 @@ public:
         bool owner_water_smoke = false;
         // Definition and item tables the container member is validated against.
         std::shared_ptr<const Containers::ContainerTables> container_tables;
+        Destruction::FractureLibrary fractures{};
     };
     struct WorldPreparation;
     WorldPreparationOptions CaptureWorldPreparationOptions() const;
@@ -547,6 +549,12 @@ public:
     // Stable-ID ordered v2 plant state and the shared allocator cursor.
     [[nodiscard]] std::string ComputePlantSubHash() const;
 
+    Systems::DestructionSystem& GetDestructionSystem() {
+        return m_destruction;
+    }
+    const Systems::DestructionSystem& GetDestructionSystem() const {
+        return m_destruction;
+    }
     const entt::registry& GetRegistry() const {
         return m_registry;
     }
@@ -1043,6 +1051,7 @@ private:
     std::uint64_t m_farWorldBindingEpoch = 0;
     bool m_farWorldSourceNeedsRefresh = false;
     luminumbra::simulation::SimBudgetTelemetry m_simBudgetTelemetry;
+    Systems::DestructionSystem m_destruction;
     entt::registry m_registry;
     struct FoliageStep;
     std::unique_ptr<FoliageStep> m_foliageStep;

@@ -160,6 +160,78 @@ bool PinnedKitParts::LoadPartsLibrary(const std::filesystem::path& library,
     }
 }
 
+bool PinnedKitParts::LoadInstalledFractures(const std::filesystem::path& root,
+                                            Luminumbra::Destruction::FractureLibrary& library,
+                                            std::string& error) {
+    namespace fs = std::filesystem;
+    namespace Destruction = Luminumbra::Destruction;
+    const auto bytes = [](const std::string& text) {
+        return std::span<const std::uint8_t>{reinterpret_cast<const std::uint8_t*>(text.data()),
+                                             text.size()};
+    };
+    try {
+        const auto index = root / "parts-library";
+        const auto installed = root / "build" / "parts-library";
+        const auto pins = detail::ParseUniqueKeys(ReadBounded(index / "pins.json", kMaxBytes));
+        const auto bundles =
+            detail::ParseUniqueKeys(ReadBounded(index / "bundles.json", kMaxBytes));
+        Destruction::FractureLibrary staged;
+        for (const auto& [key, pin] : pins.items()) {
+            const auto& members = pin.at("members");
+            const auto digest = bundles.at(key).at("sha256").get<std::string>();
+            if (!KitKeyValid(key) || !PinValid(digest))
+                throw std::invalid_argument("invalid kit identity");
+            const auto directory = installed / key / digest;
+            if (!fs::exists(directory))
+                continue;
+            if (fs::is_symlink(installed / key) || fs::is_symlink(directory))
+                throw std::invalid_argument("linked kit directory");
+            const auto read = [&](const std::string& name, std::size_t limit) {
+                auto path = directory;
+                if (name.empty() || name.size() > 255 || name.front() == '/' ||
+                    name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-./") !=
+                        std::string::npos)
+                    throw std::invalid_argument("invalid kit member");
+                for (const auto& part : fs::path(name)) {
+                    path /= part;
+                    if (part == ".." || part == "." || fs::is_symlink(path))
+                        throw std::invalid_argument("invalid kit member path");
+                }
+                auto data = ReadBounded(path, limit);
+                const auto& identity = members.at(name);
+                if (identity.at("size") != data.size() ||
+                    identity.at("sha256") != Luminumbra::Authoring::Detail::Sha256(bytes(data)))
+                    throw std::invalid_argument("kit member pin mismatch: " + name);
+                return data;
+            };
+            const auto manifest = detail::ParseUniqueKeys(read("manifest.json", kMaxBytes));
+            for (const auto& part : manifest.at("parts")) {
+                if (!part.contains("prop") || !part.at("prop").contains("fracture"))
+                    continue;
+                const auto glb = part.at("prop").at("fracture").get<std::string>();
+                if (!glb.ends_with(".glb") || manifest.at("schema") != "luminumbra.asset_kit.v2")
+                    throw std::invalid_argument("invalid fracture member");
+                const auto name = glb.substr(0, glb.size() - 4) + ".fracture.json";
+                if (manifest.at("fracture_sidecars").at(name) != members.at(name).at("sha256") ||
+                    manifest.at("glbs").at(glb) != members.at(glb).at("sha256"))
+                    throw std::invalid_argument("fracture manifest pin mismatch");
+                const auto sidecar = read(name, Destruction::kMaxSidecarBytes);
+                const auto mesh = read(glb, Destruction::kMaxFractureGlbBytes);
+                const auto loaded = Destruction::load_fracture_set(sidecar, bytes(mesh));
+                if (!loaded.ok())
+                    throw std::invalid_argument("invalid fracture set: " + name);
+                staged.emplace(loaded.set->digest, loaded.set);
+            }
+        }
+        library.merge(staged);
+        error.clear();
+        return true;
+    } catch (const std::exception& exception) {
+        error = std::string("destruction.unregistered: ") + exception.what();
+        return false;
+    }
+}
+
 const std::string* PinnedKitParts::Pin(std::string_view key) const {
     const auto it = m_kits.find(key);
     return it == m_kits.end() ? nullptr : &it->second.pin;

@@ -2556,10 +2556,14 @@ add_custom_command(
     DEPENDS "${fracture_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
             "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
     VERBATIM)
-add_executable(destruction_test
-    destruction/destruction_test.cpp
+add_custom_target(fracture_fixture DEPENDS
     "${fracture_fixture_dir}/synthetic_wall.glb" "${fracture_fixture_dir}/synthetic_wall.fracture.json")
+add_dependencies(world_content_kit_test fracture_fixture)
+target_compile_definitions(world_content_kit_test PRIVATE FRACTURE_FIXTURE_DIR="${fracture_fixture_dir}")
+add_executable(destruction_test destruction/destruction_test.cpp)
+add_dependencies(destruction_test fracture_fixture)
 target_compile_definitions(destruction_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
     FRACTURE_FIXTURE_DIR="${fracture_fixture_dir}")
 target_include_directories(destruction_test PRIVATE
 ../src

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -19,9 +20,14 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "../support/GameSessionTestWorld.h"
+#include "authoring/PrefabDigest.h"
 #include "components/DestructionComponents.h"
+#include "core/JobSystem.h"
 #include "destruction/FractureSet.h"
+#include "net/ReplicationEndpoint.h"
 #include "persistence/DestructionPersistence.h"
+#include "persistence/WorldSaveService.h"
 #include "systems/DestructionSystem.h"
 
 namespace {
@@ -958,7 +964,249 @@ TEST(DestructionPersistence, RefusesCorruptRecordsWithoutTouchingOutput) {
     });
 }
 
+class DestructionWorld : public testing::Test {
+protected:
+    Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+
+    void SetUp() override {
+        jobs.startup(1);
+    }
+    void TearDown() override {
+        jobs.shutdown();
+    }
+    void configure(Luminumbra::world::GameSession& session) {
+        session.SetRootPath(root.root_string());
+        session.SetJobSystem(&jobs);
+        session.SetAetherStateEnabled(false);
+    }
+};
+
+TEST_F(DestructionWorld, SaveAndRestoreDamagedAndSettledPropsWithAuthorityParity) {
+    Scene scene;
+    scene.system.set_carve_hook([](const Sys::CarveRequest&) { return true; });
+    const auto wall = scene.add(42);
+    scene.hit(42, 500, 0, 750);
+    scene.run_until_settled(wall);
+    ASSERT_EQ(scene.get(wall).stage_value(), Comp::DestructionStage::Settled);
+    ASSERT_GT(scene.system.stats(scene.registry).rubble_fragments, 0u);
+
+    Luminumbra::world::GameSession session;
+    configure(session);
+    ASSERT_TRUE(session.CreateWorld("Rubble", "1337", "default"));
+    session.GetDestructionSystem().register_fracture(scene.set);
+    auto& registry = session.GetRegistry();
+    const auto pristine = session.CaptureAuthorityHashes();
+    ASSERT_TRUE(pristine.capture);
+    auto& settled = registry.emplace<Comp::DestructibleComponent>(registry.create());
+    const auto saved_wall = Pers::encode_destructible(scene.get(wall));
+    ASSERT_TRUE(Pers::decode_destructible(saved_wall, *scene.set, settled, nullptr));
+    auto& chipped = registry.emplace<Comp::DestructibleComponent>(registry.create());
+    ASSERT_TRUE(Sys::initialise_destructible(chipped, *scene.set, {.stable_id = 7}));
+    chipped.damage = 32;
+    const auto saved_chip = Pers::encode_destructible(chipped);
+    ASSERT_TRUE(session.SaveWorldState());
+    const auto before = session.CaptureAuthorityHashes();
+    ASSERT_TRUE(before.capture);
+    EXPECT_NE(pristine.capture->composite, before.capture->composite);
+
+    Luminumbra::world::GameSession loaded;
+    configure(loaded);
+    const auto id = session.GetMetadata().worldId;
+    EXPECT_FALSE(loaded.LoadWorld(id));
+    EXPECT_TRUE(loaded.GetRegistry().view<Comp::DestructibleComponent>().empty());
+    // Cold start with a pinned kit. A byte change invalidates the sidecar even
+    // when the parsed JSON and its fracture identity are unchanged.
+    const auto library = root.path() / "parts-library";
+    const std::string key = "wall-v1";
+    const std::string bundle(64, 'a');
+    const auto installed = root.path() / "build" / "parts-library" / key / bundle;
+    std::filesystem::create_directories(library);
+    std::filesystem::create_directories(installed);
+    Json members;
+    const auto install = [&](const std::string& name, const std::string& bytes) {
+        std::ofstream(installed / name, std::ios::binary) << bytes;
+        members[name]["size"] = bytes.size();
+        members[name]["sha256"] = Luminumbra::Authoring::Detail::Sha256(
+            {reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
+    };
+    const std::string sidecar = "synthetic_wall.fracture.json";
+    install("synthetic_wall.glb", read_text("synthetic_wall.glb"));
+    install(sidecar, read_text(sidecar));
+    install(
+        "manifest.json",
+        Luminumbra::TestSupport::ReadClockTestFile(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                                   "test/fixtures/world_content/prop_kit.json"));
+    std::ofstream(library / "pins.json") << Json{{key, {{"members", members}}}};
+    std::ofstream(library / "bundles.json") << Json{{key, {{"sha256", bundle}}}};
+    std::ofstream(installed / sidecar, std::ios::app) << ' ';
+    EXPECT_FALSE(loaded.LoadWorld(id));
+    EXPECT_FALSE(loaded.GetDestructionSystem().find_fracture(scene.set->digest));
+    install(sidecar, read_text(sidecar));
+    ASSERT_TRUE(loaded.LoadWorld(id)) << loaded.GetWorldOpenError();
+    const auto objects = Pers::sorted_destructibles(loaded.GetRegistry());
+    ASSERT_EQ(objects.size(), 2u);
+    EXPECT_EQ(Pers::encode_destructible(*objects.front()), saved_chip);
+    EXPECT_EQ(Pers::encode_destructible(*objects.back()), saved_wall);
+    EXPECT_FALSE(objects.back()->bodies_ready);
+    const auto after = loaded.CaptureAuthorityHashes();
+    ASSERT_TRUE(after.capture);
+    EXPECT_EQ(after.capture->composite, before.capture->composite);
+
+    const auto duplicate = registry.create();
+    registry.emplace<Comp::DestructibleComponent>(duplicate, chipped);
+    EXPECT_FALSE(session.SaveWorldState());
+    registry.destroy(duplicate);
+    ASSERT_TRUE(loaded.LoadWorldState());
+    EXPECT_EQ(Pers::sorted_destructibles(loaded.GetRegistry()).size(), 2u);
+
+    chipped.damage += 1;
+    ASSERT_TRUE(session.SaveWorldState());
+    ASSERT_TRUE(loaded.LoadWorldState());
+    const auto updated = Pers::sorted_destructibles(loaded.GetRegistry());
+    ASSERT_EQ(updated.size(), 2u);
+    EXPECT_EQ(updated.front()->damage, 33);
+    const auto changed = loaded.CaptureAuthorityHashes();
+    ASSERT_TRUE(changed.capture);
+    EXPECT_NE(changed.capture->composite, before.capture->composite);
+
+    registry.clear<Comp::DestructibleComponent>();
+    ASSERT_TRUE(session.SaveWorldState());
+    ASSERT_TRUE(loaded.LoadWorldState());
+    EXPECT_TRUE(Pers::sorted_destructibles(loaded.GetRegistry()).empty());
+    const auto cleared = loaded.CaptureAuthorityHashes();
+    ASSERT_TRUE(cleared.capture);
+    const auto empty = session.CaptureAuthorityHashes();
+    ASSERT_TRUE(empty.capture);
+    EXPECT_EQ(cleared.capture->composite, empty.capture->composite);
+    EXPECT_NE(cleared.capture->composite, changed.capture->composite);
+}
+
+TEST_F(DestructionWorld, BreakCarvesPreviouslyUnloadedTerrainAndPersistsTheEdit) {
+    Luminumbra::world::GameSession session;
+    configure(session);
+    ASSERT_TRUE(session.CreateWorld("Carve", "1337", "default"));
+    const auto set = fixture_set();
+    ASSERT_NE(set, nullptr);
+    auto& system = session.GetDestructionSystem();
+    system.register_fracture(set);
+    auto& registry = session.GetRegistry();
+    auto& wall = registry.emplace<Comp::DestructibleComponent>(registry.create());
+    const Sys::DestructibleSpec spec{
+        .stable_id = 11, .origin_mm = {8000, -120000, 8000}, .ground_y_mm = -120000};
+    ASSERT_TRUE(Sys::initialise_destructible(wall, *set, spec));
+    const Luminumbra::IVec3 coords(0, -8, 0);
+    ASSERT_FALSE(session.GetWorldSystem()->find_streamed_chunk(coords));
+    system.queue_damage({.stable_id = 11, .amount = 500, .hit_mm = {8000, -119250, 8000}});
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_EQ(wall.carve_applied_mask, 1u);
+    EXPECT_EQ(wall.carve_state, static_cast<std::uint8_t>(Comp::CarveState::Applied));
+    const auto& records = session.GetActiveRegionLedger().records();
+    ASSERT_TRUE(records.contains({0, 0}));
+    EXPECT_TRUE(records.at({0, 0}).edited);
+    EXPECT_EQ(records.at({0, 0}).last_edit, session.GetWorldClock().tick());
+    const auto chunk = session.GetWorldSystem()->find_streamed_chunk(coords);
+    ASSERT_TRUE(chunk);
+    constexpr std::size_t centre = 8 + 17 * (8 + 17 * 8);
+    ASSERT_GT(chunk->sdf_data.size(), centre);
+    EXPECT_NEAR(chunk->sdf_data.at(centre), 0.6f, 0.001f);
+    ASSERT_TRUE(session.SaveWorldState());
+    const auto saved = Pers::WorldSaveService::read_chunk(session.GetWorldSaveDir(), coords, true);
+    ASSERT_TRUE(saved.chunk) << saved.error;
+    EXPECT_EQ(saved.chunk->sdf_data, chunk->sdf_data);
+    ASSERT_TRUE(session.LoadWorldState());
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+    const auto props = Pers::sorted_destructibles(registry);
+    ASSERT_EQ(props.size(), 1u);
+    EXPECT_EQ(props.front()->carve_applied_mask, 1u);
+    EXPECT_EQ(props.front()->carve_retries, 0u);
+    EXPECT_EQ(session.GetActiveRegionLedger().records().at({0, 0}).last_edit, 1u);
+}
+
 // ---------------------------------------------------------------- replication
+
+namespace Net = Luminumbra::Net;
+
+class BudgetTransport final : public Net::ILockstepTransport {
+public:
+    explicit BudgetTransport(Net::ILockstepTransport& target)
+        : peer(target) {}
+    bool SendFrame(const std::vector<std::uint8_t>& frame, Net::FrameDelivery delivery) override {
+        EXPECT_LE(frame.size(), 100u);
+        EXPECT_EQ(delivery, Net::FrameDelivery::Reliable);
+        if (attempts++ == 0) {
+            refused = frame;
+            return false;
+        }
+        if (attempts == 2)
+            EXPECT_EQ(frame, refused);
+        return peer.SendFrame(frame, delivery);
+    }
+    bool TryReceiveFrame(std::vector<std::uint8_t>& frame) override {
+        return peer.TryReceiveFrame(frame);
+    }
+    bool IsPeerConnected() const override {
+        return peer.IsPeerConnected();
+    }
+    void Close() override {
+        peer.Close();
+    }
+
+private:
+    Net::ILockstepTransport& peer;
+    std::vector<std::uint8_t> refused;
+    int attempts = 0;
+};
+
+TEST(DestructionReplication, LiveEndpointsDeliverAllStagesBeforeBudgetedRubble) {
+    Scene scene;
+    const auto wall = scene.add(8);
+    scene.system.set_carve_hook([](const Sys::CarveRequest&) { return true; });
+    scene.hit(8, 500, 0, 750);
+    scene.run_until_settled(wall);
+    const auto damaged = scene.add(3);
+    scene.get(damaged).damage = 70;
+    auto pair = Net::MakeLoopbackPair();
+    Net::ReplicationServer server;
+    BudgetTransport transport(*pair.first);
+    server.AddClient(1, &transport);
+    Net::ReplicationClient client(1, pair.second.get());
+    const auto& mirror = client.destruction_mirror();
+    constexpr std::size_t budget = 100;
+    const auto send = [&] {
+        EXPECT_EQ(server.BroadcastDestruction(scene.registry, budget), 1u);
+        client.PumpInbound();
+    };
+    EXPECT_EQ(server.BroadcastDestruction(scene.registry, 0), 0u);
+    EXPECT_EQ(server.BroadcastDestruction(scene.registry, budget), 0u);
+    client.PumpInbound();
+    EXPECT_TRUE(mirror.empty());
+    send();
+    ASSERT_EQ(mirror.size(), 1u);
+    EXPECT_EQ(mirror.at(3).damage, 70);
+    send();
+    ASSERT_EQ(mirror.size(), 2u);
+    EXPECT_EQ(mirror.at(8).stage_value(), Comp::DestructionStage::Settled);
+    EXPECT_EQ(mirror.at(8).damage, scene.get(wall).damage);
+    send();
+    EXPECT_EQ(mirror.at(8).fragment_state(kR1C1), Comp::FragmentState::Attached);
+    scene.get(damaged).damage = 75;
+    send();
+    EXPECT_EQ(mirror.at(3).damage, 75);
+    for (int i = 0; i < 8 && server.BroadcastDestruction(scene.registry, budget); ++i)
+        client.PumpInbound();
+    EXPECT_EQ(Pers::encode_destructible(mirror.at(8)).at("frags"),
+              Pers::encode_destructible(scene.get(wall)).at("frags"));
+    EXPECT_EQ(mirror.at(8).fragment_state(kR1C1), Comp::FragmentState::Rubble);
+    EXPECT_EQ(server.BroadcastDestruction(scene.registry, budget), 0u);
+    auto late = Net::MakeLoopbackPair();
+    server.AddClient(2, late.first.get());
+    Net::ReplicationClient peer(2, late.second.get());
+    ASSERT_EQ(server.BroadcastDestruction(scene.registry), 1u);
+    peer.PumpInbound();
+    ASSERT_EQ(peer.destruction_mirror().size(), 2u);
+    EXPECT_EQ(peer.destruction_mirror().at(8).fragment_state(kR1C1), Comp::FragmentState::Rubble);
+}
 
 TEST(DestructionReplication, DeltasFirstThenSnapshotsUnderASmallBudgetConverge) {
     Scene server;
