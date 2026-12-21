@@ -1,11 +1,18 @@
 #pragma once
 
+#include "luminumbra_common/authoring/VariationSet.h"
+#include "luminumbra_common/core/DeterministicRng.h"
+
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <luminumbra/rendering/PropVariation.h>
 #include <map>
+#include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -64,7 +71,8 @@ struct KitProp {
     std::vector<KitSocket> sockets;
     std::string fractureGlb;   // Fragment GLB key, empty if absent.
     std::string containerJson; // Reserved free object, canonical dump.
-    bool morph = false;        // GLBs are validated with the morph profile and may carry targets.
+    Rendering::PropVariationRanges variation{};
+    bool morph = false; // GLBs are validated with the morph profile and may carry targets.
 };
 
 struct KitPart {
@@ -72,6 +80,15 @@ struct KitPart {
     std::string soundId;              // Empty for props, whose audio comes from material_id.
     std::vector<std::string> lodGlbs; // Index is the contiguous LOD level.
     std::optional<KitProp> prop;      // Present exactly when kind is "prop".
+    bool held = false;
+    bool hero = false;
+    std::vector<std::optional<double>> maxDeviationM; // Parallel to lodGlbs.
+
+    [[nodiscard]] unsigned LodPixelLimit() const {
+        return held || hero ? 1U : 2U;
+    }
+
+    [[nodiscard]] std::size_t TriangleLimit(std::size_t level) const;
 };
 
 struct BiomeContent {
@@ -86,6 +103,28 @@ struct KitBundle {
     std::uint32_t count = 1;
 };
 
+// A separate domain keeps visual choice independent of placement and simulation streams.
+inline std::size_t SpeciesVariantIndex(std::uint64_t seed, std::size_t count) {
+    return count > 1 ? luminumbra::core::DeterministicRng::mix(seed ^ 0x56415249414E5401ull) % count
+                     : 0;
+}
+
+using Authoring::VariationPart;
+using Authoring::VariationPools;
+using Authoring::VariationSet;
+using Authoring::VariationSets;
+
+struct KitLibrarySlot {
+    std::string name, pin, id, strip, finish;
+    bool macroTint = false;
+};
+
+enum class KitAdmission {
+    Mod,
+    FirstParty,
+    OfficialServerList
+};
+
 struct WorldContentKit {
     static constexpr int materialVersion = 1;
     static constexpr int acousticVersion = 1;
@@ -93,8 +132,20 @@ struct WorldContentKit {
     std::string kitId;
     KitBundle bundle;                              // {0,1} unless a v2 kit is split.
     std::map<std::string, std::string> glbDigests; // GLB key to sha256, for bundle merging.
+    // Taken from the pinned GLB, independent of any compiled cache receipt.
+    std::map<std::string, std::vector<KitLibrarySlot>> librarySlots;
     std::map<std::string, KitPart> parts;
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
+    std::map<std::string, std::vector<std::string>> speciesVariants;
+    std::set<std::string> treeSpecies;
+    KitAdmission admission = KitAdmission::Mod;
+    std::vector<std::string> warnings;
+    VariationSets variations;
+    [[nodiscard]] const std::string& scatterPart(const std::string& anchor,
+                                                 std::uint64_t seed) const;
+
+    // Load after kit admission or bundle merge. A failed replacement leaves all bindings intact.
+    void loadVariationSets(std::string_view sidecar);
 };
 
 enum class AcousticClass {
@@ -122,7 +173,14 @@ struct KitLoadOptions {
     // Resolves a physical material ID against the registry. Required when a v2 kit has props;
     // the loader never guesses, so a missing resolver refuses every prop part.
     std::function<bool(std::string_view)> hasPhysicalMaterial;
+    bool strictVariants = false; // Refuse undersized species independently of admission policy.
+    KitAdmission admission = KitAdmission::Mod;
+    // Resolve against the independently pinned library. Unknown tint counts as disabled.
+    std::function<bool(const KitLibrarySlot&)> hasMacroTint{};
 };
+
+// Recheck complete kits, including their current sidecars, before listing a mod set.
+void ValidateOfficialModSet(std::span<const WorldContentKit> kits);
 
 [[nodiscard]] WorldContentKit LoadWorldContentKit(std::string_view atlas,
                                                   std::string_view bindings,
@@ -139,6 +197,10 @@ struct KitLoadOptions {
                                            const KitGlbs& glbs,
                                            std::string_view expectedSha256,
                                            const KitLoadOptions& options = {});
+
+// Offline member parsing only. The delivery checker resolves the physical material IDs
+// and joins the inventory to decoded members before admitting the kit.
+void ValidateAssetKitManifest(std::string_view manifest);
 
 // Canonical manifest digest used as the pin for LoadAssetKit.
 [[nodiscard]] std::string AssetKitDigest(std::string_view manifest);

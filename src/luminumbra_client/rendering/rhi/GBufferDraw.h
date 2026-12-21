@@ -1,6 +1,7 @@
 #pragma once
 #include "../GBufferInstanceData.h"
 #include "GraphicsDevice.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 
 namespace Luminumbra::Rendering {
 struct GBuffer;
@@ -28,7 +29,7 @@ enum class GBufferProducer {
     Static
 };
 
-// One generation owns the paired matrix/tint streams, plus the billboard
+// One generation owns the paired matrix/surface streams, plus the billboard
 // view and its interleaved stream. All instance spans are consumed inline.
 class InstanceStreams {
 public:
@@ -71,13 +72,14 @@ struct InstanceBatch {
 struct InstanceDraw {
     const GBufferProgram& pipeline;
     InstanceBatch batch;
-    std::span<const Vec3> tints;
+    std::span<const StaticInstanceSurface> surfaces;
     int material;
     const StaticModelTex* texture;
     float wind;
     int alpha_test;
     bool flat, leaf_surface, cull, split_ids;
     ParameterWriter identity;
+    Authoring::LMeshMaterial compiled_material{};
 };
 
 struct CasterDraw {

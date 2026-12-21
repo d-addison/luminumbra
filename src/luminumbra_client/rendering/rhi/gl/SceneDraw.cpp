@@ -3,6 +3,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../Mesh.h"
 #include "../Program.h"
+#include "KitTexture.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
 
@@ -51,10 +52,60 @@ struct Buffer {
     }
 };
 
+// Runtime mesh maps use the decoder's portable RGBA fallback. They belong
+// to the same generation as the VAO and never require I/O during submission.
+bool upload_map(const StaticTextureBinding& binding, GLuint& name, const char* label) {
+    if (!binding.texture)
+        return true;
+    const auto& texture = *binding.texture;
+    const bool hdr =
+        texture.storage == StaticStorage::Rgba16f && texture.encoding == StaticEncoding::Linear;
+    const bool srgb =
+        texture.storage == StaticStorage::Rgba8 && texture.encoding == StaticEncoding::Srgb;
+    if ((!hdr && !srgb) || texture.mips.empty() || texture.mips.size() > 15)
+        return false;
+    auto width = texture.mips.front().width;
+    auto height = texture.mips.front().height;
+    if (!width || !height || width > 16384 || height > 16384)
+        return false;
+    for (const auto& mip : texture.mips) {
+        if (mip.width != width || mip.height != height ||
+            mip.rgba8.size() != (hdr ? 8ull : 4ull) * width * height)
+            return false;
+        width = std::max(1u, width / 2);
+        height = std::max(1u, height / 2);
+    }
+    const auto& sampler = binding.sampler;
+    const auto wrap = [](GLuint mode) {
+        return mode == GL_REPEAT || mode == GL_CLAMP_TO_EDGE || mode == GL_MIRRORED_REPEAT;
+    };
+    if (!wrap(sampler.wrap_s) || !wrap(sampler.wrap_t) ||
+        (sampler.mag_filter != GL_NEAREST && sampler.mag_filter != GL_LINEAR) ||
+        (sampler.min_filter != GL_NEAREST && sampler.min_filter != GL_LINEAR &&
+         (sampler.min_filter < GL_NEAREST_MIPMAP_NEAREST ||
+          sampler.min_filter > GL_LINEAR_MIPMAP_LINEAR)))
+        return false;
+    GLint previous = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+    glGenTextures(1, &name);
+    if (!name)
+        return false;
+    glBindTexture(GL_TEXTURE_2D, name);
+    Gl::label_gl_object(GL_TEXTURE, name, label);
+    Gl::UploadStaticTexture(texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(sampler.wrap_s));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, static_cast<GLint>(sampler.wrap_t));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(sampler.min_filter));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(sampler.mag_filter));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
+    return glGetError() == GL_NO_ERROR;
+}
+
 struct Geometry {
     GLuint vao = 0;
     bool borrowed = false;
-    Buffer vertices, indices;
+    Buffer vertices, indices, wind, morph;
+    GLuint base = 0, emission = 0;
     u32 vertex_count = 0, index_count = 0;
     u32 min_index = 0, max_index = 0;
 
@@ -62,6 +113,10 @@ struct Geometry {
         // Delete the view before releasing either store.
         if (vao && !borrowed)
             glDeleteVertexArrays(1, &vao);
+        if (base)
+            glDeleteTextures(1, &base);
+        if (emission)
+            glDeleteTextures(1, &emission);
     }
 };
 
@@ -84,7 +139,12 @@ auto& commands() {
 GeometryHandle create_geometry(u32 count,
                                std::span<const std::byte> data,
                                GLsizei stride,
-                               std::span<const u32> indices) {
+                               std::span<const u32> indices,
+                               std::span<const Authoring::WindWeights> wind = {},
+                               std::span<const luminumbra::animation::MorphDelta> morph = {},
+                               const MeshMaps* maps = nullptr) {
+    if (!wind.empty() && wind.size() != count)
+        return {};
     if (!count || count > max_count || indices.size() > max_count)
         return {};
     auto record = std::make_unique<Geometry>();
@@ -97,15 +157,48 @@ GeometryHandle create_geometry(u32 count,
         record->min_index = *low;
         record->max_index = *high;
     }
+    if (maps && (maps->base.texture || maps->emission.texture)) {
+        Gl::TextureUnpack unpack;
+        if (!upload_map(maps->base, record->base, "static_mesh.base_color") ||
+            !upload_map(maps->emission, record->emission, "static_mesh.emissive"))
+            return {};
+    }
     glCreateVertexArrays(1, &record->vao);
     const auto vao = record->vao;
     if (!vao)
         return {};
     Gl::label_gl_object(GL_VERTEX_ARRAY, record->vao, "mesh.vao");
     if (!data.empty()) {
+        if (!wind.empty() && !record->wind.upload(std::as_bytes(wind), "mesh.wind"))
+            return {};
         if (!record->vertices.upload(data, "mesh.vbo") ||
             (!indices.empty() && !record->indices.upload(std::as_bytes(indices), "mesh.ebo")))
             return {};
+        if (!morph.empty()) {
+            using luminumbra::animation::MorphDelta;
+            if (morph.size() % count ||
+                morph.size() / count > luminumbra::animation::kMaxSkinMorphs ||
+                !record->morph.upload(std::as_bytes(morph), "mesh.morph")) {
+                return {};
+            }
+            const auto targets = static_cast<GLuint>(morph.size() / count);
+            for (GLuint t = 0; t < targets; ++t) {
+                const auto offset = static_cast<GLintptr>(size_t(t) * count * sizeof(MorphDelta));
+                glVertexArrayVertexBuffer(
+                    vao, 5 + t, record->morph.name, offset, sizeof(MorphDelta));
+                for (const GLuint location : {5 + t, 9 + t}) {
+                    constexpr auto normalOffset = static_cast<GLuint>(offsetof(MorphDelta, normal));
+                    glEnableVertexArrayAttrib(vao, location);
+                    glVertexArrayAttribBinding(vao, location, 5 + t);
+                    glVertexArrayAttribFormat(vao,
+                                              location,
+                                              3,
+                                              GL_FLOAT,
+                                              GL_FALSE,
+                                              location == 5 + t ? 0u : normalOffset);
+                }
+            }
+        }
         // Retain independent attribute bindings and the legacy exit state.
         glBindVertexArray(vao);
         glBindBuffer(GL_ARRAY_BUFFER, record->vertices.name);
@@ -122,6 +215,13 @@ GeometryHandle create_geometry(u32 count,
         glEnableVertexAttribArray(2);
         glVertexAttribPointer(
             2, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(offsetof(Vertex, uv)));
+        if (!wind.empty()) {
+            glBindBuffer(GL_ARRAY_BUFFER, record->wind.name);
+            glEnableVertexAttribArray(8);
+            glVertexAttribPointer(
+                8, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Authoring::WindWeights), nullptr);
+            glBindBuffer(GL_ARRAY_BUFFER, record->vertices.name);
+        }
         if (stride == sizeof(SkinnedVertex)) {
             glEnableVertexAttribArray(3);
             glVertexAttribIPointer(3,
@@ -282,13 +382,16 @@ bool stage_raster(const SceneDraw& draw) {
         return true;
     if (glIsEnabled(GL_CULL_FACE))
         return false;
-    if (draw.raster.blend == SceneBlend::SourceAlphaAdditive) {
+    if (draw.raster.blend == SceneBlend::SourceAlphaAdditive ||
+        draw.raster.blend == SceneBlend::SourceAlpha) {
+        const GLint destination =
+            draw.raster.blend == SceneBlend::SourceAlpha ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE;
         GLint src = 0, dst = 0, equation = 0;
         glGetIntegerv(GL_BLEND_SRC_RGB, &src);
         glGetIntegerv(GL_BLEND_DST_RGB, &dst);
         glGetIntegerv(GL_BLEND_EQUATION_RGB, &equation);
         return !glIsEnabled(GL_DEPTH_TEST) && glIsEnabled(GL_BLEND) && equation == GL_FUNC_ADD &&
-               src == GL_SRC_ALPHA && dst == GL_ONE;
+               src == GL_SRC_ALPHA && dst == destination;
     }
     if (glIsEnabled(GL_BLEND))
         return false;
@@ -428,7 +531,13 @@ bool Gl::validate_stage(const SceneDraw& draw) {
 
 Gl::MeshNames Gl::Resources::mesh_names(GeometryHandle handle) {
     const auto* g = geometries().find(handle);
-    return g ? MeshNames{g->vao, g->vertices.name, g->indices.name} : MeshNames{};
+    return g ? MeshNames{g->vao,
+                         g->vertices.name,
+                         g->indices.name,
+                         g->wind.name,
+                         g->base,
+                         g->emission}
+             : MeshNames{};
 }
 
 SceneGeometry Gl::Resources::borrow_indexed(u32 vao, u32 vertices, u32 indices) {
@@ -455,15 +564,23 @@ SceneGeometry& SceneGeometry::operator=(SceneGeometry&& other) noexcept {
     return *this;
 }
 SceneGeometry SceneGeometry::upload(std::span<const Vertex> vertices,
-                                    std::span<const u32> indices) {
+                                    std::span<const u32> indices,
+                                    std::span<const Authoring::WindWeights> wind,
+                                    const MeshMaps* maps) {
     if (vertices.size() > max_count)
         return {};
-    return SceneGeometry(create_geometry(
-        static_cast<u32>(vertices.size()), std::as_bytes(vertices), sizeof(Vertex), indices));
+    return SceneGeometry(create_geometry(static_cast<u32>(vertices.size()),
+                                         std::as_bytes(vertices),
+                                         sizeof(Vertex),
+                                         indices,
+                                         wind,
+                                         {},
+                                         maps));
 }
 SceneGeometry SceneGeometry::upload(std::span<const SkinnedVertex> vertices,
                                     u32 joint_count,
-                                    std::span<const u32> indices) {
+                                    std::span<const u32> indices,
+                                    std::span<const luminumbra::animation::MorphDelta> morph) {
     if (vertices.size() > max_count)
         return {};
     for (const auto& vertex : vertices) {
@@ -479,7 +596,9 @@ SceneGeometry SceneGeometry::upload(std::span<const SkinnedVertex> vertices,
     return SceneGeometry(create_geometry(static_cast<u32>(vertices.size()),
                                          std::as_bytes(vertices),
                                          sizeof(SkinnedVertex),
-                                         indices));
+                                         indices,
+                                         {},
+                                         morph));
 }
 SceneGeometry SceneGeometry::generated(u32 vertices) {
     return SceneGeometry(create_geometry(vertices, {}, 0, {}));

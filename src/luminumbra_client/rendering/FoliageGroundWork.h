@@ -3,6 +3,7 @@
 #include "FoliageGroundMesh.h"
 #include "FoliageSurfaceSlots.h"
 #include "GroundCover.h"
+#include "LandmarkVolumes.h"
 
 #include <algorithm>
 #include <array>
@@ -103,6 +104,11 @@ inline float foliage_hash_unit(std::uint64_t hash) {
     return static_cast<float>(hash >> 40) / 16777216.0f;
 }
 
+// Keep protection and CPU packing in sync with grass_scatter.comp.
+inline float foliage_size_jitter(std::uint64_t variant_hash) {
+    return 0.8f + 0.4f * foliage_hash_unit(foliage_splitmix64(variant_hash ^ 0x123456789ABCDEFull));
+}
+
 // A footprint has one immutable set of candidate coordinates and choices.
 // The fourth word is zero for rejection. Positive values encode one plus
 // (local accepted ordinal * 256 + card index). At most 21 bits, exactly
@@ -114,15 +120,28 @@ struct FoliagePlacement {
     float density_scale;
     const GroundCover* cover;
     const CoverRow* row;
+    const LandmarkVolumes* landmarks;
+    const std::vector<GroundCover::Anchor>* anchors = nullptr;
 
-    FoliagePlacement(const FoliageScatterInput& chunk, const GroundCover* table, float scale)
+    FoliagePlacement(const FoliageScatterInput& chunk,
+                     const GroundCover* table,
+                     float scale,
+                     const LandmarkVolumes* volumes = nullptr)
         : basis(foliage_column_hash(
               chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, table ? table->seed : 0))
         , count(static_cast<std::uint32_t>(
               std::lround(std::clamp(chunk.density * scale, 0.0f, 1.0f) * kCandidates)))
         , density_scale(scale)
         , cover(table)
-        , row(table ? &table->row(chunk.biome_id) : nullptr) {}
+        , row(table ? &table->row(chunk.biome_id) : nullptr)
+        , landmarks(volumes) {
+        if (cover && cover->ecotopes.has_value()) {
+            const auto& columns = *cover->ecotopes;
+            const auto it = columns.find({chunk.chunk_xz.x, chunk.chunk_xz.y});
+            anchors = it == columns.end() ? nullptr : &it->second;
+            count = anchors ? static_cast<std::uint32_t>(anchors->size()) : 0;
+        }
+    }
 
     static std::size_t card_index(float word) {
         return (static_cast<std::uint32_t>(word) - 1u) & 255u;
@@ -158,11 +177,14 @@ struct FoliagePlacement {
             }
             pick -= key.weight;
         }
-        auto index = chosen->first;
-        if (chosen->count > 1) {
+        const auto& cards = chosen->variants(hash);
+        auto index = cards.first;
+        if (cards.meshVariants)
+            return index + Client::App::SpeciesVariantIndex(hash, cards.count);
+        if (cards.count > 1) {
             float variant = foliage_hash_unit(foliage_splitmix64(hash ^ 0x56415249414E5401ull)) *
-                            chosen->variant_weight;
-            while (index + 1 < chosen->first + chosen->count &&
+                            cards.variant_weight;
+            while (index + 1 < cards.first + cards.count &&
                    variant >= cover->cards[index].density_weight) {
                 variant -= cover->cards[index++].density_weight;
             }
@@ -172,12 +194,15 @@ struct FoliagePlacement {
 
     template<typename Query>
     glm::vec4 sample(const FoliageScatterInput& chunk, std::uint32_t candidate, Query query) const {
-        if (cover && cover->keyed && candidate >= count)
+        if (cover && cover->keyed && candidate >= count) {
             return {};
+        }
         const auto h0 = foliage_candidate_hash(basis, candidate);
         const auto h1 = foliage_splitmix64(h0 ^ 0x2545F4914F6CDD1Dull);
-        const float x = chunk.origin.x + foliage_hash_unit(h0) * chunk.extent_m;
-        const float z = chunk.origin.z + foliage_hash_unit(h1) * chunk.extent_m;
+        const float x = anchors ? anchors->at(candidate).x
+                                : chunk.origin.x + foliage_hash_unit(h0) * chunk.extent_m;
+        const float z = anchors ? anchors->at(candidate).z
+                                : chunk.origin.z + foliage_hash_unit(h1) * chunk.extent_m;
         const auto hit = query(x, z);
         // Columns on a shared biome edge blend between their corner densities.
         // `count` is bounded by the column maximum. The slot cutoff and the
@@ -188,19 +213,24 @@ struct FoliagePlacement {
         if (!cover)
             return {hit.height, hit.moisture, hit.slope, hit.valid ? 1.0f : 0.0f};
         if (candidate >= count ||
-            static_cast<float>(candidate) + 0.5f >
-                std::clamp(local * density_scale, 0.0f, 1.0f) * static_cast<float>(kCandidates) ||
+            (!anchors &&
+             static_cast<float>(candidate) + 0.5f >
+                 std::clamp(local * density_scale, 0.0f, 1.0f) * static_cast<float>(kCandidates)) ||
             !hit.valid || !std::isfinite(hit.height) || hit.height <= 0.4f ||
             !(hit.slope >= 0 && hit.slope < 0.70f) || !(hit.moisture >= 0 && hit.moisture <= 1) ||
-            row->keys.empty())
+            (!anchors && row->keys.empty())) {
             return {};
+        }
         const auto h2 = foliage_splitmix64(h1 ^ 0x9E3779B97F4A7C15ull);
         const float head = 1.0f - hit.slope / 0.70f;
         const float accept =
             local * 2.4f * density_scale * (head * head) * (0.78f + 0.22f * hit.moisture);
-        if (foliage_hash_unit(h2) > accept)
+        // The ecotope scheduler has already applied biome density and field falloff.
+        if (!anchors && foliage_hash_unit(h2) > accept) {
             return {};
-        const auto index = select(foliage_splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull));
+        }
+        const auto h3 = foliage_splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull);
+        const auto index = anchors ? anchors->at(candidate).card : select(h3);
         const auto& card = cover->cards[index];
         if (cover->spawn) {
             // Clear a 5 m square and a capsule-width exit along the default
@@ -213,6 +243,8 @@ struct FoliagePlacement {
         }
         if (hit.slope >= card.max_slope || hit.moisture < card.wetness.x ||
             hit.moisture > card.wetness.y)
+            return {};
+        if (landmarks && !landmarks->allows({x, z}, card.height * foliage_size_jitter(h3), h0))
             return {};
         return {x, hit.height, z, static_cast<float>(index + 1)};
     }
@@ -262,6 +294,7 @@ struct FoliageGroundRequest {
     std::vector<FoliageQueryMesh> meshes;
     std::shared_ptr<const GroundCover> cover{};
     float density_scale = 1;
+    std::shared_ptr<const LandmarkVolumes> landmarks{};
 };
 
 // Public executor-independent work item: run once on an executor, then consume
@@ -297,7 +330,8 @@ public:
             // Exactly 8192 vec4s (128 KiB) per work item, independent of density.
             static_assert(kCandidates <=
                           std::numeric_limits<std::size_t>::max() / sizeof(glm::vec4));
-            const FoliagePlacement placement(input.chunk, input.cover.get(), input.density_scale);
+            const FoliagePlacement placement(
+                input.chunk, input.cover.get(), input.density_scale, input.landmarks.get());
             first_sample = placement.fill(samples, input.chunk, [&](float x, float z) {
                 return sample_queries(queries, x, z);
             });

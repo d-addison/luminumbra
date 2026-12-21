@@ -1,9 +1,11 @@
 #pragma once
+#include "luminumbra_common/animation/SkinnedMorph.h"
 #include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "rhi/SceneDraw.h"
 #include <cstddef>
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <luminumbra/rendering/StaticScene.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -43,25 +45,39 @@ public:
     }
 
     uint32_t indexCount = 0;
+    bool hasWind = false;
     // Non-zero only for skinned (LMS2) meshes: the joint palette uploaded to
     // the skinning SSBO must carry exactly this many mat4s.
     uint32_t jointCount = 0;
+    luminumbra::animation::MorphBinding morph{};
+    std::vector<uint32_t> jointSlots;
+    std::vector<std::unique_ptr<Mesh>> skinLods;
     Authoring::LMeshMaterial material;
     Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
     glm::vec4 boundingSphere;    // x, y, z, radius
+};
+
+struct MeshMaps {
+    StaticTextureBinding base, emission;
 };
 
 // CPU-only ownership: safe to prepare and destroy on a JobSystem worker.
 // Payload storage is bounded by the validated file's exact vertex/index counts.
 struct MeshPayload {
     std::vector<Vertex> vertices;
+    std::vector<Authoring::WindWeights> wind;
     std::vector<SkinnedVertex> skinnedVertices;
+    std::vector<luminumbra::animation::MorphDelta> morphDeltas;
     std::vector<uint32_t> indices;
     glm::vec4 boundingSphere{0.0f};
     uint32_t jointCount = 0;
+    luminumbra::animation::MorphBinding morph{};
     Authoring::LMeshMaterial material;
     Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
+    MeshMaps maps;
     std::string resolvedPath;
+    std::vector<uint32_t> jointSlots;
+    std::vector<MeshPayload> skinLods;
 
     std::size_t upload_bytes() const;
 };

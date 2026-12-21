@@ -1,7 +1,11 @@
 #include "EnvironmentalAudioSystem.h"
 #include "EnvironmentalAudioModel.h"
 #include "core/Log.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/Ecotope.h"
+#include "luminumbra_common/world/WorldgenFileReader.h"
 #include <algorithm>
+#include <stdexcept>
 
 namespace Luminumbra::Client {
 
@@ -312,6 +316,49 @@ void EnvironmentalAudioSystem::ConfigureDayNightBeds(const AudioEventID& dayBed,
     m_nightBedEvent = nightBed;
     m_dayNight.configured = true;
     LUMINUMBRA_CORE_INFO("Day/night soundscape configured: day='{}' night='{}'", dayBed, nightBed);
+}
+
+void EnvironmentalAudioSystem::LoadSoundscape(const std::filesystem::path& path) {
+    std::string bytes;
+    if (!m_audioManager || !World::ReadWorldgenFile(path, bytes))
+        return;
+    try {
+        m_soundscape = AudioModel::Soundscape::Load(bytes, "sfx_main", [this](const auto& key) {
+            return m_audioManager->HasSpatialOneShot(key) ? key : std::string{};
+        });
+    } catch (const std::invalid_argument& error) {
+        LUMINUMBRA_CORE_WARN("Ignoring invalid soundscape: {}", error.what());
+    }
+}
+
+void EnvironmentalAudioSystem::UpdateSoundscape(AudioModel::SoundscapeState& state,
+                                                const Systems::SHIELD_WorldSystem& world,
+                                                const glm::vec3& listener,
+                                                float dt) {
+    if (!m_audioManager || !world.biomes_enabled())
+        return;
+
+    const auto& table = world.biome_table();
+    // The host supplies the ecotope channels at the candidate, even across biome edges.
+    const World::EcotopeSampler sample = [&](int x, int z) {
+        const float wx = static_cast<float>(x);
+        const float wz = static_cast<float>(z);
+        const auto biome = world.BiomeIdAt(wx, wz);
+        return AudioModel::Soundscape::Habitat(
+            biome, table.vegetation_for(biome).density, world.RiverInfluenceAt(wx, wz));
+    };
+    const auto shots = m_soundscape.Advance(state,
+                                            static_cast<std::uint64_t>(world.get_seed()),
+                                            dt,
+                                            {listener.x, listener.z, m_dayNight.night_factor},
+                                            table.biomes(),
+                                            sample);
+    for (const auto& shot : shots) {
+        const auto x = static_cast<float>(shot.x);
+        const auto z = static_cast<float>(shot.z);
+        const float y = std::max(world.GetTerrainHeightAt(x, z), world.WaterLevelAt(x, z));
+        m_audioManager->PlayOneShot(shot.event, glm::vec3(x, y + 2.f, z), BusId::Ambient);
+    }
 }
 
 void EnvironmentalAudioSystem::SetSunElevation(float sinSunElevation) {

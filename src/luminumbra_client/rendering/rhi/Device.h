@@ -10,6 +10,8 @@
 
 #include "rendering/rhi/RhiBackend.h"
 
+#include <array>
+#include <optional>
 #include <string>
 
 namespace Luminumbra::Rendering::Rhi {
@@ -20,6 +22,8 @@ struct DeviceBringupResult {
     std::string adapter;  // GPU/adapter description (when created)
     int device_type = -1; // Diligent RENDER_DEVICE_TYPE as an opaque int (no enum leaks)
     unsigned kit_textures = 0, compressed_kit_textures = 0;
+    // Linear RGBA at (width / 2, height / 2) of the uploaded base level.
+    std::optional<std::array<float, 4>> bc4_sample, bc6h_sample;
     std::string diagnostic; // failure/context detail (empty on success)
 };
 

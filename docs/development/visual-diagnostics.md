@@ -1427,6 +1427,58 @@ shape in a depth or normal debug view can be told apart from a shading-only one.
 `visual_critique.py scene <image> --config scene.json --strict` checks one
 scene capture with the weather and solar time from its config.
 
+#### World repetition
+
+Run the placement check without a renderer.
+
+```sh
+python3 -B tools/placement_repetition.py test/fixtures/world_content/placements.json --strict
+```
+
+The fixture covers a square kilometre. Each placement specifies a part, horizontal
+coordinates `x` and `z` in metres in [0, 1000), and `yaw_deg`. Give members of
+each vignette a shared `cluster` name, unique to that instance. The JSON report
+on stdout includes the following measurements. Any flag fails `--strict`.
+
+* `TIGHT_IDENTICAL_PLACEMENT` means the closest pair in a part and 30-degree
+  yaw bucket is less than 5 m apart. Buckets start at zero and wrap at 360.
+  A singleton has a null distance.
+* `DUPLICATE_CLUSTER` means two clusters within 500 m share the same parts,
+  facing buckets and relative offsets rounded to centimetres. Translation and
+  member order do not affect the match.
+* `UNIFORM_DENSITY` means the population standard deviation of placement counts
+  divided by their mean is below 0.15. Counts cover all 25 cells of side 200 m,
+  including empty cells, in rows of increasing z with x increasing within each row.
+
+For one run of the [forest route](@ref atlas-world-content-routes), put the
+ground, elevated and return captures in directories `0`, `1` and `2`
+respectively. Keep each endpoint's `scene.json` and `original.ppm` together.
+
+```sh
+python3 -B tools/visual_critique.py route "$FOREST_RUN" --strict
+```
+
+The command checks the requested poses, weather and solar time against the pinned
+recipe. Follow the route guide to verify the actual capture manifests. The command
+writes the usual `objective-critique.json` and Markdown reports. It scores each
+frame independently so the planned return to ground can reproduce the first view.
+Sweep and single-scene reports include the same `metrics.repetition` measurements.
+
+* `LUMA_TILE_REPEAT` blocks at 0.90 horizontal or vertical luma autocorrelation.
+  The detector subtracts row and column means in a window of up to 512 by 256
+  pixels in the bottom half.
+* `SKY_SILHOUETTE_REPEAT` blocks at 0.92 autocorrelation of the strongest
+  downward luma edge heights across the sky band. The report also gives an
+  eight-bin histogram of those heights.
+* `PATCH_REPEAT` blocks at 0.995 zero-mean normalized cross-correlation between
+  disjoint, detailed 16 by 16 patches sampled on a grid and around contrast edges.
+
+Both periodicity checks require a peak at least 0.3 above a preceding trough,
+a lag of at least four pixels and room for three periods. Patch sampling is
+bounded to 512 windows, so small copies between samples can escape detection.
+The provisional thresholds use synthetic controls in `tools/test_capture_repetition.py`.
+Confirm margins with native captures before retuning.
+
 #### Software GL controls for pixel defects
 
 These readbacks use controlled geometry and the production shaders. In the

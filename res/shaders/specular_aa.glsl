@@ -15,7 +15,11 @@ float filteredRoughness(float roughness, vec3 n, float texelLength, bool mapped)
     vec3 dx = dFdx(n), dy = dFdy(n);
     float kernel = 2.0 * u_specularAaVariance * (dot(dx, dx) + dot(dy, dy));
     float shortening = 2.0 * (1.0 - texelLength) / max(texelLength, 0.25);
-    float variance = clamp(kernel + max(shortening - 0.012, 0.0), 0.0,
+    // After remapping UNORM8 to [-1, 1], rounding can shorten a unit
+    // normal by at most sqrt(3) / 255. Use the same units as the estimate.
+    const float lengthError = sqrt(3.0) / 255.0;
+    const float quantization = 2.0 * lengthError / (1.0 - lengthError);
+    float variance = clamp(kernel + max(shortening - quantization, 0.0), 0.0,
                            u_specularAaThreshold);
     if (!mapped || variance <= 0.0) return roughness;
     float alpha = roughness * roughness;

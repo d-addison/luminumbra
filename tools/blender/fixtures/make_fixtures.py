@@ -102,6 +102,42 @@ def make_document(*, skinned: bool, weights: list[float] | None = None, joints: 
     return document, bytes(builder.binary)
 
 
+def skinned_morph_document() -> tuple[dict[str, Any], bytes]:
+    """A joint track and two opposing blend shapes on the same triangle."""
+    document, binary = make_document(skinned=True)
+    builder = GlbBuilder()
+    builder.binary.extend(binary)
+    builder.views = document["bufferViews"]
+    builder.accessors = document["accessors"]
+    position = builder.accessor("f", [0.25, 0, 0] * 3, "VEC3", 5126, count=3)
+    normal = builder.accessor("f", [1, 0, 0] * 3, "VEC3", 5126, count=3)
+    fold = builder.accessor("f", [0, 0, -0.5] * 3, "VEC3", 5126, count=3)
+    times = builder.accessor("f", [0, 1], "SCALAR", 5126, count=2)
+    translation = builder.accessor("f", [0, 0, 0, 0, 1, 0], "VEC3", 5126, count=2)
+    weights = builder.accessor("f", [0, 1, 1, 0], "SCALAR", 5126, count=4)
+    for index in (0, position, fold, times):
+        accessor = builder.accessors[index]
+        width = 1 if index == times else 3
+        offset = builder.views[index]["byteOffset"]
+        values = struct.unpack_from(f"<{width * accessor['count']}f", builder.binary, offset)
+        accessor.update(min=[min(values[i::width]) for i in range(width)],
+                        max=[max(values[i::width]) for i in range(width)])
+    mesh = document["meshes"][0]
+    mesh.update(extras={"targetNames": ["Jaw", "Fold"]}, weights=[0, 0])
+    mesh["primitives"][0]["targets"] = [{"POSITION": position, "NORMAL": normal},
+                                          {"POSITION": fold}]
+    document["nodes"][2]["weights"] = [0.25, 0.75]
+    document["animations"] = [{
+        "name": "Bite",
+        "samplers": [{"input": times, "output": translation},
+                     {"input": times, "output": weights, "interpolation": "LINEAR"}],
+        "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}},
+                     {"sampler": 1, "target": {"node": 2, "path": "weights"}}],
+    }]
+    document["buffers"][0]["byteLength"] = len(builder.binary)
+    return document, bytes(builder.binary)
+
+
 def write_glb(path: Path, document: dict[str, Any], binary: bytes) -> None:
     document = copy.deepcopy(document)
     document["buffers"][0]["byteLength"] = len(binary)

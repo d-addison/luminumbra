@@ -23,20 +23,59 @@ optional per-vertex baked wear channel described [below](@ref static-mesh-wear).
 MASK, BLEND and emissive materials use LMS4 (`--bake-wear` cannot be combined
 with an LMS4 material/glass trailer).
 
+Static `--kit` geometry with [wind weights](@ref prop-kit-wind) uses LMS5.
+The index buffer is followed by four normalized bytes per vertex for trunk,
+branch, flutter and phase. The exact length is `28 + 36 * vertices + 4 * indices`.
+The wind and baked wear formats have distinct magic values and cannot be
+combined in a single mesh.
+
 LMS4 retains the 28-byte header and LMSH geometry offsets. A 40-byte record
 after the indices holds a 32-bit alpha mode (0 OPAQUE, 1 MASK, 2 BLEND) and
 nine floats for base RGBA, cutoff, linear emissive RGB and intensity in [0, 8]
-without clipping the RGB factor. The consumer supplies texture bindings. Static
-prefabs store materials and textures separately from shared LMSH/LMS3 geometry.
+without clipping the RGB factor. Static prefabs store materials and textures
+separately from shared LMSH/LMS3 geometry. For a standalone kit with distinct
+materials, compile each draw with `--kit --primitive N`. Combined multi-material
+geometry, wind, wear and library meshes retain their external material bindings.
+
+A textured LMS4 kit adds a 16-byte `KTX1` record immediately after the material.
+The tag is followed by three unsigned 32-bit fields giving the zero-based source
+material index, map flags (1 for base colour, 2 for emission) and generated LOD
+number. Zero selects the mesh's own `.lmesh.textures.json` index. Generated
+levels 1 through 4 use the base mesh's index and KTX2 files. Both maps use the
+compiled UVs. The loader checks the requested roles, byte counts and digests
+before adoption. Older records without this tag require no texture sidecars.
 
 [Refractive glass](@ref prop-kit-refractive-glass) adds a 56-byte trailer
-only after an LMS4 BLEND record. Its `GLS1` tag precedes eight floats in order
+at the end of an LMS4 BLEND mesh. Its `GLS1` tag precedes eight floats in order
 of transmission, IOR, thickness, attenuation distance (0 encodes infinity),
 linear attenuation RGB and roughness. Five unsigned 32-bit source texture
 indices follow for base colour, metallic-roughness, emission, thickness and
 transmission. Each index is stored plus one, with zero indicating no map.
 All maps use a single UV set. Older exact-size readers reject the trailer.
 Existing extension-free files retain their original bytes.
+
+At runtime, visible BLEND instances skip opaque depth writes and enter the
+weighted glass pass. The base factor and texture alpha multiply to determine
+coverage. MASK instead tests that product against the cutoff, and OPAQUE ignores
+alpha. Both deferred and glass draws multiply linear emissive RGB by the decoded
+mask and strength before lighting or resolve. A `luminumbra.emission.v1` profile
+supplies its own colour and intensity over the source mask. Use a static prefab
+for additional optical maps referenced by source glTF indices in `GLS1`.
+
+With a `GLS1` trailer, roughness widens the blur of the lit opaque snapshot.
+The index of refraction and transformed thickness control the sample offset.
+The transmitted colour is multiplied by
+`attenuationColor ^ (worldThickness / attenuationDistance)` per channel.
+Omitting the distance disables absorption. Transmission blends this result
+with the tinted surface contribution before the Fresnel highlight. Base alpha
+controls coverage independently. Without the trailer, BLEND instances use
+the legacy glass tint and highlight.
+
+**Known OIT limitation.** A transparent object behind a pane is absent from
+the opaque snapshot. Its image cannot be refracted, blurred or tinted through
+that pane. Overlapping glass shares the same snapshot and contributes to a
+weighted average. Use opaque or masked geometry for details that must appear
+in the refraction.
 
 Selected primitives with differing compiled material records cannot share a
 single output. Use `--primitive N` for each part. This zero-based index counts

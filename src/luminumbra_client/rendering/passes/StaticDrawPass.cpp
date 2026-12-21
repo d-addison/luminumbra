@@ -1,6 +1,7 @@
 #include "StaticDrawPass.h"
 #include "../DiagnosticDrawTable.h"
 #include "../GBufferTargets.h"
+#include "../PassShaderLayouts.h"
 #include "../Shader.h"
 #include "../SurfaceWeatherFrame.h"
 #include "../rhi/DebugGroups.h"
@@ -45,22 +46,18 @@ struct StaticDrawPass::Impl {
         : shader((root / "res/shaders/static_asset.vert").string().c_str(),
                  (root / "res/shaders/static_asset.frag").string().c_str())
         , resources(shader.handle()) {
-        ExpectedLayout layout;
-        layout.pass_name = "gbuffer_authored";
-        for (const char* name :
-             {"u_baseColor", "u_metallicRoughness", "u_normalMap", "u_occlusion", "u_emissive"}) {
-            const auto* reflected = shader.Reflected().find_sampler(name);
-            Require(reflected && reflected->type == SamplerType::Sampler2D,
-                    "Static material sampler missing or wrong type");
-            layout.samplers.push_back({name, SamplerType::Sampler2D, -1});
-        }
-        layout.samplers.push_back({"u_matlib", SamplerType::Sampler2DArray, 5});
-        Require(shader.ValidateLayout(layout), "Static material sampler layout mismatch");
+        const auto* layout = FindPassExpectedLayout("gbuffer_authored");
+        Require(layout && shader.ValidateLayout(*layout),
+                "Static material sampler layout mismatch");
+        for (const auto& sampler : layout->samplers)
+            Require(shader.Reflected().find_sampler(sampler.name),
+                    "Static material sampler missing");
     }
     Shader shader;
     Rhi::StaticResources resources;
     std::shared_ptr<const StaticDrawSnapshot> previous;
     std::vector<const StaticDraw*> previous_keys, keys;
+    ModelDetailStats opaque, blended;
     std::vector<const StaticMesh*> meshes;
     std::vector<const StaticTexture*> textures;
     std::vector<const StaticTextureArray*> libraries;
@@ -75,6 +72,13 @@ struct StaticDrawPass::Impl {
         textures.reserve(snapshot.draws.size() * kStaticTextureCount);
         for (const auto& draw : snapshot.draws) {
             Require(draw.mesh && draw.material, "Missing static mesh/material binding");
+            Require(draw.lod_level < opaque.lod_histogram.size(), "Invalid static mesh LOD");
+            Require(draw.story.base.Valid(), "Invalid static prop story");
+            const auto& row = draw.variation;
+            Require(row.tint >= -PropVariationRanges::maxTint &&
+                        row.tint <= PropVariationRanges::maxTint && row.dirt >= 0 &&
+                        row.dirt <= 1 && row.edgeWear >= 0 && row.edgeWear <= 1,
+                    "Invalid static prop variation");
             keys.push_back(&draw);
             meshes.push_back(draw.mesh.get());
             if (draw.material->library)
@@ -95,7 +99,8 @@ struct StaticDrawPass::Impl {
         });
         texture_bytes += unique_bytes(libraries, [](const StaticTextureArray& array) {
             // Full square mip chain including the terminal 1x1 level.
-            return (4ull * array.pixels.size() - 4ull * array.layers) / 3;
+            const auto bytes = array.base_srgb8_alpha8.size() + array.data_rgba8.size();
+            return (4ull * bytes - 12ull * array.entries) / 3;
         });
         Require(mesh_bytes + texture_bytes <= 512ull * 1024 * 1024,
                 "Static draw resource set exceeds 512 MiB");
@@ -109,8 +114,11 @@ struct StaticDrawPass::Impl {
             const auto found = std::ranges::lower_bound(previous_keys, key(draw), {}, key);
             if (found == previous_keys.end() || key(*found) != key(draw) ||
                 (*found)->model != draw->model || (*found)->material != draw->material ||
-                (*found)->mesh != draw->mesh)
+                (*found)->mesh != draw->mesh || (*found)->variation != draw->variation ||
+                (*found)->story != draw->story ||
+                (*found)->story_origin_y != draw->story_origin_y) {
                 ++updated;
+            }
         }
         return updated;
     }
@@ -221,7 +229,29 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     if (impl.previous != snapshot) {
         impl.previous = std::move(snapshot);
         impl.previous_keys.swap(impl.keys);
+        // The encoder submits every primitive of the validated snapshot. Count a
+        // placement once per pass even when several nodes share its instance ID.
+        impl.opaque = {};
+        impl.blended = {};
+        const StaticDraw* lastOpaque = nullptr;
+        const StaticDraw* lastBlended = nullptr;
+        for (const auto* draw : impl.previous_keys) {
+            const bool glass = draw->material->alpha_mode == StaticAlphaMode::Blend;
+            auto& last = glass ? lastBlended : lastOpaque;
+            if (!last || last->key.instance_id != draw->key.instance_id) {
+                auto& detail = glass ? impl.blended : impl.opaque;
+                if (draw->merged_proxy)
+                    ++detail.merged_proxies;
+                else
+                    ++detail.lod_histogram[draw->lod_level];
+                last = draw;
+            }
+        }
     }
+    stats.model_detail = impl.opaque;
+    stats.model_detail.submitted_triangles = stats.indices / 3;
+    stats.glass_detail = impl.blended;
+    stats.glass_detail.submitted_triangles = stats.glass.indices / 3;
     return stats;
 }
 } // namespace Luminumbra::Rendering

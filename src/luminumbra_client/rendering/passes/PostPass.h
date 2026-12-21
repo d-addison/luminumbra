@@ -8,11 +8,33 @@
 #include "PassGlHelpers.h"
 #include "core/Profiler.h"
 #include "luminumbra_common/core/Environment.h"
+#include <filesystem>
 #include <stdexcept>
 namespace Luminumbra::Rendering {
 // Both presentation paths leave the scene and temporal history in linear HDR.
 class PostPass {
 public:
+    struct Grade {
+        float exposure = 1.f;
+        float saturation = 1.f;
+        float contrast = 1.f;
+        Vec3 warmth{1.f};
+        Vec3 shadow_tint{1.f};
+        Vec3 highlight_tint{1.f};
+        float split_tone_strength = 0.f;
+    };
+
+    // The shipped grade before any process-local LUMIN_GRADE override.
+    static Grade cinematic_defaults() {
+        return {1.12f,
+                1.30f,
+                1.42f,
+                Vec3(1.06f, 1.f, .92f),
+                Vec3(.88f, .96f, 1.14f),
+                Vec3(1.14f, 1.04f, .84f),
+                .55f};
+    }
+
     void init(const std::filesystem::path& root, RenderResourceRegistry& registry) {
         m_shader = std::make_unique<Shader>((root / "res/shaders/ssao.vert").string().c_str(),
                                             (root / "res/shaders/post.frag").string().c_str());
@@ -114,9 +136,9 @@ public:
             {"u_saturation", grade.saturation},
             {"u_contrast", grade.contrast},
             {"u_lightWarmth", grade.warmth},
-            {"u_shadowTint", Vec3(.88f, .96f, 1.14f)},
-            {"u_highlightTint", Vec3(1.14f, 1.04f, .84f)},
-            {"u_splitToneStrength", ctx.static_studio ? 0.f : .55f}};
+            {"u_shadowTint", grade.shadow_tint},
+            {"u_highlightTint", grade.highlight_tint},
+            {"u_splitToneStrength", grade.split_tone_strength}};
         return draw({{}, destination, {ctx.dest_width(), ctx.dest_height()}},
                     scene,
                     bloom ? bloom : scene,
@@ -132,15 +154,9 @@ public:
     }
 
 private:
-    struct Grade {
-        float exposure = 1.f;
-        float saturation = 1.f;
-        float contrast = 1.f;
-        Vec3 warmth{1.f};
-    };
     static Grade cinematic_grade() {
         static const Grade grade = [] {
-            Grade g{1.12f, 1.30f, 1.42f, Vec3(1.06f, 1.f, .92f)};
+            Grade g = cinematic_defaults();
             if (const auto env = Core::ReadEnvironment("LUMIN_GRADE"))
                 ParseCommaSeparatedPrefix(
                     *env, g.exposure, g.saturation, g.contrast, g.warmth.r, g.warmth.g, g.warmth.b);

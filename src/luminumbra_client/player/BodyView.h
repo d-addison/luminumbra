@@ -34,6 +34,7 @@ struct BodyViewFrame {
     std::int32_t roll = 0;
     bool retracted = false;
     bool third_person = false;
+    bool aiming_down_sights = false;
     void Apply(Camera& camera) const;
 };
 

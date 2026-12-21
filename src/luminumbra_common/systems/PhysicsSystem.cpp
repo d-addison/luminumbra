@@ -848,6 +848,15 @@ JPH::CharacterVirtual::ExtendedUpdateSettings TerrainStepSettings() {
     return settings;
 }
 
+float WalkingVerticalSpeed(const JPH::CharacterVirtual& character,
+                           bool grounded,
+                           float gravity_step,
+                           float jump_speed = 0.0f) {
+    // ExtendedUpdate follows descending ground with a floor sweep. A downward
+    // walking velocity would also project onto the slope and drive us downhill.
+    return grounded ? jump_speed : character.GetLinearVelocity().GetY() + gravity_step;
+}
+
 JPH::Ref<JPH::Shape> FeetCapsule(float half_height, float offset) {
     const JPH::Ref<JPH::Shape> capsule =
         JPH::CapsuleShapeSettings(half_height, 0.4f).Create().Get();
@@ -2623,41 +2632,15 @@ void PhysicsSystem::update_player(const glm::vec3& wish_velocity,
     }
     ++m_work_items.characters;
 
-    // Get the character's current state
-    JPH::Vec3 current_velocity = m_player_character->GetLinearVelocity();
-    bool is_grounded =
-        m_player_character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
-    // Start with the desired horizontal velocity from player input.
-    // The vertical component will be calculated next.
-    JPH::Vec3 desired_velocity(wish_velocity.x, current_velocity.GetY(), wish_velocity.z);
-
-    if (is_grounded) {
-        // The character is on the ground.
-        if (wants_to_jump) {
-            // Apply jump impulse to the vertical velocity.
-            desired_velocity.SetY(jump_force);
-        } else {
-            // When on the ground and not jumping, reset vertical velocity.
-            // A small negative value helps the character "stick" to slopes.
-            desired_velocity.SetY(-1.0f);
-        }
-    } else {
-        // The character is in the air. Manually apply gravity.
-        // Jolt's Update function does NOT do this for us.
-        JPH::Vec3 gravity = m_jolt_system->GetGravity();
-        desired_velocity.SetY(current_velocity.GetY() + gravity.GetY() * dt);
-    }
-
-    // Set the calculated velocity on the character controller.
-    m_player_character->SetLinearVelocity(desired_velocity);
-
-    // Update the character controller, which will handle movement and collision.
-    // The gravity parameter here is used for ground detection, not for applying acceleration.
-    //
-    const auto step_settings = TerrainStepSettings();
+    const auto gravity = m_jolt_system->GetGravity();
+    const float vertical = WalkingVerticalSpeed(*m_player_character,
+                                                is_player_grounded(),
+                                                gravity.GetY() * dt,
+                                                wants_to_jump ? jump_force : 0.0f);
+    m_player_character->SetLinearVelocity(JPH::Vec3(wish_velocity.x, vertical, wish_velocity.z));
     m_player_character->ExtendedUpdate(dt,
-                                       m_jolt_system->GetGravity(),
-                                       step_settings,
+                                       gravity,
+                                       TerrainStepSettings(),
                                        BroadPhaseLayerFilterAll(),
                                        ObjectLayerFilterAll(),
                                        JPH::BodyFilter(),
@@ -2955,7 +2938,6 @@ void PhysicsSystem::update_avatars(float dt) {
         return;
     // Step the live list in creation order, including reused slots at the tail,
     // so collide-and-slide remains deterministic for the same lifecycle history.
-    // Gravity and ground-stick mirror update_player's vertical handling.
     for (auto i = m_avatar_head; i != kNoAvatar; i = m_avatars[i].next) {
         auto& character = m_avatars[i].character;
         if (!character || m_avatars[i].frozen ||
@@ -2974,15 +2956,8 @@ void PhysicsSystem::step_character(JPH::CharacterVirtual& character,
     const auto gravity = m_jolt_system->GetGravity();
     ++m_work_items.characters;
 
-    const JPH::Vec3 current_velocity = character.GetLinearVelocity();
-
-    JPH::Vec3 desired_velocity(wish.x, current_velocity.GetY(), wish.y);
-    if (grounded) {
-        desired_velocity.SetY(-1.0f); // stick to slopes / ground
-    } else {
-        desired_velocity.SetY(current_velocity.GetY() + gravity.GetY() * dt);
-    }
-    character.SetLinearVelocity(desired_velocity);
+    const float vertical = WalkingVerticalSpeed(character, grounded, gravity.GetY() * dt);
+    character.SetLinearVelocity(JPH::Vec3(wish.x, vertical, wish.y));
     character.ExtendedUpdate(dt,
                              gravity,
                              TerrainStepSettings(),

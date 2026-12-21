@@ -58,6 +58,9 @@ target_link_libraries(luminumbra_client PUBLIC
     nlohmann_json
     imgui
     stb_headers
+    PRIVATE
+    kit_texture
+    lod_deviation
 )
 
 if(WIN32)

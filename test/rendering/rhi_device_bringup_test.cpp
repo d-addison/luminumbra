@@ -14,6 +14,7 @@
 #include <GLFW/glfw3.h>
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <iostream>
 #include <string>
 
@@ -85,11 +86,36 @@ protected:
 
 HiddenGlContext* RhiDeviceBringupGpu::s_context = nullptr;
 
+void CheckKit(const Luminumbra::Rendering::Rhi::DeviceBringupResult& result,
+              const std::string& mesh) {
+    SCOPED_TRACE(result.backend + " " + mesh);
+    const auto fixture = std::filesystem::path(mesh).stem();
+    ASSERT_TRUE(result.diagnostic.empty()) << result.diagnostic;
+    EXPECT_EQ(result.kit_textures, fixture == "mask" ? 5u : 4u);
+    if (fixture == "mask") {
+        // (32, 16) on the noisy mask ramp, with zero in the missing channels.
+        ASSERT_TRUE(result.bc4_sample);
+        const auto& rgba = *result.bc4_sample;
+        EXPECT_NEAR(rgba[0], 160.f / 255, 8.f / 255);
+        EXPECT_EQ(rgba[1], 0.f);
+        EXPECT_EQ(rgba[2], 0.f);
+        EXPECT_EQ(rgba[3], 1.f);
+    } else if (fixture == "hdr") {
+        // (8, 4) on the sky gradient. All channels exceed the UNORM ceiling.
+        ASSERT_TRUE(result.bc6h_sample);
+        const auto& rgba = *result.bc6h_sample;
+        EXPECT_NEAR(rgba[0], 4.02f, .2f);
+        EXPECT_NEAR(rgba[1], 3.3f, .2f);
+        EXPECT_NEAR(rgba[2], 33.f, 1.65f);
+        EXPECT_EQ(rgba[3], 1.f);
+    }
+}
+
 auto BringUp(Backend backend) {
     const auto mesh = Luminumbra::Core::ReadEnvironment("LUMINUMBRA_TEST_KIT_MESH");
     auto result = CreateHeadlessDevice(backend, mesh.value_or(""));
     if (mesh.has_value()) {
-        EXPECT_EQ(result.kit_textures, 4u) << result.backend << " " << result.diagnostic;
+        CheckKit(result, *mesh);
         std::cout << result.backend << " GPU texture uploads=" << result.kit_textures
                   << " compressed=" << result.compressed_kit_textures << '\n';
     }

@@ -177,13 +177,21 @@ struct RenderTarget {
     GLuint fbo = 0;
     int w = 0, h = 0;
 };
-RenderTarget MakeTarget(int w, int h) {
+RenderTarget MakeTarget(int w, int h, GLenum format = GL_RGBA8) {
     RenderTarget rt;
     rt.w = w;
     rt.h = h;
     glGenTextures(1, &rt.tex);
     glBindTexture(GL_TEXTURE_2D, rt.tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D,
+                 0,
+                 static_cast<GLint>(format),
+                 w,
+                 h,
+                 0,
+                 GL_RGBA,
+                 format == GL_RGBA16F ? GL_FLOAT : GL_UNSIGNED_BYTE,
+                 nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -2008,11 +2016,13 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
     input.static_model_tex = [&](const std::string&) -> const StaticModelTex* {
         return useAuthored ? &authored : nullptr;
     };
+    ModelDetailStats casterDetail;
     GBufferPass::ShadowCasterView view{.camera_position = glm::vec3(0),
                                        .time_seconds = 42.25f,
                                        .cascade = 0,
                                        .static_model_texture_array = 0,
-                                       .static_model_tex = input.static_model_tex};
+                                       .static_model_tex = input.static_model_tex,
+                                       .detail = &casterDetail};
     const auto populate = [&](const char* key, std::size_t count, const glm::vec3& position) {
         entities.clear();
         for (std::size_t i = 0; i < count; ++i) {
@@ -2028,6 +2038,7 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
         pass.prepare_shadow_casters(ctx, entities, input.tree_impostor_enabled);
     };
     const auto countCasters = [&] {
+        casterDetail = {};
         caster.use();
         caster.setMat4("u_lightSpaceMatrix", glm::mat4(1));
         glEnable(GL_RASTERIZER_DISCARD);
@@ -2038,6 +2049,8 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
         GLuint primitives = 0;
         glGetQueryObjectuiv(query, GL_QUERY_RESULT, &primitives);
         EXPECT_EQ(primitives, pass.shadow_caster_work().submitted_instances);
+        EXPECT_EQ(primitives, casterDetail.visible_instances());
+        EXPECT_EQ(primitives, casterDetail.submitted_triangles);
         EXPECT_LE(pass.shadow_caster_work().submitted_instances,
                   GBufferPass::kTreeCasterInstanceBudget / kTreeCasterCascades);
         EXPECT_LE(pass.shadow_caster_work().candidate_visits,
@@ -2097,12 +2110,13 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
     // Re-executing with the same volume produces no camera-group draw primitives.
     glEnable(GL_RASTERIZER_DISCARD);
     glBeginQuery(GL_PRIMITIVES_GENERATED, query);
-    pass.execute_external(ctx, entities, input);
+    const auto culled = pass.execute_external(ctx, entities, input);
     glEndQuery(GL_PRIMITIVES_GENERATED);
     glDisable(GL_RASTERIZER_DISCARD);
     GLuint cameraPrimitives = 1;
     glGetQueryObjectuiv(query, GL_QUERY_RESULT, &cameraPrimitives);
     EXPECT_EQ(cameraPrimitives, 0u);
+    EXPECT_EQ(culled.model_detail.visible_instances(), 0u);
     EXPECT_EQ(pass.static_prop_work().instances, 0u);
     EXPECT_EQ(countCasters(), 1u);
     expectCoverage(true);
@@ -5148,7 +5162,7 @@ TEST(PassContext, LuminanceMeterPrewarmBufferFailureLeavesNoProgramAndCanRetry) 
 // One tinted pane in front of cleared sky over a lit scene, rendered through the glass
 // accumulation and resolve entries.
 struct GlassPrewarmScene {
-    static constexpr int extent = 16;
+    static constexpr int extent = 64;
     Luminumbra::Rendering::Camera camera{glm::vec3(0, 0, 2)};
     std::vector<Luminumbra::Rendering::GlassPaneItem> panes{1};
     RenderTarget target;
@@ -5159,7 +5173,7 @@ struct GlassPrewarmScene {
     RenderContext ctx;
     Luminumbra::Rendering::GlassOitPassInput input;
 
-    GlassPrewarmScene() {
+    explicit GlassPrewarmScene(GLenum target_format = GL_RGBA8) {
         std::array<GLuint, 2> buffers{};
         glGenBuffers(2, buffers.data());
         glGenVertexArrays(1, &pane_vao);
@@ -5189,7 +5203,7 @@ struct GlassPrewarmScene {
         panes[0].tint = glm::vec3(0.2f, 0.8f, 0.3f);
         panes[0].thickness = 1;
         input = {&panes, pane_vao, LUMINUMBRA_SOURCE_ROOT};
-        target = MakeTarget(extent, extent);
+        target = MakeTarget(extent, extent, target_format);
         opaque = MakeFloatTexture(extent,
                                   extent,
                                   std::vector<float>(static_cast<std::size_t>(extent) *
@@ -5224,6 +5238,286 @@ struct GlassPrewarmScene {
         return ReadTarget(target);
     }
 };
+
+TEST(PassContext, KitMapsAreRequiredOnlyWhenDeclared) {
+    using namespace Luminumbra::Rendering;
+    namespace A = Luminumbra::Authoring;
+    const auto source = std::filesystem::path(KIT_FIXTURE_DIR) / "materials" / "lamp.lmesh";
+    Luminumbra::TestSupport::ScopedTempFile isolated("kit-lamp-", ".lmesh");
+    const auto& path = isolated.Path();
+    ASSERT_TRUE(std::filesystem::copy_file(source, path));
+    EXPECT_EQ(MeshLoader::Read(path.string()), nullptr);
+
+    // The same geometry and material in an earlier LMS4 file are self-contained.
+    constexpr auto geometry =
+        sizeof(A::LMeshHeader) + 3 * sizeof(Vertex) + 3 * sizeof(std::uint32_t);
+    ASSERT_EQ(std::filesystem::file_size(path),
+              geometry + sizeof(A::LMeshMaterial) + sizeof(A::LMeshMaps));
+    std::filesystem::resize_file(path, geometry + sizeof(A::LMeshMaterial));
+    const auto legacy = MeshLoader::Read(path.string());
+    ASSERT_NE(legacy, nullptr);
+    EXPECT_EQ(legacy->material.emissive, (std::array<float, 3>{1.f, .5f, 1.f}));
+    EXPECT_FLOAT_EQ(legacy->material.emission_intensity, 6.f);
+    EXPECT_FALSE(legacy->maps.emission.texture);
+}
+
+TEST(PassContext, GeneratedKitLodUsesBaseEmissionMapAndBudgetsAllMips) {
+    using namespace Luminumbra::Rendering;
+    const auto path = std::filesystem::path(KIT_FIXTURE_DIR) / "materials" / "lamp.lod4.lmesh";
+    const auto payload = MeshLoader::Read(path.string());
+    ASSERT_NE(payload, nullptr);
+    EXPECT_FLOAT_EQ(payload->material.emission_intensity, 6.f);
+    EXPECT_FALSE(payload->maps.base.texture);
+    const auto& mask = payload->maps.emission.texture;
+    ASSERT_TRUE(mask);
+    EXPECT_EQ(mask->encoding, StaticEncoding::Srgb);
+    ASSERT_EQ(mask->mips.size(), 3u);
+    EXPECT_EQ(payload->upload_bytes(),
+              3 * sizeof(Vertex) + 3 * sizeof(std::uint32_t) + 4 * (4 * 4 + 2 * 2 + 1));
+}
+
+TEST(PassContext, CompiledKitMapsDriveHdrCutoutAndGlassAccumulation) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    namespace SH = Luminumbra::Client::ScenarioHarness;
+    namespace C = Luminumbra::Components;
+    namespace A = Luminumbra::Authoring;
+    // Use an HDR destination target matching the production lit_scene format so
+    // >1.0 glass emission is not clamped to 1.0 before fixed-point blending.
+    GlassPrewarmScene scene(GL_RGBA16F);
+    constexpr int side = GlassPrewarmScene::extent;
+    constexpr int mid = side / 2;
+    scene.input.glass_items = nullptr;
+    scene.input.glass_vao = 0;
+    RenderResourceRegistry resources;
+    GBufferPass geometry;
+    GlassOitPass glass;
+    geometry.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
+    geometry.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    geometry.init_gbuffer(resources, side, side);
+    entt::registry entities;
+    const auto entity = entities.create();
+    entities.emplace<C::StaticMeshComponent>(entity).meshPath = "fixture.lmesh";
+    entities.emplace<C::TransformComponent>(entity).position = {-.25f, -.25f, 0};
+    glm::vec4 planes[6];
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    SH::IsolationConfig isolation;
+    isolation.layer_mask = SH::IsolationLayer::Terrain;
+    RenderContext ctx = scene.ctx;
+    ctx.registry = &resources;
+    ctx.isolation = &isolation;
+    ctx.frustum_planes = planes;
+    GBufferPassInput input;
+    input.root_path = LUMINUMBRA_SOURCE_ROOT;
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    const auto draw = [&](const char* file, A::LMeshAlphaMode mode) {
+        const auto path = std::filesystem::path(KIT_FIXTURE_DIR) / "materials" / file;
+        auto mesh = MeshLoader::Load(path.string());
+        if (!mesh) {
+            ADD_FAILURE() << path;
+            return -1.f;
+        }
+        EXPECT_EQ(mesh->material.alpha_mode, mode);
+        geometry.register_cached_mesh("fixture.lmesh", std::move(mesh));
+        glClearColor(0, 0, 0, 0);
+        const auto stats = geometry.execute_external(ctx, entities, input);
+        EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, geometry.gbuffer().fbo_id);
+        float depth = 0;
+        glReadPixels(mid, mid, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        return depth;
+    };
+
+    // Linear emission before lighting. The green byte is sRGB mid-grey.
+    ASSERT_GT(draw("lamp.lmesh", A::LMeshAlphaMode::Opaque), 0.f);
+    ASSERT_NE(geometry.gbuffer().authored_texture, 0u);
+    std::array<float, 4> sample{};
+    glReadBuffer(GL_COLOR_ATTACHMENT5);
+    glReadPixels(mid, mid, 1, 1, GL_RGBA, GL_FLOAT, sample.data());
+    EXPECT_NEAR(sample[0], 6.f, .15f);
+    EXPECT_NEAR(sample[1], .648f, .08f);
+    EXPECT_NEAR(sample[2], 0.f, .03f);
+    EXPECT_FALSE(geometry.static_glass());
+
+    // Alpha .625 clears the default cutoff but fails the authored .75 cutoff.
+    EXPECT_FLOAT_EQ(draw("mask.lmesh", A::LMeshAlphaMode::Mask), 0.f);
+    EXPECT_FALSE(geometry.static_glass());
+    EXPECT_FLOAT_EQ(draw("glass.lmesh", A::LMeshAlphaMode::Blend), 0.f);
+    scene.input.meshes = geometry.static_glass();
+    const auto pixels = scene.frame(glass);
+    ASSERT_TRUE(glass.accumulated());
+    // Resolve samples the floating point accumulation target on unit zero.
+    GLint accum = 0;
+    glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 0, &accum);
+    ASSERT_GT(accum, 0);
+    glGetTextureSubImage(static_cast<GLuint>(accum),
+                         0,
+                         mid,
+                         mid,
+                         0,
+                         1,
+                         1,
+                         1,
+                         GL_RGBA,
+                         GL_FLOAT,
+                         static_cast<GLsizei>(sizeof(sample)),
+                         sample.data());
+    EXPECT_GT(sample[3], 0.f);
+    EXPECT_GT(sample[1], sample[2]);
+    // The base factor and map each halve coverage. Three quarters of the
+    // opaque red survives, and only the green emission passes the mask.
+    constexpr std::size_t center = (side * mid + mid) * 4;
+    EXPECT_NEAR(pixels[center], 154, 6);
+    EXPECT_NEAR(pixels[center + 1], 237, 6);
+    EXPECT_NEAR(pixels[center + 2], 205, 6);
+    EXPECT_NEAR(pixels.front(), 204, 1);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glass.destroy();
+    geometry.destroy_instanced_static_mesh();
+    geometry.destroy_gbuffer(resources);
+}
+
+TEST(PassContext, RuntimeMeshGlassFiltersAndAttenuatesTheOpaqueSnapshot) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    namespace SH = Luminumbra::Client::ScenarioHarness;
+    namespace C = Luminumbra::Components;
+    namespace A = Luminumbra::Authoring;
+    GlassPrewarmScene scene;
+    constexpr int side = GlassPrewarmScene::extent;
+    scene.input.glass_items = nullptr;
+    scene.input.glass_vao = 0;
+    std::vector<float> stripes(side * side * 4, 1.f);
+    for (std::size_t pixel = 0; pixel < stripes.size() / 4; ++pixel) {
+        const float light = pixel % 8 < 4 ? .9f : .1f;
+        std::fill_n(stripes.data() + pixel * 4, 3, light);
+    }
+    glTextureSubImage2D(scene.opaque, 0, 0, 0, side, side, GL_RGBA, GL_FLOAT, stripes.data());
+
+    RenderResourceRegistry resources;
+    GBufferPass geometry;
+    GlassOitPass glass;
+    geometry.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
+    geometry.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    geometry.init_gbuffer(resources, side, side);
+    entt::registry entities;
+    const auto entity = entities.create();
+    entities.emplace<C::StaticMeshComponent>(entity).meshPath = "window.lmesh";
+    entities.emplace<C::TransformComponent>(entity).rotation =
+        glm::angleAxis(glm::radians(30.f), glm::vec3(0, 1, 0));
+    MeshPayload payload;
+    payload.vertices = {{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
+                        {{1, -1, 0}, {0, 0, 1}, {1, 0}},
+                        {{1, 1, 0}, {0, 0, 1}, {1, 1}},
+                        {{-1, 1, 0}, {0, 0, 1}, {0, 1}}};
+    payload.indices = {0, 1, 2, 0, 2, 3};
+    payload.boundingSphere = {0, 0, 0, 1.5f};
+    payload.material.alpha_mode = A::LMeshAlphaMode::Blend;
+    payload.glass.transmission = 1;
+    payload.glass.roughness = 0;
+    payload.glass.ior = 1;
+    payload.glass.thickness = .5f;
+    auto mesh = MeshLoader::Adopt(payload);
+    ASSERT_NE(mesh, nullptr);
+    auto& optics = mesh->glass;
+    geometry.register_cached_mesh("window.lmesh", std::move(mesh));
+
+    glm::vec4 planes[6];
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    SH::IsolationConfig isolation;
+    isolation.layer_mask = SH::IsolationLayer::Terrain;
+    RenderContext ctx = scene.ctx;
+    ctx.registry = &resources;
+    ctx.isolation = &isolation;
+    ctx.frustum_planes = planes;
+    GBufferPassInput input;
+    input.root_path = LUMINUMBRA_SOURCE_ROOT;
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    const auto render = [&] {
+        const auto stats = geometry.execute_external(ctx, entities, input);
+        EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+        float depth = 1;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, geometry.gbuffer().fbo_id);
+        glReadPixels(side / 2, side / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        EXPECT_FLOAT_EQ(depth, 0.f);
+        scene.input.meshes = geometry.static_glass();
+        const auto pixels = scene.frame(glass);
+        EXPECT_TRUE(glass.accumulated());
+        EXPECT_EQ(stats.model_detail.visible_instances(), 0u);
+        EXPECT_EQ(geometry.glass_detail().lod_histogram.front(), 1u);
+        EXPECT_EQ(geometry.glass_detail().submitted_triangles, 2u);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return pixels;
+    };
+    const auto sample = [](const auto& pixels, std::size_t x, std::size_t channel = 0) {
+        return static_cast<int>(pixels[(side * (side / 2) + x) * 4 + channel]);
+    };
+    const auto energy = [&](const auto& pixels) {
+        int sum = 0;
+        for (std::size_t x = 16; x < 48; ++x) {
+            const int delta = sample(pixels, x) - sample(pixels, x - 1);
+            sum += delta * delta;
+        }
+        return sum;
+    };
+    const auto clear = render();
+    optics.roughness = .95f;
+    const auto frosted = render();
+    EXPECT_GT(energy(clear), 250000);
+    EXPECT_LT(energy(frosted), energy(clear) / 2);
+
+    // The rotated normal gives two and four pixels of displacement on this chart.
+    optics.roughness = 0;
+    optics.ior = 4.f / 3.f;
+    const auto shifted = render();
+    EXPECT_NEAR(sample(shifted, 33), sample(clear, 35), 10);
+    EXPECT_NEAR(sample(shifted, 34), sample(clear, 36), 10);
+    optics.ior = 2;
+    const auto refracted = render();
+    EXPECT_GT(sample(clear, 33) - sample(refracted, 33), 150);
+    EXPECT_GT(sample(refracted, 37) - sample(clear, 37), 150);
+
+    optics.ior = 1;
+    optics.transmission = .25f;
+    const auto partial = render();
+    EXPECT_LT(sample(partial, 33), sample(clear, 33) - 80);
+    EXPECT_GT(sample(partial, 37), sample(clear, 37) + 30);
+
+    optics.transmission = 1;
+    optics.attenuation_color = {.5f, 1, 1};
+    optics.attenuation_distance = .5f;
+    const auto thin = render();
+    optics.thickness = 1;
+    const auto thick = render();
+    EXPECT_NEAR(sample(thin, 33), sample(clear, 33) * .5, 2);
+    EXPECT_NEAR(sample(thick, 33), sample(clear, 33) * .25, 2);
+    EXPECT_NEAR(sample(thick, 33, 2), sample(clear, 33, 2), 2);
+    optics.attenuation_distance = 0;
+    EXPECT_EQ(render(), clear);
+
+    // Mirroring changes winding. Doubling the normal scale doubles the optical path.
+    entities.patch<C::TransformComponent>(entity,
+                                          [](auto& transform) { transform.scale = {-1, 1, 2}; });
+    optics.thickness = .5f;
+    optics.attenuation_distance = .5f;
+    const auto scaled = render();
+    EXPECT_NEAR(sample(scaled, 33), sample(thick, 33), 2);
+    EXPECT_NEAR(sample(scaled, 33, 2), sample(thick, 33, 2), 2);
+
+    isolation.layer_mask = 0;
+    geometry.execute_external(ctx, entities, input);
+    EXPECT_FALSE(geometry.static_glass());
+    EXPECT_EQ(geometry.glass_detail().visible_instances(), 0u);
+    glass.destroy();
+    geometry.destroy_instanced_static_mesh();
+    geometry.destroy_gbuffer(resources);
+}
 
 TEST(PassContext, GlassPrewarmBuildsOnlyShadersAndFirstFrameReusesThemWithIdenticalPixels) {
     HiddenGlContext gl;

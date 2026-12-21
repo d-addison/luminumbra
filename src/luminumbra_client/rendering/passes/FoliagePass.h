@@ -8,6 +8,7 @@
 #include "../FoliageSurfaceSlots.h"
 #include "../RenderContext.h"
 #include "../rhi/Compute.h"
+#include "../rhi/DecalDraw.h"
 #include "../rhi/FoliageDraw.h"
 #include "../rhi/Program.h"
 #include "app/FrameAttribution.h"
@@ -116,8 +117,8 @@ public:
     // --- Pinned capacities. ---
     static constexpr std::size_t kMaxInstances =
         Rhi::FoliageBuffers::capacity; // global scatter pool
-    // Instance stride: pos(12) + size(8) + color(4) + sway(8) + phase(2) + facing(2).
-    static constexpr std::size_t kInstanceStride = 36;
+    // Instance stride: pos(12) + size(8) + color(4) + sway(8) + phase(2) + facing(2) + ramp(4).
+    static constexpr std::size_t kInstanceStride = 40;
     // Double-buffer the persistent mapping (CPU writes frame N+1 while the GPU
     // may still read frame N).
     static constexpr std::size_t kRingFrames = Rhi::FoliageBuffers::rings;
@@ -141,7 +142,7 @@ public:
     static_assert(kMaxCandidatesPerChunk == FoliageGroundBuild::kCandidates);
 
     using InstanceRecord = Rhi::FoliageInstance;
-    static_assert(sizeof(InstanceRecord) == kInstanceStride, "foliage instance must be 36 bytes");
+    static_assert(sizeof(InstanceRecord) == kInstanceStride, "foliage instance must be 40 bytes");
 
     using ArchetypeData = CoverCard;
 
@@ -190,7 +191,7 @@ public:
     }
 
     // --- GPU scatter tuning (mirrors the CPU placement constants). ---
-    static constexpr std::size_t kWordsPerBlade = 9; // 36-byte record = 9 u32
+    static constexpr std::size_t kWordsPerBlade = kInstanceStride / sizeof(u32);
     // m_count_ssbo stores one append counter followed by a DrawArraysIndirectCommand.
     static constexpr std::size_t kGrassDrawCommandOffsetBytes = sizeof(u32);
 
@@ -268,12 +269,21 @@ public:
         return m_foliage_build_backlog;
     }
 
+    // Publish before dispatching world dressing. An empty snapshot restores
+    // ordinary scatter on the next rebuild, including previously resident slots.
+    void set_landmark_volumes(LandmarkVolumes volumes);
+    std::shared_ptr<const LandmarkVolumes> landmark_volumes() const {
+        return m_landmarks;
+    }
+
     // Compile once per world. Only callers without a biome table use the standalone palette.
     // On failure the pass stays empty (no foliage). Returns true on success.
     bool load_scatter_set(const std::filesystem::path& json_path,
                           const World::BiomeTable* biomes = nullptr,
                           int seed = 0,
-                          std::optional<glm::vec2> spawn = std::nullopt);
+                          std::optional<glm::vec2> spawn = std::nullopt,
+                          const Client::App::WorldContentKit* kit = nullptr,
+                          const World::EcotopeResult* ecotopes = nullptr);
     std::size_t archetype_count() const {
         return m_cover ? m_cover->cards.size() : 0;
     }
@@ -282,18 +292,30 @@ public:
     }
 
     // --- Distance fade (gate: no foliage beyond the live ring). ---
-    void set_fade_distances(float start_m, float end_m) {
-        if (m_fade_start_m == start_m && m_fade_end_m == end_m)
+    // Store the configured range for settings round trips. Precompute the
+    // biased range once for CPU culling, GPU compaction and the draw shader.
+    void set_fade_distances(float start_m, float end_m, LodPolicy policy = {}) {
+        m_configured_start_m = start_m;
+        m_configured_end_m = end_m;
+        const float start = policy.distance(start_m);
+        const float end = policy.distance(end_m);
+        if (m_fade_start_m == start && m_fade_end_m == end)
             return;
-        m_fade_start_m = start_m;
-        m_fade_end_m = end_m;
+        m_fade_start_m = start;
+        m_fade_end_m = end;
         m_scatter_built = false;
     }
-    float fade_start_m() const {
+    float effective_fade_start_m() const {
         return m_fade_start_m;
     }
-    float fade_end_m() const {
+    float effective_fade_end_m() const {
         return m_fade_end_m;
+    }
+    float fade_start_m() const {
+        return m_configured_start_m;
+    }
+    float fade_end_m() const {
+        return m_configured_end_m;
     }
 
     //  #1b-lush: render-only density multiplier for SHOWCASE/photo scenes (owner:
@@ -312,6 +334,9 @@ public:
     float density_scale() const {
         return m_density_scale;
     }
+
+    // Traces invalidate compaction only. Surface slots and placement stay cached.
+    void set_traces(Rhi::TraceView traces);
 
     // --- Per-frame wind bridge (one-way). The caller pushes the camera-region
     // wind vector sampled from the  wind field; per-instance sway is the wind
@@ -628,6 +653,7 @@ private:
     bool m_instances_from_gpu_readback = false;
 
     std::shared_ptr<const GroundCover> m_cover;
+    std::shared_ptr<const LandmarkVolumes> m_landmarks;
     RustleSource m_rustle;
     std::uint64_t m_rustle_column = 0;
     std::uint32_t column_quota(const ChunkScatter& chunk, const glm::vec3& camera) const;
@@ -653,8 +679,10 @@ private:
     glm::vec2 m_wind_xz{0.0f, 0.0f};
     float m_sway_amplitude = 0.25f;
     float m_sway_speed = 1.6f;
-    float m_fade_start_m = 96.0f;
-    float m_fade_end_m = 160.0f;
+    float m_configured_start_m = 96.0f;
+    float m_configured_end_m = 160.0f;
+    float m_fade_start_m = m_configured_start_m;
+    float m_fade_end_m = m_configured_end_m;
 
     //  scatter cache: rebuild_instances is called EVERY frame, but the instance set
     // only changes when the visible chunk-set, the camera chunk (the coarse per-chunk
@@ -663,6 +691,7 @@ private:
     // build are reused (execute redraws the same VBO). This removes the per-frame CPU
     // cost that capped scatter density. Determinism-neutral (render-only).
     std::uint64_t m_last_scatter_sig = 0;
+    Rhi::TraceView m_traces;
     bool m_scatter_built = false;
     // denser default foliage (owner: fuller ground cover). GPU-scattered
     // blades are cheap, so a modest lift fills the dusk/low-sun fields without a

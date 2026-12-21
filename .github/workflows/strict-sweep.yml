@@ -1,0 +1,128 @@
+name: Nightly strict diagnostics
+
+on:
+  schedule:
+    - cron: '37 8 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strict-sweep
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan all strict diagnostics on devel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      sha: ${{ steps.candidate.outputs.commit }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+    steps:
+      - name: Resolve devel once for the entire matrix
+        id: candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/devel
+          persist-credentials: false
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
+      - name: Install fast validation dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/fast.txt
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+      - name: Configure both databases with isolated dependency trees and shader scenes
+        run: |
+          python3 -I -B tools/ci/offline_deps.py stage --build-local --profile core \
+            --cache scratch/fast-deps/sources --lock scratch/fast-deps/lock.json \
+            --dest scratch/clang-deps --init scratch/clang-init.cmake
+          bash tools/ci/configure_strict.sh gcc build/strict-gcc ON
+          bash tools/ci/configure_strict.sh clang build/strict-clang ON scratch/clang-init.cmake
+      - name: Assign every compiler-unit pair to a bounded shard
+        id: plan
+        run: |
+          python3 -I -B tools/ci/strict_ratchet.py --all --shard-output "$GITHUB_OUTPUT" \
+            --gcc-build-dir build/strict-gcc --clang-build-dir build/strict-clang \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+  sweep:
+    name: Strict sweep / ${{ matrix.compiler }} shard ${{ matrix.index }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+    steps:
+      - name: Require a pinned revision and record the job start
+        shell: bash
+        env:
+          SWEEP_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          [[ "$SWEEP_SHA" =~ ^[0-9a-f]{40}$ ]]
+          echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Check out the planned devel revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
+      - name: Install fast validation dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/fast.txt
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+      - name: Analyze every pair in the shard
+        env:
+          COMPILER: ${{ matrix.compiler }}
+          SHARD: ${{ toJSON(matrix) }}
+        run: |
+          bash tools/ci/configure_strict.sh "$COMPILER" build/strict ON
+          python3 -I -B tools/ci/strict_ratchet.py --shard "$SHARD" \
+            "--$COMPILER-build-dir" build/strict --jobs 2 --time-budget-seconds 600 \
+            --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
+
+  report:
+    needs: [plan, sweep]
+    if: >-
+      always() && github.event_name == 'schedule' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') &&
+      needs.plan.result == 'success' &&
+      (needs.sweep.result == 'failure' || needs.sweep.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out only the trusted workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          clean: true
+      - name: Maintain the devel tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SWEEP_SHA: ${{ needs.plan.outputs.sha }}
+          SWEEP_RESULT: ${{ needs.sweep.result }}
+        run: python3 -I -B tools/ci/strict_sweep_report.py

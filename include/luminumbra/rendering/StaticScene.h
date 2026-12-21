@@ -1,5 +1,7 @@
 #pragma once
 
+#include "PropVariation.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -112,11 +114,12 @@ struct StaticFinish {
     double thickness = .01, attenuation_distance = .02; // Metres at authored scale.
     std::array<double, 3> attenuation_color{1, .4, .2};
 };
-// Linear RGBA8, three consecutive layers per entry (base, normal, ORM).
+// One generation shares both arrays. Entry i selects base layer i and
+// linear layers 2*i (normal with height in alpha) and 2*i+1 (ORM).
 struct StaticTextureArray {
     std::string identity;
-    std::uint32_t edge = 0, layers = 0;
-    std::vector<std::uint8_t> pixels;
+    std::uint32_t edge = 0, entries = 0;
+    std::vector<std::uint8_t> base_srgb8_alpha8, data_rgba8;
 };
 
 // Edge wear, grime, layering and macro tint knobs, fully resolved by the loader.
@@ -142,7 +145,7 @@ struct StaticMaterial {
     StaticFinish finish;
     std::optional<StaticGlassVolume> glass; // Absent for extension-free BLEND meshes.
     std::shared_ptr<const StaticTextureArray> library;
-    std::uint32_t first_layer = 0;
+    std::uint32_t library_entry = 0;
     std::array<float, 2> strip_v{0, 1}; // Offset and scale. Identity means a repeating tile.
     double emissive_strength = 1;
     StaticWearKnobs wear;
@@ -185,12 +188,25 @@ struct StaticDraw {
     StaticMatrix3 normal{}; // Inverse transpose of model linear part, in world space.
     bool reverse_front_face = false;
     StaticBounds world_bounds;
+    PropVariation variation{};
+    Props::StoryPlacement story{};
+    double story_origin_y = 0; // Shared across all nodes of the placement.
+    std::uint8_t lod_level = 0;
+    bool merged_proxy = false; // One replacement instance, even when reusing a member key.
 };
 struct StaticDrawSnapshot {
     std::uint64_t revision = 0;
     std::vector<StaticDraw>
         draws; // Stable instance ID, authored parent-first node, primitive order.
 };
+// Place an immutable group of draws, preserving the authored transforms and
+// shared resources. Recompute bounds from local meshes to avoid AABB inflation.
+std::shared_ptr<const StaticDrawSnapshot> PlaceStaticDraws(const StaticDrawSnapshot& source,
+                                                           const std::string& instance,
+                                                           const StaticMatrix4& placement,
+                                                           std::uint64_t revision,
+                                                           PropAppearance appearance = {});
+
 struct StaticLocalMatrixUpdate {
     std::string instance_id, node_id;
     StaticMatrix4 local = kStaticIdentity;
@@ -204,6 +220,7 @@ struct StaticInstanceDescription {
     std::shared_ptr<const StaticPrefab> prefab;
     StaticMatrix4 placement = kStaticIdentity;
     std::vector<StaticNodeMatrix> locals; // Every descriptor node exactly once.
+    PropAppearance appearance{};
 };
 
 // Single owning thread. Snapshots/resources are immutable and can outlive the scene.
@@ -219,7 +236,8 @@ public:
     void Replace(const std::string& instance_id,
                  std::shared_ptr<const StaticPrefab> prefab,
                  const StaticMatrix4& placement,
-                 std::uint64_t expected_revision);
+                 std::uint64_t expected_revision,
+                 PropAppearance appearance = {});
     void UpdateLocalMatrices(std::span<const StaticLocalMatrixUpdate> updates,
                              std::uint64_t expected_revision);
     void Remove(const std::string& instance_id, std::uint64_t expected_revision);

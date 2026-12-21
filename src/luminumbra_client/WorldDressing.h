@@ -26,11 +26,16 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+
+namespace Luminumbra::Rendering {
+class LandmarkVolumes;
+}
 
 namespace Luminumbra::Client {
 
@@ -79,6 +84,12 @@ struct WorldDressingParams {
     // A diagnostic consumer can request just the nearby props. Zero keeps the
     // full horizon. The radius filters emissions after all scatter draws.
     float prop_radius_m = 0;
+    // Optional content snapshot. Tops are local Y maxima before placement scale
+    // and settling. An unavailable bound is treated as tall inside protection.
+    std::shared_ptr<const Rendering::LandmarkVolumes> landmarks{};
+    float tree_height_m = 0;
+    std::vector<float> rock_tops{};
+    std::vector<float> bush_tops{};
 };
 
 // One tree candidate that PASSED every rejection test, in loop order.

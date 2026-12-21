@@ -53,7 +53,7 @@ must have an explicit state and compatibility contract before it is advertised.
 
 ## Enforced SDK boundary
 
-The [installed runtime](@ref installed-runtime-sdk) and its two sample hosts
+The [standalone runtime](@ref installed-runtime-sdk) and its two sample hosts
 have an explicit source, header and link inventory. The CI check in
 `tools/ci/test_engine_game_boundary.py` examines conditional branches too.
 The runtime services and sample hosts have no filesystem or content service.
@@ -68,7 +68,11 @@ the [simulation services](@ref sdk-simulation-services) with a battery,
 a maintenance interval, scored actions, cancellable events and a heat grid.
 The graphical host omits the field library. Existing mixed client, server and
 common targets still use the include baseline until game extraction finishes.
-The installed checks cover only the services listed in the SDK.
+
+The full engine build also exports the [session host](@ref sdk-session-host).
+Its shared library privately links the mixed common engine and ships the
+default simulation content. `InstalledSdkSession` checks that the consumer
+receives only SDK headers and can run without client or rendering dependencies.
 
 ## Acceptance
 

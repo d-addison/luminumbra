@@ -740,6 +740,7 @@ class Project(unittest.TestCase):
         self.assertEqual((external_outputs / "asset.lmesh").read_bytes(), triangle(65))
         self.assertEqual((service.root / "current.json").read_bytes(), pointer)
         self.assertEqual({path.name: path.read_bytes() for path in generation.iterdir()}, retained)
+        return service
 
     def directory_symlink(self, link, target):
         try:
@@ -818,11 +819,12 @@ class Project(unittest.TestCase):
                 self.assertEqual({path.name: path.read_bytes() for path in generation.iterdir()}, retained)
 
     def test_budget_cleanup_junction_or_reparse_attribute_preserves_outside_canary(self):
-        # Exercise a real junction whenever this host can create one. All other
-        # hosts still exercise the Windows reparse-attribute refusal, never skip.
+        # Exercise a real junction whenever this host can create one, and always
+        # exercise the mocked Windows reparse-attribute refusal seam as well.
         target = self.root / "junction-target"
         target.mkdir()
         probe = self.root / "junction-probe"
+        service = None
         if os.name == "nt":
             result = subprocess.run(["cmd", "/c", "mklink", "/J", str(probe), str(target)],
                                     capture_output=True, timeout=HANG_GUARD_SECONDS)
@@ -834,12 +836,12 @@ class Project(unittest.TestCase):
                                             capture_output=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
 
-                self.assert_cleanup_link_refusal("job", junction)
-                return
+                service = self.assert_cleanup_link_refusal("job", junction)
 
-        service = self.open()
-        external = target / "outputs"
-        external.mkdir()
+        if service is None:
+            service = self.open()
+        external = self.root / "reparse-target" / "outputs"
+        external.mkdir(parents=True)
         canary = external / "canary"
         canary.write_bytes(b"outside must survive")
         self.asset["settings"] = {"max_tris": 64}
@@ -1837,6 +1839,14 @@ class Formats(unittest.TestCase):
             return struct.pack("<4s8f5I", b"GLS1", .8, ior, width, distance, .1, 1, 1, .4, 0, 0, 0, 1, 0)
 
         self.assertEqual(mesh_info(mesh + glass())["format"], "LMS4")
+        bindings = struct.pack("<4s3I", b"KTX1", 5, 3, 4)
+        for optics in (b"", glass()):
+            self.assertEqual(mesh_info(mesh + bindings + optics)["format"], "LMS4")
+            for bad in (bindings[:-1], b"BAD!" + bindings[4:], bindings[:8] + bytes(8),
+                        struct.pack("<4s3I", b"KTX1", 5, 4, 0),
+                        struct.pack("<4s3I", b"KTX1", 5, 1, 5)):
+                with self.assertRaises(Refusal):
+                    mesh_info(mesh + bad + optics)
         for tail in (glass()[:-1], glass() + b"x", glass(ior=.5), glass(distance=-1),
                      glass(width=3), glass(width=float("nan")), b"GLS2" + glass()[4:]):
             with self.assertRaises(Refusal):

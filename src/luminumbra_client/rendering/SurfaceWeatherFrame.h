@@ -1,5 +1,6 @@
 #pragma once
 
+#include "LocalPrecipitation.h"
 #include "Shader.h"
 #include "luminumbra_common/systems/SurfaceWeather.h"
 
@@ -18,8 +19,7 @@ struct SurfaceWeatherFrame {
     glm::vec4 history{0};
     glm::vec3 grid{0};
     glm::mat4 film{0}, pores{0}, dust{0}, moss{0};
-    glm::vec4 roof{0};
-    glm::mat4 heights{0};
+    LocalPrecipitation local;
 
     [[nodiscard]] glm::vec4 Profile(std::string_view id, bool metallic = false) const {
         const auto it = profiles.find(id);
@@ -50,17 +50,27 @@ struct SurfaceWeatherFrame {
     }
 };
 
+inline void UploadLocalPrecipitation(const Shader& shader, const SurfaceWeatherFrame* frame) {
+    shader.setVec4("u_surfaceRoof", frame ? frame->local.roof : glm::vec4(0));
+    if (frame && frame->local.roof.w > 0) {
+        shader.setMat4("u_surfaceHeights", frame->local.heights);
+        shader.setMat4("u_surfaceCatchment", frame->local.catchment);
+    }
+}
+
 inline void UploadSurfaceWeather(const Shader& shader,
                                  const SurfaceWeatherFrame* frame,
                                  std::string_view material) {
     shader.setVec4("u_surfaceHistory", frame ? frame->history : glm::vec4(0));
     shader.setVec3("u_surfaceGrid", frame ? frame->grid : glm::vec3(0));
-    if (!frame)
+    if (!frame) {
+        // Prop deposits still sample sky exposure with zero weather history.
+        shader.setVec4("u_surfaceRoof", glm::vec4(0));
         return;
+    }
     shader.setVec4("u_surfaceResponse", frame->Profile(material));
     shader.setMat4("u_surfaceGround", frame->ground);
-    shader.setVec4("u_surfaceRoof", frame->roof);
-    shader.setMat4("u_surfaceHeights", frame->heights);
+    UploadLocalPrecipitation(shader, frame);
     if (frame->grid.z > 0) {
         shader.setMat4("u_surfaceFilm", frame->film);
         shader.setMat4("u_surfacePores", frame->pores);

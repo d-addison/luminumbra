@@ -3,17 +3,24 @@
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
+#include "luminumbra_common/world/Ecotope.h"
 #include "rendering/Camera.h"
+#include "rendering/FoliageGroundWork.h"
+#include "rendering/LandmarkVolumes.h"
+#include "rendering/LocalPrecipitation.h"
 #include "rendering/RenderContext.h"
 #include "rendering/Shader.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -23,6 +30,110 @@ using Record = FoliagePass::InstanceRecord;
 using Column = FoliagePass::ChunkScatter;
 const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
 const auto palette = root / "data/common/foliage/scatter_set.json";
+
+TEST(GroundCoverTable, SeasonRampsPackOnlyOptedInCardsAndRejectInvalidKeys) {
+    using namespace Luminumbra::Rendering;
+    using Json = nlohmann::json;
+    auto doc = Json::parse(std::ifstream(palette));
+    auto& cards = doc.at("archetypes");
+    cards.erase(cards.begin() + 2, cards.end());
+    cards.front()["season_ramp"] = {{1, 1, 1}, {1, 1, 1}, {3, .75, .25}, {1, 1, 1}};
+    const auto cover = GroundCover::Compile(doc, nullptr, 0, {});
+    ASSERT_EQ(cover.cards.size(), 2u);
+    EXPECT_EQ(cover.cards.front().rampIndex, 1.f);
+    EXPECT_EQ(cover.cards.back().rampIndex, 0.f);
+    EXPECT_FALSE(cover.cards.back().seasonRamp);
+    EXPECT_EQ(cover.packedRamps,
+              (std::vector<std::uint32_t>{0x40c04040u, 0x40304040u, 0x40104040u}));
+    auto& keys = cards.front()["season_ramp"];
+    for (const Json& bad :
+         {Json{1, 1}, Json{1, 1, 1, 1}, Json{1, -1, 1}, Json{4, 0, 0}, Json{"1", 1, 1}}) {
+        keys.front() = bad;
+        EXPECT_THROW(GroundCover::Compile(doc, nullptr, 0, {}), std::invalid_argument);
+    }
+    keys.erase(keys.begin());
+    EXPECT_THROW(GroundCover::Compile(doc, nullptr, 0, {}), std::invalid_argument);
+}
+
+TEST(LocalPrecipitationTest, SlopesStayNeutralAndOverlappingCrownsFollowWorldCoordinates) {
+    using Luminumbra::Rendering::LocalPrecipitation;
+    const auto slope = [](float x, float z) {
+        return .25f * x - .5f * z;
+    };
+    LocalPrecipitation first;
+    first.Terrain({0, 0}, slope);
+    EXPECT_EQ(first.catchment, glm::mat4(0));
+    first.Shelter({1.5f, -10, 1.5f}, 2);
+    EXPECT_EQ(first.catchment, glm::mat4(0));
+    first.Shelter({1.5f, 5, 1.5f}, 2);
+    first.Shelter({1.5f, 5, 1.5f}, 1);
+    EXPECT_FLOAT_EQ(first.catchment[2][2], -.85f);
+    EXPECT_EQ(first.catchment[0][0], 0.f);
+
+    LocalPrecipitation moved;
+    moved.Terrain({3, -3}, slope);
+    moved.Shelter({1.5f, 5, 1.5f}, 1);
+    moved.Shelter({1.5f, 5, 1.5f}, 2);
+    for (int row = 0; row < 3; ++row)
+        for (int col = 1; col < 4; ++col)
+            EXPECT_EQ(first.catchment[row][col], moved.catchment[row + 1][col - 1]);
+}
+
+TEST(SpeciesPlacement, FixedSeedsChooseEveryPartUniformlyAndRepeatByteForByte) {
+    using namespace Luminumbra::Rendering;
+    const auto atlas = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(atlas.ok());
+    auto doc = nlohmann::json::parse(std::ifstream(palette));
+    auto& cards = doc["cover"]["profiles"]["fern"]["variants"];
+    const auto prototype = cards.at(0);
+    constexpr std::size_t samples = 60000;
+    // Six percent of the expected count per bin, including the five-way split.
+    constexpr std::size_t tolerancePercent = 6;
+    for (const auto count : {3u, 4u, 5u}) {
+        Luminumbra::Client::App::WorldContentKit kit;
+        auto& ids = kit.speciesVariants["fern"];
+        ids.push_back("fern");
+        while (ids.size() < count)
+            ids.push_back("fern_" + std::to_string(ids.size()));
+        while (cards.size() < count)
+            cards.push_back(prototype);
+        const auto run = [&] {
+            auto cover = GroundCover::Compile(doc, &atlas, 123, std::nullopt, &kit);
+            // Isolate the fern group, keeping the compiled offsets and card weights.
+            CoverRow fixture;
+            for (const auto& row : cover.rows) {
+                for (const auto& key : row.keys) {
+                    if (cover.cards.at(key.first).part == "fern") {
+                        fixture.keys = {key};
+                        fixture.total = key.weight;
+                    }
+                }
+            }
+            if (fixture.keys.empty())
+                throw std::runtime_error("missing fern placement group");
+            cover.rows.back() = fixture;
+            const FoliagePlacement placement(FoliageScatterInput{}, &cover, 1);
+            std::string bytes;
+            std::map<std::string, std::size_t> bins;
+            for (std::uint64_t seed = 0; seed < samples; ++seed) {
+                const auto& part = cover.cards.at(placement.select(seed)).part;
+                EXPECT_EQ(part, kit.scatterPart("fern", seed));
+                ++bins[part];
+                bytes += part;
+                bytes.push_back('\0');
+            }
+            EXPECT_EQ(bins.size(), ids.size());
+            const auto mean = samples / count;
+            for (const auto& id : ids) {
+                EXPECT_GE(bins[id], mean - mean * tolerancePercent / 100);
+                EXPECT_LE(bins[id], mean + mean * tolerancePercent / 100);
+            }
+            return bytes;
+        };
+        const auto first = run();
+        EXPECT_EQ(first, run());
+    }
+}
 
 class GroundCoverTest : public FoliageRebuildTest {
 protected:
@@ -109,6 +220,7 @@ protected:
                 if (std::abs(r.size[0] / r.size[1] - a.half_width / a.height) < 1e-5f) {
                     EXPECT_TRUE(key.empty()) << "ambiguous fixture aspect";
                     key = a.name;
+                    EXPECT_EQ(r.rampIndex, a.rampIndex);
                 }
             }
             if (key.empty()) {
@@ -120,6 +232,55 @@ protected:
         return result;
     }
 };
+
+TEST_F(GroundCoverTest, LandmarkEditsRetireCachedSlotsAndRestoreBothBuffers) {
+    ScopedPass cpu, gpu;
+    const auto tile = Tile(1, 1, 2, 0.6f);
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        ASSERT_NO_FATAL_FAILURE(Start(*pass, pass == &gpu.pass()));
+        Flat(*pass, tile);
+        Rebuild(*pass, {tile}, 1);
+    }
+    const auto original = cpu.pass().instances();
+    ASSERT_FALSE(original.empty());
+    ExpectSame(original, GpuRecords());
+
+    auto expected = original;
+    std::erase_if(expected, [](const Record& r) {
+        const float x = r.pos[0] - 24, z = r.pos[2] - 24;
+        return x * x + z * z <= 36 && r.size[1] > 0.55f;
+    });
+    ASSERT_LT(expected.size(), original.size());
+    ASSERT_FALSE(expected.empty());
+    Luminumbra::Rendering::LandmarkVolumes rules;
+    rules.protect_radius({24, 24}, 6, 0.55f);
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        pass->set_landmark_volumes(rules);
+        Rebuild(*pass, {tile}, 2);
+    }
+    ExpectSame(expected, cpu.pass().instances());
+    ExpectSame(expected, GpuRecords());
+    Luminumbra::Rendering::LandmarkVolumes frame;
+    frame.frame({{-1000, 24}, {32, 24}, 0.008f});
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        pass->set_landmark_volumes(frame);
+        Rebuild(*pass, {tile}, 3);
+    }
+    ExpectSame(cpu.pass().instances(), GpuRecords());
+    std::array<unsigned, 4> counts{};
+    for (const auto& record : cpu.pass().instances()) {
+        const auto band = static_cast<unsigned>(std::abs(record.pos[2] - 24) / 2);
+        ++counts[std::min(band, 3u)];
+    }
+    for (std::size_t i = 1; i < counts.size(); ++i)
+        EXPECT_GT(counts[i], counts[i - 1]);
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        pass->set_landmark_volumes({});
+        Rebuild(*pass, {tile}, 4);
+    }
+    ExpectSame(original, cpu.pass().instances());
+    ExpectSame(original, GpuRecords());
+}
 
 TEST_F(GroundCoverTest, OnlyOrderedBiomeKeysReachBothBuffers) {
     ScopedPass cpu, gpu;
@@ -170,6 +331,79 @@ using AtlasTest::ReadAtlasFile;
 using Luminumbra::Rendering::FoliagePlacement;
 using Luminumbra::Rendering::GroundCover;
 using Json = nlohmann::json;
+
+TEST_F(GroundCoverTest, EcotopeCandidatesMatchCpuAndComputeReadback) {
+    using namespace Luminumbra::World;
+    const auto fixtures = root / "test/fixtures/world_content";
+    auto kit = AtlasTest::Kit();
+    kit.loadVariationSets(ReadAtlasFile(fixtures / "variation_sets.json"));
+    const std::array paths{fixtures / "ecotope_cover.json"};
+    const auto rules = EcotopeRules::Load(paths, atlas, kit.variations, [](const std::string&) {
+        return luminumbra::mods::ModTier::ClientCosmetic;
+    });
+    const auto generate = [&] {
+        auto work = rules.client(42, {0, 0, 1, 1}, [](int, int) {
+            EcotopeSample sample;
+            sample.biome = 7;
+            sample.weights[3] = 255;
+            return sample;
+        });
+        EXPECT_EQ(work.step(), 16);
+        EXPECT_TRUE(work.done());
+        return work.result();
+    };
+    const auto result = generate();
+    EXPECT_EQ(result, generate());
+    ASSERT_EQ(result.cosmetic.size(), 16u);
+    std::vector<Column> tiles;
+    for (int x = 0; x < 2; ++x) {
+        for (int z = 0; z < 2; ++z) {
+            tiles.push_back(Tile(x, z, 7, 0.84f));
+        }
+    }
+    ScopedPass cpu, gpu;
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        ASSERT_NO_FATAL_FAILURE(Initialize(*pass, pass == &gpu.pass()));
+        ASSERT_TRUE(pass->load_scatter_set(palette, &atlas, 42, {}, nullptr, &result));
+        pass->use_rendered_ground();
+        for (const auto& tile : tiles) {
+            Flat(*pass, tile);
+        }
+        Rebuild(*pass, tiles, 1);
+    }
+    const auto records = GpuRecords();
+    ASSERT_TRUE(gpu.pass().gpu_scatter_active());
+    ASSERT_EQ(records.size(), result.cosmetic.size());
+    ExpectSame(cpu.pass().instances(), records);
+    std::multiset<std::pair<int, int>> expected, actual;
+    for (const auto& site : result.cosmetic) {
+        expected.emplace(site.x, site.z);
+    }
+    for (const auto& record : records) {
+        actual.emplace(static_cast<int>(record.pos[0]), static_cast<int>(record.pos[2]));
+    }
+    EXPECT_EQ(actual, expected);
+}
+
+TEST_F(GroundCoverTest, EcotopeOptOutPreservesLegacyInstances) {
+    using namespace Luminumbra::World;
+    const auto rules = EcotopeRules::Load({}, atlas, {}, {});
+    const auto empty = rules.client(42, {0, 0, 1, 1}, {});
+    EXPECT_TRUE(empty.done());
+    EXPECT_FALSE(empty.result().replacesCover);
+    const auto tile = Tile(0, 0, 7, 0.84f);
+    ScopedPass legacy, current;
+    for (auto* pass : {&legacy.pass(), &current.pass()}) {
+        ASSERT_NO_FATAL_FAILURE(Initialize(*pass, false));
+        const auto* overlay = pass == &legacy.pass() ? nullptr : &empty.result();
+        ASSERT_TRUE(pass->load_scatter_set(palette, &atlas, 42, {}, nullptr, overlay));
+        pass->use_rendered_ground();
+        Flat(*pass, tile);
+        Rebuild(*pass, {tile}, 1);
+    }
+    ASSERT_FALSE(legacy.pass().instances().empty());
+    ExpectSame(legacy.pass().instances(), current.pass().instances());
+}
 
 TEST(GroundCoverTable, MatchesAdmittedPartLodsAndRustleBindingsInAtlasOrder) {
     const auto atlasFile = root / "data/common/atlas_biomes.json";
@@ -412,7 +646,7 @@ TEST_F(GroundCoverTest, SaturatedRingRespectsHardBudgetsAndDoesNotBackfillEvicti
         glDisable(GL_RASTERIZER_DISCARD);
         glDeleteFramebuffers(1, &fbo);
         ASSERT_EQ(glGetError(), GL_NO_ERROR);
-        EXPECT_EQ(sizeof(Record), 36u);
+        EXPECT_EQ(sizeof(Record), 40u);
         if (reference.empty())
             reference = records;
         ExpectSame(reference, records);

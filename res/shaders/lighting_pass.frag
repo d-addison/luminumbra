@@ -2,6 +2,7 @@
 #include "far_world_position.glsl"
 #include "config_constants.gen.glsl"
 #include "gbuffer_finish.glsl"
+#include "surface_weather.glsl"
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
 layout(location = 0)
 #endif
@@ -26,6 +27,7 @@ uniform sampler2D u_authoredSurface;
 uniform int u_authoredEnabled = 0;
 uniform float u_authoredModulation = 0.0;
 uniform int u_staticStudio = 0;
+uniform int u_studioReflections = 0;
 uniform vec3 u_studioBackground = vec3(0.02, 0.025, 0.03);
 
 // Material lookup (256 x 4 rows; row 2 holds emissive_intensity/scale)
@@ -104,10 +106,7 @@ struct SunLight {
     vec3 color;
 };
 uniform SunLight u_sun;
-// moon-shadows: the moon's toward-light direction (anti-sun, overhead at
-// midnight), uploaded by LightingPass.cpp from m_moonLightDir. Used directly as
-// the L vector for the night moon term AND to key the cast-shadow lookup, since
-// at night get_light_space_matrices builds the cascade from this same direction.
+// Moon ray travel direction from m_moonLightDir, shared with the night cascades.
 uniform vec3 u_moonDir;
 //  rendering: lunar illumination [0,1] -> the "two night modes". 1 = full
 // moon (bright, navigable night + crisp moon shadows); ~0 = new moon (dark, wants a torch).
@@ -311,6 +310,19 @@ vec3 environmentBrdf(float NdotV, vec3 F0, float roughness) {
     vec2 AB = texture(u_environmentBrdf, (coordinate * 63.0 + 0.5) / 64.0).rg;
     return clamp(F0 * AB.x + AB.y, vec3(0.0), vec3(1.0));
 }
+
+// World-fixed neutral sweep and two softboxes, in incident radiance units.
+// Broaden the spherical Gaussians with the GGX slope and reduce their peaks
+// in proportion to solid angle. No cube map or stochastic sampling is needed.
+float studioRadiance(vec3 ray, float roughness) {
+    float alpha = roughness * roughness;
+    float spread = .055 + alpha * alpha;
+    float key = dot(ray, normalize(vec3(-1.0, .6, .3)));
+    float rim = dot(ray, normalize(vec3(.8, .4, -.9)));
+    float boxes = 2.5 * exp((key - 1.0) / spread) + 1.5 * exp((rim - 1.0) / spread);
+    float sweep = mix(.16, .60, smoothstep(-.3 - alpha, .3 + alpha, ray.y));
+    return sweep + boxes * (.055 / spread);
+}
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
 // Written only by the actual production selector/projection below. Bypassed receivers
 // (studio/far surfaces) retain -2: never pretend they sampled a cascade.
@@ -510,12 +522,21 @@ float sheenCoverage(float nv) {
     return max(tint.r,max(tint.g,tint.b)) * (.08 + .72 * edge);
 }
 
-// The squared denominator preserves the cosine integral across both
-// hemispheres. The back lobe loses light along the baked optical path.
+// Average the clamped cosine over a symmetric interval. This joins zero
+// and the linear ramp with matching slopes. The smoothing adds width^2/6
+// to the cosine integral, so include twice that in the normalizer.
+float scatterCosine(float cosine, float offset) {
+    const float width = .45;
+    float x = cosine + offset;
+    float shoulder = max(width - abs(x), 0.0);
+    float filtered = max(x, 0.0) + shoulder * shoulder / (4.0 * width);
+    return filtered / ((1.0 + offset) * (1.0 + offset) + width * width / 3.0);
+}
+
 vec3 subsurfaceDiffuse(float nl, float nv, vec3 F0, vec3 albedo) {
-    const float wrap = .45;
-    float front = max(nl + wrap, 0.0) / ((1.0 + wrap) * (1.0 + wrap));
-    vec3 back = finish.layer.rgb * max(-nl, 0.0);
+    // The hard back cosine used to cut a crease at N.L = 0 through the wrap.
+    float front = scatterCosine(nl, .45);
+    vec3 back = finish.layer.rgb * scatterCosine(-nl, 0.0);
     return (1.0 - fresnelSchlick(nv, F0)) * albedo * mix(vec3(front), back, finish.layer.a) / PI;
 }
 
@@ -822,7 +843,7 @@ void main() {
     // derive from them. u_snowCover == 0 (the default) touches nothing:
     // byte-identical. The far-water sheet (200) keeps its authored look.
     if (!authored && u_snowCover > 0.001 && MaterialID != 200u) {
-        float snowAmt = u_snowCover * clamp(Normal.y, 0.0, 1.0);
+        float snowAmt = localSnowCover(u_snowCover, FragPos, Normal.y);
         Albedo = mix(Albedo, vec3(0.88, 0.91, 0.96), snowAmt);
         Roughness = mix(Roughness, 0.95, snowAmt);
     }
@@ -882,11 +903,16 @@ void main() {
     // Preserve the directional cascade shadows as the solar key fades out.
     float sunLum = max(u_sun.color.r, max(u_sun.color.g, u_sun.color.b));
     float nightFactor = 1.0 - smoothstep(0.0, 0.06, sunLum); // ~0 day -> ~1 night
-    // Lunar adaptation removes 40% of material chroma, preserving recognisable
-    // soil and grass hues at the same reflectance luminance under the cool key.
+    // The lunar key already shifts toward cool grey after shading. Feeding it
+    // greyed terrain or foliage as well retains just 0.60 * 0.45 of the chroma.
+    const vec3 lumaWeights = vec3(0.2126, 0.7152, 0.0722);
+    const float leafTransmission = 0.8;
+    bool leaf = !authored && MaterialID == 201u; // plant_procgen.frag
+    bool terrain = !authored && MaterialID >= 1u && MaterialID <= 5u;
     const float kMoonAlbedoDesaturation = 0.40;
-    vec3 moonAlbedo = mix(Albedo, vec3(dot(Albedo, vec3(0.2126, 0.7152, 0.0722))),
-                          kMoonAlbedoDesaturation);
+    vec3 greyAlbedo = vec3(dot(Albedo, lumaWeights));
+    vec3 moonAlbedo = (terrain || leaf) ? Albedo :
+        mix(Albedo, greyAlbedo, kMoonAlbedoDesaturation);
     // Radiance already includes the moon's smooth horizon gate. An absent key
     // or zero lunar phase retains the existing ambient, including its floor.
     float moonAmbientWeight = nightFactor * clamp(u_moonIllum, 0.0, 1.0) *
@@ -895,7 +921,8 @@ void main() {
         // MoonGeometry supplies a ray-travel direction too. Use its opposite for
         // lighting, matching foliage and the cascade camera convention.
         vec3 L_moon = normalize(-u_moonDir);
-        float NdotL_moon = max(dot(Normal, L_moon), 0.0);
+        float lunarCosine = dot(Normal, L_moon);
+        float NdotL_moon = max(lunarCosine, 0.0);
         // Cast-shadow term from the (now moon-keyed) cascade. Moonlight is dim, so
         // a touch of softening: lift the floor a hair to avoid harsh black edges /
         // peter-panning from the wider-spread night cascade, while still reading as
@@ -915,7 +942,10 @@ void main() {
         vec3 moonRadiance = u_moonRadiance * moonKey;
         // Wrapped Lambert softly fills camera-facing slopes and undersides;
         // the low wrap floor and cast shadows retain dim directional contrast.
-        float moonWrap = NdotL_moon * 0.6 + u_moonWrapFloor;
+        // Thin leaves transmit backlighting through the blade. Specular
+        // remains on the illuminated face and both sides share the shadow.
+        float transmitted = leaf ? leafTransmission * max(-lunarCosine, 0.0) : 0.0;
+        float moonWrap = (NdotL_moon + transmitted) * 0.6 + u_moonWrapFloor;
         vec3 moonDiffuse = (moonAlbedo / PI) * moonRadiance * moonWrap;
         // Soft, cheap specular highlight so wet/low-roughness night surfaces catch
         // a cool moon glint (sun uses the full BRDF; the moon gets a light Blinn-
@@ -1055,9 +1085,21 @@ void main() {
     float hemi = clamp(0.5 + 0.5 * Normal.y, 0.0, 1.0); // 1 = up (sky), 0 = down
     vec3 groundBounce = u_skyAmbientColor * vec3(0.32, 0.29, 0.25); // dim, warm
     vec3 hemiAmbient = mix(groundBounce, u_skyAmbientColor, hemi);
-    vec3 ambientDiffuse  = kD_amb * Albedo * hemiAmbient;
-    ambientDiffuse = mix(ambientDiffuse, kD_amb *
-        vec3(dot(Albedo, vec3(0.2126, 0.7152, 0.0722))) * hemiAmbient,
+    vec3 diffuseLight = hemiAmbient;
+    if (leaf && u_staticStudio == 0) {
+        // A flipped leaf normal sees only ground bounce. Transmit some of the
+        // opposite hemisphere during twilight and moonlight, before AO and
+        // cave visibility. The starlight floor is below the transition.
+        float lowSun = 1.0 - smoothstep(0.0, 0.15, -u_sun.direction.y);
+        float skyFill = lowSun * smoothstep(0.02, 0.12, dot(u_skyAmbientColor, lumaWeights));
+        float back = leafTransmission * max(-Normal.y, 0.0) * skyFill;
+        diffuseLight += back * (u_skyAmbientColor - groundBounce);
+    }
+    // For natural surfaces temper the blue of the incident sky at constant
+    // irradiance luminance, keeping the soil and grass reflectances distinct.
+    vec3 adapted = (terrain || leaf) ? kD_amb * Albedo * dot(diffuseLight, lumaWeights)
+                                     : kD_amb * greyAlbedo * diffuseLight;
+    vec3 ambientDiffuse = mix(kD_amb * Albedo * diffuseLight, adapted,
         kMoonAlbedoDesaturation * moonAmbientWeight * float(u_staticStudio == 0));
     // Moonlit sand and rock reach the filmic shoulder in daylight, so a
     // fixed fill makes them too bright relative to their daytime appearance.
@@ -1075,20 +1117,26 @@ void main() {
     // Recover incident radiance from the PI-scaled sky irradiance and apply the
     // integrated rough-surface response. Pointwise Fresnel overstates grazing
     // reflections and previously turned brown soil purple under the cool sky.
-    vec3 ambientSpecular = environmentBrdf(NdotV_amb, F0, Roughness) * (hemiAmbient / PI);
+    vec3 incident = hemiAmbient / PI;
+    vec3 sky = hemiAmbient;
+    float width = Roughness;
+    vec3 reflection = reflect(-V, Normal);
     if (finish.kind != 0) {
         // Reflect the two hemispheres for smooth surfaces. Spread the
         // direction back toward the normal as the lobe broadens.
-        float reflected = clamp(.5 + .5 * reflect(-V,Normal).y, 0.0, 1.0);
-        float width = Roughness;
+        float reflected = clamp(.5 + .5 * reflection.y, 0.0, 1.0);
         if (finish.kind == BRUSHED) {
             float tangentAlpha = mix(a, 1.0, finish.layer.w * finish.layer.w);
             width = sqrt((a + tangentAlpha) * .5);
         }
-        vec3 sky = mix(groundBounce, u_skyAmbientColor, reflected);
-        vec3 incident = mix(sky, hemiAmbient, width * width) / PI;
-        vec3 baseF0 = finish.kind == PEARL ? filmReflectance(F0,NdotV_amb) : F0;
-        ambientSpecular = environmentBrdf(NdotV_amb,baseF0,width) * incident;
+        sky = mix(groundBounce, u_skyAmbientColor, reflected);
+        incident = mix(sky, hemiAmbient, width * width) / PI;
+    }
+    if (u_studioReflections != 0)
+        incident += Metallic * studioRadiance(reflection, width);
+    vec3 baseF0 = finish.kind == PEARL ? filmReflectance(F0,NdotV_amb) : F0;
+    vec3 ambientSpecular = environmentBrdf(NdotV_amb,baseF0,width) * incident;
+    if (finish.kind != 0) {
         if (finish.kind == COAT) {
             float rough = max(finish.layer.y,.05);
             float weight = finish.layer.x * environmentBrdf(NdotV_amb,vec3(.04),rough).r;

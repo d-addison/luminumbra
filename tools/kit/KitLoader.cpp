@@ -1,6 +1,8 @@
 #include "KitLoader.h"
+#include "luminumbra_client/app/WorldContentKit.h"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include <string_view>
 
@@ -39,8 +41,11 @@ bool GlbPath(std::string_view path) {
 
 void Fields(const Json& object,
             std::initializer_list<const char*> keys,
-            const char* rule = "kit.fields") {
-    Require(object.is_object() && object.size() == keys.size() &&
+            const char* rule = "kit.fields",
+            std::initializer_list<const char*> optional = {}) {
+    const auto extras = std::count_if(
+        optional.begin(), optional.end(), [&](const char* k) { return object.contains(k); });
+    Require(object.is_object() && object.size() == keys.size() + static_cast<std::size_t>(extras) &&
                 std::all_of(
                     keys.begin(), keys.end(), [&](const char* k) { return object.contains(k); }),
             rule);
@@ -92,10 +97,31 @@ Json Parse(Bytes input, const char* rule) {
 Json LoadManifest(Bytes input) {
     Require(input.size() <= 1048576, "file.limit");
     auto doc = Parse(input, "json.invalid");
+    if (doc.contains("schema") && doc.at("schema") == "luminumbra.asset_kit.v2") {
+        try {
+            Client::App::ValidateAssetKitManifest(
+                {reinterpret_cast<const char*>(input.data()), input.size()});
+        } catch (const std::invalid_argument& error) {
+            throw Refusal{error.what(), Json::object()};
+        }
+        return doc;
+    }
     Require(doc.is_object() && doc.contains("schema") &&
-                doc.at("schema") == "luminumbra.asset_kit.v1",
+                (doc.at("schema") == "luminumbra.asset_kit.v1" ||
+                 doc.at("schema") == "luminumbra.asset_kit.v2"),
             "kit.schema");
-    Fields(doc, {"schema", "kit_id", "material_version", "acoustic_version", "parts", "glbs"});
+    // The SDK joins scatter IDs to species and biomes after loading this member.
+    if (doc.at("schema") == "luminumbra.asset_kit.v2" && doc.contains("species_variants"))
+        Fields(doc,
+               {"schema",
+                "kit_id",
+                "material_version",
+                "acoustic_version",
+                "parts",
+                "glbs",
+                "species_variants"});
+    else
+        Fields(doc, {"schema", "kit_id", "material_version", "acoustic_version", "parts", "glbs"});
     Id(doc.at("kit_id"));
     for (const auto* key : {"material_version", "acoustic_version"})
         Require(doc.at(key).is_number_unsigned() && doc.at(key) == 1, "kit.version");
@@ -129,7 +155,7 @@ Json LoadManifest(Bytes input) {
         }
     }
     Require(used.size() == glbs.size(), "kit.unused");
-    // V1 part order is significant to the reviewed biome projection.
+    // Part order is significant to the reviewed biome projection.
     return doc;
 }
 
@@ -158,9 +184,31 @@ Json LoadRig(Bytes input) try {
             "paths",
             "contacts",
             "clips"},
-           "rig.fields");
+           "rig.fields",
+           {"detail_role", "detail_tier"});
     Require(doc.at("revision").is_number_unsigned() && doc.at("revision") == 1, "rig.revision");
+    Require(!doc.contains("detail_role") || doc.at("detail_role") == "placed" ||
+                doc.at("detail_role") == "held",
+            "rig.detail_role");
+    Require(!doc.contains("detail_tier") || doc.at("detail_tier") == "default" ||
+                doc.at("detail_tier") == "hero",
+            "rig.detail_tier");
     Inventory(doc.at("glbs"));
+    for (const auto& piece : doc.at("pieces")) {
+        double previous = 0;
+        std::size_t level = 0;
+        for (const auto& lod : piece.at("lods")) {
+            if (lod.contains("max_deviation_m")) {
+                const auto& value = lod.at("max_deviation_m");
+                const auto deviation = value.is_number() ? value.get<double>() : 0;
+                Require(std::isfinite(deviation) && deviation > 0 && deviation >= previous,
+                        "piece.max_deviation_m",
+                        {{"piece", piece.at("id")}, {"lod", level}});
+                previous = deviation;
+            }
+            ++level;
+        }
+    }
     const Json part{{"part", doc.at("part_id")}};
     const auto& roles = doc.at("roles");
     Require(roles.is_array() && !roles.empty() && roles.size() <= 8, "rig.mass", part);

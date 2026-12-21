@@ -46,7 +46,10 @@ bool resolve_glass(const GlassResolve&);
 
 struct MeshNames {
     u32 vao, vbo, ebo;
+    u32 wind = 0;
+    u32 base = 0, emission = 0;
 };
+bool valid_static_mesh(MeshNames mesh, u32 indices);
 
 // Native interop for context construction and remaining direct GL users.
 // Imports are borrowed. Release them before the external owner recycles a name.

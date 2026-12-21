@@ -1,4 +1,5 @@
 #version 450 core
+#include "prop_variation.glsl"
 #include "specular_aa.glsl"
 #include "surface_weather.glsl"
 
@@ -103,6 +104,13 @@ layout(binding = 5) uniform sampler2DArray u_staticNormals;
 uniform int u_staticNormalsBound = 0;
 layout(binding = 6) uniform sampler2DArray u_staticSurface;
 uniform int u_staticSurfaceLayer = -1;
+// LMS4 material, alpha test, base texture and emission mask respectively.
+uniform int u_kitFlags = 0;
+uniform vec4 u_kitBaseFactor;
+uniform vec4 u_kitEmission; // linear RGB and independent HDR intensity
+uniform float u_kitCutoff;
+layout(binding = 7) uniform sampler2D u_kitBase;
+layout(binding = 8) uniform sampler2D u_kitMask;
 uniform int u_staticDoubleSided = 0;
 uniform float u_staticMetallicFactor = 1.0;
 uniform int u_skinnedAlbedoLayer = -1;
@@ -214,6 +222,9 @@ in VS_OUT {
     flat uint MaterialID;
     vec4 GroundWeights; // interpolated Stone, Soil, Grass, Sand coverage
     float DeepslateWeight;
+    flat vec3 PropVariation;
+    flat vec3 PropStory;
+    flat vec4 PropMarks;
     vec3 Tint;         // per-instance albedo tint (1,1,1 = no-op)
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway (== WorldPos for static)
     vec3 FarRelativeWorldPos; // ladder-only, unbiased and never view-rotated
@@ -766,7 +777,7 @@ void main()
         }
         // Closed distant shrub hulls keep the inverse-transposed view-space
         // normal: their instances are scaled nonuniformly.
-    } else if (u_skinnedAlbedoLayer >= 0) {
+    } else if (u_skinnedAlbedoLayer >= 0 || u_kitFlags != 0) {
         // UV-mapped skinned/creature texturing. Samples the skinned
         // texture array by the mesh UVs; optionally perturbs the normal by a
         // tangent-derivative-free approximation (UV-space normal map, applied in
@@ -775,8 +786,19 @@ void main()
 #ifdef LUMIN_DIAG_SURFACE
         diagnosticRecordMip(diagnosticUvMips.x);
 #endif
-        vec4 baseColor = sampleBias(u_skinnedTextures, vec3(fs_in.UV, float(u_skinnedAlbedoLayer)));
-        if (u_alphaTest == 3 && baseColor.a < 0.5) discard;
+        vec4 baseColor = vec4(1.0);
+        if ((u_kitFlags & 4) != 0)
+            baseColor = texture(u_kitBase, fs_in.UV, u_lodBias);
+        else if (u_skinnedAlbedoLayer >= 0)
+            baseColor = sampleBias(u_skinnedTextures, vec3(fs_in.UV, float(u_skinnedAlbedoLayer)));
+        if (u_kitFlags != 0) {
+            baseColor *= u_kitBaseFactor;
+            vec3 emission = u_kitEmission.rgb * u_kitEmission.a;
+            if ((u_kitFlags & 8) != 0)
+                emission *= texture(u_kitMask, fs_in.UV, u_lodBias).rgb;
+            if ((u_kitFlags & 2) != 0 && baseColor.a < u_kitCutoff) discard;
+            if (u_kitEmission.a > 0.0) gAuthoredSurface = vec4(emission, 1.0);
+        } else if (u_alphaTest == 3 && baseColor.a < 0.5) discard;
         albedo = baseColor.rgb * u_albedo_tint;
         if (u_staticSurfaceLayer >= 0) {
 #ifdef LUMIN_DIAG_SURFACE
@@ -911,6 +933,16 @@ void main()
 
     // Specular AA: widen normal-mapped roughness by the in-pixel normal variance.
     roughness = filteredRoughness(roughness, worldN, normalLength, normalMapped);
+    vec3 variation = propWear(fs_in.PropVariation, fs_in.PropStory);
+    tintProp(variation, albedo);
+    propStamps(fs_in.UV, fs_in.PropStory, fs_in.PropMarks, albedo, roughness);
+    if (variation.y > 0.0 || variation.z > 0.0) {
+        float bevel = propBevel(worldDx, worldDy, fs_in.WorldNormal);
+        applyPropPatina(variation, bevel, 1.0 - 0.5 * ao, albedo, roughness);
+    }
+    float propSide = u_staticDoubleSided == 1 && !gl_FrontFacing ? -1.0 : 1.0;
+    propDeposits(fs_in.WorldPos, propSide * normalize(fs_in.WorldNormal).y, ao, metallic,
+                 fs_in.PropStory, fs_in.PropMarks, albedo, roughness);
     gAlbedoRoughness = vec4(albedo * fs_in.Tint, roughness);
     if (fs_in.MaterialID != 200u) {
         vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);

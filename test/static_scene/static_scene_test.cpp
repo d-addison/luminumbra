@@ -608,6 +608,8 @@ TEST_F(StaticSceneTest, CompleteReplacementCommitsOnceAndRemovesAbsentInstances)
     ASSERT_EQ(old->revision, 1u);
     ASSERT_EQ(old->draws.size(), 4u);
     instances.resize(1);
+    instances[0].appearance = PropAppearance::Cosmetic({}, 7, 17);
+    instances[0].placement[13] = 3;
     instances[0].locals[0].local[12] += 7;
     scene.ReplaceAll(instances, 1);
     const auto next = scene.Snapshot();
@@ -615,6 +617,11 @@ TEST_F(StaticSceneTest, CompleteReplacementCommitsOnceAndRemovesAbsentInstances)
     ASSERT_EQ(next->draws.size(), 2u);
     EXPECT_EQ(next->draws[0].mesh, old->draws[0].mesh);
     EXPECT_NE(next->draws[0].model, old->draws[0].model);
+    for (const auto& draw : next->draws) {
+        EXPECT_EQ(draw.story, instances[0].appearance.story);
+        EXPECT_EQ(draw.story_origin_y, 3);
+    }
+    EXPECT_EQ(old->draws[0].story, Luminumbra::Props::StoryPlacement{});
     scene.ReplaceAll({}, 2);
     EXPECT_TRUE(scene.Snapshot()->draws.empty());
     EXPECT_EQ(old->draws.size(), 4u);

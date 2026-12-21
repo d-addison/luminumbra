@@ -250,6 +250,9 @@ bool Setup(AnimClipAsset& clip,
                     "A root-led clip lasts a whole number of 30 Hz ticks, at most 30 s.");
     setup.ticks = static_cast<uint32_t>(ticks);
     for (auto& track : clip.tracks) {
+        if (track.header.targetType == static_cast<uint32_t>(AnimTargetType::Weights)) {
+            continue;
+        }
         if (ancestorHashes.count(track.header.jointNameHash))
             return Fail(error,
                         "root.ancestor",

@@ -3,6 +3,7 @@
 #include "../FoliageGroundMesh.h"
 #include "../FoliageGroundWork.h"
 #include "../SurfaceWeatherFrame.h"
+#include "../TraceFieldRenderMirror.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/rhi/DebugGroups.h"
@@ -215,6 +216,7 @@ void FoliagePass::init_buffers() {
 }
 
 void FoliagePass::destroy_buffers() {
+    m_traces = {};
     clear_ground_meshes();
     m_draw.reset();
     m_instances.clear();
@@ -399,7 +401,8 @@ const std::vector<glm::vec4>* FoliagePass::prepare_ground_samples(const ChunkSca
     // allocating a snapshot when the shared executor is already flooded.
     if (!m_ground_queue_available || !m_ground_queue.can_enqueue(surface_key))
         return nullptr;
-    FoliageGroundRequest input{surface_key, version, chunk, {}, m_cover, m_density_scale};
+    FoliageGroundRequest input{
+        surface_key, version, chunk, {}, m_cover, m_density_scale, m_landmarks};
     const auto column = m_ground_meshes.find(key);
     if (column != m_ground_meshes.end()) {
         const auto count = column->second.meshes.size();
@@ -423,7 +426,14 @@ const std::vector<glm::vec4>* FoliagePass::prepare_ground_samples(const ChunkSca
 
 bool FoliagePass::contributes_to_scatter(const ChunkScatter& chunk,
                                          const glm::vec3& camera_pos) const {
-    if (!(chunk.density > 0.0f) || !m_cover || m_cover->row(chunk.biome_id).keys.empty()) {
+    if (!m_cover) {
+        return false;
+    }
+    if (const auto& ecotopes = m_cover->ecotopes; ecotopes.has_value()) {
+        if (!ecotopes->contains({chunk.chunk_xz.x, chunk.chunk_xz.y})) {
+            return false;
+        }
+    } else if (!(chunk.density > 0.0f) || m_cover->row(chunk.biome_id).keys.empty()) {
         return false;
     }
     // Preserve the CPU/GPU admission arithmetic and conservative footprint.
@@ -482,7 +492,8 @@ void FoliagePass::init_compute(const std::filesystem::path& root_path) {
     // Bindings 0 and 7 intentionally read different parts of the same metadata.
     if (!Rhi::prepare_compute(
             m_compute_prog.handle(),
-            {.buffers = {{0, Access::Read, sizeof(GpuMetadata)},
+            {.samples = {{"u_traceField", Rhi::ViewDimension::Image2D, true}},
+             .buffers = {{0, Access::Read, sizeof(GpuMetadata)},
                          {1, Access::Read, kMaxCandidatesPerChunk * sizeof(glm::vec4)},
                          {2, Access::Write, blade_bytes},
                          {3, Access::Read, command_bytes},
@@ -499,7 +510,8 @@ void FoliagePass::init_compute(const std::filesystem::path& root_path) {
                            {"u_camera_xz", ValueType::Float2},
                            {"u_fade_end_m", ValueType::Float},
                            {"u_wind_xz", ValueType::Float2},
-                           {"u_emit", ValueType::Int}}}) ||
+                           {"u_emit", ValueType::Int},
+                           {"u_traces", ValueType::Int}}}) ||
         !Rhi::prepare_compute(m_prefix_prog.handle(),
                               {.buffers = {{3, Access::Write, command_bytes},
                                            {5, Access::Read, sizeof(u32)},
@@ -569,10 +581,21 @@ void FoliagePass::destroy_compute() {
     m_scatter_built = false;
 }
 
+void FoliagePass::set_landmark_volumes(LandmarkVolumes volumes) {
+    if (volumes.empty() && !m_landmarks)
+        return;
+    m_landmarks =
+        volumes.empty() ? nullptr : std::make_shared<const LandmarkVolumes>(std::move(volumes));
+    invalidate_placement();
+    m_qualification = {};
+}
+
 bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
                                    const World::BiomeTable* biomes,
                                    int seed,
-                                   std::optional<glm::vec2> spawn) {
+                                   std::optional<glm::vec2> spawn,
+                                   const Client::App::WorldContentKit* kit,
+                                   const World::EcotopeResult* ecotopes) {
     invalidate_placement();
     m_palette_dirty = true;
     m_palette_uploaded = false;
@@ -612,8 +635,11 @@ bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
         return fail();
     }
     try {
-        m_cover = std::make_shared<const GroundCover>(
-            GroundCover::Compile(nlohmann::json::parse(in), biomes, seed, spawn));
+        auto cover = GroundCover::Compile(nlohmann::json::parse(in), biomes, seed, spawn, kit);
+        if (ecotopes) {
+            cover.bindEcotopes(*ecotopes);
+        }
+        m_cover = std::make_shared<const GroundCover>(std::move(cover));
     } catch (const std::exception& e) {
         LUMINUMBRA_CORE_WARN(
             "FoliagePass: failed to parse scatter set '{}': {}", json_path.string(), e.what());
@@ -949,6 +975,13 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
                 continue;
             }
             InstanceRecord rec = src;
+            if (m_traces.mirror) {
+                const float scale =
+                    m_traces.mirror->grass_scale({src.pos[0], src.pos[1], src.pos[2]});
+                if (scale == 0)
+                    continue;
+                rec.size[1] *= scale;
+            }
             // Alpha carries the tip weight. Only the live wind words are refreshed.
             if (rec.color[3] != 0) {
                 rec.sway[0] = m_wind_xz.x;
@@ -1053,7 +1086,7 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
         surface->second.support_revision == ground_version(chunk).mesh)
         samples = &surface->second.samples;
 
-    const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale);
+    const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale, m_landmarks.get());
     if (Attribution::foliage_frame_active())
         m_rebuild_attribution.surface_samples += placement_data.count;
     for (std::uint32_t idx = 0; idx < placement_data.count; ++idx) {
@@ -1075,7 +1108,7 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
         rec.pos[1] = sample.y;
         rec.pos[2] = sample.z;
         // Slight per-instance size jitter (deterministic).
-        const float size_jit = 0.8f + 0.4f * hash_unit(splitmix64(h3 ^ 0x123456789ABCDEFull));
+        const float size_jit = foliage_size_jitter(h3);
         rec.size[0] = arch.half_width * size_jit;
         rec.size[1] = arch.height * size_jit;
 
@@ -1093,6 +1126,7 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
         rec.sway[1] = 0.0f;
         rec.phase = encode_f16(hash_unit(h1) * 6.2831853f);
         rec.facing = encode_f16(hash_unit(h0) * 6.2831853f);
+        rec.rampIndex = arch.rampIndex;
         slot.records.push_back(rec);
     }
 
@@ -1197,7 +1231,8 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     std::array<bool, kMaxGpuChunks> dirty_slots{};
     for (const auto* admitted_chunk : admitted) {
         const auto& chunk = *admitted_chunk;
-        const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale);
+        const FoliagePlacement placement_data(
+            chunk, m_cover.get(), m_density_scale, m_landmarks.get());
 
         const std::uint64_t key =
             detail::pack_foliage_chunk_key(chunk.chunk_xz.x, chunk.chunk_xz.y);
@@ -1255,7 +1290,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
         gc.id_density[0] = static_cast<float>(chunk.chunk_xz.x);
         gc.id_density[1] = static_cast<float>(chunk.chunk_xz.y);
         gc.id_density[2] = static_cast<float>(chunk.biome_id);
-        gc.id_density[3] = chunk.density;
+        gc.id_density[3] = placement_data.anchors ? 1.0f : chunk.density;
         gc.hash_low = static_cast<std::uint32_t>(placement_data.basis);
         gc.hash_high = static_cast<std::uint32_t>(placement_data.basis >> 32);
         gc.count = placement_data.count;
@@ -1354,7 +1389,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
             pal.push_back(a.half_width);
             pal.push_back(a.height);
             pal.push_back(a.tip_weight);
-            pal.push_back(0.0f);
+            pal.push_back(a.rampIndex);
         }
         m_palette_total_weight = total_weight;
         m_palette_dirty = false;
@@ -1574,6 +1609,12 @@ void FoliagePass::collect_input_hash() {
     m_uploaded_input_hash = hash;
 }
 
+void FoliagePass::set_traces(Rhi::TraceView traces) {
+    if (traces.mirror != m_traces.mirror || (traces.mirror && !traces.mirror->updates().empty()))
+        m_scatter_built = false;
+    m_traces = traces;
+}
+
 bool FoliagePass::dispatch_scatter() {
     Rhi::ScopedDebugGroup scatter_group("foliage");
     using Rhi::NextUse;
@@ -1592,7 +1633,9 @@ bool FoliagePass::dispatch_scatter() {
                                           glm::vec2(camera_x, camera_z),
                                           fade_end,
                                           m_uploaded_wind,
-                                          0};
+                                          0,
+                                          m_traces.texture ? 1 : 0};
+    const Rhi::SampleView samples[]{{m_traces.texture}};
     // Both modes share a layout. Keep its writable buffers visible to storage
     // even when the selected branch only writes one of them.
     Rhi::BufferView scatter[]{{m_chunk_ssbo.handle()},
@@ -1610,6 +1653,8 @@ bool FoliagePass::dispatch_scatter() {
         submitted = encoder.dispatch({.program = m_compute_prog.handle(),
                                       .x = groups_x,
                                       .y = chunks,
+                                      .resources = m_traces.resources,
+                                      .samples = samples,
                                       .buffers = scatter,
                                       .constants = scatter_constants});
         m_scatter_gpu_timers[0].end();
@@ -1647,6 +1692,8 @@ bool FoliagePass::dispatch_scatter() {
         submitted = encoder.dispatch({.program = m_compute_prog.handle(),
                                       .x = groups_x,
                                       .y = chunks,
+                                      .resources = m_traces.resources,
+                                      .samples = samples,
                                       .buffers = scatter,
                                       .constants = scatter_constants});
         m_scatter_gpu_timers[2].end();
@@ -1742,7 +1789,7 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
         }
     });
     m_last_draw_calls = 0;
-    if (!m_enabled || !m_shader || !m_shader->IsValid() || m_draw_instance_limit == 0 ||
+    if (!m_enabled || !m_cover || !m_shader || !m_shader->IsValid() || m_draw_instance_limit == 0 ||
         !m_draw.handle()) {
         return 0;
     }
@@ -1798,7 +1845,9 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
                           .fade_end = m_fade_end_m,
                           .cull_enabled = caller.cull_enabled != 0,
                           .instance_limit = m_draw_instance_limit,
-                          .surface_weather = ctx.surface_weather};
+                          .surface_weather = ctx.surface_weather,
+                          .season_phase = ctx.season_phase,
+                          .packed_ramps = m_cover->packedRamps};
     if (m_gpu_active) {
         draw.indirect = Rhi::FoliageIndirect{
             m_blade_ssbo.handle(), m_count_ssbo.handle(), kGrassDrawCommandOffsetBytes};

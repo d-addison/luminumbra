@@ -424,6 +424,10 @@ TEST_P(PassLayoutValidation, RealShaderMatchesRegisteredLayoutNonVacuously) {
     ASSERT_NE(prog, 0u) << entry->layout_name << " (" << entry->frag
                         << ") failed to build: " << linkerr;
 
+    if (GetParam() == "gbuffer_static") {
+        EXPECT_EQ(glGetAttribLocation(prog, "aWind"), 8);
+        EXPECT_GE(glGetUniformLocation(prog, "u_hasWind"), 0);
+    }
     const ReflectedLayout reflected = Rhi::Gl::ReflectProgramLayout(prog);
     const ValidationResult vr = ValidateReflectedLayout(reflected, entry->expected);
 
@@ -435,6 +439,25 @@ TEST_P(PassLayoutValidation, RealShaderMatchesRegisteredLayoutNonVacuously) {
         EXPECT_NE(reflected.find_sampler(s.name), nullptr)
             << entry->layout_name << " expects sampler '" << s.name
             << "' but the linked shader does not sample it";
+    }
+    if (GetParam() == "gbuffer_static" || GetParam() == "gbuffer_authored") {
+        const bool instanced = GetParam() == "gbuffer_static";
+        const GLenum target = instanced ? GL_PROGRAM_INPUT : GL_UNIFORM;
+        const char* name = instanced ? "aPropVariation" : "u_propVariation";
+        const auto index = glGetProgramResourceIndex(prog, target, name);
+        ASSERT_NE(index, GL_INVALID_INDEX);
+        constexpr GLenum property = GL_TYPE;
+        GLint type = 0;
+        glGetProgramResourceiv(prog, target, index, 1, &property, 1, nullptr, &type);
+        EXPECT_EQ(type, static_cast<GLint>(GL_FLOAT_VEC3));
+        if (instanced) {
+            EXPECT_EQ(glGetAttribLocation(prog, name), 9);
+            EXPECT_EQ(glGetAttribLocation(prog, "aPropStory"), 10);
+            EXPECT_EQ(glGetAttribLocation(prog, "aPropMarks"), 11);
+        } else {
+            EXPECT_GE(glGetUniformLocation(prog, "u_propStory"), 0);
+            EXPECT_GE(glGetUniformLocation(prog, "u_propMarks"), 0);
+        }
     }
     glDeleteProgram(prog);
 }

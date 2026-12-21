@@ -396,10 +396,100 @@ TEST_F(StaticPreviewRender, BrushedConductorHighlightFollowsUvRotation) {
     EXPECT_GT(along[0], across[0] + 35);
 }
 
-TEST_F(StaticPreviewRender, MaskedHdrTileBloomsAcrossTheUnlitEdge) {
+std::shared_ptr<StaticMesh> MaskedTile() {
     auto mesh = Quad();
     for (auto& v : mesh->vertices)
         v.uv[0] = .5f * (v.position[0] + 1);
+    return mesh;
+}
+
+// The production renderer leaves its geometry target bound for depth readback.
+std::array<float, 4> AuthoredSurface(int x) {
+    std::array<float, 4> value{};
+    glReadBuffer(GL_COLOR_ATTACHMENT5);
+    glReadPixels(x, 60, 1, 1, GL_RGBA, GL_FLOAT, value.data());
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    return value;
+}
+
+int TileRed(const StaticFrame& frame, size_t x) {
+    const size_t pixel = 60 * 160 + x;
+    EXPECT_EQ(frame.coverage8[pixel], 1);
+    return static_cast<int>(frame.rgba8[4 * pixel]);
+}
+
+TEST_F(StaticPreviewRender, FinishTagsPreserveModerateGlowAcrossTheBloomThreshold) {
+    const auto mesh = MaskedTile();
+    const auto mask = Texture("red-mask", {255, 0, 0, 255, 0, 0, 0, 255}, StaticEncoding::Srgb);
+    // No reflected light or field gain. Only the mask's left half emits, so
+    // any light on the covered right half must have come through PostPass.
+    StaticRenderOptions options;
+    options.rig.sun_color = {};
+    options.rig.sky_ambient = {};
+    options.rig.exposure = 2;
+    // Vary the response independently so confusing the tag with radiance fails.
+    struct Sample {
+        float intensity, response;
+    };
+    constexpr Sample samples[]{{.5f, 1}, {1, 0}, {1.25f, .5f}, {1.5f, 1}, {2, .25f}};
+    for (const auto kind : {StaticFinishKind::Legacy, StaticFinishKind::Coat}) {
+        SCOPED_TRACE(static_cast<int>(kind));
+        int previous = 0;
+        for (const auto [intensity, response] : samples) {
+            SCOPED_TRACE(intensity);
+            auto lamp = Material();
+            lamp->textures[4].texture = mask;
+            lamp->emissive = {1, 0, 0};
+            lamp->glow_intensity = intensity;
+            lamp->glow_response = response;
+            lamp->finish = {.kind = kind, .coat = .8, .coat_roughness = .25};
+            const auto frame = renderer->Render(OrthographicView(), Scene(lamp, mesh), options);
+            // Coat packs kind * 256 plus F0 (0.04 / 0.1 in eight bits).
+            const float tag = kind == StaticFinishKind::Coat ? 2 * 256 + 102.f : 1.f + response;
+            const auto source = AuthoredSurface(79);
+            const auto dark = AuthoredSurface(80);
+            EXPECT_FLOAT_EQ(source[0], intensity);
+            EXPECT_FLOAT_EQ(dark[0], 0);
+            EXPECT_FLOAT_EQ(source[3], tag);
+            EXPECT_FLOAT_EQ(dark[3], tag);
+            const int halo = TileRed(frame, 80);
+            if (intensity <= 1) {
+                EXPECT_EQ(halo, 4); // Neutral display floor, even with exposure above one.
+            } else {
+                EXPECT_GT(halo, previous);
+            }
+            previous = halo;
+        }
+    }
+}
+
+TEST_F(StaticPreviewRender, EmissionProfileDrivesHdrInDarknessWithoutStackingSourceStrength) {
+    Luminumbra::TestSupport::GlowFixture fixture;
+    auto source = std::make_shared<StaticMaterial>(*fixture.levels.front());
+    source->emissive_strength = 3;
+    fixture.levels.front() = source;
+    fixture.profile["linear_rgb"] = {1., .5, 0.};
+    StaticRenderOptions options;
+    options.rig.sun_color = {};
+    options.rig.sky_ambient = {};
+    const auto render = [&](int intensity) {
+        fixture.profile["intensity"] = intensity;
+        auto lamp = std::make_shared<StaticMaterial>(fixture.admit().material(0, 0));
+        return renderer->Render(OrthographicView(), Scene(lamp, MaskedTile()), options);
+    };
+    const auto dark = render(0);
+    EXPECT_FLOAT_EQ(AuthoredSurface(79)[0], 0);
+    const auto lit = render(6);
+    const auto hdr = AuthoredSurface(79);
+    EXPECT_FLOAT_EQ(hdr[0], 6);
+    EXPECT_FLOAT_EQ(hdr[1], 3);
+    EXPECT_FLOAT_EQ(hdr[2], 0);
+    EXPECT_GT(TileRed(lit, 79), TileRed(dark, 79) + 150);
+}
+
+TEST_F(StaticPreviewRender, MaskedHdrTileBloomsAcrossTheUnlitEdge) {
+    const auto mesh = MaskedTile();
     auto lamp = Material();
     lamp->base_color = {.04, .04, .04, 1};
     lamp->emissive = {1, 1, 0};
@@ -410,43 +500,29 @@ TEST_F(StaticPreviewRender, MaskedHdrTileBloomsAcrossTheUnlitEdge) {
         m->emissive_strength = strength;
         return renderer->Render(OrthographicView(), Scene(m, mesh));
     };
-    // The production renderer leaves its geometry target bound for depth readback.
-    const auto hdr = [](int x) {
-        std::array<float, 4> value{};
-        glReadBuffer(GL_COLOR_ATTACHMENT5);
-        glReadPixels(x, 60, 1, 1, GL_RGBA, GL_FLOAT, value.data());
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        EXPECT_EQ(glGetError(), GL_NO_ERROR);
-        return value;
-    };
-    const auto red = [](const StaticFrame& frame, size_t x) {
-        const size_t pixel = 60 * 160 + x;
-        EXPECT_EQ(frame.coverage8[pixel], 1);
-        return static_cast<int>(frame.rgba8[4 * pixel]);
-    };
     const auto off = render(0);
-    EXPECT_FLOAT_EQ(hdr(79)[0], 0);
+    EXPECT_FLOAT_EQ(AuthoredSurface(79)[0], 0);
     const auto unit = render(1);
-    EXPECT_FLOAT_EQ(hdr(79)[0], 1);
-    EXPECT_EQ(red(unit, 80), red(off, 80));
+    EXPECT_FLOAT_EQ(AuthoredSurface(79)[0], 1);
+    EXPECT_EQ(TileRed(unit, 80), TileRed(off, 80));
     const auto medium = render(3);
-    EXPECT_FLOAT_EQ(hdr(79)[0], 3);
+    EXPECT_FLOAT_EQ(AuthoredSurface(79)[0], 3);
     const auto bright = render(8);
-    const auto source = hdr(79);
+    const auto source = AuthoredSurface(79);
     EXPECT_FLOAT_EQ(source[0], 8);
     EXPECT_NEAR(source[1], 8 * .216, .02); // sRGB mid-grey mask, decoded once
     EXPECT_FLOAT_EQ(source[2], 0);
-    EXPECT_FLOAT_EQ(hdr(80)[0], 0);
-    const int halo = red(bright, 80) - red(off, 80);
+    EXPECT_FLOAT_EQ(AuthoredSurface(80)[0], 0);
+    const int halo = TileRed(bright, 80) - TileRed(off, 80);
     RecordProperty("hdr_red", std::to_string(source[0]));
     RecordProperty("bloom_red_delta", halo);
-    EXPECT_GT(red(medium, 80), red(unit, 80) + 5);
-    EXPECT_GT(red(bright, 80), red(medium, 80) + 5);
+    EXPECT_GT(TileRed(medium, 80), TileRed(unit, 80) + 5);
+    EXPECT_GT(TileRed(bright, 80), TileRed(medium, 80) + 5);
     EXPECT_GT(halo, 20);
-    EXPECT_GT(red(bright, 80), red(bright, 81));
-    EXPECT_GT(red(bright, 81), red(bright, 88));
+    EXPECT_GT(TileRed(bright, 80), TileRed(bright, 81));
+    EXPECT_GT(TileRed(bright, 81), TileRed(bright, 88));
     // Three-level Dual-Kawase bloom in post.frag still reaches +8 px and decays by +28 px.
-    EXPECT_LE(red(bright, 108), red(off, 108) + 1);
+    EXPECT_LE(TileRed(bright, 108), TileRed(off, 108) + 1);
     EXPECT_THROW(render(8.01), std::invalid_argument);
 }
 

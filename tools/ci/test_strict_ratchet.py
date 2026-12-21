@@ -694,13 +694,94 @@ class RunTests(unittest.TestCase):
                 self.assertEqual(self.run_shard(shards[-1])[0], sr.EXIT_VIOLATION)
                 self.output.clear()
 
-    def run_shard(self, shard):
+    def run_shard(self, shard, *extra):
         label = shard["compiler"]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = sr.main(["--root", str(self.root), f"--{label}-build-dir", f"build/{label}",
-                            "--shard", json.dumps(shard)])
+                            "--shard", json.dumps(shard), *extra])
         return code, out.getvalue(), err.getvalue()
+
+    def test_nightly_matrix_finds_an_untouched_unit_even_with_an_empty_diff(self):
+        self.write_baseline(Counter())
+        # Clang alone builds OTHER, and both of its TU variants must stay in one shard.
+        self.entries["gcc"] = [e for e in self.entries["gcc"] if e["file"] != self.other]
+        variant = next(e for e in self.entries["clang"] if e["file"] == self.tu)
+        self.entries["clang"].append(dict(variant, arguments=[*variant["arguments"], "-DALT"]))
+        output = self.root / "matrix"
+        code, _, err = self.main("--all", "--shard-output", str(output), "--max-pairs", "2")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.compiled, [])
+        fields = dict(row.split("=", 1) for row in output.read_text(encoding="utf-8").splitlines())
+        shards = json.loads(fields["matrix"])["include"]
+        self.assertEqual(len(shards), 3)
+        self.assertTrue(all(1 <= shard["commands"] <= 2 for shard in shards))
+        for shard in shards:
+            code, _, err = self.run_shard(shard)
+            self.assertEqual(code, 0, err)
+        self.assertCountEqual(self.compiled, [f"g++:{TU}", f"clang++:{TU}", f"clang++:{TU}",
+                                              f"clang++:{OTHER}"])
+        self.output[OTHER] = gcc_line(str(self.other), 1, "shadow")
+        results = [self.run_shard(shard) for shard in shards]
+        failures = [result for result in results if result[0]]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0][0], sr.EXIT_VIOLATION)
+        self.assertIn(f"new diagnostic: {OTHER} [clang] {OTHER} -Wshadow", failures[0][2])
+        self.assertEqual(self.changed_calls, [])
+
+    def test_full_matrix_never_falls_back_to_inline_or_single_compiler_analysis(self):
+        self.write_baseline(Counter())
+        output = self.root / "matrix"
+        code, _, err = self.main("--all", "--shard-output", str(output))
+        self.assertEqual(code, 0, err)
+        self.assertIn("sharded=true", output.read_text(encoding="utf-8"))
+        self.entries["clang"] = [{"file": self.root / "src/server/main.cpp"}]
+        code, _, err = self.main("--all", "--shard-output", str(output))
+        self.assertEqual(code, sr.EXIT_ERROR, err)
+        self.assertIn("both GCC and Clang", err)
+        self.assertEqual(self.compiled, [])
+
+    def test_pr_shard_marks_only_excess_diagnostics_in_files_outside_the_diff(self):
+        self.write_baseline(Counter({(TU, "gcc", HEADER, "conversion"): 1}))
+        self.changed = {self.tu}
+        self.output[TU] = "\n".join([gcc_line(str(self.tu), 1, "shadow"),
+                                     gcc_line(str(self.header), 2, "conversion"),
+                                     gcc_line(str(self.header), 3, "conversion")])
+        shard = dict(compiler="gcc", units=[TU], commands=1)
+        summary = self.root / "summary"
+        env = dict(GITHUB_EVENT_NAME="pull_request", GITHUB_BASE_REF="devel",
+                   GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="owner/project",
+                   CI_STRICT_ISSUE="7")
+        with mock.patch.dict(os.environ, env):
+            code, _, err = self.run_shard(shard, "--base-ref", "base", "--summary-file", str(summary))
+        self.assertEqual(code, sr.EXIT_VIOLATION, err)
+        self.assertEqual(err.count("new diagnostic"), 2)
+        sr.CT.changed_paths.assert_called_once_with(self.root, "base", False, False)
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("status: failed", text)
+        self.assertIn(f"{TU} -Wshadow", text)
+        inherited, = [line for line in text.splitlines() if "inherited from devel" in line]
+        self.assertIn(f"{HEADER} -Wconversion (x1)", inherited)
+        self.assertIn("[tracking issue](https://github.com/owner/project/issues/7)", inherited)
+
+    def test_pr_summary_links_the_label_before_the_first_nightly_failure(self):
+        with mock.patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", CI_STRICT_ISSUE="",
+                             GITHUB_REPOSITORY="owner/project", GITHUB_SERVER_URL="https://github.com"):
+            text = sr.shard_summary(self.root, "base", Counter({(TU, "gcc", HEADER, "shadow"): 1}))
+        self.assertIn("inherited from devel", text)
+        self.assertIn("https://github.com/owner/project/issues?q=is%3Aissue+label%3Astrict-sweep", text)
+
+    def test_shard_never_claims_inheritance_on_push_or_unavailable_diff(self):
+        self.write_baseline(Counter())
+        self.violation()
+        for event in ("push", "pull_request"):
+            summary = self.root / event
+            with mock.patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_BASE_REF="devel"), \
+                    mock.patch.object(sr.CT, "changed_paths", side_effect=OSError("no base")):
+                code, _, err = self.run_shard(dict(compiler="gcc", units=[TU], commands=1),
+                                              "--summary-file", str(summary))
+            self.assertEqual(code, sr.EXIT_VIOLATION, err)
+            self.assertNotIn("inherited from devel", summary.read_text(encoding="utf-8"))
 
     def test_ci_matrix_analyzes_even_reviewed_pairs_and_small_diffs_stay_inline(self):
         self.write_baseline(Counter())

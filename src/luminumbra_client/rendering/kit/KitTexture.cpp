@@ -396,7 +396,9 @@ Transcode(std::span<const std::uint8_t> bytes, MapKind kind, TextureSupport supp
 void LoadTextures(Rendering::StaticMaterial& material,
                   const std::filesystem::path& mesh,
                   std::size_t materialIndex,
-                  TextureSupport support) {
+                  TextureSupport support,
+                  TextureOpener open,
+                  bool color_only) {
     using namespace Rendering;
     constexpr auto roles = std::to_array<std::string_view>({"baseColorTexture",
                                                             "metallicRoughnessTexture",
@@ -408,7 +410,10 @@ void LoadTextures(Rendering::StaticMaterial& material,
     const auto read = [&](const std::string& suffix, std::uint64_t limit) {
         auto path = mesh;
         path += suffix;
-        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        auto stream = open ? open(path) : std::make_unique<std::ifstream>(path, std::ios::binary);
+        Require(stream != nullptr, "KTX2: missing sidecar");
+        auto& input = *stream;
+        input.seekg(0, std::ios::end);
         const auto size = input.tellg();
         Require(size > 0 && static_cast<std::uint64_t>(size) <= limit,
                 "KTX2: missing or oversized sidecar");
@@ -433,13 +438,15 @@ void LoadTextures(Rendering::StaticMaterial& material,
         Require(it != roles.end() && binding.at("map").is_number_unsigned(),
                 "KTX2: invalid map binding");
         const auto slot = static_cast<std::size_t>(it - roles.begin());
+        if (color_only && !Srgb(kinds[slot]))
+            continue;
         auto& target = result[slot];
         Require(!target.texture, "KTX2: duplicate map binding");
         const auto map = binding.at("map").get<std::size_t>();
         const auto& row = index.at("maps").at(map);
         const auto kind = KindNamed(row.at("kind").get<std::string>());
-        // A mask is single-channel occlusion; other roles need their own kind.
-        Require(kind == kinds[slot] || (kind == MapKind::Mask && name == "occlusionTexture"),
+        Require(kind == kinds[slot] || (kind == MapKind::Mask && name == "occlusionTexture") ||
+                    (kind == MapKind::Hdr && name == "emissiveTexture"),
                 "KTX2: map kind does not match binding role");
         auto& texture = loaded[{map, kind}];
         if (!texture) {

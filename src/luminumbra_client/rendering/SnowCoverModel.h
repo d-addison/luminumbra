@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-// the  snow-cover model. A single [0,1] ground
+// Regional baseline for LocalPrecipitation. A single [0,1] ground
 // cover scalar accumulated from the live Snow weather intensity and melted by sun
 // elevation (plus a slow ambient thaw), advanced with render dt — never sim state,
 // never world_hash. The lighting pass blends up-facing terrain albedo toward snow

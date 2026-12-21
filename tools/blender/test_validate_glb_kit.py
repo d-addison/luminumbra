@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
@@ -83,6 +84,32 @@ GLASS = {
     "alphaMode": "BLEND",
     "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.9, 1.0, 0.3]},
 }
+
+
+class WindTests(unittest.TestCase):
+    def test_wind_accessor(self):
+        for shape, component, fmt, normalized, count, error in (
+            ("VEC4", 5121, "B", True, 3, None),
+            ("VEC3", 5121, "B", True, 3, "accessor.format"),
+            ("VEC4", 5123, "H", True, 3, "accessor.format"),
+            ("VEC4", 5121, "B", False, 3, "attribute.wind_normalized"),
+            ("VEC4", 5121, "B", True, 2, "attribute.count"),
+        ):
+            with self.subTest(shape=shape, component=component, normalized=normalized, count=count):
+                doc, data = base_document()
+                index, data = add_accessor(doc, data, [0, 73, 255, 128] * count,
+                                           shape, component, count, fmt)
+                doc["accessors"][index]["normalized"] = normalized
+                doc["buffers"][0]["byteLength"] = len(data)
+                doc["meshes"][0]["primitives"][0]["attributes"]["_WIND"] = index
+                self.assertEqual(rules(doc, data, "kit"), {error} if error else set())
+
+    def test_unknown_custom_attribute_is_refused_only_in_kit(self):
+        doc, data = base_document()
+        attrs = doc["meshes"][0]["primitives"][0]["attributes"]
+        attrs["_GUST"] = attrs["POSITION"]
+        self.assertEqual(rules(doc, data, "ordinary"), set())
+        self.assertEqual(rules(doc, data, "kit"), {"attribute.custom"})
 
 
 class GlassTests(unittest.TestCase):
@@ -172,6 +199,63 @@ class GlassTests(unittest.TestCase):
                 material = {**GLASS, "pbrMetallicRoughness": pbr, "extensions": extensions,
                             "extras": {"luminumbra_material_class": data["class"]}}
                 self.assertEqual(rules(*with_material(material, textures=[{}]), "kit"), set())
+
+    def test_missing_glass_uv_has_one_specific_finding(self) -> None:
+        for slot, extension in (("thicknessTexture", "volume"),
+                                ("transmissionTexture", "transmission")):
+            with self.subTest(slot=slot):
+                extensions = {"KHR_materials_transmission": {"transmissionFactor": .95}}
+                extensions.setdefault("KHR_materials_" + extension, {})[slot] = {
+                    "index": 0, "texCoord": 1}
+                document, binary = with_material({
+                    **GLASS, "pbrMetallicRoughness": {"metallicFactor": 0},
+                    "extensions": extensions}, textures=[{}], extensionsUsed=list(extensions))
+                attributes = document["meshes"][0]["primitives"][0]["attributes"]
+                attributes["TEXCOORD_1"] = attributes["TEXCOORD_0"]
+                self.assertEqual(rules(document, binary, "kit"), set())
+                del attributes["TEXCOORD_1"]
+                validator = Validator(Path("glass.glb"), document, binary, "kit")
+                validator.validate()
+                self.assertEqual([f["rule_id"] for f in validator.findings],
+                                 ["material.glass_volume"])
+                self.assertIn("TEXCOORD_1", validator.findings[0]["message"])
+
+        # An opaque base colour still requires its selected UV set.
+        document, binary = with_material({})
+        del document["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"]
+        self.assertEqual(rules(document, binary, "kit"), {"attribute.texcoord"})
+
+    def test_ktx2_glass_maps_are_bound_as_linear_data(self) -> None:
+        # Constructing the kit validator installs its sibling module search path.
+        Validator(Path("glass.glb"), {}, b"", "kit")
+        import kit_basis
+
+        for slot, extension in (("thicknessTexture", "volume"),
+                                ("transmissionTexture", "transmission")):
+            with self.subTest(slot=slot):
+                extensions = {"KHR_materials_transmission": {"transmissionFactor": .95}}
+                extensions.setdefault("KHR_materials_" + extension, {})[slot] = {"index": 0}
+                document, binary = with_material({
+                    **GLASS, "pbrMetallicRoughness": {"metallicFactor": 0},
+                    "extensions": extensions}, extensionsUsed=[*extensions, kit_basis.EXTENSION],
+                    extensionsRequired=[kit_basis.EXTENSION])
+                payload = b"glass-map-payload"
+                document["bufferViews"].append({"buffer": 0, "byteOffset": len(binary),
+                                                "byteLength": len(payload)})
+                document["images"] = [{"mimeType": "image/ktx2",
+                                       "bufferView": len(document["bufferViews"]) - 1}]
+                document["textures"] = [{"extensions": {kit_basis.EXTENSION: {"source": 0}}}]
+                binary += payload
+                document["buffers"][0]["byteLength"] = len(binary)
+                # Isolate binding from the native decoder; codec integration has its own suite.
+                decoded = (1, 1, 4, b"\xff" * 4)
+                with mock.patch.object(kit_basis, "decode", return_value=decoded) as decode:
+                    self.assertEqual(rules(document, binary, "kit"), set())
+                    decode.assert_called_once_with(payload, "orm", None)
+                    decode.reset_mock()
+                    del extensions["KHR_materials_" + extension][slot]
+                    self.assertEqual(rules(document, binary, "kit"), {"material.texture"})
+                    decode.assert_not_called()
 
     def test_transmission_on_opaque_glass_stays_refused(self) -> None:
         document, binary = with_material({
@@ -354,6 +438,98 @@ class MorphTests(unittest.TestCase):
         document["materials"] = [{"name": "banner", "alphaMode": "BLEND", "pbrMetallicRoughness": MATTE}]
         document["meshes"][0]["primitives"][0]["material"] = 0
         self.assertEqual(rules(document, binary, "morph"), {"material.blend_not_glass"})
+
+
+class SkinnedMorphTests(unittest.TestCase):
+    def test_shared_glb_requires_the_explicit_profile(self) -> None:
+        fixture = HERE.parents[1] / "test/fixtures/skinned_morph.glb"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "creature.glb"
+            FIXTURES["write_glb"](path, *FIXTURES["skinned_morph_document"]())
+            self.assertEqual(path.read_bytes(), fixture.read_bytes())
+        report, status = VALIDATE["report_for_path"](fixture, "skinned_morph")
+        self.assertEqual(status, 0, report)
+        self.assertEqual(report["profile"], "skinned_morph")
+        for profile in ("ordinary", "kit", "morph"):
+            with self.subTest(profile=profile):
+                self.assertEqual(VALIDATE["report_for_path"](fixture, profile)[1], 1)
+
+    def test_target_bounds_and_skin_binding(self) -> None:
+        for count in (0, 1, 4, 5):
+            with self.subTest(count=count):
+                doc, binary = FIXTURES["skinned_morph_document"]()
+                mesh = doc["meshes"][0]
+                primitive = mesh["primitives"][0]
+                primitive["targets"] = primitive["targets"][:1] * count
+                mesh["extras"]["targetNames"] = [f"Target{i}" for i in range(count)]
+                del mesh["weights"], doc["nodes"][2]["weights"], doc["animations"]
+                findings = rules(doc, binary, "skinned_morph")
+                self.assertEqual(findings, set() if 1 <= count <= 4 else {"morph.target_count"})
+
+    def test_authored_morph_levels_share_binding_and_keep_skin_budgets(self) -> None:
+        doc, binary = FIXTURES["skinned_morph_document"]()
+        doc["asset"]["extras"] = {"body_role": "creature"}
+        doc["meshes"][0]["extras"]["body_lod"] = 0
+        for level in range(1, 4):
+            mesh = copy.deepcopy(doc["meshes"][0])
+            mesh["extras"]["body_lod"] = level
+            doc["meshes"].append(mesh)
+            doc["nodes"].append(dict(doc["nodes"][2], mesh=level))
+            doc["scenes"][0]["nodes"].append(level + 2)
+        self.assertEqual(rules(doc, binary, "skinned_morph"), set())
+        doc["meshes"][-1]["extras"]["targetNames"].reverse()
+        self.assertIn("morph.binding", rules(doc, binary, "skinned_morph"))
+        doc["meshes"][-1]["extras"]["targetNames"].reverse()
+        doc["nodes"][-1]["weights"] = [0.5, 0.75]
+        self.assertIn("morph.binding", rules(doc, binary, "skinned_morph"))
+        doc["nodes"][-1]["weights"] = doc["nodes"][2]["weights"]
+        damaged = bytearray(binary)
+        struct.pack_into("<2f", damaged, doc["bufferViews"][5]["byteOffset"], 0.5, 0.5)
+        struct.pack_into("<2B", damaged, doc["bufferViews"][4]["byteOffset"], 0, 1)
+        self.assertEqual(rules(doc, bytes(damaged), "skinned_morph"), {"skin.lod.influences"})
+        doc["meshes"].pop()
+        doc["nodes"].pop()
+        doc["scenes"][0]["nodes"].pop()
+        self.assertIn("skin.lod.chain", rules(doc, binary, "skinned_morph"))
+
+    def test_bad_metadata_geometry_and_channels(self) -> None:
+        cases = (
+            ("morph.name", lambda d: d["meshes"][0].pop("extras")),
+            ("morph.name", lambda d: d["meshes"][0]["extras"].update(targetNames=["", "Jaw"])),
+            ("morph.name", lambda d: d["meshes"][0]["extras"].update(targetNames=["Jaw"] * 2)),
+            ("morph.weights", lambda d: d["meshes"][0].update(weights=[1, -1])),
+            ("morph.weights", lambda d: d["nodes"][2].update(weights=[True, 0])),
+            ("morph.weights", lambda d: d["nodes"][2].update(weights=[1])),
+            ("morph.instance", lambda d: d["nodes"][2].pop("skin")),
+            ("morph.profile", lambda d: d.pop("skins")),
+            ("geometry.mixed_static_skinned",
+             lambda d: d["meshes"][0]["primitives"][0]["attributes"].pop("JOINTS_0")),
+            ("morph.delta", lambda d: d["accessors"][7].update(normalized=True)),
+            ("attribute.accessor",
+             lambda d: d["meshes"][0]["primitives"][0]["targets"][0].update(POSITION=True)),
+            ("morph.target_vertex_count", lambda d: d["accessors"][7].update(count=2)),
+            ("accessor.format", lambda d: d["accessors"][8].update(type="VEC2")),
+            ("morph.weights", lambda d: d["accessors"][-1].update(count=3)),
+            ("morph.sampler", lambda d: d["animations"][0]["samplers"][1].update(output=8)),
+            ("morph.channel",
+             lambda d: d["animations"][0]["channels"][1]["target"].update(node=0)),
+            ("morph.channel", lambda d: d["animations"][0]["channels"].append(
+                d["animations"][0]["channels"][1])),
+        )
+        for expected, mutate in cases:
+            with self.subTest(expected=expected, mutation=mutate):
+                doc, binary = FIXTURES["skinned_morph_document"]()
+                mutate(doc)
+                self.assertIn(expected, rules(doc, binary, "skinned_morph"))
+
+    def test_invalid_binary_values(self) -> None:
+        for index, value, expected in ((7, float("nan"), "accessor.non_finite"),
+                                       (10, 1, "morph.times"), (12, 1.1, "morph.weights"),
+                                       (12, float("inf"), "morph.weights")):
+            doc, binary = FIXTURES["skinned_morph_document"]()
+            damaged = bytearray(binary)
+            struct.pack_into("<f", damaged, doc["bufferViews"][index]["byteOffset"], value)
+            self.assertIn(expected, rules(doc, bytes(damaged), "skinned_morph"))
 
 
 class CommandLineTests(unittest.TestCase):

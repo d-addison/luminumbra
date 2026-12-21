@@ -14,7 +14,8 @@ import re
 import sys
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parent / "blender")]
+if not hasattr(globals().get("__loader__"), "archive"):
+    sys.path[:0] = [str(HERE), str(HERE.parent / "blender")]
 import physical_materials
 from kit_contract import fields, identifier, integer, require
 from kit_finish import CLASS_KEY, TABLE, linear, rank
@@ -83,8 +84,10 @@ def load(root, pin, registry):
     names = {"matlib.json"}
     for row in rows:
         require(isinstance(row, dict), "matlib.fields")
-        fields(row, "id family finish_class physical_material_id texels_per_m repeat_m maps"
-               + (" strips" if "strips" in row else ""), "matlib.fields")
+        fields(row, "id family finish_class physical_material_id texels_per_m repeat_m maps",
+               "matlib.fields", optional=("strips", "macro_amplitude"))
+        amplitude = row.get("macro_amplitude", 0)
+        require(type(amplitude) in (int, float) and 0 <= amplitude <= 0.5, "matlib.macro_amplitude")
         name = identifier(row["id"], "matlib.id")
         require(not entries or name > next(reversed(entries)), "matlib.id")
         identifier(row["family"], "matlib.family")

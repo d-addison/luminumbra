@@ -15,6 +15,7 @@
 #include "../RenderContext.h"
 #include "../RenderResourceRegistry.h"
 #include "../ShadowMap.h"
+#include "../SurfaceWeatherFrame.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/Environment.h"
 #include "rendering/Camera.h"
@@ -299,6 +300,7 @@ void LightingPass::execute(const RenderContext& ctx,
         lighting_shader->setInt("u_farWorldLadder", ctx.far_world_ladder ? 1 : 0);
         lighting_shader->setMat4("u_gbufferInverseProjection", ctx.gbuffer_inverse_projection);
         lighting_shader->setInt("u_staticStudio", ctx.static_studio ? 1 : 0);
+        lighting_shader->setInt("u_studioReflections", ctx.studio_reflections ? 1 : 0);
         lighting_shader->setVec3("u_studioBackground", ctx.studio_background);
         lighting_shader->setInt("u_authoredEnabled", inputs.authored ? 1 : 0);
         // An authored mask may at most double at full field strength. The
@@ -330,6 +332,8 @@ void LightingPass::execute(const RenderContext& ctx,
                                   ctx.aether_polarity_active ? 1.0f : 0.0f);
         // the render-only snow cover (0 default = byte-identical).
         lighting_shader->setFloat("u_snowCover", ctx.snow_cover);
+        if (ctx.snow_cover > .001f)
+            UploadLocalPrecipitation(*lighting_shader, ctx.surface_weather);
         lighting_shader->setMat4("u_inverseView", glm::inverse(view));
         lighting_shader->setFloat("u_emissiveLutScale", ctx.emissive_lut_scale);
         lighting_shader->setVec3("u_skyAmbientColor", ctx.sky_ambient_color);

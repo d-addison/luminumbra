@@ -6,11 +6,34 @@ import hashlib
 import json
 import math
 import re
+import sys
 
 MIB = 1 << 20
 ID = re.compile(r"[a-z][a-z0-9_]{0,63}")
 GLB = re.compile(r"(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\.glb")
 SHA = re.compile(r"[a-f0-9]{64}")
+
+
+TRIANGLES = {
+    ("placed", "default"): (12000, 7200, 4200, 2400, 600),
+    ("placed", "hero"): (24000, 14400, 8400, 4800, 600),
+    ("held", "default"): (30000, 18000, 10500, 6000, 600),
+    ("held", "hero"): (60000, 36000, 21000, 12000, 600),
+}
+
+
+def detail_budget(part):
+    role, tier = part.get("detail_role", "placed"), part.get("detail_tier", "default")
+    # Placed sets are sized by density. A 4k set requires hero opt-in.
+    if role == "held":
+        edge = 4096 if tier == "hero" else 2048
+    else:
+        edge = None if tier == "hero" else 4096 - 1
+    return TRIANGLES[role, tier], edge
+
+
+def valid_deviation(value, previous):
+    return type(value) in (int, float) and 0 < value <= sys.float_info.max and value >= previous
 
 
 class Refusal(ValueError):
@@ -58,8 +81,9 @@ def parse(data, rule="json.invalid"):
         raise Refusal(rule) from None
 
 
-def fields(row, keys, rule="rig.fields"):
-    require(isinstance(row, dict) and row.keys() == set(keys.split()), rule)
+def fields(row, keys, rule="rig.fields", optional=()):
+    required = set(keys.split())
+    require(isinstance(row, dict) and required <= row.keys() <= required.union(optional), rule)
 
 
 def identifier(value, rule="rig.id"):
@@ -82,9 +106,52 @@ def inventory(glbs):
         require(isinstance(sha, str) and SHA.fullmatch(sha), "kit.digest")
 
 
+def variant_warnings(doc, strict=False):
+    """Join validated scatter parts to their species within the current bundle."""
+    scatter = {part["id"] for part in doc["parts"] if part["kind"] == "scatter"}
+    groups = doc.get("species_variants", {})
+    require(isinstance(groups, dict), "kit.variants", reason="expected species_variants object")
+    trees = doc.get("tree_species", list(groups))
+    require(isinstance(trees, list) and all(isinstance(key, str) and key in groups for key in trees)
+            and len(set(trees)) == len(trees), "kit.variants", reason="invalid tree_species")
+    trees = set(trees)
+    used = set()
+    warnings = []
+    for anchor, ids in sorted(groups.items()):
+        require(isinstance(anchor, str) and ID.fullmatch(anchor), "kit.variants",
+                reason="invalid variant anchor")
+        require(isinstance(ids, list) and 1 <= len(ids) <= 5, "kit.variants", part=anchor,
+                reason=f"species {anchor} needs 1 to 5 variants")
+        require(ids[0] == anchor, "kit.variants", part=anchor,
+                reason=f"first variant must be {anchor}")
+        for part in ids:
+            require(isinstance(part, str) and part in scatter, "kit.variants", part=anchor,
+                    reason=f"unresolved scatter variant {part}")
+            require(part not in used, "kit.variants", part=anchor, reason=f"duplicate variant {part}")
+            used.add(part)
+        if anchor in trees and len(ids) < 3:
+            warnings.append(f"species {anchor} needs 3 to 5 variants, found {len(ids)}")
+        elif len(ids) < 2:
+            warnings.append(f"scatter {anchor} needs at least 2 variants")
+    for part in sorted(scatter - used):
+        problem = f"species {part} has one part and needs 3 to 5 variants"
+        require(doc["schema"] == "luminumbra.asset_kit.v1",
+                "kit.variants", part=part, reason=problem)
+        warnings.append(problem)
+    if strict and warnings:
+        raise Refusal("kit.variants", reason="\n".join(warnings))
+    return warnings
+
+
 def manifest(doc):
-    require(isinstance(doc, dict) and doc.get("schema") == "luminumbra.asset_kit.v1", "kit.schema")
-    fields(doc, "schema kit_id material_version acoustic_version glbs parts", "kit.fields")
+    require(isinstance(doc, dict) and doc.get("schema") in
+            ("luminumbra.asset_kit.v1", "luminumbra.asset_kit.v2"), "kit.schema")
+    keys = "schema kit_id material_version acoustic_version glbs parts"
+    if doc["schema"] == "luminumbra.asset_kit.v2" and "species_variants" in doc:
+        keys += " species_variants"
+    if doc["schema"] == "luminumbra.asset_kit.v2" and "tree_species" in doc:
+        keys += " tree_species"
+    fields(doc, keys, "kit.fields")
     identifier(doc["kit_id"], "kit.id")
     for key in ("material_version", "acoustic_version"):
         require(integer(doc[key], 1, 1), "kit.version")
@@ -115,7 +182,7 @@ def manifest(doc):
 
 
 def biome_join(doc, atlas, mapping, expected):
-    """Optional v1 ordered world projection. Rigs never enter the biome join."""
+    """Optional ordered world projection. Rigs never enter the biome join."""
     fields(mapping, "schema kit_id surface scatter", "biome.fields")
     require(
         mapping["schema"] == "luminumbra.biome_content.v1"
@@ -143,7 +210,11 @@ def biome_join(doc, atlas, mapping, expected):
                 part = mapping[kind][key]
                 require(parts.get(part) == kind, "biome.part")
                 used[kind].add(key)
-                referenced.add(part)
+                if kind == "scatter" and doc["schema"] == "luminumbra.asset_kit.v2":
+                    require(part in doc["species_variants"], "biome.part")
+                    referenced.update(doc["species_variants"][part])
+                else:
+                    referenced.add(part)
         projection.append([index, name, palette, scatter])
     require(referenced == parts.keys() and all(used[k] == mapping[k].keys() for k in used), "biome.unused")
     identity = digest(canonical([atlas["schema"], projection, mapping, doc]))

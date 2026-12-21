@@ -23,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # an explicit coverage decision; directory membership never grants an exemption.
 PYTHON_TESTS = (
     "tools/test_visual_critique.py",
+    "tools/test_capture_repetition.py",
+    "tools/test_placement_repetition.py",
     "tools/test_frame_defects.py",
     "tools/test_world_anomaly_report.py",
     "tools/test_timelapse_critique.py",
@@ -318,7 +320,14 @@ AUTHORING_PYTHON_FILES = {
     "test/viewport/probe_windows_client.py",
 }
 PYTHON_SELF_CHECKS = {
-    "tools/visual_critique.py": ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py"),
+    "tools/visual_critique.py": (
+        "tools/test_visual_critique.py", "tools/test_visual_critique_gate.py",
+        "tools/test_capture_repetition.py",
+    ),
+    "tools/capture_repetition.py": ("tools/test_capture_repetition.py",),
+    "tools/test_capture_repetition.py": ("tools/test_capture_repetition.py",),
+    "tools/placement_repetition.py": ("tools/test_placement_repetition.py",),
+    "tools/test_placement_repetition.py": ("tools/test_placement_repetition.py",),
     "tools/frame_defects.py": ("tools/test_frame_defects.py",),
     "tools/test_frame_defects.py": ("tools/test_frame_defects.py",),
     "tools/test_visual_critique.py": ("tools/test_visual_critique.py",),
@@ -389,6 +398,7 @@ CI_ENTRYPOINTS = (
         "tools/gates/check-temporal-capture.py",
         "tools/gates/check-diagnostic-capture.py",
         "tools/assets/acquire.py", "tools/blender/authoring/probes/run.py",
+        "tools/assets/test_kit_lod_visual.py",
         "tools/gates/shader-scenes.py",
         "tools/check_runtime_data_manifest.py", "tools/check_sdf_contract_doc.py",
         "tools/world_anomaly_report.py",
@@ -478,7 +488,7 @@ def needs_cpp(path: str) -> bool:
 NATIVE_PYTHON_INPUTS = frozenset({
     "tools/assets/acquire.py", "tools/check_runtime_data_manifest.py", "tools/blender/validate_glb.py",
     "test/fixtures/fracture/make_fracture_fixture.py", "test/tools/check_audio_shutdown_contract.py",
-    "tools/assets/test_matlib.py",
+    "tools/assets/matlib.py", "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
 })
 SERVER_PERF_PYTHON_PREFIXES = ("tools/perf/", "tools/persistence/")
 
@@ -527,6 +537,8 @@ def needs_python(path: str) -> bool:
                         "src/luminumbra_client/rendering/passes/WaterPass.h"}
             or path == "tools/gates/baselines/diagnostic-rois.json"
             or path == "tools/perf/fixtures/regional-admission-workloads.json"
+            or path == "test/fixtures/world_content/placements.json"
+            or path == "tools/rendering/acceptance/world_content_routes.v1.json"
             or path == "vendor/rmlui/rmlui-6.1-source.json"
             or path == "cmake/rmlui_source.cmake" or path.startswith("cmake/patches/rmlui-"))
 

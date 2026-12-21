@@ -1,13 +1,19 @@
 #version 450 core
+#include "season_ramp.glsl"
+uniform mat4 u_leafRamp;
 layout (location = 0) in vec3 aPos;
 layout (location = 1) in vec3 aNormal;
 layout (location = 2) in vec2 aUV; // Mesh UV for the static-model texture lane.
 
 // Instanced model matrix (each mat4 is 4 vec4s)
 layout (location = 3) in mat4 aInstanceMatrix;
+layout (location = 8) in vec4 aWind; // normalized trunk, branch, flutter, phase
 // Per-instance albedo TINT (vast-forest: genetic green/brown variation per tree). White for
 // instances that don't carry one, so the multiply is a no-op for non-tinted static meshes.
 layout (location = 7) in vec3 aTint;
+layout (location = 9) in vec3 aPropVariation;
+layout (location = 10) in vec3 aPropStory;
+layout (location = 11) in vec3 aPropMarks;
 
 // Output interface block (must match g_buffer.frag VS_OUT, ).
 out VS_OUT {
@@ -19,6 +25,9 @@ out VS_OUT {
     flat uint MaterialID;
     vec4 GroundWeights; // interpolated Stone, Soil, Grass, Sand coverage
     float DeepslateWeight;
+    flat vec3 PropVariation;
+    flat vec3 PropStory;
+    flat vec4 PropMarks;
     vec3 Tint;         // per-instance albedo tint (1,1,1 = no-op)
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway
     vec3 FarRelativeWorldPos; // interface match; unused outside ladder terrain
@@ -36,6 +45,7 @@ uniform int u_materialId;
 uniform float u_time = 0.0;
 uniform float u_prevTime = 0.0;   //  TAAU: previous frame's wind clock (for motion vectors)
 uniform float u_windStrength = 0.0;
+uniform bool u_hasWind = false;
 
 // the wind sway displacement at a given wall-clock time. Kept as a function so the
 // current and previous frames apply byte-identical math (only the time differs) — the
@@ -43,6 +53,16 @@ uniform float u_windStrength = 0.0;
 vec3 windSway(vec3 base, float t)
 {
     if (u_windStrength <= 0.0) return base;
+    if (u_hasWind) {
+        // Sample one gust at the instance origin so an R-only tuft bends together.
+        float gust = dot(aInstanceMatrix[3].xz, vec2(0.15, 0.13));
+        float branch = gust + aWind.a * 6.28318530718;
+        float bend = 0.060 * aWind.r * sin(t * 1.3 + gust);
+        float sway = 0.018 * aWind.g * sin(t * 2.7 + branch);
+        float flutter = 0.007 * aWind.b * sin(t * 10.1 + branch);
+        base.xz += vec2(1.0, 0.6) * ((bend + sway + flutter) * u_windStrength);
+        return base;
+    }
     float swayHeight = max(aPos.y, 0.0);
     float phase = base.x * 0.15 + base.z * 0.13;
     float sway = (sin(t * 1.3 + phase) * 0.06 +
@@ -57,11 +77,8 @@ void main()
     // World-space position for triplanar sampling + wind.
     vec4 worldPos = aInstanceMatrix * vec4(aPos, 1.0);
 
-    //  wind sway: upper geometry sways, the base stays planted (amount scales
-    // with local height aPos.y). Phase varies by world position so neighbouring
-    // trees don't sway in unison; two octaves give a natural gust + flutter.
-    // phase uses the UNDISPLACED world x/z (same both frames) so the only
-    // delta between current and previous is the time argument.
+    // Both clocks start at the same rest position. Only meshes without
+    // authored weights fall back to the height-based procedural sway.
     vec3 undisplaced = vec3(worldPos);
     worldPos = vec4(windSway(undisplaced, u_time), 1.0);
     vs_out.PrevWorldPos = windSway(undisplaced, u_prevTime);
@@ -81,7 +98,12 @@ void main()
     vs_out.MaterialID = uint(u_materialId);
     vs_out.GroundWeights = vec4(0.0);
     vs_out.DeepslateWeight = 0.0;
+    vs_out.PropVariation = aPropVariation;
+    vs_out.PropStory = aPropStory;
+    vs_out.PropMarks = vec4(aPropMarks, aInstanceMatrix[3].y);
     vs_out.Tint = aTint;
+    if (u_leafRamp[0].w > 0.0)
+        vs_out.Tint *= seasonTint(u_leafRamp, aInstanceMatrix[3].xz);
     vs_out.FarRelativeWorldPos = vec3(0.0);
     vs_out.FarTileLocalPos = vec3(0.0);
     vs_out.FarRecord = 0u;

@@ -18,7 +18,8 @@ import zipfile
 import zlib
 
 if __package__ in (None, "") and not hasattr(globals().get("__loader__"), "archive"):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    here = Path(__file__).resolve().parent
+    sys.path[:0] = [str(here), str(here.parent / "assets")]
 
 from kit_contract import (
     MIB,
@@ -33,15 +34,24 @@ from kit_contract import (
     manifest,
     parse,
     require,
+    variant_warnings,
 )
-from kit_geometry import preflight, readback, sdk_piece
+from kit_geometry import preflight, readback, sdk_piece, texture_edge, validate_piece
+import asset_kit
+import matlib
 import prop_rig
 
-VERSION = "0.1.0"
-MODULES = ("kit_check.py", "kit_contract.py", "kit_geometry.py", "prop_rig.py", "validate_glb.py")
-PROFILES = ("auto", "asset_kit.v1", "prop_rig.v1", "ordinary", "rigid", "skinned", "static_morph")
+VERSION = "0.2.0"
+MODULES = ("kit_check.py", "kit_contract.py", "kit_geometry.py", "prop_rig.py", "validate_glb.py",
+           "kit_finish.py", "kit_finish.json")
+ASSET_MODULES = ("asset_kit.py", "physical_materials.py", "matlib.py")
+MANIFESTS = ("asset_kit.v1", "asset_kit.v2", "prop_rig.v1")
+SIDECARS = ("receipt.json", "materials.json", "variation_sets.json")
+PROFILES = ("auto", *MANIFESTS, "ordinary", "rigid", "skinned", "static_morph")
 CHECKS = (
     "asset_kit.v1.fields_ids_sounds_lods",
+    "asset_kit.v2.vegetation_variants",
+    "kit.variety",
     "biome_content.v1.ordered_join",
     "inventory.sha256",
     "parts_set.v1.zip_limits",
@@ -51,7 +61,9 @@ CHECKS = (
     "glb.skin_lanes_ancestors_animation_targets",
     "piece.node_local_draws_bounds",
     "static_morph.lmor_v1_defaults_endpoints",
-    "prop_rig.v1.four_placed_lods",
+    "asset_kit.v2.prop_fields_lods",
+    "prop.detail_role_tier_triangles_textures",
+    "prop_rig.v1.four_lods",
     "rig.pivots_sockets_basis",
     "rig.mass_shares_proxy_caps",
     "rig.joints_couplings_line_records",
@@ -67,8 +79,12 @@ def sources():
     archive = getattr(globals().get("__loader__"), "archive", None)
     if archive:
         with zipfile.ZipFile(archive) as bundle:
-            return {name: bundle.read("__main__.py" if name == MODULES[0] else name) for name in MODULES}
-    return {name: Path(__file__).with_name(name).read_bytes() for name in MODULES}
+            return {name: bundle.read("__main__.py" if name == MODULES[0] else name)
+                    for name in MODULES + ASSET_MODULES}
+    files = {name: Path(__file__).with_name(name).read_bytes() for name in MODULES}
+    assets = Path(__file__).resolve().parents[1] / "assets"
+    files.update({name: (assets / name).read_bytes() for name in ASSET_MODULES})
+    return files
 
 
 def package(files):
@@ -190,14 +206,30 @@ def native_load(executable, kind, data):
         raise OSError("invalid engine response") from error
 
 
-def piece(data, profile, native):
+def piece(data, profile, native, *, detail=False, library=None, slots=None):
     doc, binary = preflight(data)
     morph = profile == "static_morph"
+    rows = doc.get("materials", [])
+    if matlib.references(rows):
+        require(library and slots is not None, "matlib.required")
+        require(
+            not morph and all(isinstance(row, dict) and "extensions" not in row for row in rows)
+            and not doc.get("textures"),
+            "matlib.profile",
+        )
+        slots.extend(rows)
+    else:
+        library = None
     if native:
+        if library:
+            validate_piece(doc, binary, morph, library)
         record = native_load(native, "static_morph" if morph else "ordinary", data)
     else:
-        record = sdk_piece(doc, binary, morph)
-    return readback(record, profile)
+        record = sdk_piece(doc, binary, morph, library)
+    result = readback(record, profile)
+    if detail and doc.get("images"):
+        result["texture_edge"] = texture_edge(doc, binary)
+    return result
 
 
 def review(files, entry, hashes, index_hash, pins_path):
@@ -255,16 +287,18 @@ def location(**where):
         ) from None
 
 
-def admit(args, tmp):
+def admit(args, tmp, warnings):
     source = args.input
+    admission = getattr(args, "admission", "mod")
     if not source.exists() or (args.pins is not None and not args.pins.exists()):
         raise OSError("missing input")
     require(not source.is_symlink(), "file.symlink")
     if source.suffix == ".glb" and source.is_file():
         require(
             args.mode == "candidate"
+            and admission == "mod"
             and not args.world
-            and args.profile not in ("asset_kit.v1", "prop_rig.v1"),
+            and args.profile not in MANIFESTS,
             "input.profile",
         )
         with location(path=source.name):
@@ -284,7 +318,7 @@ def admit(args, tmp):
         candidates = [
             name
             for name in files
-            if name.endswith(".json") and name not in ("receipt.json", "materials.json")
+            if name.endswith(".json") and name not in SIDECARS
         ]
         require(len(candidates) == 1, "input.manifest")
         entry = candidates[0]
@@ -293,7 +327,7 @@ def admit(args, tmp):
     require(
         entry in files
         and entry.endswith(".json")
-        and entry not in ("receipt.json", "materials.json", "parts_set.json"),
+        and entry not in (*SIDECARS, "parts_set.json"),
         "input.manifest",
     )
     with location(path=entry):
@@ -304,17 +338,51 @@ def admit(args, tmp):
         parsed = parse(raw)
         schema = parsed.get("schema")
         rig = schema == "luminumbra.prop_rig.v1"
-        require(schema in ("luminumbra.asset_kit.v1", "luminumbra.prop_rig.v1"), "kit.schema")
+        v2 = schema == asset_kit.SCHEMA_V2
+        require(v2 or rig or schema == asset_kit.SCHEMA_V1, "kit.schema")
         require(args.profile in ("auto", schema.removeprefix("luminumbra.")), "input.profile")
+    materials = None
+    if (rig or v2) and "materials.json" in files:
+        with location(path="materials.json"):
+            material_bytes = load_file(files["materials.json"], MIB)
+            hashes["materials.json"] = digest(material_bytes)
+            ids = parse(material_bytes)
+            require(isinstance(ids, list) and len(set(map(identifier, ids))) == len(ids), "material.ids")
+            materials = set(ids)
+    with location(path=entry):
         if args.native:
+            # Preserve the SDK's structured location for invalid species before native parsing.
+            if v2 and isinstance(parsed.get("parts"), list) and all(
+                isinstance(part, dict) and isinstance(part.get("id"), str) and "kind" in part
+                for part in parsed["parts"]
+            ):
+                variant_warnings(parsed)
             doc = native_load(args.native, "rig" if rig else "manifest", raw)
         else:
-            doc = parsed if rig else manifest(parsed)
+            doc = parsed if rig or v2 else manifest(parsed)
+        if not rig:
+            try:
+                summary = asset_kit.load_manifest(doc, materials=materials, warning_sink=warnings,
+                                                  strict=getattr(args, "strict", False))
+            except asset_kit.KitError as error:
+                if isinstance(error.__cause__, Refusal):
+                    raise error.__cause__ from None
+                raise Refusal(str(error)) from None
+            require(admission == "mod" or summary["bundle"]["count"] == 1, "kit.incomplete")
         if index:
             require(doc["kit_id"] == index["kit_id"], "set.manifest")
         jobs = prop_rig.profiles(doc) if rig else dict.fromkeys(doc["glbs"], "ordinary")
+        props = [part for part in doc["parts"] if part["kind"] == "prop"] if v2 else []
+        for part in props:
+            if part["prop"].get("morph"):
+                for lod in part["lods"]:
+                    jobs[lod["glb"]] = "static_morph"
         expected = {entry, *jobs}
-        if rig:
+        if not rig and "variation_sets.json" in files:
+            expected.add("variation_sets.json")
+            sidecar = load_file(files["variation_sets.json"], MIB)
+            hashes["variation_sets.json"] = digest(sidecar)
+        if rig or props:
             expected.add("materials.json")
         if "receipt.json" in files:
             expected.add("receipt.json")
@@ -322,13 +390,6 @@ def admit(args, tmp):
         if missing:
             raise Refusal("file.missing", path=missing[0])
         require(expected == files.keys(), "file.unclaimed")
-    if rig:
-        with location(path="materials.json"):
-            raw = load_file(files["materials.json"], MIB)
-            hashes["materials.json"] = digest(raw)
-            ids = parse(raw)
-            require(isinstance(ids, list) and len(set(map(identifier, ids))) == len(ids), "material.ids")
-            materials = frozenset(ids)
     hashes.update(doc["glbs"])
     require(args.mode != "release" or args.pins is not None, "release.pins")
     if args.mode == "release" or "receipt.json" in files:
@@ -336,7 +397,15 @@ def admit(args, tmp):
             review(files, entry, hashes, index_hash, args.pins)
     if index:
         hashes["parts_set.json"] = index_hash
+    library = None
+    if getattr(args, "matlib", None):
+        directory_path, pin, registry = args.matlib
+        try:
+            library = pin, matlib.load(directory_path, pin, registry)[1]
+        except (ValueError, RecursionError) as error:
+            raise Refusal(str(error)) from None
     assets = {}
+    slots = {}
     total = 0
     for path, profile in sorted(jobs.items()):
         with location(path=path):
@@ -344,12 +413,38 @@ def admit(args, tmp):
             total += len(data)
             require(total <= 4096 * MIB, "set.limit")
             require(digest(data) == hashes[path], "file.digest")
-            assets[path] = piece(data, profile, args.native)
+            slots[path] = []
+            assets[path] = piece(data, profile, args.native, detail=rig or v2,
+                                 library=library if not rig else None, slots=slots[path])
+    if v2:
+        for part in doc["parts"]:
+            for lod in part["lods"]:
+                asset = assets[lod["glb"]]
+                try:
+                    asset_kit.check_detail(part, lod["level"], asset["triangles"], asset.get("texture_edge", 0))
+                except asset_kit.KitError as error:
+                    raise Refusal(str(error), path=lod["glb"]) from None
     result = {"manifest": doc, "assets": assets}
+    if not rig:
+        try:
+            counts = asset_kit.library_usage(doc["parts"], slots, library)
+        except asset_kit.KitError as error:
+            raise Refusal(str(error)) from None
+        warnings.extend(asset_kit.material_warnings(counts))
+        if "variation_sets.json" in files:
+            try:
+                asset_kit.load_variation_sets(
+                    summary, sidecar.decode("utf-8"), warning_sink=warnings
+                )
+            except ValueError as error:
+                raise Refusal(
+                    "kit.variations", path="variation_sets.json", reason=str(error)
+                ) from None
+            result["variation_sets_sha256"] = hashes["variation_sets.json"]
     if args.world:
         atlas, bindings, expected = args.world
         with location(path=entry):
-            require(not rig, "input.profile")
+            require(not rig and not v2, "input.profile")
             result["world"] = biome_join(
                 doc, parse(load_file(Path(atlas), MIB)), parse(load_file(Path(bindings), MIB)), expected
             )
@@ -376,12 +471,20 @@ def run(args):
         "schema": "luminumbra.kit_check.v1",
         "checker": capabilities,
         "mode": args.mode,
+        "admission": getattr(args, "admission", "mod"),
         "reviewed": False,
         "findings": [],
     }
     try:
+        warnings = []
         with tempfile.TemporaryDirectory() as tmp:
-            normalized, hashes = admit(args, Path(tmp))
+            normalized, hashes = admit(args, Path(tmp), warnings)
+        if warnings:
+            if getattr(args, "admission", "mod") != "mod":
+                report["findings"] = [{"rule_id": "kit.variety", "location": {"reason": message}}
+                                      for message in warnings]
+                return 1, report
+            report["warnings"] = warnings
         report.update(
             reviewed=args.mode == "release",
             files=hashes,
@@ -405,16 +508,19 @@ def main():
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--capabilities", action="store_true")
     parser.add_argument("--bundle", type=Path)
-    parser.add_argument("--input", type=Path)
+    parser.add_argument("--input", type=Path, nargs="+", action="extend")
+    parser.add_argument("--admission", choices=asset_kit.ADMISSIONS, default="mod")
+    parser.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
     parser.add_argument("--mode", choices=("candidate", "release"), default="candidate")
     parser.add_argument("--profile", choices=PROFILES, default="auto")
+    parser.add_argument("--strict", action="store_true", help="reject undersized species groups")
     parser.add_argument("--offline", action="store_true", help="always offline")
     parser.add_argument("--native", type=Path, help="trusted engine member loader for engine admission")
     parser.add_argument(
         "--world",
         nargs=3,
         metavar=("BIOMES", "BINDINGS", "SHA256"),
-        help="check the v1 ordered world projection against an independent pin",
+        help="check the ordered world projection against an independent pin",
     )
     parser.add_argument("--pins", type=Path)
     parser.add_argument("--report", type=Path)
@@ -427,7 +533,21 @@ def main():
         if args.bundle:
             args.bundle.write_bytes(package(sources()))
             return 0
-        code, report = run(args)
+        inputs = args.input or [None]
+        if len(inputs) > 1:
+            if args.admission != "official-server-list" or args.capabilities:
+                parser.error("multiple inputs require --admission official-server-list")
+            reports = []
+            code = 0
+            for source in inputs:
+                args.input = source
+                status, record = run(args)
+                reports.append(record)
+                code = max(code, status)
+            report = {"admission": args.admission, "kits": reports}
+        else:
+            args.input = inputs[0]
+            code, report = run(args)
         data = canonical(report) + b"\n"
         if args.report:
             args.report.write_bytes(data)

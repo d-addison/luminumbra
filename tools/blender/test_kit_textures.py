@@ -14,11 +14,13 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_part_admission import part, surface, texture, write_glb
 from validate_glb import report_for_path
 
 WIDTH, HEIGHT = 64, 32
 BASIS = "KHR_texture_basisu"
+DIRECT = "EXT_luminumbra_texture_bc"
 KINDS = ("color", "orm", "normal", "emissive")
 SLOTS = ("baseColorTexture", "metallicRoughnessTexture", "normalTexture", "emissiveTexture")
 # Direct BC Vulkan formats and their KHR data format models.
@@ -49,9 +51,9 @@ def fixture(root):
     return doc, binary
 
 
-def twin(original, blobs, path, fallback=False):
+def twin(original, blobs, path, fallback=False, extension=BASIS):
     doc, binary = copy.deepcopy(original)
-    doc["extensionsUsed"] = [BASIS]
+    doc.setdefault("extensionsUsed", []).append(extension)
     if not fallback:
         doc["extensionsRequired"] = [BASIS]
         binary = binary[:doc["bufferViews"][doc["images"][0]["bufferView"]]["byteOffset"]]
@@ -63,9 +65,10 @@ def twin(original, blobs, path, fallback=False):
         binary += b"\0" * (-len(binary) % 4)
         doc["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(blob)})
         doc["images"].append({"mimeType": "image/ktx2", "bufferView": len(doc["bufferViews"]) - 1})
-        tex["extensions"] = {BASIS: {"source": len(doc["images"]) - 1}}
+        tex.setdefault("extensions", {})[extension] = {"source": len(doc["images"]) - 1}
         binary += blob
     write_glb(path, doc, binary)
+    return doc, binary
 
 
 def change(blob, offset, data):
@@ -113,11 +116,141 @@ def rgbe(red, green, blue):
     return bytes((int(red * scale), int(green * scale), int(blue * scale), exponent + 128))
 
 
+def check_recompilation(processor, root):
+    plain = root / "plain.glb"
+    write_glb(plain, *part(surface()))
+    output = root / "reused.lmesh"
+    index = root / "reused.lmesh.textures.json"
+    orphan = root / "reused.lmesh.12.ktx2"
+    output.write_bytes(b"old mesh")
+    for companion in (index, orphan):
+        companion.write_bytes(b"old companion")
+        result = subprocess.run([processor, plain, output], capture_output=True, text=True, encoding="utf-8")
+        assert result.returncode == 1 and "Error [textures.stale]" in result.stderr, result
+        assert output.read_bytes() == b"old mesh"
+        assert companion.read_bytes() == b"old companion"
+        companion.unlink()
+
+    def compile_kit(source, count):
+        subprocess.run([processor, source, output, "--kit"], check=True)
+        assert output.read_bytes()[:4] in (b"LMSH", b"LMS4")
+        rows = json.loads(index.read_bytes())["maps"]
+        assert [row["suffix"] for row in rows] == [f".{i}.ktx2" for i in range(count)]
+        for row in rows:
+            payload = Path(f"{output}{row['suffix']}").read_bytes()
+            assert hashlib.sha256(payload).hexdigest() == row["sha256"]
+
+    compile_kit(root / "png.glb", 4)
+    single = root / "single.glb"
+    write_glb(single, *texture(part(surface(grey=1)), "baseColorTexture", [(128, 128, 128)] * 16,
+                               width=4))
+    orphan.write_bytes(b"old map")
+    unrelated = [root / "reused.lmesh.extra.ktx2", root / "reused.lmesh.01.ktx2",
+                 root / "other.lmesh.2.ktx2"]
+    for path in unrelated:
+        path.write_bytes(b"keep")
+    compile_kit(single, 1)
+    assert not orphan.exists()
+    assert all(not (root / f"reused.lmesh.{i}.ktx2").exists() for i in range(1, 4))
+    # Texture-less kits still publish an empty index for the parts library.
+    compile_kit(plain, 0)
+    assert not (root / "reused.lmesh.0.ktx2").exists()
+    assert json.loads(index.read_bytes())["bindings"] == []
+    materialless = root / "materialless.glb"
+    write_glb(materialless, *part())
+    compile_kit(materialless, 0)
+    assert all(path.read_bytes() == b"keep" for path in unrelated)
+
+
+def producer_maps(processor, root, original, direct, basis, process):
+    # Distinguish passthrough from a deterministic re-encode of the same PNG.
+    supplied = [b.replace(b"luminumbra.payloadSha256", b"unrelated_.payloadSha256")
+                for b in direct]
+    assert all(a != b for a, b in zip(supplied, direct, strict=True))
+    path = root / "producer.glb"
+    doc, binary = twin(original, supplied, path, fallback=True, extension=DIRECT)
+    assert process("producer", mode="bc") == supplied
+    subprocess.run([sys.executable, "-B", Path(__file__).with_name("validate_glb.py"),
+                    "--profile", "kit", path],
+                   env=dict(os.environ, LUMINUMBRA_ASSET_PROCESSOR=str(processor)),
+                   stdout=subprocess.PIPE, check=True)
+    assert report_for_path(path, profile="ordinary")[1] == 1
+    index = json.loads((root / "producer.lmesh.textures.json").read_bytes())
+    for i, row in enumerate(index["maps"]):
+        assert row["image"] == doc["textures"][i]["extensions"][DIRECT]["source"]
+        assert row["source_bytes"] == row["ktx2_bytes"] == len(supplied[i])
+        assert row["sha256"] == hashlib.sha256(supplied[i]).hexdigest()
+
+    # Basis-only fallback and explicit Basis output mode still preserve producer bytes.
+    standard = twin(original, basis, root / "standard.glb")
+    twin(standard, supplied, root / "portable.glb", fallback=True, extension=DIRECT)
+    assert process("portable", mode="basis") == supplied
+    # Supplying a good PNG as well cannot hide an unrelated Basis fallback.
+    mixed = twin(original, [basis[3], *basis[1:]], root / "mixed.glb", fallback=True)
+    twin(mixed, supplied, root / "invalid.glb", fallback=True, extension=DIRECT)
+    process("invalid", "round-trip error", mode="bc")
+
+    def refuse(changed, message):
+        write_glb(root / "invalid.glb", changed, binary)
+        process("invalid", message, mode="bc")
+
+    refuse(dict(doc, extensionsRequired=[DIRECT]), "extensionsRequired")
+    refuse(dict(doc, extensionsUsed=[]), "extensionsUsed")
+    missing = copy.deepcopy(doc)
+    del missing["textures"][0]["source"]
+    refuse(missing, "fallback")
+    wrong = copy.deepcopy(doc)
+    wrong["textures"][0]["extensions"][DIRECT]["source"] = len(doc["images"])
+    refuse(wrong, "source")
+    unbound = copy.deepcopy(doc)
+    unbound["textures"].append(unbound["textures"][0])
+    refuse(unbound, "unbound")
+    # A second binding of the same map must also match its own fallback.
+    shared = copy.deepcopy(doc)
+    shared["textures"].append(dict(shared["textures"][1], source=3))
+    shared["materials"][0]["occlusionTexture"] = {"index": 4}
+    refuse(shared, "round-trip error")
+
+    dfd = struct.unpack_from("<I", supplied[0], 48)[0]
+    smallest = struct.unpack_from("<Q", supplied[0], 80 + 24 * 6)[0]
+    for blob, message in (
+            (supplied[2], "does not match map kind"),
+            (supplied[0][:79], "truncated"),
+            (supplied[0][:-1], "KTX2"),
+            (change(supplied[0], dfd + 14, b"\x01"), "data format descriptor"),
+            (change(supplied[0], smallest, b"\0" * 4), "invalid Zstd level"),
+            (basis[0], "direct BC payload"),
+            (supplied[3], "round-trip error")):
+        twin(original, [blob, *supplied[1:]], root / "invalid.glb", fallback=True, extension=DIRECT)
+        process("invalid", message, mode="bc")
+
+    # A small colour shift is within budget but crosses the matte luminance floor.
+    # Finish validation must sample BC texels even when the core image passes.
+    def flat(colour, width=4):
+        return texture(part(surface(grey=1)), "baseColorTexture", [colour] * 16, width=width)
+
+    light = flat((52, 52, 52))
+    write_glb(root / "light.glb", *light)
+    process("light", mode="bc", kinds=("color",), maps=(0,))
+    dark, pixels = flat((44, 44, 44))
+    view = dark["bufferViews"][dark["images"][0]["bufferView"]]
+    image = root / "flat.png"
+    image.write_bytes(pixels[view["byteOffset"]:view["byteOffset"] + view["byteLength"]])
+    encoded = root / "flat.ktx2"
+    subprocess.run([processor, "--encode-ktx2", "color", image, encoded], check=True)
+    for fallback, error in ((light, "material.luminance"),
+                            (flat((52, 52, 52, 244)), "round-trip error"),
+                            (flat((52, 52, 52), width=8), "fallback extent mismatch")):
+        twin(fallback, [encoded.read_bytes()], root / "invalid.glb", fallback=True, extension=DIRECT)
+        process("invalid", error, mode="bc")
+
+
 def run_direct(processor, root, original, basis, process):
     """Direct BC payloads: the default processor mode, refusals and HDR."""
     shutil.copyfile(root / "png.glb", root / "bc.glb")
     blobs = process("bc", mode="bc")
     assert blobs == process("bc", mode="bc"), "non-deterministic BC encoder"
+    producer_maps(processor, root, original, blobs, basis, process)
     index = json.loads((root / "bc.lmesh.textures.json").read_bytes())
     for i, (kind, blob, row) in enumerate(zip(KINDS, blobs, index["maps"], strict=True)):
         check_direct(blob, kind, WIDTH, HEIGHT)
@@ -180,6 +313,10 @@ def run_direct(processor, root, original, basis, process):
     masked = process("mask", mode="bc", kinds=("color", "orm", "normal", "mask", "emissive"),
                      maps=range(5))
     assert masked[:3] == blobs[:3] and masked[4] == blobs[3]
+    twin((doc, binary), [*blobs, masked[3]], root / "producer_mask.glb",
+         fallback=True, extension=DIRECT)
+    assert process("producer_mask", mode="basis", kinds=("color", "orm", "normal", "mask",
+                                                        "emissive"), maps=range(5)) == masked
     check_direct(masked[3], "mask", WIDTH, HEIGHT)
     row = json.loads((root / "mask.lmesh.textures.json").read_bytes())["maps"][3]
     assert row["desktop_bytes"] == levels(WIDTH, HEIGHT, 8)
@@ -201,6 +338,17 @@ def run_direct(processor, root, original, basis, process):
     actual = [h for i, h in enumerate(halves) if i % 4 != 3]
     error = sum((a - b)**2 for a, b in zip(actual, expected, strict=True))
     assert error <= .0025 * sum(b * b for b in expected), error
+    # The kit sidecar can bind a linear sky to emission without a glTF HDR extension.
+    shutil.copyfile(root / "bc.lmesh", root / "hdr.lmesh")
+    emission = index["maps"][3]
+    assert emission["kind"] == "emissive"
+    emission.update(kind="hdr", source_bytes=(root / "sky.hdr").stat().st_size,
+                    sha256=hashlib.sha256(sky).hexdigest(), ktx2_bytes=len(sky),
+                    rgba8_bytes=8 * sum(max(1, 16 >> i) * max(1, 8 >> i) for i in range(5)),
+                    desktop_bytes=levels(16, 8, 16), levels=5)
+    for row, blob in zip(index["maps"], [*blobs[:3], sky], strict=True):
+        (root / f"hdr.lmesh{row['suffix']}").write_bytes(blob)
+    (root / "hdr.lmesh.textures.json").write_text(json.dumps(index), encoding="utf-8")
     # Per-texel noise in one channel is beyond BC6H endpoints and is refused.
     noise = [rgbe(.02 + x * .5, .1 + y * .8, 3 + x * y % 5 * 10) for y in range(8) for x in range(16)]
     (root / "noise.hdr").write_bytes(header + b"".join(noise))
@@ -209,7 +357,41 @@ def run_direct(processor, root, original, basis, process):
     assert result.returncode == 1 and "exceeds HDR round-trip error budget" in result.stderr, result.stderr
     assert set(halves[3::4]) == {1.0}
     decode(processor, root, "color", sky, "does not match map kind")
+    twin(original, [sky, *blobs[1:]], root / "hdr_slot.glb", fallback=True, extension=DIRECT)
+    process("hdr_slot", "does not match map kind", mode="bc")
     return blobs
+
+
+def png_reference(processor, image, doc, binary, index, mode):
+    view = doc["bufferViews"][doc["images"][index]["bufferView"]]
+    start = view["byteOffset"]
+    image.write_bytes(binary[start:start + view["byteLength"]])
+    subprocess.run([processor, image, image.with_suffix(".ltex"), mode], check=True)
+
+
+def normal_fixtures(processor, root, process):
+    """Feed the identical embedded PNG to the kit encoder and the RGBA8 reference."""
+    def normal(x, y):
+        z = math.sqrt(1 - x * x - y * y)
+        return tuple(round((c + 1) * 127.5) for c in (x, y, z))
+
+    # The tilted plane rounds to (201, 54, 200), length 0.99397 with no variance.
+    # Also exercise a smooth periodic bump spanning many BC blocks and
+    # alternating slopes with constant Z and a known derivative on each axis.
+    angles = [math.tau * (i + .5) / WIDTH for i in range(WIDTH)]
+    for name, pixels in (
+            ("flat", [normal(.58, -.58)] * WIDTH**2),
+            ("curved", [normal(.32 * math.sin(u) * math.cos(v), .24 * math.cos(u) * math.sin(v))
+                        for v in angles for u in angles]),
+            ("fine", [normal(.24 if x % 2 else -.24, .18 if y % 2 else -.18)
+                      for y in range(WIDTH) for x in range(WIDTH)])):
+        doc, binary = texture(part(surface()), "normalTexture", pixels, width=WIDTH)
+        material = doc["materials"][0]
+        material["normalTexture"] = material["pbrMetallicRoughness"].pop("normalTexture")
+        write_glb(root / f"{name}.glb", doc, binary)
+        blob, = process(name, mode="bc", kinds=("normal",), maps=(0,))
+        check_direct(blob, "normal", WIDTH, WIDTH)
+        png_reference(processor, root / f"{name}.png", doc, binary, 0, "--normal-map")
 
 
 def run(processor, root, render, diligent):
@@ -226,12 +408,22 @@ def run(processor, root, render, diligent):
         index = json.loads(Path(f"{output}.textures.json").read_bytes())
         assert [row["kind"] for row in index["maps"]] == list(kinds)
         assert [row["map"] for row in index["bindings"]] == list(maps)
+        if name == "producer":
+            expected = {(b["material"], b["role"], index["maps"][b["map"]]["sha256"])
+                        for b in index["bindings"]}
+            assert {(r["material"], r["role"], r["sha256"])
+                    for r in report["direct_textures"]} == expected
         return [Path(f"{output}{row['suffix']}").read_bytes() for row in index["maps"]]
 
     original = fixture(root)
+    check_recompilation(processor, root)
     blobs = process("png")
+    first_mesh = (root / "png.lmesh").read_bytes()
+    assert first_mesh[:4] == b"LMS4"
+    assert struct.unpack_from("<4sIII", first_mesh, -16) == (b"KTX1", 0, 3, 0)
     first_index = (root / "png.lmesh.textures.json").read_bytes()
     assert blobs == process("png"), "non-deterministic compressor"
+    assert first_mesh == (root / "png.lmesh").read_bytes(), "non-deterministic mesh bindings"
     assert first_index == (root / "png.lmesh.textures.json").read_bytes()
     index = json.loads(first_index)
     for i, (kind, blob, row) in enumerate(zip(KINDS, blobs, index["maps"], strict=True)):
@@ -311,13 +503,10 @@ def run(processor, root, render, diligent):
     assert sum((a - b[3])**2 for a, b in zip(output.read_bytes()[3::4], rgba, strict=True)) <= len(rgba) * 16
     direct = run_direct(processor, root, original, blobs, process)
     if render:
+        normal_fixtures(processor, root, process)
         doc, binary = original
         for i, mode in enumerate(("--srgb", "--linear", "--normal-map", "--srgb")):
-            view = doc["bufferViews"][doc["images"][i]["bufferView"]]
-            start = view["byteOffset"]
-            image = root / f"{i}.png"
-            image.write_bytes(binary[start:start+view["byteLength"]])
-            subprocess.run([processor, image, image.with_suffix(".ltex"), mode], check=True)
+            png_reference(processor, root / f"{i}.png", doc, binary, i, mode)
         # Keep a valid index with one same-size corrupted payload for runtime readback.
         (root / "damaged.lmesh.textures.json").write_bytes(first_index)
         (root / "damaged.lmesh.0.ktx2").write_bytes(blobs[0][:-1] + bytes([blobs[0][-1] ^ 1]))
@@ -337,8 +526,9 @@ def run(processor, root, render, diligent):
             (root / f"{name}.lmesh.textures.json").write_text(json.dumps(index), encoding="utf-8")
         subprocess.run([render, root], check=True)
     if diligent:
-        for mesh in ("basis.lmesh", "bc.lmesh"):
-            subprocess.run([diligent, "--gtest_filter=RhiDeviceBringupGpu.*DeviceCreatesHeadless"],
+        for mesh in ("basis.lmesh", "bc.lmesh", "mask.lmesh", "hdr.lmesh"):
+            subprocess.run([diligent, "--gtest_filter=RhiDeviceBringupGpu.*DeviceCreatesHeadless",
+                            "--gtest_fail_if_no_test_selected"],
                            env=dict(os.environ, LUMINUMBRA_TEST_KIT_MESH=str(root / mesh)), check=True)
 
 

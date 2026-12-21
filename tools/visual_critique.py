@@ -9,6 +9,7 @@ produced separately by vision passes and merged by `combine` below.
 
 Usage:
   python tools/visual_critique.py analyze <sweep_dir> [--strict]   # objective only
+  python tools/visual_critique.py route <forest_dir> [--strict]    # ordered forest stills
   python tools/visual_critique.py combine <sweep_dir> <ai.json>    # merge AI critique
   python tools/visual_critique.py scene <image> [--config scene.json] [--weather W]
          [--time-of-day T] [--plant-materials MASK.pgm] [--json OUT] [--strict]       # one --scene-config capture
@@ -32,12 +33,14 @@ from PIL import Image
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import capture_repetition  # noqa: E402
 import frame_defects  # noqa: E402  (single-frame detectors, issue #1873)
 
 # --- objective thresholds -----------------------------------------------------
 # Every threshold is pinned by a fixture in tools/test_visual_critique.py. Do
 # not retune one without updating its evidence-backed fixture.
 T = {
+    "triangles_per_visible_instance": 800,
     "plant_saturation_max": 0.65,  # provisional mean HSV saturation on masked bark and leaves
     "black_frac_dead": 0.92,        # >92% near-black => dead/black frame (night dome was once fully unlit)
     "near_black": 14,               # luma <= this counts as "near black"
@@ -101,6 +104,7 @@ T = {
 # new flag must be consciously added here to gain blocking power, and so the
 # fixture test can assert the set is complete.
 HARD_FLAGS = {
+    "TRIANGLES_PER_VISIBLE_INSTANCE",
     "PLANT_OVERSATURATED",
     "DEAD_BLACK_FRAME",
     "FLAT_DARK_NO_DETAIL",
@@ -116,6 +120,7 @@ HARD_FLAGS = {
 # Issue #1873 single-frame detectors (tools/frame_defects.py). The last three thresholds
 # are provisional until a native recapture confirms them (see that module's docstring).
 HARD_FLAGS.update(frame_defects.FLAGS)
+HARD_FLAGS.update(capture_repetition.THRESHOLDS)
 HARD_FLAGS.update(("CHUNK_LUMA_STEP", "CHUNK_GRASS_STEP"))
 
 # Visual-FIDELITY-FLOOR flags (owner principle: minimum realistic fidelity at the
@@ -574,6 +579,24 @@ def analyze_cell(path, m):
     res["file"] = os.path.basename(path)
     return res
 
+def model_detail_excess(detail):
+    """Recompute the camera pass verdict from counts, independent of display rounding."""
+    excess = []
+    for name in ("gbuffer", "glass"):
+        row = detail[name]
+        histogram = row["lod_histogram"]
+        proxies = row["merged_proxies"]
+        visible = row["visible_instances"]
+        triangles = row["submitted_triangles"]
+        if (not isinstance(histogram, list) or len(histogram) != 5
+                or any(type(n) is not int or n < 0 for n in (*histogram, proxies, visible, triangles))
+                or sum(histogram) + proxies != visible):
+            raise ValueError(f"Invalid model detail counts for {name}")
+        if triangles > T["triangles_per_visible_instance"] * visible:
+            excess.append(name)
+    return excess
+
+
 def analyze_array(a, m):
     """Pure-numpy objective critique of one cell. `a` is an HxWx3 float32 RGB
     array (0..255); `m` is the manifest cell dict (labels + engine counters).
@@ -596,6 +619,12 @@ def analyze_array(a, m):
         "ground_luma": float(luma(region(a,"ground")).mean()),
         "ground_detail_energy": detail_energy(luma(region(a,"ground"))),
     }
+    # Legacy sweeps and standalone images may predate submission telemetry.
+    if "model_detail" in m:
+        excess = model_detail_excess(m["model_detail"])
+        metrics["model_detail_over_budget"] = excess
+        if excess:
+            flags.append("TRIANGLES_PER_VISIBLE_INSTANCE")
     band_metrics, band_flags = capture_band_metrics(a, m)
     metrics.update(band_metrics)
     flags.extend(sorted(band_flags))
@@ -647,9 +676,11 @@ def analyze_array(a, m):
     daytime = bool(m.get("daytime"))
     tod = m.get("tod"); angle = m.get("angle")
 
-    sky_view = (not _is_down_view and not m.get("pitched_down")
-                and angle != "water" and not m.get("water_aimed")
-                and (str(angle).startswith(("yaw", "up")) or m.get("pitched_up")))
+    sky_visible = not (_is_down_view or m.get("pitched_down") or angle == "water"
+                       or m.get("water_aimed"))
+    metrics["repetition"], repeats = capture_repetition.measure(L, sky_visible=sky_visible)
+    flags.extend(repeats)
+    sky_view = sky_visible and (str(angle).startswith(("yaw", "up")) or m.get("pitched_up"))
     if sky_view:
         metrics.update(sky_step_metrics(a))
         if metrics["sky_seam_score"] > 1.0:
@@ -741,7 +772,7 @@ def analyze_array(a, m):
     return {"file": (os.path.basename(m["file"]) if m.get("file") else None),
             "label": {k: m.get(k) for k in
             ("season","tod","angle","weather","feature")}, "metrics": metrics,
-            "engine": {k: m.get(k) for k in ("foliage_draws","particle_draws",
+            "engine": {k: m.get(k) for k in ("model_detail","foliage_draws","particle_draws",
             "lightning_active","cloud_coverage","water_like_ratio","mean_luminance")},
             "flags": flags}
 
@@ -759,7 +790,38 @@ def analyze(sweep_dir):
             out.append(analyze_cell(p, m))
         except FileNotFoundError:
             missing.append(f)
-    rep = {"sweep_dir": sweep_dir, "n_expected": len(cells), "missing": missing,
+    return capture_report(sweep_dir, len(cells), missing, out)
+
+
+def analyze_route(directory):
+    """Check one run of the pinned forest route, including the return to ground."""
+    pins = Path(__file__).parent / "rendering/acceptance/world_content_routes.v1.json"
+    config = json.loads(pins.read_text(encoding="utf-8"))
+    route = config["routes"]["forest"]
+    out, missing = [], []
+    for index, endpoint in enumerate(route["endpoints"]):
+        scene = Path(directory) / str(index) / "scene.json"
+        image = scene.with_name("original.ppm")
+        if not scene.is_file() or not image.is_file():
+            missing.extend(f"{index}/{p.name}" for p in (scene, image) if not p.is_file())
+            continue
+        settings = json.loads(scene.read_text(encoding="utf-8"))
+        pose, weather = endpoint["pose"], endpoint["weather"]
+        camera = config["poses"][pose]
+        if (not isinstance(settings, dict) or settings.get("camera") != camera
+                or settings.get("weather") != config["weather"][weather]
+                or settings.get("time_of_day") != route["time_of_day"]):
+            raise ValueError(f"{scene} does not match the forest route")
+        meta = dict(camera=camera, angle=pose, weather=weather, daytime=True, feature="forest",
+                    time_of_day=route["time_of_day"])
+        cell = analyze_cell(image, meta)
+        cell["file"] = f"{index}/{image.name}"
+        out.append(cell)
+    return capture_report(directory, len(route["endpoints"]), missing, out)
+
+
+def capture_report(sweep_dir, expected, missing, out):
+    rep = {"sweep_dir": str(sweep_dir), "n_expected": expected, "missing": missing,
            "n_cells": len(out), "cells": out}
     rep["defects"] = [{"file": c["file"], "label": c["label"], "flags": c["flags"]}
                       for c in out if c["flags"]]
@@ -846,6 +908,8 @@ def analyze_scene(image_path, config=None, weather=None, time_of_day=None, plant
         meta["tod"] = "night"
     pixels = load(image_path)
     found = frame_defects.analyze_frame_defects(pixels, weather=weather, sun_elevation=sun_elevation)
+    found["metrics"]["repetition"], repeats = capture_repetition.measure(luma(pixels))
+    found["flags"].extend(repeats)
     metrics, flags = showcase_metrics(pixels, meta)
     found["metrics"].update(metrics)
     found["flags"].extend(flags)
@@ -934,9 +998,19 @@ if __name__ == "__main__":
         json.dump(rep, open(os.path.join(sd, "combined-critique.json"), "w", encoding="utf-8"), indent=1)
         print(f"combined critique: {len(rep['high_confidence'])} high-confidence cell(s) "
               f"(objective flag AND AI note); wrote {os.path.join(sd, 'combined-critique.json')}")
-    else:  # analyze
-        sd = args[1] if len(args) > 1 else "."
-        rep = analyze(sd)
+    else:  # analyze or route
+        if cmd == "route":
+            if len(args) != 2:
+                sys.exit("usage: visual_critique.py route <forest_dir> [--strict]")
+            sd = args[1]
+            try:
+                rep = analyze_route(sd)
+            except (OSError, ValueError) as error:
+                print(f"route critique error: {error}", file=sys.stderr)
+                sys.exit(2)
+        else:
+            sd = args[1] if len(args) > 1 else "."
+            rep = analyze(sd)
         json.dump(rep, open(os.path.join(sd, "objective-critique.json"), "w", encoding="utf-8"), indent=1)
         open(os.path.join(sd, "objective-critique.md"), "w", encoding="utf-8").write(md(rep))
         print(md(rep))

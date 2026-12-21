@@ -61,7 +61,7 @@ struct ParticleDraw {
     Shader* diagnostic_source;
 };
 
-void apply_particle_blend();
+void apply_particle_blend(bool mark_coverage = false);
 
 } // namespace Rhi
 } // namespace Luminumbra::Rendering

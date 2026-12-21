@@ -6,10 +6,13 @@ import json
 from pathlib import Path
 
 
-def generate(root):
+def generate(root, *, dark_ramp=False):
     root.mkdir(parents=True, exist_ok=True)
     rows = []
-    for name in ("wood_raw", "wood_trim"):
+    names = ["wood_raw", "wood_trim"]
+    if dark_ramp:
+        names.insert(0, "dark_ramp")
+    for name in names:
         row = dict(id=name, family="wood", physical_material_id="wood_dry",
                    finish_class="matte_dielectric", texels_per_m=8, repeat_m=1, maps={})
         if name == "wood_trim":
@@ -22,6 +25,14 @@ def generate(root):
                 "orm": bytes(c for d in pixels for c in (255, 192 + d, 0))}
         if name == "wood_raw":
             maps["height"] = bytes(pixels)
+        if name == "dark_ramp":
+            # Keep luminance in the wood band while blue spans the sRGB knee.
+            ramp = bytearray()
+            for i in range(64):
+                value = i / 8192
+                srgb = 12.92 * value if value <= .0031308 else 1.055 * value ** (1 / 2.4) - .055
+                ramp.extend((120, 96, round(255 * srgb)))
+            maps["base_color"] = bytes(ramp)
         for role, data in maps.items():
             extension = "r8" if role == "height" else "rgb8"
             (root / f"{name}.{role}.{extension}").write_bytes(data)

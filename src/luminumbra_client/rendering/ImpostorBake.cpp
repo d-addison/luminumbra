@@ -7,6 +7,7 @@
 #include "Canopy.h"
 #include "Mesh.h"
 #include "RenderPipeline.h"
+#include "TreeLod.h"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -75,8 +76,12 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
     for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
         const auto key = Canopy::Key(role);
         const auto full = rootDir.empty() ? key : rootDir + "/" + key;
-        if (!tree)
-            loaded[role] = MeshLoader::Read(full);
+        if (!tree) {
+            loaded[role] = MeshLoader::Read(ImpostorBakeMeshPath(full), true);
+            // Legacy packs provide only LOD0..2. Keep their full-detail bake.
+            if (!loaded[role])
+                loaded[role] = MeshLoader::Read(full);
+        }
         const auto* m = tree ? &tree->meshes[level][role] : loaded[role].get();
         if (!m || m->indices.empty() || m->vertices.empty() || m->jointCount ||
             !m->skinnedVertices.empty()) {

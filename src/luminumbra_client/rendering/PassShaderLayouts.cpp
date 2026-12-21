@@ -42,6 +42,8 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                      {"u_terrainNormals", SamplerType::Sampler2DArray, -1},
                      {"u_skinnedTextures", SamplerType::Sampler2DArray, -1},
                      {"u_staticSurface", SamplerType::Sampler2DArray, 6},
+                     {"u_kitBase", SamplerType::Sampler2D, 7},
+                     {"u_kitMask", SamplerType::Sampler2D, 8},
                      {"u_terrainRoughness", SamplerType::Sampler2DArray, -1},
                  };
                  return e;
@@ -70,21 +72,23 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          return e;
                      }()});
 
-        v.push_back({"gbuffer_authored",
-                     "res/shaders/static_asset.vert",
-                     "res/shaders/static_asset.frag",
-                     [] {
-                         ExpectedLayout expected;
-                         expected.pass_name = "gbuffer_authored";
-                         for (const char* name : {"u_baseColor",
-                                                  "u_metallicRoughness",
-                                                  "u_normalMap",
-                                                  "u_occlusion",
-                                                  "u_emissive"})
-                             expected.samplers.push_back({name, SamplerType::Sampler2D, -1});
-                         expected.samplers.push_back({"u_matlib", SamplerType::Sampler2DArray, 5});
-                         return expected;
-                     }()});
+        v.push_back(
+            {"gbuffer_authored",
+             "res/shaders/static_asset.vert",
+             "res/shaders/static_asset.frag",
+             [] {
+                 ExpectedLayout expected;
+                 expected.pass_name = "gbuffer_authored";
+                 for (const char* name : {"u_baseColor",
+                                          "u_metallicRoughness",
+                                          "u_normalMap",
+                                          "u_occlusion",
+                                          "u_emissive"})
+                     expected.samplers.push_back({name, SamplerType::Sampler2D, -1});
+                 expected.samplers.push_back({"u_matlibBase", SamplerType::Sampler2DArray, 5});
+                 expected.samplers.push_back({"u_matlibData", SamplerType::Sampler2DArray, 6});
+                 return expected;
+             }()});
 
         // --- SsaoPass (four programs, all off ssao.vert) ---------------------
         v.push_back({"ssao", "res/shaders/ssao.vert", "res/shaders/ssao.frag", [] {

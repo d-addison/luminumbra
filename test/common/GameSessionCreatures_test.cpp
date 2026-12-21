@@ -278,10 +278,10 @@ void ControllerJourney(unsigned workers, std::vector<std::string>& hashes) {
     ASSERT_TRUE(r.all_of<C::CreaturePhysicsComponent>(e));
     const auto first = r.get<C::CreaturePhysicsComponent>(e).avatar_index;
     const auto& locomotion = r.get<C::CreatureLocomotionStateComponent>(e);
-    EXPECT_EQ(locomotion.velocity_y, -1.f);
+    EXPECT_EQ(locomotion.velocity_y, 0.f);
     EXPECT_FALSE(locomotion.grounded);
     const auto after = r.get<C::TransformComponent>(e).position;
-    EXPECT_LT(after.y, start.y);
+    EXPECT_EQ(after.y, start.y);
     EXPECT_EQ(game.GetPhysicsSystem()->get_avatar_position(first), after);
     const auto hunger = A::coarse_detail::Pressure(r.get<C::CreatureComponent>(e).hunger);
     const auto thirst = A::coarse_detail::Pressure(r.get<C::ThirstComponent>(e).thirst);
@@ -293,7 +293,8 @@ void ControllerJourney(unsigned workers, std::vector<std::string>& hashes) {
     ASSERT_TRUE(r.all_of<C::CreaturePhysicsComponent>(e));
     EXPECT_EQ(r.get<C::CreaturePhysicsComponent>(e).avatar_index, first);
     const auto vertical = locomotion.velocity_y;
-    EXPECT_LT(vertical, -1.f);
+    EXPECT_LT(vertical, 0.f);
+    EXPECT_LT(r.get<C::TransformComponent>(e).position.y, start.y);
     game.SetReplicatedSimulationAnchors({{3, 150, 100}});
     ASSERT_NO_FATAL_FAILURE(Tick(game));
     EXPECT_FALSE(r.all_of<C::CreaturePhysicsComponent>(e));

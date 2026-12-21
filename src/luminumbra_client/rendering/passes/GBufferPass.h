@@ -3,7 +3,7 @@
 #include "../StaticPropSpatialIndex.h"
 #include "../UploadBudget.h"
 #include "../rhi/GBufferDraw.h"
-#include "../rhi/StaticDraw.h"
+#include "../rhi/GlassDraw.h"
 #include "FarWorldPassUniforms.h"
 #include "StaticDrawPass.h" // SpecularAntialiasing settings (value member)
 
@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -43,6 +44,7 @@ struct Mesh;
 class TreeShadowCasterIndex;
 struct Canopy;
 struct CanopySource;
+struct LocalPrecipitation;
 
 class RenderResourceRegistry;
 
@@ -62,8 +64,8 @@ class RenderResourceRegistry;
 // (the official entity/fwd.hpp header declares the registry alias).
 class GBufferPass {
 public:
-    const Rhi::StaticGlass& static_glass() const {
-        return m_static_glass;
+    Rhi::GlassMeshes static_glass() const {
+        return {m_static_glass, m_runtime_glass};
     }
     // Two cascade submissions share a hard frame budget; no world traversal or LOD requests.
     static constexpr std::size_t kTreeCasterInstanceBudget = 2048;
@@ -76,14 +78,29 @@ public:
         int cascade = 0;
         u32 static_model_texture_array = 0;
         const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
+        ModelDetailStats* detail = nullptr;
     };
     // Prepare once before ShadowPass using this frame's camera, then share both cascades.
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
     void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
+    // Reserve main-view detail before the shadow schedule commits any draws.
+    bool prepare_held_items(const RenderContext& ctx, entt::registry& registry);
+    bool has_held_items() const {
+        return !m_heldMain.empty();
+    }
+    void plan_held_shadows(std::span<const bool> active, std::span<const glm::mat4> matrices);
+    void draw_held_casters(Shader& caster, const ShadowCasterView& view);
+    const ModelDetailStats& glass_detail() const {
+        return m_glassDetail;
+    }
+    std::uint64_t held_glass_triangles() const {
+        return m_heldGlassTriangles;
+    }
     // Explicit per-frame selection. Empty by default, including all live hosts.
     void
     select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
+    bool aiming_down_sights() const;
     bool has_body_caster() const {
         return m_bodyCaster != nullptr;
     }
@@ -184,6 +201,8 @@ public:
     // instanced static-mesh path + tree rendering LOD can draw it -- the vast procedural-tree
     // palette.
     void bind_canopy(std::shared_ptr<const Canopy> tree);
+    void bind_canopies(std::vector<std::shared_ptr<const Canopy>> trees);
+    void shelter_ground(LocalPrecipitation& local, glm::vec4 fallbackSphere) const;
     CanopySource canopy_source(const glm::vec3& camera, bool atlas) const;
     void register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh);
     [[nodiscard]] bool has_cached_mesh(const std::string& key) const;
@@ -259,6 +278,7 @@ private:
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
     Rhi::StaticGlass m_static_glass;
+    std::vector<Rhi::RuntimeGlassBatch> m_runtime_glass;
     SpecularAntialiasing m_specular_aa{};
     std::unique_ptr<Shader> m_geometry_shader;
     std::unique_ptr<Shader> m_geometry_ladder_shader;
@@ -270,16 +290,22 @@ private:
     std::map<std::string, std::unique_ptr<Mesh>> m_skinnedMeshCache;
     Rhi::InstanceStreams m_instances;
     std::unique_ptr<Shader> m_tree_impostor_shader;
-    std::vector<ImpostorInstance>
-        m_impostorInstances; // reused per frame (keep capacity, no realloc)
+    struct ImpostorBatch {
+        std::vector<ImpostorInstance> instances;
+        StaticPropStreamSelection selection;
+        int material = 0;
+    };
+    std::vector<ImpostorBatch> m_impostorBatches{1};
     Rhi::JointPalette m_palette;
     entt::entity m_bodyOwner = entt::null;
     std::shared_ptr<const BodyViewFrame> m_bodyFrame;
     BodyPass m_bodyPass{};
     const Mesh* m_bodyCaster = nullptr;
+    glm::vec4 m_bodyMorphWeights{0.0f};
+    std::size_t m_bodyCasterLevel = 0;
     std::unique_ptr<Shader> m_bodyShader;
 
-    // Cached static-prop instance data. Model matrix + albedo tint + base-mesh hash
+    // Cached static-prop instance data. Model matrix, surface and base-mesh hash
     // are rebuilt on relevant component signals instead of for ALL ~84k instances every frame
     // (the measured CPU-submit bottleneck: lines that built translate*rotate*scale
     // + the leaf/bark tint hash per instance per frame). Per frame we only do
@@ -289,15 +315,22 @@ private:
     // is also the upload-once source 's GPU compute cull will consume.
     struct CachedStaticProp {
         entt::entity entity = entt::null;
-        glm::mat4 model;                // precomputed translate * rotate * scale
-        glm::vec3 position;             // transform.position (distance + sphere center)
-        glm::vec3 tint;                 // precomputed per-instance albedo tint
+        glm::mat4 model;    // precomputed translate * rotate * scale
+        glm::vec3 position; // transform.position (distance + sphere center)
+        StaticInstanceSurface surface;
+        std::uint64_t placement_tick = 0;
         float maxScale = 1.0f;          // largest model basis length for the cull radius
         std::uint64_t baseMeshHash = 0; // fnv64(meshPath) — resolve memo / group key seed
         std::uint32_t pathIndex = 0;    // index into m_propMeshPaths (stable storage)
         std::uint32_t materialId = 0;
         //  impostors: classified ONCE at cache build (not per-frame string search). 1 = this prop
         // is a tree part replaced by the LOD3 impostor; impostorLeaf = the per-tree representative.
+        std::uint32_t materialPathIndex = 0;
+        std::size_t variant = 0;
+        const Canopy* canopy = nullptr; // Owned by m_canopies for the lifetime of the cache.
+        const std::optional<MeshLodChain>* lodChain = nullptr;
+        mutable int previousLod = -1;
+        std::size_t heldSlot = SIZE_MAX;
         bool authoredTree = false;
         bool impostorTree = false;
         bool impostorLeaf = false;
@@ -309,9 +342,21 @@ private:
         mutable std::uint32_t supportGeneration = 0;
         mutable bool supportRemoved = false;
     };
-    std::shared_ptr<const Canopy> m_canopy;
-    int tree_level(const CachedStaticProp& prop, float distance, bool atlas) const;
+    std::vector<std::shared_ptr<const Canopy>> m_canopies;
+    std::vector<std::array<std::string, 3>> m_canopyPaths;
+    LodChoice
+    prop_level(const CachedStaticProp& prop, float distance, bool atlas, const LodView& view) const;
     std::vector<CachedStaticProp> m_staticPropCache;
+    std::vector<HeldItemDraw> m_heldMain;
+    std::vector<HeldItemDraw> m_heldShadows;
+    HeldItemStats m_heldStats;
+    std::uint64_t m_heldGlassTriangles = 0;
+    ModelDetailStats m_glassDetail;
+    bool m_heldDirty = true;
+    bool m_heldPlanned = false;
+    bool m_heldAiming = false;
+    const Mesh* held_mesh(const CachedStaticProp& prop, int level) const;
+    bool held_visible(const HeldItemDraw& draw, const glm::vec4* planes) const;
     StaticPropSpatialIndex m_staticPropIndex;
     std::vector<std::size_t> m_staticPropAllCandidates;
     StaticPropSpatialIndex::Work m_staticPropWork{};
@@ -320,7 +365,6 @@ private:
     std::uint64_t m_staticPropIndexGeneration = 0;
     // Compare bits so a repeated unknown (NaN) atlas bound does not rebuild every frame.
     std::array<std::uint32_t, 4> m_staticPropImpostorBounds{};
-    StaticPropStreamSelection m_impostorSelection;
     // One streamed-chunk lookup per anchor chunk per frame, shared by every prop in
     // it. Chunks without terrain authority resolve to null and skip the SDF read.
     // References are dropped after the prop loop, so no chunk outlives a frame here.
@@ -337,27 +381,30 @@ private:
     };
     std::vector<AnchorChunkSlot> m_anchorChunks;
     std::vector<std::uint32_t> m_resolvedAnchorSlots; // capacity reserved at cache build
-    // Four resident-cache lookup paths per distinct base path, prepared only on cache rebuild.
-    std::vector<std::array<std::string, kTreeLodCount>> m_propLodPaths;
+    // Resident-cache lookup paths per distinct base path, prepared only on cache rebuild.
+    std::vector<std::array<std::string, kStaticPropLodCount>> m_propLodPaths;
     std::vector<std::string> m_propMeshPaths;           // interned unique mesh paths
     std::size_t m_staticPropCachePopulation = SIZE_MAX; // invalidation signal
     void build_static_prop_cache(entt::registry& registry);
 
     // Reused across frames (avoid per-frame unordered_map / vector reallocation).
     // A group's mesh / drawPath / basePath / material are fixed by its key, so we
-    // keep the metadata and only clear the per-frame mats/tints vectors.
+    // keep the metadata and only clear the per-frame matrix and surface vectors.
     struct InstanceBatchCached {
         Mesh* mesh = nullptr;
         std::string drawPath;
         std::string basePath;
         std::uint32_t materialId = 0;
         std::vector<glm::mat4> mats;
-        std::vector<glm::vec3> tints;
+        std::vector<StaticInstanceSurface> surfaces;
         StaticPropStreamSelection selection;
         bool active = false;    // appeared this frame
         float windStrength = 1; // authored material lane, shared with shadows
         int canopyLevel = 0;
+        int residentLevel = 0;
+        bool held = false;
     };
+    void count_glass(const InstanceBatchCached& batch);
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;
     struct ShadowCasterMaterial {
         int alpha_test = 0;
@@ -379,6 +426,7 @@ private:
         Mesh* first = nullptr;
         std::string second;
         std::uint64_t generation = 0;
+        int level = 0;
     };
     using ResolvedStaticProps = std::unordered_map<std::uint64_t, ResolvedMesh>;
     ResolvedStaticProps m_resolveMemo; // persistent

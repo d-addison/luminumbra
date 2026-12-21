@@ -5,6 +5,7 @@ uniform vec3 u_surfaceGrid;    // first sample XZ, inverse spacing
 uniform mat4 u_surfaceFilm, u_surfacePores, u_surfaceDust, u_surfaceMoss;
 uniform vec4 u_surfaceRoof;    // first sample XZ, inverse spacing, enabled
 uniform mat4 u_surfaceHeights;
+uniform mat4 u_surfaceCatchment; // change in water and snow relative to open ground
 uniform vec4 u_surfaceResponse; // retention, darkening, roughness delta, drying rate
 uniform mat4 u_surfaceGround;   // rock, soil, grass, sand
 uniform int u_retentionMask;
@@ -22,6 +23,28 @@ float surfaceCoverage(vec2 cell) {
     return smoothstep(-1.0, 0.0, min(edge.x, edge.y));
 }
 
+// X is sky access through solid roofs. Y is collection near the ground:
+// negative adjustments under crowns, positive adjustments in depressions.
+vec2 surfacePrecipitation(vec3 position) {
+    if (u_surfaceRoof.w <= 0.0) return vec2(1.0);
+    vec2 cell = (position.xz - u_surfaceRoof.xy) * u_surfaceRoof.z;
+    float coverage = surfaceCoverage(cell);
+    float overhead = surfaceSample(u_surfaceHeights, cell) - position.y;
+    float sky = 1.0 - coverage * smoothstep(0.4, 1.5, overhead);
+    float ground = 1.0 - smoothstep(0.5, 2.5, -overhead);
+    float collection = surfaceSample(u_surfaceCatchment, cell) * coverage * ground;
+    return vec2(sky, 1.0 + collection);
+}
+
+float surfaceSky(vec3 position) {
+    return surfacePrecipitation(position).x;
+}
+
+float localSnowCover(float cover, vec3 position, float up) {
+    vec2 exposure = surfacePrecipitation(position);
+    return clamp(cover * exposure.y, 0.0, 1.0) * exposure.x * clamp(up, 0.0, 1.0);
+}
+
 void applySurfaceWeather(inout vec4 material, vec3 position, float up, float ao,
                          vec4 response, float mask, bool terrain) {
     vec4 history = u_surfaceHistory;
@@ -33,12 +56,9 @@ void applySurfaceWeather(inout vec4 material, vec3 position, float up, float ao,
     }
     if (all(equal(history, vec4(0.0))) || up < -0.25) return;
 
-    float sky = 1.0;
-    if (u_surfaceRoof.w > 0.0) {
-        vec2 cell = (position.xz - u_surfaceRoof.xy) * u_surfaceRoof.z;
-        float overhead = surfaceSample(u_surfaceHeights, cell) - position.y;
-        sky -= surfaceCoverage(cell) * smoothstep(0.4, 1.5, overhead);
-    }
+    vec2 exposure = surfacePrecipitation(position);
+    float sky = exposure.x;
+    history.xy = min(history.xy * exposure.y, vec2(1.0));
     float exposed = sky * clamp(ao, 0.0, 1.0);
     float top = clamp(up, 0.0, 1.0);
     float facing = smoothstep(-0.25, 0.0, up);

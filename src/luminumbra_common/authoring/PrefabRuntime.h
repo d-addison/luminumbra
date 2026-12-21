@@ -74,6 +74,10 @@ public:
     const std::string& manifest_sha256() const {
         return m_manifest_sha256;
     }
+    // Pinned bytes for Vignette::Load after the matching variation kit is admitted.
+    const std::string& vignette_json() const {
+        return m_vignette_json;
+    }
     const std::vector<PrefabNode>& nodes() const {
         return m_nodes;
     }
@@ -83,6 +87,7 @@ private:
     std::string m_asset_id;
     std::string m_generation_id;
     std::string m_manifest_sha256;
+    std::string m_vignette_json;
     std::vector<PrefabNode> m_nodes; // Parent before child; independent of descriptor order.
 };
 

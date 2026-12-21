@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,48 @@ from fixtures.make_fixtures import make_document, write_glb
 
 def identity(path):
     return {"size": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+class SkinReadbackTest(unittest.TestCase):
+    def test_compact_skin_palettes(self):
+        # Independent wire fixture with one joint, three vertices per level.
+        header = struct.pack("<4s4I4f", b"LMS2", 2, 3, 3, 1, 0, 0, 0, 1)
+        vertex = struct.pack("<8f8B", *([0] * 12), 255, 0, 0, 0)
+        geometry = vertex * 3 + struct.pack("<3I", 0, 1, 2)
+        identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        joint = struct.pack("<Ii26f", 1, -1, *identity, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1)
+        base = header + geometry + joint + struct.pack("<2I", 0, 4)
+        level = struct.pack("<4I", 1, 3, 3, 0) + geometry
+        data = base + level * 3
+        self.assertEqual(parts.mesh_info(data)["body"], {"role": "player", "triangles": [1] * 4})
+        for damaged in (data[:-1], data + b"x", base + level * 2,
+                        base + level * 2 + struct.pack("<4I", 1, 3, 3, 1) + geometry,
+                        data[:-16] + bytes([128, 127, 0, 0]) + data[-12:]):
+            with self.assertRaises(ValueError):
+                parts.mesh_info(damaged)
+
+        # A morph body keeps the complete v2 chain ahead of the shared target table.
+        prefix = data[:4] + struct.pack("<I", 3) + data[8:]
+        table = struct.pack("<I64sf", 1, b"Jaw", 0.25)
+        deltas = struct.pack("<6f", 0.25, 0, 0, 0, 0, 0) * 3
+        body = prefix + table + deltas * 4
+        info = parts.mesh_info(body)
+        self.assertEqual(info["body"], parts.mesh_info(data)["body"])
+        self.assertEqual(info["morph"]["names"], ["Jaw"])
+        single = prefix[:len(header + geometry + joint)] + struct.pack("<2I", 0xffffffff, 1)
+        self.assertEqual(parts.mesh_info(single + table + deltas)["morph"], info["morph"])
+        for damaged in (prefix, body[:-1], body + b"x", data + table + deltas * 4,
+                        body[:-4] + struct.pack("<f", float("nan")),
+                        prefix[:-16] + bytes([128, 127, 0, 0]) + prefix[-12:] + table + deltas * 4):
+            with self.assertRaises(ValueError):
+                parts.mesh_info(damaged)
+        clip = struct.pack("<4sIIf5I4f", b"LANM", 3, 1, 1, info["morph"]["signature"],
+                           3, 2, 1, 2, 0, 1, 0.25, 0.75)
+        self.assertEqual(parts.clip_info(clip, [1], info["morph"])["version"], 3)
+        with self.assertRaises(ValueError):
+            parts.clip_info(clip, [1])
+        with self.assertRaises(ValueError):
+            parts.clip_info(clip[:-4] + struct.pack("<f", 2), [1], info["morph"])
 
 
 class AtlasCoverTest(unittest.TestCase):
@@ -248,6 +291,12 @@ class PartsLibraryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GLB pin mismatch far.glb"):
             parts.catalog(library)
 
+    def test_strict_admission_flags_legacy_species_before_processing(self):
+        with mock.patch("subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "3 to 5 variants"):
+                parts.admit(self.kit, self.source, "checker", "processor", strict=True)
+            run.assert_not_called()
+
     def test_unsupported_glb_is_refused_before_native_admission(self):
         (self.source / "near.glb").write_bytes(b"broken")
         with mock.patch("subprocess.run") as run:
@@ -307,6 +356,28 @@ class PartsLibraryTest(unittest.TestCase):
             path.write_bytes(damage)
             with self.assertRaisesRegex(ValueError, "KTX2 byte count or SHA-256 mismatch"):
                 parts.texture_counts(mesh)
+
+    def test_direct_payload_must_match_producer_even_with_consistent_index(self):
+        mesh = self.base / "part.lmesh"
+        sidecar = Path(f"{mesh}.0.ktx2")
+        sidecar.write_bytes(b"original")
+        binding = dict(material=0, role="normalTexture")
+        expected = [dict(binding, image=2, kind="normal", sha256=identity(sidecar)["sha256"],
+                         source_bytes=8)]
+        index = Path(f"{mesh}.textures.json")
+
+        def update():
+            row = dict(image=2, kind="normal", suffix=".0.ktx2", source_bytes=8, ktx2_bytes=8,
+                       rgba8_bytes=64, desktop_bytes=16, sha256=identity(sidecar)["sha256"])
+            index.write_text(json.dumps(dict(schema="luminumbra.kit_textures.v1", maps=[row],
+                                             bindings=[dict(binding, map=0)])), encoding="utf-8")
+
+        update()
+        self.assertEqual(parts.texture_counts(mesh, expected)["source_bytes"], 8)
+        sidecar.write_bytes(b"repacked")
+        update()
+        with self.assertRaisesRegex(ValueError, "direct BC"):
+            parts.texture_counts(mesh, expected)
 
     def test_successful_processor_must_emit_readable_mesh(self):
         def compile_mesh(command, **kwargs):
