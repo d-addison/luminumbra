@@ -46,6 +46,7 @@ struct Mesh;
 class TreeShadowCasterIndex;
 struct Canopy;
 struct CanopySource;
+struct LocalPrecipitation;
 
 class RenderResourceRegistry;
 
@@ -206,6 +207,7 @@ public:
     // palette.
     void bind_canopy(std::shared_ptr<const Canopy> tree);
     void bind_canopies(std::vector<std::shared_ptr<const Canopy>> trees);
+    void shelter_ground(LocalPrecipitation& local, glm::vec4 fallbackSphere) const;
     CanopySource canopy_source(const glm::vec3& camera, bool atlas) const;
     void register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh);
     [[nodiscard]] bool has_cached_mesh(const std::string& key) const;

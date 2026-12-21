@@ -182,7 +182,7 @@ body#main_menu {
 .settings-columns { display: flex; margin-top: 10dp; justify-content: space-between; }
 .settings-column { width: 47%; }
 #page_graphics .settings-column .settings-row {
-    display: block; min-height: 69dp; padding: 6dp 0 4dp;
+    display: block; min-height: 50dp; padding: 3dp 0 2dp;
     box-sizing: border-box; border-width: 0;
 }
 .settings-column label { margin-bottom: 4dp; }

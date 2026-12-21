@@ -15,7 +15,7 @@ struct RenderContext;
 namespace Rhi {
 class AsyncReadbackRing;
 
-// Shared by CPU placement, the nine-word scatter output and the instance stream.
+// Shared by CPU placement, the ten-word scatter output and the instance stream.
 #pragma pack(push, 1)
 struct FoliageInstance {
     float pos[3];
@@ -23,9 +23,10 @@ struct FoliageInstance {
     u8 color[4]; // Normalized RGBA, alpha is the sway weight.
     float sway[2];
     u16 phase, facing; // Half precision angles.
+    float rampIndex;   // one-based index into the seasonal tint palette
 };
 #pragma pack(pop)
-static_assert(sizeof(FoliageInstance) == 36);
+static_assert(sizeof(FoliageInstance) == 40);
 
 class FoliageBuffers {
 public:
@@ -94,6 +95,8 @@ struct FoliageDraw {
     std::optional<FoliageIndirect> indirect{};
     std::optional<FoliageFeedback> feedback{};
     const SurfaceWeatherFrame* surface_weather = nullptr;
+    float season_phase = 0;
+    std::span<const u32> packed_ramps{};
 };
 
 struct FoliageResult {

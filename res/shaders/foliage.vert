@@ -1,4 +1,5 @@
 #version 450 core
+#include "season_ramp.glsl"
 
 // ===========================================================================
 // instanced foliage scatter vertex stage.
@@ -21,13 +22,14 @@
 // Visibility comes from the camera frustum, distance fade, and scene depth.
 // Uphill and down-pitched terrain can occupy any part of the screen.
 //
-// Per-instance attributes come from the 36-byte FoliageInstance:
+// Per-instance attributes come from the 40-byte FoliageInstance:
 //   0: pos (vec3)        ground anchor (world)
 //   1: size (vec2)       half-width / height (world units)
 //   2: color (rgba8)     albedo tint (a = sway flag scale 0..1)
 //   3: sway (vec2)       per-instance raw wind input (world XZ)
 //   4: phase (f16)       per-instance sway phase offset (radians)
 //   5: facing (f16)      yaw of the card in the XZ plane (radians)
+//   6: rampIndex (f32)   one-based seasonal palette index
 // ===========================================================================
 
 layout (location = 0) in vec3  aPos;
@@ -36,6 +38,10 @@ layout (location = 2) in vec4  aColor;
 layout (location = 3) in vec2  aSway;
 layout (location = 4) in float aPhase;
 layout (location = 5) in float aFacing;
+layout (location = 6) in float aRampIndex;
+
+// Four keys packed per channel, matching SeasonRamp::Pack.
+uniform uvec3 u_seasonRamps[256];
 
 uniform mat4  u_view;
 uniform mat4  u_projection;
@@ -135,6 +141,12 @@ void main() {
 
     vs_out.texCoord = vec2(cornerX * 0.5 + 0.5, cornerY);
     vs_out.color = aColor;
+    if (aRampIndex >= 1.0 && aRampIndex <= 256.0) {
+        uvec3 keys = u_seasonRamps[int(aRampIndex) - 1];
+        mat4 ramp = transpose(mat4(unpackUnorm4x8(keys.r), unpackUnorm4x8(keys.g),
+                                   unpackUnorm4x8(keys.b), vec4(0.0)));
+        vs_out.color.rgb *= seasonTint(ramp, aPos.xz) * (255.0 / 64.0);
+    }
     vs_out.fade = fade;
     vs_out.heightT = cornerY;
     vs_out.worldPos = worldPos;

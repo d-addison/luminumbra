@@ -1057,6 +1057,8 @@ target_include_directories(octa_impostor_test PRIVATE
 
 target_link_libraries(octa_impostor_test PRIVATE
     gtest_main
+    glm
+    nlohmann_json
 )
 
 # the mixer/ducking envelope math. The header under test
@@ -1459,6 +1461,7 @@ add_executable(pass_context_test
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
     rendering/foliage_rebuild_test.cpp
     rendering/ground_cover_test.cpp
+    rendering/trace_field_test.cpp
     rendering/atlas_layers_test.cpp
     rendering/plant_bake_test.cpp
     rendering/plant_visual_test.cpp

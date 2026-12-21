@@ -509,7 +509,9 @@ class RegionAuthorityWiring(unittest.TestCase):
         for before, after in zip(ordered, ordered[1:]):
             self.assertLess(tail.index(before), tail.index(after))
         self.assertIn("if (m_regionFault) { return i + 1; } "
-                      "UpdateRegionalWaterFromSimulation();", tail)
+                      "MeasureTickSlotIf(RegionalWaterEnabled(), timing, "
+                      "&SimulationTickTiming::water_ms, "
+                      "[&] { UpdateRegionalWaterFromSimulation(); });", tail)
         self.assertEqual(tail.count("PublishRegionCompletedWork("), 1)
         consumers = function(session, "void GameSession::PublishRegionConsumers(")
         legacy = function(consumers, "if (!RegionalWaterEnabled())")

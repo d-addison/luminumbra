@@ -7,6 +7,7 @@
 #include "rendering/Camera.h"
 #include "rendering/FoliageGroundWork.h"
 #include "rendering/LandmarkVolumes.h"
+#include "rendering/LocalPrecipitation.h"
 #include "rendering/RenderContext.h"
 #include "rendering/Shader.h"
 
@@ -29,6 +30,54 @@ using Record = FoliagePass::InstanceRecord;
 using Column = FoliagePass::ChunkScatter;
 const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
 const auto palette = root / "data/common/foliage/scatter_set.json";
+
+TEST(GroundCoverTable, SeasonRampsPackOnlyOptedInCardsAndRejectInvalidKeys) {
+    using namespace Luminumbra::Rendering;
+    using Json = nlohmann::json;
+    auto doc = Json::parse(std::ifstream(palette));
+    auto& cards = doc.at("archetypes");
+    cards.erase(cards.begin() + 2, cards.end());
+    cards.front()["season_ramp"] = {{1, 1, 1}, {1, 1, 1}, {3, .75, .25}, {1, 1, 1}};
+    const auto cover = GroundCover::Compile(doc, nullptr, 0, {});
+    ASSERT_EQ(cover.cards.size(), 2u);
+    EXPECT_EQ(cover.cards.front().rampIndex, 1.f);
+    EXPECT_EQ(cover.cards.back().rampIndex, 0.f);
+    EXPECT_FALSE(cover.cards.back().seasonRamp);
+    EXPECT_EQ(cover.packedRamps,
+              (std::vector<std::uint32_t>{0x40c04040u, 0x40304040u, 0x40104040u}));
+    auto& keys = cards.front()["season_ramp"];
+    for (const Json& bad :
+         {Json{1, 1}, Json{1, 1, 1, 1}, Json{1, -1, 1}, Json{4, 0, 0}, Json{"1", 1, 1}}) {
+        keys.front() = bad;
+        EXPECT_THROW(GroundCover::Compile(doc, nullptr, 0, {}), std::invalid_argument);
+    }
+    keys.erase(keys.begin());
+    EXPECT_THROW(GroundCover::Compile(doc, nullptr, 0, {}), std::invalid_argument);
+}
+
+TEST(LocalPrecipitationTest, SlopesStayNeutralAndOverlappingCrownsFollowWorldCoordinates) {
+    using Luminumbra::Rendering::LocalPrecipitation;
+    const auto slope = [](float x, float z) {
+        return .25f * x - .5f * z;
+    };
+    LocalPrecipitation first;
+    first.Terrain({0, 0}, slope);
+    EXPECT_EQ(first.catchment, glm::mat4(0));
+    first.Shelter({1.5f, -10, 1.5f}, 2);
+    EXPECT_EQ(first.catchment, glm::mat4(0));
+    first.Shelter({1.5f, 5, 1.5f}, 2);
+    first.Shelter({1.5f, 5, 1.5f}, 1);
+    EXPECT_FLOAT_EQ(first.catchment[2][2], -.85f);
+    EXPECT_EQ(first.catchment[0][0], 0.f);
+
+    LocalPrecipitation moved;
+    moved.Terrain({3, -3}, slope);
+    moved.Shelter({1.5f, 5, 1.5f}, 1);
+    moved.Shelter({1.5f, 5, 1.5f}, 2);
+    for (int row = 0; row < 3; ++row)
+        for (int col = 1; col < 4; ++col)
+            EXPECT_EQ(first.catchment[row][col], moved.catchment[row + 1][col - 1]);
+}
 
 TEST(SpeciesPlacement, FixedSeedsChooseEveryPartUniformlyAndRepeatByteForByte) {
     using namespace Luminumbra::Rendering;
@@ -171,6 +220,7 @@ protected:
                 if (std::abs(r.size[0] / r.size[1] - a.half_width / a.height) < 1e-5f) {
                     EXPECT_TRUE(key.empty()) << "ambiguous fixture aspect";
                     key = a.name;
+                    EXPECT_EQ(r.rampIndex, a.rampIndex);
                 }
             }
             if (key.empty()) {
@@ -596,7 +646,7 @@ TEST_F(GroundCoverTest, SaturatedRingRespectsHardBudgetsAndDoesNotBackfillEvicti
         glDisable(GL_RASTERIZER_DISCARD);
         glDeleteFramebuffers(1, &fbo);
         ASSERT_EQ(glGetError(), GL_NO_ERROR);
-        EXPECT_EQ(sizeof(Record), 36u);
+        EXPECT_EQ(sizeof(Record), 40u);
         if (reference.empty())
             reference = records;
         ExpectSame(reference, records);
