@@ -67,6 +67,35 @@ class SweepGateTests(unittest.TestCase):
         self.assertEqual(vc.md(report), vc.md(legacy))
         self.strict(legacy, 0)
 
+    def test_model_detail_strict_gate_uses_integer_counts_for_each_camera_pass(self):
+        cells = self.sweep(names=("reference",), present=("reference",))
+        detail = dict(gbuffer=dict(lod_histogram=[0, 0, 0, 0, 8191], merged_proxies=1,
+                                   visible_instances=8192, submitted_triangles=8192 * 600),
+                      glass=dict(lod_histogram=[0, 0, 0, 1, 8], merged_proxies=1,
+                                 visible_instances=10, submitted_triangles=8000))
+        cells[0]["model_detail"] = detail
+
+        def analyze():
+            (self.root / "world-visual-sweep-manifest.json").write_text(
+                json.dumps({"cells": cells}), encoding="utf-8")
+            return vc.analyze(str(self.root))
+
+        reference = analyze()
+        self.strict(reference, 0)
+        self.assertEqual(reference, analyze())
+        detail["glass"]["submitted_triangles"] += 1
+        self.strict(analyze(), 1)
+        detail["glass"]["submitted_triangles"] -= 1
+        detail["gbuffer"].update(lod_histogram=[0, 0, 0, 8192, 0], merged_proxies=0,
+                                 submitted_triangles=8192 * 2400, over_budget=False)
+        forced = analyze()
+        self.assertEqual(forced["flag_counts"].get("TRIANGLES_PER_VISIBLE_INSTANCE"), 1)
+        self.assertEqual(forced["cells"][0]["metrics"]["model_detail_over_budget"], ["gbuffer"])
+        self.strict(forced, 1)
+        detail["gbuffer"]["visible_instances"] *= 3
+        with self.assertRaises(ValueError):
+            analyze()
+
     def test_missing_image_fails(self):
         self.sweep(present=("a",))
         report = vc.analyze(str(self.root))

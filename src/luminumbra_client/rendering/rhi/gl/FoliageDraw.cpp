@@ -50,9 +50,10 @@ bool feedback_layout(GLuint program) {
 }
 
 bool instance_layout(GLuint program) {
-    constexpr std::array names{"aPos", "aSize", "aColor", "aSway", "aPhase", "aFacing"};
-    constexpr std::array<GLint, 6> types{
-        GL_FLOAT_VEC3, GL_FLOAT_VEC2, GL_FLOAT_VEC4, GL_FLOAT_VEC2, GL_FLOAT, GL_FLOAT};
+    constexpr auto names = std::to_array<const char*>(
+        {"aPos", "aSize", "aColor", "aSway", "aPhase", "aFacing", "aRampIndex"});
+    constexpr auto types = std::to_array<GLint>(
+        {GL_FLOAT_VEC3, GL_FLOAT_VEC2, GL_FLOAT_VEC4, GL_FLOAT_VEC2, GL_FLOAT, GL_FLOAT, GL_FLOAT});
     constexpr GLenum properties[]{GL_LOCATION, GL_TYPE, GL_ARRAY_SIZE};
     for (std::size_t i = 0; i < names.size(); ++i) {
         const auto index = glGetProgramResourceIndex(program, GL_PROGRAM_INPUT, names[i]);
@@ -75,6 +76,8 @@ struct Bindings {
         int projection = -1;
         int camera_pos = -1;
         int time = -1;
+        int season_phase = -1;
+        int season_ramps = -1;
         int sway_amplitude = -1;
         int sway_speed = -1;
         int fade_start = -1;
@@ -99,6 +102,7 @@ struct Bindings {
         int surface_ground = -1;
         int surface_roof = -1;
         int surface_heights = -1;
+        int surface_catchment = -1;
         int surface_film = -1;
         int surface_pores = -1;
         int surface_dust = -1;
@@ -118,6 +122,8 @@ struct Bindings {
             .projection = glGetUniformLocation(program, "u_projection"),
             .camera_pos = glGetUniformLocation(program, "u_cameraPos"),
             .time = glGetUniformLocation(program, "u_time"),
+            .season_phase = glGetUniformLocation(program, "u_seasonPhase"),
+            .season_ramps = glGetUniformLocation(program, "u_seasonRamps[0]"),
             .sway_amplitude = glGetUniformLocation(program, "u_swayAmplitude"),
             .sway_speed = glGetUniformLocation(program, "u_swaySpeed"),
             .fade_start = glGetUniformLocation(program, "u_fadeStart"),
@@ -142,6 +148,7 @@ struct Bindings {
             .surface_ground = glGetUniformLocation(program, "u_surfaceGround"),
             .surface_roof = glGetUniformLocation(program, "u_surfaceRoof"),
             .surface_heights = glGetUniformLocation(program, "u_surfaceHeights"),
+            .surface_catchment = glGetUniformLocation(program, "u_surfaceCatchment"),
             .surface_film = glGetUniformLocation(program, "u_surfaceFilm"),
             .surface_pores = glGetUniformLocation(program, "u_surfacePores"),
             .surface_dust = glGetUniformLocation(program, "u_surfaceDust"),
@@ -156,6 +163,11 @@ struct Bindings {
             m_draw_uniforms.projection, 1, GL_FALSE, glm::value_ptr(draw.projection));
         glUniform3fv(m_draw_uniforms.camera_pos, 1, glm::value_ptr(draw.camera));
         glUniform1f(m_draw_uniforms.time, draw.time);
+        glUniform1f(m_draw_uniforms.season_phase, draw.season_phase);
+        if (!draw.packed_ramps.empty())
+            glUniform3uiv(m_draw_uniforms.season_ramps,
+                          static_cast<GLsizei>(draw.packed_ramps.size() / 3),
+                          draw.packed_ramps.data());
         glUniform1f(m_draw_uniforms.sway_amplitude, draw.sway_amplitude);
         glUniform1f(m_draw_uniforms.sway_speed, draw.sway_speed);
         glUniform1f(m_draw_uniforms.fade_start, draw.fade_start);
@@ -190,9 +202,15 @@ struct Bindings {
             glUniform4fv(m_draw_uniforms.surface_response, 1, glm::value_ptr(profile));
             glUniformMatrix4fv(
                 m_draw_uniforms.surface_ground, 1, GL_FALSE, glm::value_ptr(surface->ground));
-            glUniform4fv(m_draw_uniforms.surface_roof, 1, glm::value_ptr(surface->roof));
-            glUniformMatrix4fv(
-                m_draw_uniforms.surface_heights, 1, GL_FALSE, glm::value_ptr(surface->heights));
+            glUniform4fv(m_draw_uniforms.surface_roof, 1, glm::value_ptr(surface->local.roof));
+            glUniformMatrix4fv(m_draw_uniforms.surface_heights,
+                               1,
+                               GL_FALSE,
+                               glm::value_ptr(surface->local.heights));
+            glUniformMatrix4fv(m_draw_uniforms.surface_catchment,
+                               1,
+                               GL_FALSE,
+                               glm::value_ptr(surface->local.catchment));
             if (surface->grid.z > 0) {
                 glUniformMatrix4fv(
                     m_draw_uniforms.surface_film, 1, GL_FALSE, glm::value_ptr(surface->film));
@@ -409,6 +427,7 @@ void FoliageBuffers::init() {
     attribute(3, 2, GL_FLOAT, offsetof(FoliageInstance, sway));
     attribute(4, 1, GL_HALF_FLOAT, offsetof(FoliageInstance, phase));
     attribute(5, 1, GL_HALF_FLOAT, offsetof(FoliageInstance, facing));
+    attribute(6, 1, GL_FLOAT, offsetof(FoliageInstance, rampIndex));
     glBindVertexBuffer(0, storage->buffers.front(), 0, sizeof(FoliageInstance));
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -463,7 +482,8 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
     const auto target = Resources::name(draw.resources, draw.inputs.scene.target);
     const auto program = program_name(draw.program);
     if (!storage || !program || !draw.instance_limit ||
-        draw.instance_limit > FoliageBuffers::capacity || !valid_target(draw, target))
+        draw.instance_limit > FoliageBuffers::capacity || draw.packed_ramps.size() > 256 * 3 ||
+        draw.packed_ramps.size() % 3 != 0 || !valid_target(draw, target))
         return {};
 
     GLuint stream = 0, command = 0;

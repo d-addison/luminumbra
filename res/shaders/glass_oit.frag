@@ -24,7 +24,9 @@ uniform sampler2D u_opaqueScene; // lighting.opaque_color (the pre-water snapsho
 uniform vec2 u_screenSize;
 uniform vec3 u_cameraPos;
 uniform bool u_mesh;
-uniform bool u_runtimeMesh; // Standalone LMS4 records supply factors without bound GLB maps.
+uniform bool u_runtimeBase;
+uniform bool u_runtimeEmission;
+uniform bool u_runtimeMesh; // Standalone LMS4 maps use baked UVs.
 uniform sampler2D u_baseColor;
 uniform sampler2D u_emissive;
 uniform vec4 u_baseFactor;
@@ -121,6 +123,9 @@ void main() {
         if (!u_runtimeMesh) {
             base *= texture(u_baseColor, (u_uv[0] * vec3(vUv, 1.0)).xy);
             emission *= texture(u_emissive, (u_uv[4] * vec3(vUv, 1.0)).xy).rgb;
+        } else {
+            if (u_runtimeBase) base *= texture(u_baseColor, vUv);
+            if (u_runtimeEmission) emission *= texture(u_emissive, vUv).rgb;
         }
         alpha = base.a;
         if (alpha <= 0.0) discard;

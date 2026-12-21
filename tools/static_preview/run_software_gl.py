@@ -30,6 +30,7 @@ EXPECTED_CASES = frozenset({
         "PolishedConductorRetainsSharpReflection",
         "BrushedConductorHighlightFollowsUvRotation",
         "FinishTagsPreserveModerateGlowAcrossTheBloomThreshold",
+        "EmissionProfileDrivesHdrInDarknessWithoutStackingSourceStrength",
         "MaskedHdrTileBloomsAcrossTheUnlitEdge",
         "SubsurfaceSphereWrapsTheTerminatorAndTransmitsTintedBacklight",
         "OrthographicSpecularUsesParallelRaysAndPerspectiveRestoresPointEye",
@@ -59,6 +60,8 @@ EXPECTED_CASES = frozenset({
 SHADER_CASES = frozenset({("ShaderScene", name) for name in (
     "MaterialLinearReferenceAndOcclusionBlend", "TreeImpostorAtlasCutout",
     "NightSkyHorizonAndRadialStars", "DuskSkyAzimuthContinuity", "TerrainMaterialTransition",
+    "BirchAndPineTurnByStandAndKeepUnrampedCardsUnchanged",
+    "CanopyReducesCoveredSnowTexelsAndHollowsCollectWater",
     "GrassHasSeparatedBladesAndClutterHasCutoutCorners")} | {
         ("HdrScene", name) for name in ("GlossyMetalVarianceAgainstSixteenSamples",
                                         "IndirectSpecularUsesViewDependentOcclusion",

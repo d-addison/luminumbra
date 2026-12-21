@@ -58,6 +58,24 @@ nlohmann::json SmokeRunJson(const SmokeRunResult& run) {
              {"saved", run.shutdown_save.saved},
          }},
     };
+    const auto& timing = run.ticks.timing;
+    if (timing.ticks != 0) {
+        // Per completed tick. The terminal checkpoint is amortized separately
+        // because wall_seconds ends before capture. Retries fall under other.
+        const auto ticks = static_cast<double>(timing.ticks);
+        result["tick_subsystem_ms"] = {
+            {"physics", timing.physics_ms / ticks},
+            {"simulation", timing.simulation_ms / ticks},
+            {"body_step", timing.body_step_ms / ticks},
+            {"terrain", timing.terrain_ms / ticks},
+            {"water", timing.water_ms / ticks},
+            {"activation", timing.activation_ms / ticks},
+            {"replication", timing.replication_ms / ticks},
+            {"autosave", timing.autosave_ms / ticks},
+            {"other", timing.OtherMs(run.ticks.wall_seconds * 1000.0) / ticks},
+            {"replay_checkpoint", timing.replay_checkpoint_ms / ticks},
+        };
+    }
     if (run.region_ledger) {
         const auto& ledger = *run.region_ledger;
         result["region_ledger"] = {{"tick", ledger.tick},
@@ -189,6 +207,10 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
         {"passed", passed},
     };
 
+    if (first.ticks.timing.ticks != 0) {
+        LUMINUMBRA_CORE_INFO("Server mean ms/tick (terminal checkpoint amortized separately) {}",
+                             artifact.at("runs").at(0).at("tick_subsystem_ms").dump());
+    }
     // main-thread streaming-wait latency (the cost the activation queue activation queue
     // targets). Wall-clock observability — never feeds world_hash.
     artifact["main_wait_ms"] = {

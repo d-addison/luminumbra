@@ -12,6 +12,7 @@
 // identical scheduling sequence and converge to the same world_hash. The
 // HeadlessServerTick gate asserts that equality.
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -203,7 +204,45 @@ struct ServerWorldRunnerConfig {
     std::optional<ServerBodyPlan> body_plan;
 };
 
+// Exclusive host-thread totals. Simulation and streaming contain narrower
+// intervals. Subtract these at the point of observation, once per tick.
+struct ServerTickTiming {
+    std::uint64_t ticks = 0;
+    double physics_ms = 0.0;
+    double simulation_ms = 0.0;
+    double body_step_ms = 0.0;
+    double terrain_ms = 0.0;
+    double water_ms = 0.0;
+    double activation_ms = 0.0;
+    double replication_ms = 0.0;
+    double autosave_ms = 0.0;
+    // Smoke captures one combined checkpoint after the timed loop.
+    double replay_checkpoint_ms = 0.0;
+
+    void AddSimulation(double elapsed_ms, const world::SimulationTickTiming& nested) {
+        physics_ms += nested.physics_ms;
+        body_step_ms += nested.body_step_ms;
+        water_ms += nested.water_ms;
+        simulation_ms +=
+            std::max(0.0, elapsed_ms - nested.physics_ms - nested.body_step_ms - nested.water_ms);
+    }
+
+    void AddStreaming(double update_ms, double water_update_ms, double wait_ms, double sync_ms) {
+        const double water = std::clamp(water_update_ms, 0.0, update_ms);
+        terrain_ms += update_ms - water;
+        water_ms += water + sync_ms;
+        activation_ms += wait_ms;
+    }
+
+    [[nodiscard]] double OtherMs(double wall_ms) const {
+        return std::max(0.0,
+                        wall_ms - physics_ms - simulation_ms - body_step_ms - terrain_ms -
+                            water_ms - activation_ms - replication_ms - autosave_ms);
+    }
+};
+
 struct ServerTickReport {
+    ServerTickTiming timing;
     std::optional<RegionalCadenceDiagnostics> regional_cadence;
     std::uint64_t ticks_executed = 0;
     std::uint64_t frames_executed = 0;
@@ -337,7 +376,8 @@ public:
     // minimal. out_world_hash and out_sub are filled together and are exactly the
     // values the separate calls would produce.
     void ComputeWorldHashAndSubHashes(std::string& out_world_hash,
-                                      Persistence::WorldStreamingStateSubHashes& out_sub);
+                                      Persistence::WorldStreamingStateSubHashes& out_sub,
+                                      ServerTickTiming* timing = nullptr);
 
     //  heavy oracle support: persists the COMPLETE in-memory streamed-
     // chunk snapshot via WorldSaveService::save_world, regardless of the voxel
@@ -458,7 +498,7 @@ private:
     bool PrepareBodyPlan();
     bool SpawnBody(const World::PlayerAvatar& avatar);
     const ServerAvatarOwner* ClientOwner(std::uint32_t client_id) const;
-    bool CommitBodies(std::uint64_t tick);
+    bool CommitBodies(std::uint64_t tick, ServerTickTiming& timing);
     Net::ReplicationServer m_replication;
     Net::BodyWireIdentity m_bodyIdentity;
     std::uint64_t m_snapshotTick = 0;
@@ -471,7 +511,7 @@ private:
     std::size_t m_ownerAnchorVisits = 0;
     Vec3 m_ownerOrigin{};
     Vec3 m_ownerAnchor{};
-    std::vector<Vec3> m_ownerStreamingAnchors;
+    std::vector<Vec3> m_streamingAnchors;
     Luminumbra::JobSystem m_jobSystem;
     std::unique_ptr<world::GameSession> m_session;
     // Selected once at boot from fixed seam candidates; never follows presentation.

@@ -113,6 +113,7 @@ class GlassOitPass;
 class FroxelPass;
 class LuminanceMeterPass;
 struct ScentFieldRenderMirror;
+class TraceFieldRenderMirror;
 } // namespace Luminumbra::Rendering
 
 namespace Luminumbra::Rendering {
@@ -276,6 +277,7 @@ public:
 
     struct RenderPassFrameStats {
         HeldItemStats held_items{};
+        ModelDetailFrame model_detail;
         size_t snapshot_count = 0;
         size_t culling_hierarchy_rebuilds = 0;
         size_t culling_hierarchy_chunks = 0;
@@ -1224,6 +1226,7 @@ public:
     // push the one-way scent snapshot for the pheromone ground decal.
     // Defined in the.cpp (GroundDecalPass is forward-declared here). Render-only.
     void UpdateScentDecals(const ScentFieldRenderMirror& mirror);
+    void UpdateGroundTraces(const TraceFieldRenderMirror& mirror);
     // Render-only instanced box decals (docs/decals.md, {#decals}). The caller derives the
     // instances from retained part state each frame; nothing here is saved or replicated.
     // Defined in the .cpp (DecalBoxPass is forward-declared here). An empty list, or a quality of
