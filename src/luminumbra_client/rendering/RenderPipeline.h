@@ -289,6 +289,10 @@ public:
         // Skinned (animated) meshes drawn in the G-buffer pass.
         size_t skinned_draws = 0;
         size_t skinned_indices_drawn = 0;
+        // Camera submissions, including atlas quads and runtime glass.
+        size_t static_prop_draws = 0;
+        size_t static_prop_glass_draws = 0; // Forward subset of static_prop_draws.
+        std::uint64_t static_prop_triangles = 0;
         size_t authored_draws = 0;
         size_t authored_indices_drawn = 0;
         std::array<size_t, ShadowMap::CASCADE_COUNT> shadow_cascade_visible_chunks{};
@@ -598,6 +602,12 @@ public:
     // camera may already have moved when CLI capture runs after rendering.
     const FarReplayCamera* capture_camera() const {
         return m_frame_prepared.valid ? &m_frame_prepared.replay_camera : nullptr;
+    }
+    void set_lod_crossfade_all(bool enabled) {
+        m_lod_crossfade_all = enabled;
+    }
+    bool lod_crossfade_all() const {
+        return m_lod_crossfade_all;
     }
     void set_taau_enabled(bool e);
     bool taau_enabled() const {
@@ -1624,6 +1634,7 @@ private:
     bool resize_graphics_targets(float scale, u32 shadow_resolution);
     float m_render_scale = 1.0f;
     LodPolicy m_lod_policy{};
+    bool m_lod_crossfade_all = false;
     luminumbra::core::UiBlurQuality m_ui_blur = luminumbra::core::UiBlurQuality::Full;
     u32 m_internal_width = 0;
     u32 m_internal_height = 0;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../LodFade.h"
 #include "../StaticPropSpatialIndex.h"
 #include "../UploadBudget.h"
 #include "../rhi/GBufferDraw.h"
@@ -89,6 +90,12 @@ public:
     }
     void plan_held_shadows(std::span<const bool> active, std::span<const glm::mat4> matrices);
     void draw_held_casters(Shader& caster, const ShadowCasterView& view);
+    std::size_t prop_glass_draws() const {
+        return m_propGlassDraws;
+    }
+    std::uint64_t prop_glass_triangles() const {
+        return m_propGlassTriangles;
+    }
     std::uint64_t held_glass_triangles() const {
         return m_heldGlassTriangles;
     }
@@ -288,7 +295,14 @@ private:
         std::vector<ImpostorInstance> instances;
         StaticPropStreamSelection selection;
         int material = 0;
+        int fade = 0;
     };
+    struct SkinHistory {
+        const Mesh* mesh = nullptr;
+        LodFade fade;
+    };
+    std::unordered_map<entt::entity, SkinHistory> m_skinFades;
+    std::uint64_t m_lodFrame = 0;
     std::vector<ImpostorBatch> m_impostorBatches{1};
     Rhi::JointPalette m_palette;
     entt::entity m_bodyOwner = entt::null;
@@ -323,6 +337,7 @@ private:
         const Canopy* canopy = nullptr; // Owned by m_canopies for the lifetime of the cache.
         const std::optional<MeshLodChain>* lodChain = nullptr;
         mutable int previousLod = -1;
+        mutable LodFade fade{};
         std::size_t heldSlot = SIZE_MAX;
         bool authoredTree = false;
         bool impostorTree = false;
@@ -343,6 +358,8 @@ private:
     std::vector<HeldItemDraw> m_heldMain;
     std::vector<HeldItemDraw> m_heldShadows;
     HeldItemStats m_heldStats;
+    std::size_t m_propGlassDraws = 0;
+    std::uint64_t m_propGlassTriangles = 0;
     std::uint64_t m_heldGlassTriangles = 0;
     bool m_heldDirty = true;
     bool m_heldPlanned = false;
@@ -357,6 +374,7 @@ private:
     std::uint64_t m_staticPropIndexGeneration = 0;
     // Compare bits so a repeated unknown (NaN) atlas bound does not rebuild every frame.
     std::array<std::uint32_t, 4> m_staticPropImpostorBounds{};
+    bool m_allLodBounds = false;
     // One streamed-chunk lookup per anchor chunk per frame, shared by every prop in
     // it. Chunks without terrain authority resolve to null and skip the SDF read.
     // References are dropped after the prop loop, so no chunk outlives a frame here.
@@ -393,6 +411,7 @@ private:
         bool active = false;    // appeared this frame
         float windStrength = 1; // authored material lane, shared with shadows
         int canopyLevel = 0;
+        int fade = 0;
         bool held = false;
     };
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;

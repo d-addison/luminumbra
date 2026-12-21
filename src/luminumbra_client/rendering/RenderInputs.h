@@ -99,6 +99,8 @@ struct GBufferDrawStats {
     std::size_t skinned_draws = 0;          // call site: '+=' (skinned_draws)
     std::size_t skinned_indices = 0;        // call site: '+=' (skinned_indices_drawn)
     std::uint64_t far_water_indices = 0;    // actual combined G-buffer submission
+    std::size_t static_prop_draws = 0;
+    std::uint64_t static_prop_triangles = 0;
     std::size_t authored_draws = 0;
     std::size_t authored_indices = 0;
     HeldItemStats held_items{};

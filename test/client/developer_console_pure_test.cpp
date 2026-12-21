@@ -328,6 +328,18 @@ TEST(GameplayBindingCapture, ReleasesRepeatsAndEscapePreserveBindingSemantics) {
     EXPECT_EQ(pendingAction, -1);
 }
 
+TEST_F(ConsoleFixture, LodCrossfadeRequiresExplicitBoolean) {
+    EXPECT_FALSE(console.Submit("render lod-crossfade-all yes").success);
+    EXPECT_EQ(effects, 0);
+    for (const bool enabled : {true, false}) {
+        const std::string value = enabled ? "true" : "false";
+        ASSERT_TRUE(console.Submit("render lod-crossfade-all " + value).success);
+        EXPECT_EQ(last_effect, "render lod-crossfade-all");
+        ASSERT_EQ(last_arguments.size(), 1u);
+        EXPECT_EQ(std::get<bool>(last_arguments.front()), enabled);
+    }
+}
+
 TEST_F(ConsoleFixture, InvalidTypedCommandsHaveNoEffects) {
     for (const std::string line : {"unknown",
                                    "time scale",

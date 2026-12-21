@@ -5713,7 +5713,11 @@ TEST(PassContext, LuminanceMeterPrewarmCompileFailureLeavesNoProgramAndCanRetry)
 }
 
 const std::vector<std::string> kGlassShaderFiles = {
-    "glass_oit.vert", "glass_oit.frag", "volumetric_lighting.vert", "glass_oit_resolve.frag"};
+    "glass_oit.vert",
+    "glass_oit.frag",
+    "lod_fade.glsl",
+    "volumetric_lighting.vert",
+    "glass_oit_resolve.frag"};
 
 // The accumulation fragment shader with u_opaqueScene declared as a cube sampler: it still
 // compiles and links, but the pass adopts that sampler as a 2D texture, so layout

@@ -1598,6 +1598,8 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
                                    m_taau_jitter_ndc);
+    ctx.temporal_resolve = m_taau_enabled;
+    ctx.lod_crossfade_all = m_lod_crossfade_all;
     ctx.lod_view = LodView::FromProjection(static_cast<float>(m_screen_height),
                                            m_frame_prepared.projection[1][1],
                                            m_lod_policy,
@@ -2439,6 +2441,8 @@ void RenderPipeline::refresh_render_pass_metadata() {
         m_gbuffer_pass->gbuffer().authored_texture != 0,
         {m_last_render_pass_stats.shadow_draws,
          m_last_render_pass_stats.terrain_draws + m_last_render_pass_stats.far_region_draws +
+             m_last_render_pass_stats.static_prop_draws -
+             m_last_render_pass_stats.static_prop_glass_draws +
              m_last_render_pass_stats.skinned_draws + m_last_render_pass_stats.authored_draws,
          m_last_render_pass_stats.ssao_draws,
          m_last_render_pass_stats.ssao_blur_draws,
@@ -3999,6 +4003,8 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         m_last_render_pass_stats.far_indices_drawn += gstats.far_indices;
         m_last_render_pass_stats.skinned_draws += gstats.skinned_draws;
         m_last_render_pass_stats.skinned_indices_drawn += gstats.skinned_indices;
+        m_last_render_pass_stats.static_prop_draws += gstats.static_prop_draws;
+        m_last_render_pass_stats.static_prop_triangles += gstats.static_prop_triangles;
         m_last_render_pass_stats.authored_draws += gstats.authored_draws;
         m_last_render_pass_stats.authored_indices_drawn += gstats.authored_indices;
     }
@@ -4416,6 +4422,9 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
         reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
     if (m_glass_oit_pass->accumulated()) {
+        m_last_render_pass_stats.static_prop_draws += m_gbuffer_pass->prop_glass_draws();
+        m_last_render_pass_stats.static_prop_glass_draws += m_gbuffer_pass->prop_glass_draws();
+        m_last_render_pass_stats.static_prop_triangles += m_gbuffer_pass->prop_glass_triangles();
         m_last_render_pass_stats.held_items.main_triangles +=
             m_gbuffer_pass->held_glass_triangles();
     }
