@@ -1,6 +1,7 @@
 #include "EcotopeGraph.h"
 
 #include "../authoring/KitJson.h"
+#include "../core/JsonCompare.h"
 #include "../props/PropCodec.h"
 
 #include <algorithm>
@@ -626,7 +627,8 @@ EcotopeGraph EcotopeGraph::FromJson(std::string_view json) try {
     const auto document = Parse(json);
     FieldsOptional(
         document, {"schema", "id", "kit_id", "tier", "ecotopes", "nodes", "edges"}, {"layout"});
-    Require(document.at("schema") == kGraphSchema, "unsupported ecotope graph schema");
+    Require(Luminumbra::Core::JsonEquals(document.at("schema"), kGraphSchema),
+            "unsupported ecotope graph schema");
     EcotopeGraph graph;
     graph.id = Id(document, "id");
     graph.kitId = Id(document, "kit_id");
@@ -672,7 +674,8 @@ EcotopeGraph EcotopeGraph::FromEcotopeJson(std::string_view irJson) try {
     Require(irJson.size() <= 64 * 1024, "ecotope file exceeds 64 KiB");
     const auto document = Parse(irJson);
     Fields(document, {"schema", "kit_id", "id", "tier", "ecotopes"});
-    Require(document.at("schema") == kIrSchema, "unsupported ecotope schema");
+    Require(Luminumbra::Core::JsonEquals(document.at("schema"), kIrSchema),
+            "unsupported ecotope schema");
     EcotopeGraph graph;
     graph.id = Id(document, "id");
     graph.kitId = Id(document, "kit_id");

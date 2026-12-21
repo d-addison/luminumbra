@@ -2,7 +2,7 @@
 """Generate or verify the offline audio loudness and spectral reference fixture.
 
 Mirrors the pure C++20 DSP pipeline in
-src/luminumbra_client/audio/OfflineAudioRegression.cpp bit-for-bit using IEEE-754
+test/audio/OfflineAudioRegression.cpp bit-for-bit using IEEE-754
 double and float32 operations so reference fixtures can be verified offline
 without hardware audio devices. Overwriting an existing fixture is refused
 unless both --confirm-reviewed and a non-empty --reason are supplied.

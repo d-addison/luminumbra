@@ -15,7 +15,7 @@
 // --confirm-reviewed and a non-empty --reason are supplied.
 
 #include "../support/UniqueTempPath.h"
-#include "audio/OfflineAudioRegression.h"
+#include "OfflineAudioRegression.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>

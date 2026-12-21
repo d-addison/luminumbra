@@ -1144,7 +1144,7 @@ luminumbra_configure_first_party_target(soundscape_test)
 # Pure C++20 DSP + EnvironmentalAudioModel + MixerModel (no audio device, no GL).
 add_executable(audio_loudness_spectral_regression_test
     audio/audio_loudness_spectral_regression_test.cpp
-    ../src/luminumbra_client/audio/OfflineAudioRegression.cpp
+    audio/OfflineAudioRegression.cpp
 )
 target_include_directories(audio_loudness_spectral_regression_test PRIVATE
     ../src
