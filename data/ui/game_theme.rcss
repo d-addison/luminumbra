@@ -181,10 +181,12 @@ body#main_menu {
 #graphics_hardware, #graphics_status, #graphics_state { font-size: 0.875rem; color: $muted; }
 .settings-columns { display: flex; margin-top: 10dp; justify-content: space-between; }
 .settings-column { width: 47%; }
+#page_graphics .settings-columns { margin-top: 4dp; }
 #page_graphics .settings-column .settings-row {
-    display: block; min-height: 50dp; padding: 3dp 0 2dp;
+    display: block; min-height: 36dp; padding: 0;
     box-sizing: border-box; border-width: 0;
 }
+#page_graphics .settings-column label { margin-bottom: 1dp; }
 .settings-column label { margin-bottom: 4dp; }
 #settings_body .settings-column select, #settings_body .settings-column input.settings-slider { width: 100%; }
 #settings_body .settings-column .settings-value { float: right; }
