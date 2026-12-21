@@ -1365,7 +1365,7 @@ class CTestShardTests(unittest.TestCase):
 
     def test_every_profile_partitions_into_its_planned_count_of_nonempty_shards(self):
         # ASan runs five shards so the worst shard's test phase leaves the 90-minute job limit headroom.
-        self.assertEqual(LIVE_SHARD_COUNTS, {"asan": 5, "gcc": 3, "msvc": 2, "ucrt64": 2})
+        self.assertEqual(LIVE_SHARD_COUNTS, {"asan": 8, "gcc": 3, "msvc": 2, "ucrt64": 2})
         self.use_live_asan_width()
         for profile in shards.PROFILES:
             tests = self.policy_roster(profile)
