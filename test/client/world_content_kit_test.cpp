@@ -662,8 +662,8 @@ TEST_F(PropKitTest, KeepsDetailMetadataWithTheAuthoredLevels) {
 TEST(KitLodTest, LockBorderPreservesTheModularJoin) {
     // Vertex 1 subdivides the bottom edge of a tile where two neighbours meet.
     // Removing it costs zero geometric error but creates a T-junction.
-    constexpr std::array<float, 15> positions{0, 0, 0, 1, 0, 0, 2, 0, 0, 2, 1, 0, 0, 1, 0};
-    constexpr std::array<unsigned, 9> faces{0, 1, 4, 1, 3, 4, 1, 2, 3};
+    constexpr auto positions = std::to_array<float>({0, 0, 0, 1, 0, 0, 2, 0, 0, 2, 1, 0, 0, 1, 0});
+    constexpr auto faces = std::to_array<unsigned>({0, 1, 4, 1, 3, 4, 1, 2, 3});
     const auto preservesJoin = [&](unsigned options) {
         std::array<unsigned, faces.size()> result{};
         const auto count = meshopt_simplify(result.data(),
