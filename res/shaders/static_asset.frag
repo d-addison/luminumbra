@@ -177,13 +177,14 @@ void main() {
     vec3 variation = propWear(u_propVariation, u_propStory);
     tintProp(variation, albedo);
     propStamps(rawUv, u_propStory, u_propMarks, albedo, roughness);
-    if (u_wearActive != 0) {
-        applyStaticWear(worldPosition, variation, albedo, roughness, metallic, ao);
+    if (u_wearActive != 0 && u_hasWearBake) {
+        applyStaticWear(variation, albedo, roughness, metallic, ao);
     } else if (variation.y > 0.0 || variation.z > 0.0) {
         float edge = u_hasWearBake ? wearData.x : propBevel(worldDx, worldDy, worldNormal);
         float dirt = u_hasWearBake ? max(wearData.y, 1.0 - wearData.z) : 1.0 - 0.5 * ao;
         applyPropPatina(variation, edge, dirt, albedo, roughness);
     }
+    if (u_wearActive != 0) applyMacroTint(worldPosition, albedo);
     float side = u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0;
     propDeposits(worldPosition, side * normalize(worldNormal).y, ao, metallic,
                  u_propStory, u_propMarks, albedo, roughness);

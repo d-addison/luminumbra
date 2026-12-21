@@ -61,11 +61,13 @@ Json Document(const Bytes& bytes) {
 
 void Fields(const Json& row,
             std::initializer_list<const char*> required,
-            const char* optional = nullptr,
+            std::initializer_list<const char*> optional = {},
             const char* rule = "matlib.fields") {
-    Require(row.is_object() &&
-                row.size() == required.size() + (optional && row.contains(optional) ? 1u : 0u),
-            rule);
+    auto size = required.size();
+    for (const auto* field : optional)
+        if (row.contains(field))
+            ++size;
+    Require(row.is_object() && row.size() == size, rule);
     for (const auto* field : required)
         Require(row.contains(field), rule);
 }
@@ -98,7 +100,7 @@ std::vector<Band> Bands(const Json& row, std::size_t edge) {
     std::set<std::string> ids;
     std::size_t first = 0;
     for (const auto& strip : strips) {
-        Fields(strip, {"id", "first_row", "rows"}, nullptr, "matlib.strip");
+        Fields(strip, {"id", "first_row", "rows"}, {}, "matlib.strip");
         const auto id = strip.at("id").get<std::string>();
         const auto& count = strip.at("rows");
         Require(Materials::IsPhysicalMaterialId(id) && ids.insert(id).second &&
@@ -221,7 +223,11 @@ MaterialLibrary MaterialLibrary::Load(const Path& directory,
                 "texels_per_m",
                 "repeat_m",
                 "maps"},
-               "strips");
+               {"strips", "macro_amplitude"});
+        Require(!row.contains("macro_amplitude") || row.at("macro_amplitude").is_number(),
+                "matlib.macro_amplitude");
+        const auto amplitude = row.value("macro_amplitude", 0.0);
+        Require(amplitude >= 0 && amplitude <= 0.5, "matlib.macro_amplitude");
         const auto id = row.at("id").get<std::string>();
         Require(Materials::IsPhysicalMaterialId(id) && previous < id, "matlib.id");
         previous = id;
@@ -239,7 +245,7 @@ MaterialLibrary MaterialLibrary::Load(const Path& directory,
                     std::abs(density.get<double>() * repeat.get<double>() - edge) <= .01 * edge,
                 "matlib.density");
         const auto& hashes = row.at("maps");
-        Fields(hashes, {"base_color", "normal", "orm"}, "height", "matlib.map");
+        Fields(hashes, {"base_color", "normal", "orm"}, {"height"}, "matlib.map");
         const auto map = [&](const std::string& role) {
             const bool height = role == "height";
             const auto member = id + "." + role + (height ? ".r8" : ".rgb8");
@@ -260,6 +266,8 @@ MaterialLibrary MaterialLibrary::Load(const Path& directory,
             material->metallic = limits.at("metallic_max").get<double>();
             material->library = array;
             material->library_entry = entry;
+            material->wear.enabled = amplitude > 0;
+            material->wear.macro_amplitude = amplitude;
             if (!band.id.empty()) {
                 material->strip_v = {(static_cast<float>(band.first) + .5f) /
                                          static_cast<float>(edge),

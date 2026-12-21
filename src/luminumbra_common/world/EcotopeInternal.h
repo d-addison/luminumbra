@@ -23,6 +23,7 @@ struct EcotopeRules::Program {
         std::size_t mask{};
     };
     struct Rule {
+        std::size_t description{};
         Tier tier{};
         EcotopePass pass{};
         std::uint8_t biome{};
@@ -42,8 +43,10 @@ struct EcotopeRules::Program {
         int radius{};
     };
     std::string kit;
+    std::vector<std::string> canonicalFiles;
     std::vector<luminumbra::mods::ModPackage> packages;
     std::vector<Rule> rules;
+    std::vector<EcotopeRuleInfo> descriptions;
     std::vector<Mask> masks;
     std::array<int, fields> reach{};
     int serverHalo{}, clientHalo{};
