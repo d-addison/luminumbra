@@ -179,6 +179,8 @@ bool draw_impostors(const ImpostorDraw&);
 } // namespace Gl
 
 void create_gbuffer(GBuffer&, RenderResourceRegistry&, Extent, bool authored);
+void refresh_gbuffer(GBuffer&, RenderResourceRegistry&);
+bool resize_gbuffer(GBuffer&, RenderResourceRegistry&, Extent);
 void destroy_gbuffer(GBuffer&, RenderResourceRegistry&);
 StaticCallerState authored_caller(const GBuffer&);
 void finish_terrain();
