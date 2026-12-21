@@ -2051,11 +2051,55 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}"
                 -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
                 AcceptanceMatrixPublicTreeTests.test_partition_7)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract9
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_8)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract10
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_9)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract11
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_10)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract12
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_11)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract13
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_12)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract14
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_13)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract15
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_14)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract16
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_15)
     set_tests_properties(
         AcceptanceMatrixPublicTreeContract1 AcceptanceMatrixPublicTreeContract2
         AcceptanceMatrixPublicTreeContract3 AcceptanceMatrixPublicTreeContract4
         AcceptanceMatrixPublicTreeContract5 AcceptanceMatrixPublicTreeContract6
         AcceptanceMatrixPublicTreeContract7 AcceptanceMatrixPublicTreeContract8
+        AcceptanceMatrixPublicTreeContract9 AcceptanceMatrixPublicTreeContract10
+        AcceptanceMatrixPublicTreeContract11 AcceptanceMatrixPublicTreeContract12
+        AcceptanceMatrixPublicTreeContract13 AcceptanceMatrixPublicTreeContract14
+        AcceptanceMatrixPublicTreeContract15 AcceptanceMatrixPublicTreeContract16
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
         NAME AcceptanceMatrixTree
@@ -2107,11 +2151,25 @@ if(BUILD_TESTING)
     set_tests_properties(V03ExpandedReceiptContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
+        NAME V03ExpandedReceiptLegacyContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptLegacyContract)
+    set_tests_properties(V03ExpandedReceiptLegacyContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
         NAME V03ExpandedReceiptRefusalContract
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
                 ExpandedReceiptRefusalContract)
     set_tests_properties(V03ExpandedReceiptRefusalContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME V03ExpandedReceiptHistoricalContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptHistoricalContract)
+    set_tests_properties(V03ExpandedReceiptHistoricalContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
         NAME DocumentationLinkValidatorContract

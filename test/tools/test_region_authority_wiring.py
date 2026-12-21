@@ -1,29 +1,38 @@
 """Source checks for independent mesh publication and pending work."""
 
+from functools import lru_cache
 from pathlib import Path
 import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp"
+_LITERALS_RE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|' + r"'(?:\\.|[^'\\\n])*'",
+    flags=re.S,
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+@lru_cache(maxsize=64)
+def _mask_literals(source):
+    return _LITERALS_RE.sub(lambda match: " " * len(match.group()), source)
 
 
 def function(source, name):
     # Mask comments and literals before balancing production C++ braces.
-    literals = (r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"'
-                r"|'(?:\\.|[^'\\\n])'")
-    masked = re.sub(literals,
-                    lambda match: " " * len(match.group()), source, flags=re.S)
+    masked = _mask_literals(source)
     start = masked.index("{", source.index(name))
     depth = 1
     for index in range(start + 1, len(masked)):
         depth += (masked[index] == "{") - (masked[index] == "}")
         if depth == 0:
-            body = re.sub(literals,
-                          lambda match: " " if match.group().startswith(("//", "/*"))
-                          else match.group(),
-                          source[start + 1:index], flags=re.S)
-            return re.sub(r"\s+", " ", body).strip()
+            body = _LITERALS_RE.sub(
+                lambda match: " " if match.group().startswith(("//", "/*"))
+                else match.group(),
+                source[start + 1:index],
+            )
+            return _WHITESPACE_RE.sub(" ", body).strip()
     raise AssertionError(f"Unclosed function {name}")
 
 

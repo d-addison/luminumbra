@@ -1114,6 +1114,8 @@ class ExpandedReceiptContract(_ExpandedReceiptBase, unittest.TestCase):
         self.write_coverage("default", legacy=True)
         self.assert_refused("far_coverage", "legacy_far_mode_fallback")
 
+
+class ExpandedReceiptLegacyContract(_ExpandedReceiptBase, unittest.TestCase):
     def test_legacy_station_under_ladder_header_refuses(self):
         path = self.coverage["worlds"]["default"]["path"]
         artifact = json.loads((self.root / path).read_bytes())
@@ -1151,6 +1153,8 @@ class ExpandedReceiptRefusalContract(_ExpandedReceiptBase, unittest.TestCase):
         self.write_render()
         self.assert_refused("render_qualification", "unevaluated_render_cell")
 
+
+class ExpandedReceiptHistoricalContract(_ExpandedReceiptBase, unittest.TestCase):
     def test_simulation_budget_rechecks_work_instead_of_reported_pass(self):
         path = "simulation/default.json"
         data = json.loads((self.root / path).read_bytes())

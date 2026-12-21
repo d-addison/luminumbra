@@ -855,13 +855,22 @@ if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)
 endif()
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
-    QualificationTests)
+    --shard 1/2 QualificationTests)
+add_test(NAME BlenderQualifyExportsPart2Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 2/2 QualificationTests)
 add_test(NAME BlenderQualifyExportsTwoVersionPart1Python COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
-    --shard 1/2 TwoVersionTests)
+    --shard 1/4 TwoVersionTests)
 add_test(NAME BlenderQualifyExportsTwoVersionPart2Python COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
-    --shard 2/2 TwoVersionTests)
+    --shard 2/4 TwoVersionTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart3Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 3/4 TwoVersionTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart4Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 4/4 TwoVersionTests)
 
 # Discover kits from the reviewed catalog at test time. Keep acquisition out
 # of configure, the default build and the game startup path.
