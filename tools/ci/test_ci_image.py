@@ -29,6 +29,7 @@ CONSUMERS = {
     "ci.yml": ("python-contracts python-floor linux anomaly-sweep gns-compile-probe "
                "diligent-rhi lint fast-compile strict-shard tidy-shard public-tree"),
     "asan.yml": "fast-lane asan-shard",
+    "strict-sweep.yml": "plan sweep",
     "blender-authoring.yml": "contracts",
     "devel-compile.yml": "compile",
     "docs.yml": "doxygen",
@@ -282,7 +283,9 @@ class ToolchainTests(unittest.TestCase):
             (path / "digest").write_text(DIGEST, encoding="utf-8")
             env = dict(GITHUB_REPOSITORY="Example/Engine", GITHUB_WORKSPACE=str(path),
                        RUNNER_TEMP=str(path / "temp"), CCACHE_DIR=str(path / "cache"),
-                       GITHUB_TOKEN="private", GITHUB_OUTPUT="output")
+                       GITHUB_TOKEN="private", GITHUB_OUTPUT="output",
+                       CCACHE_SLOPPINESS="pch_defines,time_macros", COMPILER="gcc",
+                       SCENES="ON", SHARD="{}", CI_STRICT_ISSUE="123")
             (path / "temp").mkdir()
             argv = ["runner.py", "--pipefail", "--python", "floor", "run", "a script"]
             with patch.object(runner, "HERE", path), patch.dict(os.environ, env, clear=True), \
@@ -302,6 +305,8 @@ class ToolchainTests(unittest.TestCase):
                 self.assertEqual(args[args.index("--user") + 1], "123:456")
                 self.assertIn("--pull=never", args)
                 self.assertIn("GITHUB_OUTPUT", args)
+                for key in ("CCACHE_SLOPPINESS", "COMPILER", "SCENES", "SHARD", "CI_STRICT_ISSUE"):
+                    self.assertIn(key, args)
                 self.assertIn("PATH=/opt/floor/bin:/usr/local/bin:/usr/bin:/bin", args)
                 self.assertNotIn("GITHUB_TOKEN", args)
                 os.environ["CI_TOOLCHAIN_IMAGE"] = "ghcr.io/example/engine-ci:latest"
