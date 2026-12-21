@@ -118,7 +118,7 @@ void ApplyTickInputs(core::FieldService& fields, std::uint64_t tick) {
 }
 
 SimulationSnapshot CaptureSnapshot(const core::SimulationClock& clock,
-                                   const core::FieldService& fields) {
+                                   core::FieldService& fields) {
     const auto temp_cells = fields.channel(kTemperatureChannel).cells();
     const auto part_cells = fields.channel(kParticulateChannel).cells();
     return SimulationSnapshot{
