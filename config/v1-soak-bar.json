@@ -1,0 +1,73 @@
+{
+  "schema": "luminumbra.v1_soak_bar.v1",
+  "profiles": {
+    "single_player": {
+      "description": "Populated single-player world traversal, simulation, and persistence soak",
+      "required": true,
+      "min_duration_hours": 2.0,
+      "min_rss_samples": 12,
+      "min_sample_span_hours": 1.5,
+      "memory": {
+        "max_rss_growth_mib_per_hour": 8.0,
+        "max_heap_growth_mib_per_hour": 4.0,
+        "max_rss_mib": 4096.0
+      },
+      "stability": {
+        "max_crashes": 0,
+        "max_hangs": 0,
+        "max_desyncs": 0
+      },
+      "frame_pacing": {
+        "p95_frame_ms": 22.0,
+        "p99_frame_ms": 33.3,
+        "max_hitch_ms": 100.0
+      }
+    },
+    "multiplayer": {
+      "description": "Populated multiplayer host and peer lockstep and replication soak",
+      "required": true,
+      "min_duration_hours": 2.0,
+      "min_rss_samples": 12,
+      "min_sample_span_hours": 1.5,
+      "memory": {
+        "max_rss_growth_mib_per_hour": 10.0,
+        "max_heap_growth_mib_per_hour": 5.0,
+        "max_rss_mib": 4096.0
+      },
+      "stability": {
+        "max_crashes": 0,
+        "max_hangs": 0,
+        "max_desyncs": 0
+      },
+      "frame_pacing": {
+        "p95_frame_ms": 24.0,
+        "p99_frame_ms": 33.3,
+        "max_hitch_ms": 120.0
+      }
+    }
+  },
+  "owner_playtest_signoff": {
+    "allowed_verdicts": [
+      "pass",
+      "fail"
+    ],
+    "required_verdict": "pass",
+    "required_items": [
+      {
+        "id": "visual_composition",
+        "category": "visual",
+        "description": "Composed world lighting, terrain continuity, foliage, water, and UI remain coherent without visual artifacts"
+      },
+      {
+        "id": "audio_coherence",
+        "category": "audio",
+        "description": "Ambient soundscape, spatial cues, and mix transitions stay clean without dropouts, clipping, or stuck voices"
+      },
+      {
+        "id": "gameplay_feel",
+        "category": "feel",
+        "description": "Movement, camera response, interaction latency, and multiplayer responsiveness feel steady across the full session"
+      }
+    ]
+  }
+}

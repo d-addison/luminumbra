@@ -1329,6 +1329,7 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
 - [Architecture](architecture.md) for dependency boundaries.
 - [Development and testing](development.md) for builds and CI tiers.
 - [Performance measurement](performance.md) for relative regression gates.
+- [1.0 soak bar](v1-soak-bar.md) for multi-hour populated stability thresholds and owner playtest sign-off.
 - [Visual regression](visual-regression.md) for capture evidence.
 - [SHIELD SDF contract](shield/sdf-contract.md) for terrain invariants.
 
