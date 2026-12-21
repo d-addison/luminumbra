@@ -15,23 +15,17 @@ namespace {
 static_assert(MESHOPTIMIZER_VERSION == 220, "Review the kit LOD version and byte vector");
 static_assert(sizeof(LodVertex) == 36);
 
-struct Budget {
-    std::size_t percent;
-    std::uint32_t errorPpm;
-};
+// Projected diameter in pixels at each nominal switch. The first entry is
+// the full-resolution reference. Triangle percentages are acceptance limits.
+constexpr std::array<unsigned, Authoring::kStaticPropLodCount> kSwitchPixels{0, 200, 100, 50, 25};
+constexpr std::array<unsigned, 4> kTrianglePercent{100, 60, 35, 20};
+constexpr std::array<float, 5> kAttributeWeights{1, 1, 1, 10, 10};
 
-constexpr auto kBudgets =
-    std::to_array<Budget>({{100, 0}, {60, 5000}, {35, 10000}, {20, 20000}, {20, 20000}});
-static_assert(kBudgets.size() == Authoring::kStaticPropLodCount);
-
-std::size_t Target(std::size_t triangles, std::size_t total, std::size_t level) {
-    // Split the part-wide cap proportionally in integer arithmetic. Rounding each
-    // draw down preserves the existing LOD3 bytes when the cap does not bind.
-    const auto count = static_cast<std::uint64_t>(triangles);
-    auto target = count * kBudgets[level].percent / 100;
+std::size_t TriangleLimit(std::size_t total, std::size_t level) {
     if (level == 4)
-        target = std::min(target, count * Authoring::kLod4MaxTriangles / total);
-    return std::max<std::size_t>(1, static_cast<std::size_t>(target));
+        return Authoring::kLod4MaxTriangles;
+    const auto limit = static_cast<std::uint64_t>(total) * kTrianglePercent[level] / 100;
+    return std::max<std::size_t>(1, static_cast<std::size_t>(limit));
 }
 
 // Cancel opposite directed edge uses in index space. Two positions on opposite UV
@@ -58,49 +52,113 @@ struct Mesh {
     std::vector<std::uint32_t> indices;
 };
 
-bool Append(std::span<const LodVertex> vertices,
-            std::span<const std::uint32_t> indices,
-            const Edges& boundary,
-            const std::vector<unsigned char>& locks,
-            int material,
-            std::size_t level,
-            std::size_t target,
-            Mesh& mesh,
-            LodMeasurement& measurement) {
-    const auto budget = kBudgets[level];
-    std::vector<std::uint32_t> result(indices.size());
-    float error = 0;
-    // No attribute penalty: the reported error is geometric. Retained vertices
-    // keep all original attribute bytes. Each level starts at the same source.
-    const auto count =
-        meshopt_simplifyWithAttributes(result.data(),
-                                       indices.data(),
-                                       indices.size(),
-                                       vertices.front().pos,
-                                       vertices.size(),
-                                       sizeof(LodVertex),
-                                       nullptr,
-                                       0,
-                                       nullptr,
-                                       0,
-                                       locks.data(),
-                                       target * 3,
-                                       static_cast<float>(budget.errorPpm) / 1'000'000.0f,
-                                       meshopt_SimplifyLockBorder | meshopt_SimplifySparse,
-                                       &error);
-    result.resize(count);
-    if (count == 0 || !std::isfinite(error) || error < 0 ||
-        static_cast<double>(error) * 1'000'000 > budget.errorPpm) {
-        std::cerr << "kit.lod.budget: invalid geometry or excessive error at LOD" << level << '\n';
-        return false;
-    }
-    if (Boundary(result) != boundary) {
-        std::cerr << "kit.lod.boundary: changed border or seam at LOD" << level << '\n';
-        return false;
-    }
+struct Step {
+    std::vector<std::uint32_t> indices;
+    double cumulativeM = 0;
+};
 
-    const auto ppm = static_cast<std::uint32_t>(std::ceil(static_cast<double>(error) * 1'000'000));
-    measurement.errorPpm = std::max(measurement.errorPpm, ppm);
+struct Draw {
+    std::vector<LodVertex> vertices;
+    Step current;
+    Edges boundary;
+    std::vector<unsigned char> locks;
+    int material = -1;
+};
+
+Draw Weld(std::span<const LodVertex> vertices,
+          std::span<const std::uint32_t> indices,
+          std::size_t vertexStart,
+          int material) {
+    Draw draw;
+    draw.material = material;
+    auto& local = draw.current.indices;
+    local.assign(indices.begin(), indices.end());
+    for (auto& index : local)
+        index -= static_cast<std::uint32_t>(vertexStart);
+
+    // Weld complete attribute tuples within this draw. UV islands, hard normals,
+    // wind phases and adjacent material draws must remain independent.
+    std::vector<unsigned int> remap(vertices.size());
+    const auto count = meshopt_generateVertexRemap(remap.data(),
+                                                   local.data(),
+                                                   local.size(),
+                                                   vertices.data(),
+                                                   vertices.size(),
+                                                   sizeof(LodVertex));
+    draw.vertices.resize(count);
+    meshopt_remapVertexBuffer(
+        draw.vertices.data(), vertices.data(), vertices.size(), sizeof(LodVertex), remap.data());
+    meshopt_remapIndexBuffer(local.data(), local.data(), local.size(), remap.data());
+    draw.boundary = Boundary(local);
+    draw.locks.resize(count);
+    for (const auto& edge : draw.boundary)
+        draw.locks[edge.first.first] = draw.locks[edge.first.second] = 1;
+    return draw;
+}
+
+bool Simplify(const Draw& draw, double limit, Step& step) {
+    const auto& source = draw.current;
+    const auto& vertices = draw.vertices;
+    const double remaining = limit - source.cumulativeM;
+    if (remaining < 0)
+        return false;
+    step.indices.resize(source.indices.size());
+    // The pinned API provides absolute error and border locking. It predates
+    // ErrorClamped and Permissive. Also lock split edges in attribute space.
+    constexpr unsigned options =
+        meshopt_SimplifyErrorAbsolute | meshopt_SimplifyLockBorder | meshopt_SimplifySparse;
+    // Let error stop simplification, keeping at least one triangle per draw.
+    // If a weighted quadric underestimates surface drift, tighten the request
+    // against the same input. Never accumulate a rejected attempt.
+    double target = remaining;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        float cost = 0;
+        const auto count = meshopt_simplifyWithAttributes(step.indices.data(),
+                                                          source.indices.data(),
+                                                          source.indices.size(),
+                                                          vertices.front().pos,
+                                                          vertices.size(),
+                                                          sizeof(LodVertex),
+                                                          vertices.front().norm,
+                                                          sizeof(LodVertex),
+                                                          kAttributeWeights.data(),
+                                                          kAttributeWeights.size(),
+                                                          draw.locks.data(),
+                                                          3,
+                                                          static_cast<float>(target),
+                                                          options,
+                                                          &cost);
+        if (!std::isfinite(cost) || cost < 0) {
+            std::cerr << "kit.lod.budget: invalid collapse cost\n";
+            return false;
+        }
+        if (count == source.indices.size())
+            break;
+        if (count > 0) {
+            const auto result = std::span(step.indices).first(count);
+            if (Boundary(result) != draw.boundary) {
+                std::cerr << "kit.lod.boundary: changed border or seam\n";
+                return false;
+            }
+            const double delta = MeasureDeviation(vertices, source.indices, result);
+            if (!std::isfinite(delta))
+                return false;
+            step.cumulativeM = source.cumulativeM + delta;
+            if (step.cumulativeM <= limit) {
+                step.indices.resize(count);
+                return true;
+            }
+        }
+        target *= 0.5;
+    }
+    step = source;
+    return true;
+}
+
+void Append(const Draw& draw, Mesh& mesh, LodMeasurement& measurement) {
+    const auto& vertices = draw.vertices;
+    auto result = draw.current.indices;
+    const auto count = result.size();
     meshopt_optimizeVertexCache(result.data(), result.data(), count, vertices.size());
     const auto base = mesh.vertices.size();
     mesh.vertices.resize(base + vertices.size());
@@ -113,105 +171,114 @@ bool Append(std::span<const LodVertex> vertices,
     mesh.vertices.resize(base + kept);
     for (auto index : result)
         mesh.indices.push_back(static_cast<std::uint32_t>(base + index));
-    measurement.draws.push_back({mesh.vertices.size(), mesh.indices.size(), material});
-    return true;
+    measurement.draws.push_back({mesh.vertices.size(), mesh.indices.size(), draw.material});
+    measurement.maxDeviationM = std::max(measurement.maxDeviationM, draw.current.cumulativeM);
 }
 
-using Variants = std::array<Mesh, kBudgets.size()>;
-
-bool Simplify(std::span<const LodVertex> vertices,
-              std::span<const std::uint32_t> indices,
-              std::span<const LodPrimitive> primitives,
-              LodBuild& build,
-              Variants& meshes,
-              std::span<const LodPrimitive> previous = {}) {
-    const auto first = previous.empty() ? build.firstGenerated : meshes.size() - 1;
-    std::size_t vertexStart = 0;
-    std::size_t indexStart = 0;
-    for (std::size_t i = 0; i < primitives.size(); ++i) {
-        const auto& primitive = primitives[i];
-        const auto localVertices = vertices.subspan(vertexStart, primitive.vertexEnd - vertexStart);
-        const auto source = indices.subspan(indexStart, primitive.indexEnd - indexStart);
-        std::vector<std::uint32_t> localIndices(source.begin(), source.end());
-        for (auto& index : localIndices)
-            index -= static_cast<std::uint32_t>(vertexStart);
-        const auto boundary = Boundary(localIndices);
-        std::vector<unsigned char> locks(localVertices.size());
-        for (const auto& edge : boundary)
-            locks[edge.first.first] = locks[edge.first.second] = 1;
-        for (auto level = first; level < meshes.size(); ++level) {
-            auto target = Target(source.size() / 3, build.levels[0].triangles, level);
-            if (!previous.empty()) {
-                // On retry, reserve what the remaining draws actually needed.
-                // Spend any deficit on earlier reducible draws in source order.
-                const auto remaining = (previous.back().indexEnd - previous[i].indexEnd) / 3;
-                const auto reserved = remaining + meshes[level].indices.size() / 3;
-                const auto cap = Authoring::kLod4MaxTriangles;
-                target = std::min(target, cap - std::min(reserved, cap - 1));
-            }
-            if (!Append(localVertices,
-                        localIndices,
-                        boundary,
-                        locks,
-                        primitive.material,
-                        level,
-                        target,
-                        meshes[level],
-                        build.levels[level]))
+bool GenerateLevel(
+    std::vector<Draw>& draws, std::size_t level, double diameter, LodBuild& build, Mesh& mesh) {
+    auto& measurement = build.levels[level];
+    const double onePixel = diameter / kSwitchPixels[level];
+    const auto cap = TriangleLimit(build.levels[0].triangles, level);
+    std::vector<Step> steps(draws.size());
+    // Only ordinary world props may spend a second pixel to meet the cap.
+    // Retry all draws from the last accepted level with a shared error limit,
+    // so a small locked draw can use the slack of any more reducible draw.
+    for (unsigned pixels = 1; pixels <= build.pixelLimit; ++pixels) {
+        const double limit = onePixel * pixels;
+        if (build.authoredDeviationM > limit)
+            continue;
+        measurement.triangles = 0;
+        for (std::size_t i = 0; i < draws.size(); ++i) {
+            if (!Simplify(draws[i], limit, steps[i]))
                 return false;
+            measurement.triangles += steps[i].indices.size() / 3;
         }
-        vertexStart = primitive.vertexEnd;
-        indexStart = primitive.indexEnd;
-    }
+        if (measurement.triangles > cap)
+            continue;
 
-    return true;
+        // Authored overrides have independent materials and UVs. The generated
+        // suffix starts on LOD0's atlas, with the last declared error as a floor.
+        measurement.maxDeviationM = build.authoredDeviationM;
+        for (std::size_t i = 0; i < draws.size(); ++i) {
+            draws[i].current = std::move(steps[i]);
+            Append(draws[i], mesh, measurement);
+        }
+        measurement.errorPpm =
+            static_cast<std::uint32_t>(std::ceil(measurement.maxDeviationM * 1'000'000 / diameter));
+        return true;
+    }
+    std::cerr << "kit.lod.budget: LOD" << level << " cannot meet " << cap << " triangles at "
+              << onePixel * build.pixelLimit << " m with locked boundaries\n";
+    return false;
 }
 } // namespace
+
+std::array<float, 4> StaticMeshSphere(std::span<const LodVertex> vertices,
+                                      std::span<const std::uint32_t> indices) {
+    // Match the compiled header exactly, ignoring unused GLB vertices.
+    const auto& first = vertices[indices.empty() ? 0 : indices.front()];
+    std::array<float, 3> low{first.pos[0], first.pos[1], first.pos[2]};
+    auto high = low;
+    const auto count = indices.empty() ? vertices.size() : indices.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& vertex = vertices[indices.empty() ? i : indices[i]];
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            low[axis] = std::min(low[axis], vertex.pos[axis]);
+            high[axis] = std::max(high[axis], vertex.pos[axis]);
+        }
+    }
+    std::array<float, 4> sphere{};
+    for (std::size_t axis = 0; axis < 3; ++axis)
+        sphere[axis] = (low[axis] + high[axis]) / 2.0f;
+    const float dx = high[0] - sphere[0];
+    const float dy = high[1] - sphere[1];
+    const float dz = high[2] - sphere[2];
+    sphere[3] = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return sphere;
+}
 
 bool GenerateLods(const std::string& basePath,
                   std::span<const LodVertex> vertices,
                   std::span<const std::uint32_t> indices,
                   std::span<const LodPrimitive> primitives,
                   LodBuild& build) {
-    if (indices.empty() || indices.size() % 3 != 0 || primitives.empty())
+    if (build.firstGenerated == 0 || vertices.empty() || indices.empty() ||
+        indices.size() % 3 != 0 || primitives.empty())
         return false;
     build.levels[0].triangles = indices.size() / 3;
-    if (build.firstGenerated >= kBudgets.size())
+    if (build.firstGenerated >= build.levels.size())
         return true;
-
-    Variants meshes;
-    if (!Simplify(vertices, indices, primitives, build, meshes))
+    const double diameter = 2.0 * StaticMeshSphere(vertices, indices)[3];
+    if (!std::isfinite(diameter) || diameter <= 0) {
+        std::cerr << "kit.lod.budget: invalid bounding sphere\n";
         return false;
-    // A small locked island may exceed its proportional share even when another
-    // primitive can absorb the difference. Retry only the tail, once, from LOD0.
-    if (meshes.back().indices.size() / 3 > Authoring::kLod4MaxTriangles && primitives.size() > 1) {
-        const auto previous = std::move(build.levels.back().draws);
-        build.levels.back() = {};
-        meshes.back() = {};
-        if (!Simplify(vertices, indices, primitives, build, meshes, previous))
-            return false;
     }
 
-    // The simplifier may stop early at a lock or error bound. Check the actual
-    // combined draw count before writing any variant, including small islands.
-    for (auto level = build.firstGenerated; level < meshes.size(); ++level) {
-        auto& measurement = build.levels[level];
-        measurement.triangles = meshes[level].indices.size() / 3;
-        const auto total = build.levels[0].triangles;
-        const auto limit = level == 4 ? Authoring::kLod4MaxTriangles : Target(total, total, level);
-        if (!measurement.triangles || measurement.triangles > limit) {
-            std::cerr << "kit.lod.budget: LOD" << level << " needs " << measurement.triangles
-                      << " triangles, limit " << limit << " at " << kBudgets[level].errorPpm
-                      << " ppm with locked boundaries\n";
-            return false;
-        }
+    std::vector<Draw> draws;
+    draws.reserve(primitives.size());
+    std::size_t vertexStart = 0;
+    std::size_t indexStart = 0;
+    for (const auto& primitive : primitives) {
+        draws.push_back(Weld(vertices.subspan(vertexStart, primitive.vertexEnd - vertexStart),
+                             indices.subspan(indexStart, primitive.indexEnd - indexStart),
+                             vertexStart,
+                             primitive.material));
+        vertexStart = primitive.vertexEnd;
+        indexStart = primitive.indexEnd;
     }
+
+    std::array<Mesh, Authoring::kStaticPropLodCount> meshes;
+    for (auto level = build.firstGenerated; level < meshes.size(); ++level)
+        if (!GenerateLevel(draws, level, diameter, build, meshes[level]))
+            return false;
+
     for (auto level = build.firstGenerated; level < meshes.size(); ++level) {
         const auto path = Rendering::LodMeshPath(basePath, static_cast<int>(level));
         if (!WriteStaticMesh(path, meshes[level].vertices, meshes[level].indices, build.windStream))
             return false;
         std::cout << "LOD" << level << ": " << build.levels[level].triangles << " triangles, error "
-                  << build.levels[level].errorPpm << " ppm\n";
+                  << build.levels[level].maxDeviationM << " m\n";
     }
     return true;
 }

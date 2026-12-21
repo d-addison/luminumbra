@@ -79,6 +79,10 @@ Json CompilePart(const Payloads& payloads,
     // simplify to their budgets, even speculatively, or fall back on a bad GLB.
     LodBuild build;
     build.firstGenerated = part.lodGlbs.size();
+    build.pixelLimit = part.LodPixelLimit();
+    for (const auto& deviation : part.maxDeviationM)
+        if (deviation)
+            build.authoredDeviationM = *deviation;
     const auto base = id + ".lmesh";
     Json rows = Json::array();
     const auto count = std::max(build.levels.size(), build.firstGenerated);
@@ -111,10 +115,13 @@ Json CompilePart(const Payloads& payloads,
                     {"triangles", measurement.triangles},
                     {"sha256", Authoring::Detail::Sha256(Read(path))}};
         if (generated) {
-            row["generator_version"] = 2;
+            row["generator_version"] = 3;
+            row["max_deviation_m"] = measurement.maxDeviationM;
             row["error_ppm"] = measurement.errorPpm;
             for (const auto& draw : measurement.draws)
                 row["draws"].push_back({{"index_end", draw.indexEnd}, {"material", draw.material}});
+        } else if (part.maxDeviationM[level]) {
+            row["max_deviation_m"] = *part.maxDeviationM[level];
         }
         rows.push_back(std::move(row));
     }

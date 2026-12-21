@@ -74,9 +74,9 @@ network access.
 
    Check that `kit.lods.json` has five ordered rows per part and that
    `<id>.lod4.lmesh` contains at most 600 triangles. Generated rows carry
-   `generator_version` 2, `error_ppm` and material draws. Authored rows
-   carry `generated: false` and omit those fields. Keep the compiled meshes
-   and manifest out of the producer ZIP.
+   `generator_version` 3, `max_deviation_m`, `error_ppm` and material draws.
+   Authored rows carry `generated: false` and preserve any declared
+   `max_deviation_m`. Keep the compiled meshes and manifest out of the producer ZIP.
 
 ## Part sounds
 
