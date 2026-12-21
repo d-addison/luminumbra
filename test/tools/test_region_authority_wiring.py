@@ -4,6 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 import re
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp"
@@ -12,6 +13,7 @@ _LITERALS_RE = re.compile(
     flags=re.S,
 )
 _WHITESPACE_RE = re.compile(r"\s+")
+_BRACE_RE = re.compile(r"[{}]")
 
 
 @lru_cache(maxsize=64)
@@ -19,24 +21,42 @@ def _mask_literals(source):
     return _LITERALS_RE.sub(lambda match: " " * len(match.group()), source)
 
 
+@lru_cache(maxsize=256)
 def function(source, name):
     # Mask comments and literals before balancing production C++ braces.
     masked = _mask_literals(source)
     start = masked.index("{", source.index(name))
     depth = 1
-    for index in range(start + 1, len(masked)):
-        depth += (masked[index] == "{") - (masked[index] == "}")
+    for match in _BRACE_RE.finditer(masked, start + 1):
+        depth += 1 if match.group() == "{" else -1
         if depth == 0:
             body = _LITERALS_RE.sub(
-                lambda match: " " if match.group().startswith(("//", "/*"))
-                else match.group(),
-                source[start + 1:index],
+                lambda m: " " if m.group().startswith(("//", "/*"))
+                else m.group(),
+                source[start + 1:match.start()],
             )
             return _WHITESPACE_RE.sub(" ", body).strip()
     raise AssertionError(f"Unclosed function {name}")
 
 
 class RegionAuthorityWiring(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        orig_read_text = Path.read_text
+        cache = {}
+
+        def cached_read_text(path, encoding="utf-8", errors=None):
+            key = (str(path), encoding, errors)
+            text = cache.get(key)
+            if text is None:
+                text = orig_read_text(path, encoding=encoding, errors=errors)
+                cache[key] = text
+            return text
+
+        patcher = patch.object(Path, "read_text", cached_read_text)
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+
     def test_water_admission_uses_one_derived_five_by_five_cap(self):
         header = (ROOT / "src/luminumbra_common/systems/RegionalWater.h").read_text(
             encoding="utf-8")
