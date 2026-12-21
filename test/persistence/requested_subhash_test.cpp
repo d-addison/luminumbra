@@ -347,9 +347,10 @@ TEST(RequestedSubHashes, StreamedChecksumsKeepPinnedWorldAndSubHashes) {
                                                       Mask::All,
                                                       &combined_work);
         ASSERT_TRUE(result.capture.has_value());
-        EXPECT_EQ(result.capture->streamed, world);
-        EXPECT_EQ(result.capture->chunk, world);
-        ExpectSelected(result.capture->sub, sub, Mask::All);
+        const auto& capture = result.capture.value();
+        EXPECT_EQ(capture.streamed, world);
+        EXPECT_EQ(capture.chunk, world);
+        ExpectSelected(capture.sub, sub, Mask::All);
         EXPECT_EQ(combined_work.serialized_mesh_elements, work.serialized_mesh_elements);
         EXPECT_GT(combined_work.serialized_terrain_elements, 0u);
         EXPECT_EQ(combined_work.serialized_terrain_elements * 2, work.serialized_terrain_elements);

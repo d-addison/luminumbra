@@ -3,13 +3,13 @@
 #include "../rendering/TraceFieldRenderMirror.h"
 #include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
-#include "luminumbra_common/components/CreatureComponents.h"
 
 #include <cmath>
 #include <cstdint>
 #include <entt/entity/registry.hpp>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -33,6 +33,7 @@ struct TraceEvents {
         }
     }
 
+    template<typename Creature = void>
     void observe(const entt::registry& registry, std::uint64_t tick, std::optional<Vec3> feet) {
         if (last_tick_ == tick)
             return;
@@ -66,16 +67,18 @@ struct TraceEvents {
         }
         fire_states_ = std::move(current);
 
-        std::unordered_set<entt::entity> caught;
-        const auto creatures = registry.view<const TransformComponent, const CreatureComponent>();
-        for (const auto entity : creatures) {
-            if (!creatures.get<const CreatureComponent>(entity).eaten)
-                continue;
-            caught.insert(entity);
-            if (!caught_.contains(entity))
-                mirror.stain(creatures.get<const TransformComponent>(entity).position);
+        if constexpr (!std::is_void_v<Creature>) {
+            std::unordered_set<entt::entity> caught;
+            const auto creatures = registry.view<const TransformComponent, const Creature>();
+            for (const auto entity : creatures) {
+                if (!creatures.template get<const Creature>(entity).eaten)
+                    continue;
+                caught.insert(entity);
+                if (!caught_.contains(entity))
+                    mirror.stain(creatures.template get<const TransformComponent>(entity).position);
+            }
+            caught_ = std::move(caught);
         }
-        caught_ = std::move(caught);
     }
 
 private:

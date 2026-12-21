@@ -1,5 +1,6 @@
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_client/app/TraceEvents.h"
+#include "luminumbra_common/components/CreatureComponents.h"
 #include "rendering/passes/GroundDecalPass.h"
 #include "rhi_7nl_gbuffer.h"
 
@@ -120,7 +121,7 @@ TEST_F(FoliageRebuildTest, TraceDecalScorchesUntilExpiryAndPreservesOtherChannel
         for (unsigned x = 0; x < scene.w; ++x)
             position.emplace_back(static_cast<float>(x) - .5f, 2, static_cast<float>(z) - .5f);
     const auto render = [&](std::uint64_t tick) {
-        events.observe(registry, tick, std::nullopt);
+        events.observe<CreatureComponent>(registry, tick, std::nullopt);
         events.mirror.publish(tick);
         decals.update_traces(events.mirror);
         scene.reset(true, false);

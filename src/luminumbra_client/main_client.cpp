@@ -7318,7 +7318,8 @@ int main(int argc, char* argv[]) {
                             gameSession->GetPhysicsSystem() &&
                             gameSession->GetPhysicsSystem()->is_player_grounded())
                             feet = g_playerController->GetPosition();
-                        trace_events.observe(gameSession->GetRegistry(), tick, feet);
+                        trace_events.observe<Luminumbra::Components::CreatureComponent>(
+                            gameSession->GetRegistry(), tick, feet);
                         trace_events.mirror.publish(tick);
                         renderPipeline.UpdateGroundTraces(trace_events.mirror);
                     }

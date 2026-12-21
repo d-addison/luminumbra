@@ -370,8 +370,8 @@ TEST(ActiveRegionAcceptance, TraceFieldsLeaveAuthorityReplicationAndSaveBytesUnc
     const auto actual = varied.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
     ASSERT_TRUE(baseline.capture.has_value());
     ASSERT_TRUE(actual.capture.has_value());
-    ASSERT_FALSE(baseline.capture->composite.empty());
-    EXPECT_EQ(actual.capture->composite, baseline.capture->composite);
+    ASSERT_FALSE(baseline.capture.value().composite.empty());
+    EXPECT_EQ(actual.capture.value().composite, baseline.capture.value().composite);
     const auto save = fixture.path() / "plain";
     const auto other = fixture.path() / "traced";
     ASSERT_TRUE(control.SaveWorldStateTo(save));
