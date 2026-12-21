@@ -54,6 +54,12 @@ EVIDENCE_METRICS: dict[str, dict[str, Any]] = {
         "path": ("water_phase_ms", "total", "p95"),
     },
 }
+# Diagnostic only. Historical binaries have no timing rows. Keep these outside
+# metric_schema so their presence and idle zeroes cannot change the wall-time gate.
+TICK_SUBSYSTEMS = (
+    "physics", "simulation", "body_step", "terrain", "water", "activation",
+    "replication", "autosave", "other", "replay_checkpoint",
+)
 BUILD_CONFIGURATION_FIELDS = {
     "build_type",
     "effective_flags_sha256",
@@ -246,7 +252,25 @@ def canonical_identity(document: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_server_smoke_evidence(path: Path, parameters: dict[str, Any]) -> None:
+def valid_duration(value: Any) -> bool:
+    return type(value) in (float, int) and 0 <= value <= sys.float_info.max
+
+
+def smoke_tick_timings(runs: list[dict[str, Any]]) -> dict[str, float] | None:
+    if all("tick_subsystem_ms" not in run for run in runs):
+        return None
+    rows = [run.get("tick_subsystem_ms") for run in runs]
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != set(TICK_SUBSYSTEMS)
+                or not all(valid_duration(value) for value in row.values())):
+            raise ValueError("invalid server tick subsystem timings")
+    # Both passes have the same tick count. One process produces one observation.
+    return {name: rows[0][name] / 2 + rows[1][name] / 2 for name in TICK_SUBSYSTEMS}
+
+
+def validate_server_smoke_evidence(
+    path: Path, parameters: dict[str, Any]
+) -> dict[str, float] | None:
     try:
         evidence = json.loads(read_text(path.parent, path))
     except (OSError, json.JSONDecodeError) as exc:
@@ -277,6 +301,7 @@ def validate_server_smoke_evidence(path: Path, parameters: dict[str, Any]) -> No
     world_hash = evidence.get("world_hash")
     if not world_hash or world_hash != evidence.get("world_hash_replay"):
         raise ValueError("server smoke evidence has no stable state hash")
+    return smoke_tick_timings(runs)
 
 
 def read_evidence_metric(path: Path, name: str) -> float:
@@ -524,10 +549,9 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
 
 def validate_workload_evidence(
     contract: str, path: Path | None, parameters: dict[str, Any]
-) -> None:
+) -> dict[str, float] | None:
     if contract == "server-smoke" and path is not None:
-        validate_server_smoke_evidence(path, parameters)
-        return
+        return validate_server_smoke_evidence(path, parameters)
     raise ValueError(f"unsupported or missing workload evidence contract: {contract}")
 
 
@@ -631,6 +655,7 @@ def run_command(args: argparse.Namespace) -> int:
 
     samples: list[float] = []
     evidence_samples: dict[str, list[float]] = {name: [] for name in evidence_metrics}
+    tick_samples: list[dict[str, float]] = []
     for iteration in range(args.warmup + args.samples):
         if args.evidence is not None:
             args.evidence.unlink(missing_ok=True)
@@ -667,7 +692,12 @@ def run_command(args: argparse.Namespace) -> int:
                 return 1
         if args.evidence_contract:
             try:
-                validate_workload_evidence(args.evidence_contract, args.evidence, parameters)
+                row = validate_workload_evidence(args.evidence_contract, args.evidence, parameters)
+                if iteration >= args.warmup:
+                    if samples and bool(tick_samples) != (row is not None):
+                        raise ValueError("server tick timings changed availability between samples")
+                    if row is not None:
+                        tick_samples.append(row)
             except ValueError as exc:
                 result["reasons"] = [str(exc)]
                 write_json(args.output, result)
@@ -684,6 +714,11 @@ def run_command(args: argparse.Namespace) -> int:
 
     result["status"] = "evaluated"
     result["metrics"] = {"wall_time": summarize(samples, "ms", "lower")}
+    if tick_samples:
+        result["tick_subsystem_ms"] = {
+            name: summarize([row[name] for row in tick_samples], "ms/tick")
+            for name in TICK_SUBSYSTEMS
+        }
     for name in evidence_metrics:
         result["metrics"][name] = summarize(
             evidence_samples[name],
@@ -796,6 +831,18 @@ def validate_run(document: Any) -> list[str]:
         or not re.fullmatch(r"[0-9a-f]{40,64}", str(workload.get("fixture_hash", "")))
     ):
         errors.append("gating workload evidence identity is invalid")
+    if "tick_subsystem_ms" in document:
+        timings = document["tick_subsystem_ms"]
+        if not isinstance(timings, dict) or set(timings) != set(TICK_SUBSYSTEMS):
+            errors.append("invalid server tick subsystem table")
+        elif isinstance(sample_policy, dict):
+            for name, timing in timings.items():
+                values = timing.get("samples") if isinstance(timing, dict) else None
+                if (not isinstance(values, list) or not values
+                        or len(values) != sample_policy.get("samples")
+                        or not all(valid_duration(value) for value in values)
+                        or timing != summarize(values, "ms/tick")):
+                    errors.append(f"invalid server tick samples for {name}")
     metric_schema = document.get("metric_schema")
     if not isinstance(metric_schema, dict) or set(metric_schema) != set(metrics or {}):
         errors.append("metric schema does not match metrics")
@@ -975,6 +1022,7 @@ def combine_command(args: argparse.Namespace) -> int:
         or run["comparability_key"] != first["comparability_key"]
         or run["build"] != first["build"]
         or set(run["metrics"]) != set(first["metrics"])
+        or ("tick_subsystem_ms" in run) != ("tick_subsystem_ms" in first)
         for run in runs
     ):
         print("performance fragments are not equivalent", file=sys.stderr)
@@ -998,6 +1046,10 @@ def combine_command(args: argparse.Namespace) -> int:
         combined["metrics"][name] = summarize(
             samples, metric["unit"], metric["direction"]
         )
+    if "tick_subsystem_ms" in combined:
+        for name in TICK_SUBSYSTEMS:
+            samples = [value for run in runs for value in run["tick_subsystem_ms"][name]["samples"]]
+            combined["tick_subsystem_ms"][name] = summarize(samples, "ms/tick")
     combined["comparability_key"] = stable_hash(canonical_identity(combined))
     errors = validate_run(combined)
     if errors:
@@ -1081,6 +1133,20 @@ def compare_runs(
     if set(base["metrics"]) != set(candidate["metrics"]) or not base["metrics"]:
         result["reasons"] = ["metric sets differ or are empty"]
         return result
+    if "tick_subsystem_ms" in base or "tick_subsystem_ms" in candidate:
+        table = {}
+        for name in TICK_SUBSYSTEMS:
+            before = base.get("tick_subsystem_ms", {}).get(name, {}).get("p50")
+            after = candidate.get("tick_subsystem_ms", {}).get(name, {}).get("p50")
+            delta = None if before is None or after is None else after - before
+            table[name] = {"base_p50": before, "candidate_p50": after, "delta_ms": delta}
+        result["tick_subsystem_ms"] = table
+        increases = {
+            name: row["delta_ms"] for name, row in table.items()
+            if row["delta_ms"] is not None and row["delta_ms"] > 0
+        }
+        if increases:
+            result["largest_tick_increase"] = max(increases, key=increases.get)
     shared = sorted(base["metrics"])
     verdict = "stable"
     for name in shared:
