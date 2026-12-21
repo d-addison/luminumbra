@@ -118,12 +118,12 @@ std::shared_ptr<const StaticDrawSnapshot> ClusterLod::Select(const LodView& view
             draws.push_back(&draw);
         }
         for (const auto& [key, cell] : cells) {
-            const auto& proxy = cell.proxy;
-            if (cell.history == 1 && proxy.has_value()) {
+            if (cell.history == 1 && cell.proxy.has_value()) {
+                const StaticDraw* proxyDraw = &cell.proxy.value().draw;
                 for (auto index : cell.members) {
                     draws[index] = nullptr;
                 }
-                draws[cell.members.front()] = &proxy->draw;
+                draws[cell.members.front()] = proxyDraw;
             }
         }
         auto snapshot = std::make_shared<StaticDrawSnapshot>();

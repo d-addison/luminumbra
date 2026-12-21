@@ -2036,7 +2036,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             glm::vec3(cp.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.0f));
         const float radius = mesh->boundingSphere.w * cp.maxScale +
                              (cp.canopy ? cp.canopy->windBound : (mesh->hasWind ? .1f : 0.f));
-        if (sphere_culled_by_frustum(world_sphere_center, radius, frustum_planes))
+        const bool culled = sphere_culled_by_frustum(world_sphere_center, radius, frustum_planes);
+        if (culled)
             continue;
         if (!static_prop_supported(ctx, cp))
             continue;
