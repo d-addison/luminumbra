@@ -2702,6 +2702,24 @@ void MeasureTickSlotIf(bool enabled,
     if (enabled)
         MeasureTickSlot(timing, slot, run);
 }
+
+float SampleStimulusAetherLevel(const luminumbra::fields::EnergyFieldState* energy_field_state,
+                                const Systems::AetherFieldSystem* aether_field_system,
+                                const Vec3& sample_position,
+                                float fallback) {
+    if (energy_field_state) {
+        const int stim_cell_x =
+            static_cast<int>(std::floor(sample_position.x / Systems::kAetherCellSizeM));
+        const int stim_cell_z =
+            static_cast<int>(std::floor(sample_position.z / Systems::kAetherCellSizeM));
+        return static_cast<float>(energy_field_state->at_cell(stim_cell_x, stim_cell_z)) /
+               static_cast<float>(luminumbra::fields::kEnergyRawPerUnit);
+    }
+    if (aether_field_system) {
+        return aether_field_system->SampleAether(sample_position);
+    }
+    return fallback;
+}
 } // namespace
 
 std::uint32_t GameSession::TickSimulation(double frame_dt,
@@ -2865,18 +2883,11 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 // PRIOR-tick state (the fields update later this tick at slot 5/5a),
                 // mirroring the weather slot-order rule above. Neither system present
                 // -> the -1 sentinel -> the channel's deterministic neutral 0.
-                if (m_energyFieldState) {
-                    const int stim_cell_x = static_cast<int>(
-                        std::floor(m_metadata.spawnPoint.x / Systems::kAetherCellSizeM));
-                    const int stim_cell_z = static_cast<int>(
-                        std::floor(m_metadata.spawnPoint.z / Systems::kAetherCellSizeM));
-                    stimulus_context.aether_level =
-                        static_cast<float>(m_energyFieldState->at_cell(stim_cell_x, stim_cell_z)) /
-                        static_cast<float>(luminumbra::fields::kEnergyRawPerUnit);
-                } else if (m_aetherFieldSystem) {
-                    stimulus_context.aether_level =
-                        m_aetherFieldSystem->SampleAether(m_metadata.spawnPoint);
-                }
+                stimulus_context.aether_level =
+                    SampleStimulusAetherLevel(m_energyFieldState.get(),
+                                              m_aetherFieldSystem.get(),
+                                              m_metadata.spawnPoint,
+                                              stimulus_context.aether_level);
                 const luminumbra::ai::StimulusChannelRegistry stimulus_registry(stimulus_context);
                 luminumbra::ai::RunInstinctSystemOnTick(
                     m_registry, current_tick, &stimulus_registry, true, creature_admission);
