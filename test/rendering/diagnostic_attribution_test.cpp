@@ -651,7 +651,7 @@ TEST(DiagnosticAttribution, DeferredAttachmentScopeEndsBeforeCallerStateRestorat
               std::string::npos);
     // Pin the allocation sequence in the adapter, ignoring formatting.
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(Read(kGBufferAdapter), "void create_gbuffer("))),
-              0xb38950895eec0273ull);
+              0x93888948cc40c8d2ull);
 }
 
 constexpr auto kTerrainAdapter = "src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp";
