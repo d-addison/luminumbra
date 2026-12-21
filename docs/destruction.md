@@ -62,6 +62,7 @@ Every cap is a count budget, not a time budget.
 | debris lifetime | 600 ticks | 20 s at 30 Hz, then a lingering piece freezes where it lies. |
 | release wave | 3 ticks | Gap between support-loss waves, so a collapse reads as a cascade. |
 | carve retry limit | 8 | A terrain edit that keeps refusing is given up. |
+| staged events and impacts | 4096 each | Separate buffers until `clear_events()`. Overflow increments `dropped_events` and leaves structural damage delivery intact. |
 
 ## Runtime {#destruction-runtime}
 
@@ -84,7 +85,7 @@ Stages move forward only: intact, cracked, broken, settled.
 3. Released fragments become dynamic bodies with a deterministic impulse (radial blend
    of the hit direction, falling off with distance, plus seeded jitter).
 4. Debris that sleeps, or outlives the lifetime, freezes to a quantised rubble pose.
-   When nothing is left in flight the object is settled and its ground slab is removed.
+   When nothing is left in flight the object is settled and stops requesting ground.
 
 The stream of `DestructionEvent` records is the staged hook for layered audio and VFX:
 `Cracked`, `Broken`, `SupportLost`, `FragmentReleased`, `FragmentSettled`,
@@ -94,17 +95,82 @@ slice; the runtime only guarantees the order and that each event carries its tic
 
 ### Debris physics {#destruction-physics}
 
-Debris runs in a private deterministic Jolt world (`destruction/DebrisWorld.h`) stepped
-once per tick with fixed step and single-threaded jobs. The existing `PhysicsSystem`
-only hosts sphere and capsule owners with a fixed body budget, so box debris does not
-fit it; the private world shares the same refcounted Jolt runtime lease. Cross-machine
-float determinism of Jolt is not claimed here: the persisted rubble pose is quantised,
-and replication snapshots let clients snap to the authority.
+The private Jolt world in `src/luminumbra_common/destruction/DebrisWorld.h` advances at
+30 Hz with two collision substeps, continuous box collision and single-threaded jobs.
+It shares the Jolt runtime lease with `PhysicsSystem`. Each world owns its own bodies,
+handles and solver state. Nearby intact props supply static fragment boxes while debris
+is in flight. An entirely intact registry still creates no debris world.
+
+Identical inputs on the same machine and build give the same quantised rubble poses
+and ordered impacts. Inputs include the avatar snapshots, terrain samples, carve
+results and damage arrival order. Jolt floating-point results have no cross-machine
+guarantee. Clients snap to authoritative millimetre positions and int16 rotations.
+
+#### Avatar exchange
+
+Before each authority tick, pass a complete snapshot to
+`DestructionSystem::set_avatar_proxies`. Each `Destruction::AvatarProxy` describes a
+vertical capsule by stable avatar ID, world centre, radius and half the cylinder
+height excluding caps, all distances in millimetres. Use unique IDs. The first valid
+entry per ID wins and both dimensions must be positive. The system copies the snapshot
+and retains it until replaced. Pass an empty snapshot to remove all avatars.
+
+The private world visits proxies in stable ID order. New or resized capsules start at
+the supplied centre. Existing capsules move kinematically to the new centre over one
+tick. Omitted IDs disappear before collision detection. Capsules deflect debris with
+restitution 0.4. No main-world body is read or written during the debris step.
+
+After the tick, consume `impacts()` once in stream order, then call `clear_events()`
+after reading both streams. For `ContactKind::Avatar`, resolve `target.stable_id` in
+the main world. Queue the push and suggested integer `damage` for the next main-world
+tick. For a push in millinewton seconds, multiply each `normal_milli` component by
+`impulse_milli_ns` in 64 bits and divide by 1000, truncating toward zero. The game
+owns the avatar response. Never feed a response back into the current step.
+
+#### Terrain sampling
+
+`set_terrain_height_sampler` accepts a deterministic function of world x and z in
+millimetres returning surface y in millimetres. The authority supplies a stable view
+after all carve attempts for the tick. Active pieces share 32 m square Jolt
+heightfields on a world-aligned 500 mm grid. Each tile samples both edges, x varying
+fastest. Tiles follow the pieces and expire when no longer needed. A successful
+carve, including a partial or retried carve, invalidates cached tiles before the step.
+Set the sampler again after other terrain edits. The lost-piece check uses the local
+surface under the centre of mass, so deep craters can hold rubble. An empty sampler
+restores the flat 24 m half-extent slab at each active object's `ground_y_mm`.
+
+#### Contact impacts and damage
+
+`Destruction::DebrisImpact` carries the tick, source object and fragment, target
+kind, ID and fragment, impulse-weighted world contact point in millimetres, and the
+normal pointing from source to target scaled by 1000. Terrain has ID zero. Avatars
+and terrain use fragment `0xFF`. For two moving fragments the lower object ID and
+fragment index sort first and identify the source.
+
+Jolt reports added and persisted manifolds before the solver runs. The listener
+sums the normal impulses from `EstimateCollisionResponse` and rounds to millinewton
+seconds. This pairwise estimate can differ from the final solver impulse during
+simultaneous contacts. A closing speed of at least 1 m/s and impulse of at least
+1 N s are required for an event. A speculative gap must close within the substep.
+Per tick, events sort by source and target identities. Only the strongest contact
+per pair survives, breaking ties by position then normal. Events are transient and
+excluded from the component hash.
+
+Avatar hits suggest damage from 20 N s. Structural hits qualify from 50 N s.
+Each qualifying hit gives one damage point per whole N s. For structural damage
+the target must be an attached piece of a different object at an earlier stage.
+Broken debris can damage intact or cracked props, and cracked chips can damage
+intact props. This ordering and monotonic stages prevent reciprocal break loops.
+Only the strongest eligible hit per target object queues damage, with the first
+in stream order winning a tie. Its `damage` field records the queued amount.
+The queue drains on the next destruction tick, outside Jolt callbacks. Clearing
+events leaves queued requests alone. Like external damage requests, pending hits
+are transient across a save and restore.
 
 ### Terrain carve {#destruction-carve}
 
 When an object breaks, each carve sphere is handed once to an injected `CarveHook`.
-The server wires it to the existing terrain edit path:
+The server can wire it to the existing terrain edit path as follows.
 
 ```cpp
 system.set_carve_hook([&](const Systems::CarveRequest& request) {
@@ -152,11 +218,12 @@ This slice changes no saved authority and wires nothing into a save, so it needs
 
 ## Known gaps {#destruction-gaps}
 
-- Debris does not collide with avatars or the main physics world, and rests on a flat
-  per-object ground slab at `ground_y_mm`, not on the terrain collider.
-- No contact-impact events; damage arrives only through `queue_damage`.
-- Wiring into `GameSession`, the world save and the replication stream is left to the
-  integration slice. The codecs are ready and tested on their own.
+- `GameSession` still needs to supply avatar snapshots and terrain heights, consume
+  avatar pushes and damage, and connect the carve hook, world save and replication
+  stream. The runtime and codecs work independently of that integration.
+- The exchange covers supplied kinematic capsules. Other main-world bodies need
+  explicit proxies. A heightfield represents one surface per column and cannot
+  describe overhangs or stacked cave floors.
 - The sidecar hash is checked against the GLB bytes but is not yet pinned in the kit
   manifest; the manifest owner decides whether it sits beside the `glbs` map or in a
   new key.
@@ -168,7 +235,10 @@ This slice changes no saved authority and wires nothing into a save, so it needs
 - `test/destruction/destruction_test.cpp` (`destruction_test`): loader accept and
   refusal, thresholds, stages and event order, support propagation, replay hash
   equality, carve hook once-only and retry, caps, persistence round-trip and refusal,
-  replication budgets, and zero-instance hash stability.
+  replication budgets, and zero-instance hash stability. The drop tests compare
+  flat support with a ramp and a delayed crater, exercise moving and removed avatar
+  capsules, check deferred wall damage and quiet resting contacts, and compare
+  replayed impacts and rubble hashes.
 - `tools/blender/test_validate_fracture.py` (`FractureContractPython`): the offline
   validator against the same synthetic wall, with one test per refusal rule.
 - The wall itself is generated by `test/fixtures/fracture/make_fracture_fixture.py`.

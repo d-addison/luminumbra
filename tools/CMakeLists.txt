@@ -1,5 +1,8 @@
 # tools/CMakeLists.txt
 
+# Only the composed build has the private simulation implementation.
+add_subdirectory(sdk/session)
+
 # Read-only persisted-ledger evidence; no host or save lifecycle is started.
 add_executable(luminumbra_active_regions_dump active_regions_dump.cpp)
 target_include_directories(luminumbra_active_regions_dump PRIVATE "${CMAKE_SOURCE_DIR}/src")
