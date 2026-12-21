@@ -810,7 +810,7 @@ private:
             engaged = true;
         } else if (m_gain < 1.0f) {
             m_gain = std::min(1.0f, m_gain + (1.0f - m_gain) * m_release_coeff);
-            if (1.0f - m_gain < 1e-5f) {
+            if (1.0f - m_gain < 1e-4f) {
                 m_gain = 1.0f;
             }
             if (abs_peak > 0.0f && abs_peak * m_gain > m_ceiling_linear) {

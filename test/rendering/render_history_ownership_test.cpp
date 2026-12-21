@@ -46,7 +46,6 @@ using Luminumbra::world::GameSession;
 constexpr std::uint64_t kCheckpointCadence = 30;
 constexpr std::uint64_t kScenarioTicks = 60;
 constexpr std::uint16_t kTickRateHz = 30;
-constexpr std::uint64_t kPlantReservedId = 1001;
 
 constexpr std::array kAllResources{rendering::HistoryResource::Color,
                                    rendering::HistoryResource::Depth,
@@ -369,7 +368,7 @@ constexpr std::array<std::string_view, 7> kForbiddenIncludeFragments{
     "luminumbra_client/rendering/",
 };
 
-constexpr std::array<std::string_view, 9> kForbiddenIdentifiers{
+constexpr auto kForbiddenIdentifiers = std::to_array<std::string_view>({
     "RenderHistory",
     "HistoryKey",
     "HistoryResource",
@@ -379,7 +378,7 @@ constexpr std::array<std::string_view, 9> kForbiddenIdentifiers{
     "VectorPixels",
     "PreviousUv",
     "NdcDeltaToPixels",
-};
+});
 
 struct BoundaryViolation {
     std::string path;
@@ -642,8 +641,8 @@ std::vector<BoundaryViolation> ScanSourceText(std::string_view path, std::string
 }
 
 bool IsCppSourceFile(const fs::path& file) {
-    constexpr std::array<std::string_view, 10> kSuffixes{
-        ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"};
+    constexpr auto kSuffixes = std::to_array<std::string_view>(
+        {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"});
     const std::string ext = ToLowerNormalizedPath(file.extension().string());
     return std::find(kSuffixes.begin(), kSuffixes.end(), ext) != kSuffixes.end();
 }
@@ -682,8 +681,8 @@ TEST(RenderHistoryOwnership, WorldStateAndReplayHashesIdenticalWithHistoryOnAndO
         ASSERT_TRUE(history_off.CreateWorld("HistoryOwnership", "1337", "default"));
         ASSERT_TRUE(history_on.LoadWorld(history_off.GetMetadata().worldId))
             << history_on.GetWorldOpenError();
-        (void)ClockTestPlant(history_off.GetRegistry(), {5200, 0, 8}, kPlantReservedId);
-        (void)ClockTestPlant(history_on.GetRegistry(), {5200, 0, 8}, kPlantReservedId);
+        (void)ClockTestPlant(history_off.GetRegistry(), {5200, 0, 8});
+        (void)ClockTestPlant(history_on.GetRegistry(), {5200, 0, 8});
 
         const fs::path replay_off = root.path() / "history_off.lrec1";
         const fs::path replay_on = root.path() / "history_on.lrec1";
@@ -739,8 +738,8 @@ TEST(RenderHistoryOwnership, LockstepHashesIdenticalWithHistoryOnAndOff) {
         ASSERT_TRUE(session_on.CreateWorld("LockstepOwnership", "2456", "default"));
         ASSERT_TRUE(session_off.LoadWorld(session_on.GetMetadata().worldId))
             << session_off.GetWorldOpenError();
-        (void)ClockTestPlant(session_on.GetRegistry(), {5200, 0, 8}, kPlantReservedId);
-        (void)ClockTestPlant(session_off.GetRegistry(), {5200, 0, 8}, kPlantReservedId);
+        (void)ClockTestPlant(session_on.GetRegistry(), {5200, 0, 8});
+        (void)ClockTestPlant(session_off.GetRegistry(), {5200, 0, 8});
 
         auto header_on = std::make_shared<const replay::ReplayHeader>(
             replay::CaptureReplayHeader(session_on, 0, 0));
@@ -801,9 +800,8 @@ TEST(RenderHistoryOwnership, LockstepNegativeControlDetectsRealSimulationMutatio
         ASSERT_TRUE(session_a.CreateWorld("LockstepControl", "2457", "default"));
         ASSERT_TRUE(session_b.LoadWorld(session_a.GetMetadata().worldId))
             << session_b.GetWorldOpenError();
-        (void)ClockTestPlant(session_a.GetRegistry(), {5200, 0, 8}, kPlantReservedId);
-        const auto mutated =
-            ClockTestPlant(session_b.GetRegistry(), {5200, 0, 8}, kPlantReservedId);
+        (void)ClockTestPlant(session_a.GetRegistry(), {5200, 0, 8});
+        const auto mutated = ClockTestPlant(session_b.GetRegistry(), {5200, 0, 8});
         session_b.GetRegistry()
             .get<Luminumbra::Components::PlantGenomeComponent>(mutated)
             .genes[0] = 0.25f;
