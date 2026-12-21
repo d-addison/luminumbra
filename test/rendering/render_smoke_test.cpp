@@ -12923,6 +12923,63 @@ TEST(RenderSmokeTest, StaticPropsSubmitFarMeshAndFallBackToLod3) {
     EXPECT_EQ(split.model_detail.submitted_triangles, 8u * 600 + 3u * 32);
 }
 
+namespace {
+void VerifyTreeImpostorSupportMatrix(Luminumbra::Rendering::GBufferPass& pass,
+                                     Luminumbra::Rendering::RenderContext& ctx,
+                                     entt::registry& entities,
+                                     Luminumbra::Rendering::GBufferPassInput& input,
+                                     Luminumbra::Rendering::SubmittedLiveTerrain& support,
+                                     TreeSubmissionCapture::Counts& capture,
+                                     const glm::vec3& root,
+                                     int highest_lod) {
+    using namespace Luminumbra::Rendering;
+    for (const auto mode : {FarWorldMode::Legacy, FarWorldMode::Ladder}) {
+        input.far_selection = SelectFarWorld(mode, FarWorldPurpose::World, FarWorldRefusal::None);
+        ASSERT_TRUE(pass.instanced_static_mesh_shader(mode)->IsValid());
+        ctx.far_world_ladder = mode == FarWorldMode::Ladder;
+        // Null, empty and retired support all require meshes. Confirmed support
+        // uses one leaf representative, folding in bark and trunk, in either mode.
+        for (const int support_state : {0, 1, 2, 3, 4, 5, 6, 7, 8}) {
+            TreeTerrainSupport terrain_support(support_state);
+            terrain_support.Bind(input, support);
+            for (const bool submit : {false, true}) {
+                input.far_selection.submit = submit;
+                const bool confirmed =
+                    support_state == 2 || support_state == 3 ||
+                    (mode == FarWorldMode::Ladder && support_state == 5 && submit);
+                // Warm normally, then verify frozen reuse without loading meshes.
+                for (const bool replay : {false, true}) {
+                    ctx.frozen_replay = replay;
+                    capture.mesh_draws = 0;
+                    capture.impostor_draws = 0;
+                    const auto stats = pass.execute(ctx, entities, input);
+                    EXPECT_EQ(stats.invalid_program_refusals, 0u);
+                    EXPECT_EQ(capture.mesh_draws, !confirmed && highest_lod >= 0 ? 3u : 0u);
+                    EXPECT_EQ(capture.impostor_draws, confirmed ? 1u : 0u);
+                    const auto& detail = stats.model_detail;
+                    EXPECT_EQ(detail.visible_instances(),
+                              capture.mesh_draws + capture.impostor_draws);
+                    EXPECT_EQ(detail.lod_histogram.at(3), capture.impostor_draws);
+                    if (confirmed) {
+                        EXPECT_EQ(detail.submitted_triangles, 2u);
+                    }
+                    if (!confirmed && highest_lod >= 0) {
+                        EXPECT_EQ(detail.lod_histogram.at(static_cast<std::size_t>(highest_lod)),
+                                  3u);
+                        EXPECT_EQ(capture.mesh_indices, 3 * (highest_lod + 1));
+                        glm::mat4 model(0);
+                        glBindBuffer(GL_ARRAY_BUFFER, pass.instance_matrix_vbo());
+                        glGetBufferSubData(
+                            GL_ARRAY_BUFFER, 0, sizeof(model), glm::value_ptr(model));
+                        EXPECT_EQ(glm::vec3(model[3]), root);
+                    }
+                }
+            }
+        }
+    }
+}
+} // namespace
+
 TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
     using namespace Luminumbra::Rendering;
     HiddenGlContext context;
@@ -13067,51 +13124,8 @@ TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
         }
         ctx.frozen_replay = false;
         input.legacy_far = nullptr;
-        for (const auto mode : {FarWorldMode::Legacy, FarWorldMode::Ladder}) {
-            input.far_selection =
-                SelectFarWorld(mode, FarWorldPurpose::World, FarWorldRefusal::None);
-            ASSERT_TRUE(pass.instanced_static_mesh_shader(mode)->IsValid());
-            ctx.far_world_ladder = mode == FarWorldMode::Ladder;
-            // Null, empty and retired support all require meshes. Confirmed support
-            // uses one leaf representative, folding in bark and trunk, in either mode.
-            for (const int support_state : {0, 1, 2, 3, 4, 5, 6, 7, 8}) {
-                TreeTerrainSupport terrain_support(support_state);
-                terrain_support.Bind(input, support);
-                for (const bool submit : {false, true}) {
-                    input.far_selection.submit = submit;
-                    const bool confirmed =
-                        support_state == 2 || support_state == 3 ||
-                        (mode == FarWorldMode::Ladder && support_state == 5 && submit);
-                    // Warm normally, then verify frozen reuse without loading meshes.
-                    for (const bool replay : {false, true}) {
-                        ctx.frozen_replay = replay;
-                        capture.mesh_draws = 0;
-                        capture.impostor_draws = 0;
-                        const auto stats = pass.execute(ctx, entities, input);
-                        EXPECT_EQ(stats.invalid_program_refusals, 0u);
-                        EXPECT_EQ(capture.mesh_draws, !confirmed && highest_lod >= 0 ? 3u : 0u);
-                        EXPECT_EQ(capture.impostor_draws, confirmed ? 1u : 0u);
-                        const auto& detail = stats.model_detail;
-                        EXPECT_EQ(detail.visible_instances(),
-                                  capture.mesh_draws + capture.impostor_draws);
-                        EXPECT_EQ(detail.lod_histogram.at(3), capture.impostor_draws);
-                        if (confirmed) {
-                            EXPECT_EQ(detail.submitted_triangles, 2u);
-                        }
-                        if (!confirmed && highest_lod >= 0) {
-                            EXPECT_EQ(
-                                detail.lod_histogram.at(static_cast<std::size_t>(highest_lod)), 3u);
-                            EXPECT_EQ(capture.mesh_indices, 3 * (highest_lod + 1));
-                            glm::mat4 model(0);
-                            glBindBuffer(GL_ARRAY_BUFFER, pass.instance_matrix_vbo());
-                            glGetBufferSubData(
-                                GL_ARRAY_BUFFER, 0, sizeof(model), glm::value_ptr(model));
-                            EXPECT_EQ(glm::vec3(model[3]), root);
-                        }
-                    }
-                }
-            }
-        }
+        VerifyTreeImpostorSupportMatrix(
+            pass, ctx, entities, input, support, capture, root, highest_lod);
         input.ladder_terrain_coverage = nullptr;
         input.submit_ladder = [](const FarWorldPrepareDraw&) {
             return FarWorldSubmitStats{};

@@ -101,5 +101,5 @@ mirroring, placement, bounds, unchanged repeated encoding and transactional
 refusals. The regular asset and skeletal tests continue to cover existing formats.
 
 For skinned meshes, clip-driven weights and GPU evaluation, see the
-[skinned morph profile](character-assets.md#skinned-morph-targets).
+skinned morph profile in [character-assets.md](character-assets.md).
 Static CPU results do not establish native driver, visual or performance approval.
