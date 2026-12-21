@@ -25,7 +25,6 @@ import render_crash_capture as crash_capture
 import render_contract as contract
 import perf
 import render_runner_process as process_runner
-from test_render_contract import resolve_software_pass_timers
 
 
 def _atomic_write(path, payload):
@@ -390,9 +389,6 @@ class RenderRunnerTests(unittest.TestCase):
             self.assertEqual(data['gl_renderer'], dict(data['adapter'], software=True))
             with self.assertRaisesRegex(ValueError, 'software GL renderer'):
                 contract.validate(data, data['adapter']['renderer'])
-            # llvmpipe cannot resolve per-pass timestamps, so the fixture gets
-            # synthetic pass durations. The hardware contract is unchanged.
-            resolve_software_pass_timers(fixture)
             fixture['adapter'] = dict(vendor='Fixture', renderer='Synthetic GPU', version='4.5')
             fixture['gl_renderer'] = dict(fixture['adapter'], software=False)
         fixture['settings']['effective_render']['window_visible'] = True
