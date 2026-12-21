@@ -1,0 +1,17 @@
+{
+  "biomes": "ecotope_biomes.json",
+  "kit_id": "atlas",
+  "pools": "ecotope_pools.json",
+  "parts": {
+    "logs": "sim_data",
+    "mushrooms": "sim_data",
+    "fern": "client_cosmetic",
+    "moss": "client_cosmetic"
+  },
+  "sample": {
+    "biome": "woodland",
+    "culture": "forest",
+    "weights": [0, 0, 0, 255, 0, 0, 0, 0]
+  },
+  "rules": ["ecotope.json", "ecotope_cover.json"]
+}

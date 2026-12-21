@@ -7,7 +7,8 @@ here passes the engine loader's manifest checks. Biome binding needs the atlas a
 the engine. Standard library only.
 
 Usage:
-    asset_kit.py MANIFEST.json [--strict] [--glb-dir DIR] [--materials FILE] [--variations FILE]
+    asset_kit.py MANIFEST.json [--admission POLICY] [--glb-dir DIR]
+                 [--materials FILE] [--variations FILE]
     asset_kit.py --merge BUNDLE1.json BUNDLE2.json ... [--materials ...]
 """
 
@@ -20,16 +21,15 @@ import math
 import re
 import sys
 import warnings
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 if not hasattr(globals().get("__loader__"), "archive"):
     sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / "blender")]
+import kit_contract  # noqa: E402
 from kit_contract import detail_budget, valid_deviation
 import physical_materials  # noqa: E402
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
-import kit_contract  # noqa: E402
 
 SCHEMA_V1 = "luminumbra.asset_kit.v1"
 SCHEMA_V2 = "luminumbra.asset_kit.v2"
@@ -45,6 +45,8 @@ MIN_FOOTPRINT_AREA = 1e-6
 MIN_HULL_VOLUME = 1e-9
 POINT_EPSILON = 1e-9
 MAX_BUNDLES = 16
+ADMISSIONS = ("mod", "first-party", "official-server-list")
+UNTINTED_PART_LIMIT = 4
 LOD4_MAX_TRIANGLES = 600
 MAX_FOOTPRINT_VERTICES = 32
 MAX_PROXIES = 8
@@ -320,6 +322,51 @@ def check_detail(part, level, triangles, edge):
         require(edge <= limit, f"texture budget exceeded {where} limit {limit}")
 
 
+def report_variety(messages, admission, warning_sink=None):
+    require(admission in ADMISSIONS, "invalid kit admission")
+    if messages and admission != "mod":
+        raise KitError("\n".join(messages))
+    if warning_sink is not None:
+        warning_sink.extend(messages)
+    else:
+        for message in messages:
+            warnings.warn(message, stacklevel=3)
+
+
+def part_files(part):
+    for lod in part["lods"]:
+        yield lod["glb"], lod["level"]
+    fracture = part.get("prop", {}).get("fracture")
+    if fracture:
+        yield fracture, None
+
+
+def library_usage(parts, slots, library):
+    """Join physical slots and count each untinted material once per part across strips and LODs."""
+    counts = Counter()
+    for part in parts:
+        untinted = set()
+        for name, level in part_files(part):
+            for row in slots.get(name, ()):
+                key = row["extras"]["luminumbra_matlib"]["id"]
+                material = library[1][key]
+                if part["kind"] == "prop" and level is not None:
+                    prop = part["prop"]
+                    require(not prop.get("morph"), "matlib.profile")
+                    target = prop.get("material_slots", {}).get(row["name"], prop["material_id"])
+                    require(material["physical_material_id"] == target,
+                            f"matlib.physical {name} {row['name']}")
+                if not material.get("macro_amplitude", 0):
+                    untinted.add(key)
+        counts.update(untinted)
+    return counts
+
+
+def material_warnings(counts):
+    return [f"material {name} shared by {count} parts needs macro tint"
+            for name, count in sorted(counts.items()) if count > UNTINTED_PART_LIMIT]
+
+
 def check_library_parts(parts, glbs, library, v2):
     """Join each library slot to the owning prop, once per LOD, after inventory checks."""
     from kit_geometry import indexed_triangles, texture_edge
@@ -328,8 +375,7 @@ def check_library_parts(parts, glbs, library, v2):
     measurements = {}
     wind_glbs = set()
     for part in parts:
-        for lod in part["lods"]:
-            name = lod["glb"]
+        for name, level in part_files(part):
             if name not in cache:
                 data = glbs[name]
                 cache[name] = []
@@ -350,7 +396,7 @@ def check_library_parts(parts, glbs, library, v2):
                     isinstance(mesh.get("extras"), dict) and "body_lod" in mesh["extras"]
                     for mesh in doc.get("meshes", [])
                 )
-                if bound or has_custom_attr or body:
+                if bound or (level is not None and has_custom_attr) or body:
                     validator = Validator(Path(name), doc, binary, "kit", library)
                     validator.validate()
                     if validator.findings:
@@ -359,21 +405,13 @@ def check_library_parts(parts, glbs, library, v2):
                         wind_glbs.add(name)
                     if bound:
                         cache[name] = rows
-                if v2:
+                if v2 and level is not None:
                     try:
                         measurements[name] = indexed_triangles(doc), texture_edge(doc, binary)
                     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
                         raise KitError(f"invalid detail GLB {name}") from error
             if name in measurements:
-                check_detail(part, lod["level"], *measurements[name])
-            if part["kind"] == "prop":
-                prop = part["prop"]
-                for row in cache[name]:
-                    require(not prop.get("morph"), "matlib.profile")
-                    ref = row["extras"][matlib.KEY]
-                    target = prop.get("material_slots", {}).get(row["name"], prop["material_id"])
-                    require(library[1][ref["id"]]["physical_material_id"] == target,
-                            f"matlib.physical {name} {row['name']}")
+                check_detail(part, level, *measurements[name])
 
     if wind_glbs:
         from validate_glb import validate_wind_lods
@@ -381,6 +419,7 @@ def check_library_parts(parts, glbs, library, v2):
             validate_wind_lods(parts, wind_glbs)
         except ValueError as error:
             raise KitError(str(error)) from error
+    return library_usage(parts, cache, library)
 
 
 def load_manifest(
@@ -390,6 +429,8 @@ def load_manifest(
     library=None,
     *,
     strict: bool = False,
+    admission: str = "mod",
+    warning_sink: list[str] | None = None,
 ) -> dict[str, Any]:
     """Validate a parsed manifest. Returns a summary used by the bundle merge.
 
@@ -398,7 +439,7 @@ def load_manifest(
     """
     v2 = isinstance(manifest, dict) and manifest.get("schema") == SCHEMA_V2
     if v2:
-        fields(manifest, V1_MANIFEST_KEYS, ("bundle", "species_variants"))
+        fields(manifest, V1_MANIFEST_KEYS, ("bundle", "species_variants", "tree_species"))
     else:
         fields(manifest, V1_MANIFEST_KEYS)
     require(v2 or manifest["schema"] == SCHEMA_V1, "unsupported kit schema")
@@ -484,15 +525,19 @@ def load_manifest(
     for name in sorted(fracture_files):
         require(name not in lod_files, f"fracture GLB is also a LOD {name}")
     require(len(used) == len(files), "unused GLB")
-    if glbs is not None:
-        check_library_parts(parts, glbs, library, v2)
+    counts = check_library_parts(parts, glbs, library, v2) if glbs is not None else Counter()
     try:
-        for message in kit_contract.variant_warnings(manifest, strict):
-            warnings.warn(message, stacklevel=2)
+        messages = kit_contract.variant_warnings(manifest, strict)
     except kit_contract.Refusal as error:
         raise KitError(error.where["reason"]) from error
+    if bundle["count"] == 1:
+        messages.extend(material_warnings(counts))
+    report_variety(messages, admission, warning_sink)
+    groups = manifest.get("species_variants", {})
     return {"schema": 2 if v2 else 1, "kit_id": kit_id, "bundle": bundle,
-            "glbs": dict(files), "parts": summary_parts, "species_variants": manifest.get("species_variants", {})}
+            "admission": admission, "untinted": counts,
+            "tree_species": manifest.get("tree_species", list(groups)),
+            "glbs": dict(files), "parts": summary_parts, "species_variants": groups}
 
 
 def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -503,9 +548,11 @@ def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     require(len(summaries) == first["bundle"]["count"], "bundle count mismatch")
     indices: set[int] = set()
     merged: dict[str, Any] = {"schema": 2, "kit_id": first["kit_id"], "bundle": {"index": 0, "count": 1},
-                              "glbs": {}, "parts": {}, "species_variants": {}}
+                              "admission": first["admission"], "untinted": Counter(),
+                              "glbs": {}, "parts": {}, "species_variants": {}, "tree_species": []}
     sounds: set[str] = set()
     for bundle in summaries:
+        require(bundle["admission"] == first["admission"], "bundle admission mismatch")
         require(bundle["kit_id"] == first["kit_id"], "bundle kit_id mismatch")
         require(bundle["schema"] == 2 and bundle["bundle"]["count"] == first["bundle"]["count"],
                 "bundle count mismatch")
@@ -520,7 +567,11 @@ def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
                 require(sound not in sounds, f"duplicate sound_id {sound}")
                 sounds.add(sound)
         merged["species_variants"].update(bundle["species_variants"])
+        merged["tree_species"].extend(bundle["tree_species"])
+        merged["untinted"].update(bundle["untinted"])
     require(indices == set(range(first["bundle"]["count"])), "missing bundle index")
+    if len(summaries) > 1:
+        report_variety(material_warnings(merged["untinted"]), merged["admission"])
     return merged
 
 
@@ -593,7 +644,30 @@ def _check_variation(row: dict, parts: dict) -> None:
         number(sample, 0, 1, "season_ramp")
 
 
-def load_variation_sets(kit: dict, text: str) -> dict[str, dict]:
+def variation_warnings(variations):
+    messages = []
+    counts = {name: sum(entry["weight"] > 0 for entry in row["pool"])
+              for name, row in variations["sets"].items()}
+    for group, minimum in (("cover", 2), ("canopy", 3), ("vignette_slots", 2)):
+        for key, row in variations[group].items():
+            if counts[row["id"]] < minimum:
+                messages.append(f"{group} {key} needs at least {minimum} positive weights")
+    for name, row in sorted(variations["sets"].items()):
+        total = 0.0
+        for entry in row["pool"]:
+            total += entry["weight"]
+        for entry in row["pool"]:
+            share = entry["weight"] / total
+            if share > 0.6:
+                percent = int(share * 100 + 0.5)
+                detail = f" (about {percent}%)" if percent > 60 else ""
+                messages.append(
+                    f"pool {name} part {entry['part']} exceeds 60% of total weight{detail}"
+                )
+    return messages
+
+
+def load_variation_sets(kit: dict, text: str, *, warning_sink=None) -> dict[str, dict]:
     """Resolve a sidecar against a load_manifest or merge_bundles summary."""
     require(kit["bundle"]["count"] == 1, "merge bundles before variation binding")
     data = _variation_json(text)
@@ -622,6 +696,7 @@ def load_variation_sets(kit: dict, text: str) -> dict[str, dict]:
             require(identifier(name), "invalid variation set reference")
             require(name in sets, f"unknown variation set {name}")
             result[group][key] = sets[name]
+    report_variety(variation_warnings(result), kit["admission"], warning_sink)
     return result
 
 
@@ -667,7 +742,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--glb-dir", type=Path, help="directory holding the kit GLBs, checked against the digests")
     parser.add_argument("--materials", type=Path, help="physical_materials.json; required for prop parts")
     parser.add_argument("--matlib", nargs=2, metavar=("DIR", "SHA256"))
-    parser.add_argument("--strict", action="store_true", help="reject legacy single-part species")
+    parser.add_argument("--strict", action="store_true", help="reject undersized species groups")
+    parser.add_argument("--admission", choices=ADMISSIONS, default="mod")
     parser.add_argument("--variations", type=Path, help="variation_set.v1 sidecar for the complete kit")
     parser.add_argument("--merge", action="store_true", help="treat the manifests as every bundle of one split kit")
     args = parser.parse_args(argv)
@@ -683,14 +759,23 @@ def main(argv: list[str] | None = None) -> int:
         for path in args.manifests:
             manifest = read_manifest(path)
             glbs = read_glbs(manifest, args.glb_dir) if args.glb_dir else None
-            summaries.append(load_manifest(manifest, glbs, materials, library, strict=args.strict))
+            summaries.append(load_manifest(manifest, glbs, materials, library, strict=args.strict,
+                                           admission=args.admission))
         if args.merge:
             kit = merge_bundles(summaries)
         else:
             require(len(summaries) == 1, "pass --merge to validate several bundles together")
             kit = summaries[0]
-        if args.variations:
-            load_variation_sets(kit, args.variations.read_text(encoding="utf-8"))
+        sidecar = args.variations
+        if sidecar is None and args.glb_dir:
+            candidate = args.glb_dir / "variation_sets.json"
+            if candidate.exists():
+                sidecar = candidate
+        if sidecar:
+            load_variation_sets(kit, sidecar.read_text(encoding="utf-8"))
+        if args.admission != "mod":
+            require(kit["bundle"]["count"] == 1, "merge bundles before variety admission")
+            require(args.glb_dir, "variety admission requires --glb-dir")
     except (ValueError, OSError, RecursionError) as error:
         print(f"asset kit: {error}", file=sys.stderr)
         return 1

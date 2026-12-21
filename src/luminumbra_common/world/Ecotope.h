@@ -6,6 +6,7 @@
 #include "BiomeTable.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -69,11 +70,21 @@ struct EcotopeResult {
 
 class EcotopePlacement;
 
+// Indexed in canonical file and declaration order, before pass scheduling.
+struct EcotopeRuleInfo {
+    std::string ecotope; // File ID / ecotope ID
+    std::size_t index{}; // Within the ecotope, even when several rules share one pool.
+    std::string pool;
+    EcotopePass pass{};
+    std::vector<std::string> fields; // Influence channels read or written.
+};
+
 class EcotopeRules {
 public:
     // The pinned kit supplies the classification independently of the rule author.
     // Return SimData for any collision, interaction, loot or persistent part.
     using Classify = std::function<luminumbra::mods::ModTier(const std::string&)>;
+    // Load lowers .luau sources once, then admits all documents together as JSON.
     // Empty paths opt out. Invalid files, joins or dependency ranges throw invalid_argument.
     static EcotopeRules Load(std::span<const std::filesystem::path> paths,
                              const BiomeTable& biomes,
@@ -84,6 +95,9 @@ public:
                                 const BiomeTable& biomes,
                                 const Authoring::VariationSets& pools,
                                 const Classify& classify);
+
+    // Admitted JSON in file ID order, ready for packaging or replay through Compile.
+    [[nodiscard]] std::span<const std::string> canonicalFiles() const;
 
     // The existing solver still sees the host's packages in their original order.
     [[nodiscard]] luminumbra::mods::ModSetIdentity
@@ -98,9 +112,12 @@ public:
                                           EcotopeSampler sample,
                                           std::span<const EcotopeAuthoritySite> sources = {}) const;
     [[nodiscard]] EcotopeWindow clientSourceWindow(EcotopeWindow window) const;
+    [[nodiscard]] std::span<const EcotopeRuleInfo> descriptions() const;
 
 private:
     friend class EcotopePlacement;
+    static constexpr std::size_t maxFileBytes = 64 * 1024;
+    static std::string LowerLuau(const std::string& source);
     struct Program;
     std::shared_ptr<const Program> program;
 };
@@ -115,6 +132,9 @@ public:
     EcotopePlacement(EcotopePlacement&&) noexcept;
     ~EcotopePlacement();
     [[nodiscard]] bool done() const;
+    // Optional inspection hook for emitted sites. The index addresses descriptions().
+    using Observer = std::function<void(const EcotopeSite&, std::size_t)>;
+    void observe(Observer observer);
     // One bounded scheduling step, returning attempted candidates including rejections.
     int step();
     [[nodiscard]] const EcotopeResult& result() const;

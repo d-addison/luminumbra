@@ -146,6 +146,11 @@ public:
 
     bool LoadBank(const std::string& bankPath) override;
     void UnloadBank(const std::string& bankPath) override;
+    [[nodiscard]] bool HasSpatialOneShot(const AudioEventID& event) const {
+        const auto found = m_eventDefinitions.find(event);
+        return found != m_eventDefinitions.end() && !found->second.is_2d &&
+               !found->second.is_looping && !found->second.files.empty();
+    }
 
     void SetListenerTransform(const glm::vec3& position,
                               const glm::vec3& forward,

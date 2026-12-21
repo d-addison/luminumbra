@@ -1,11 +1,54 @@
 #include "authoring/PrefabRuntime.h"
+#include "core/FilesystemPath.h"
+#include "world/EcotopePreview.h"
 
+#include <charconv>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+namespace {
+void InspectEcotope(int argc, char** argv) {
+    std::uint64_t seed = 0;
+    if (argc == 5 && std::string_view(argv[3]) == "--seed") {
+        const std::string_view value(argv[4]);
+        const auto* end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, seed);
+        if (result.ec != std::errc{} || result.ptr != end)
+            throw std::invalid_argument("Expected an unsigned 64-bit seed");
+    } else if (argc != 3) {
+        throw std::invalid_argument("Expected --ecotope SCENE [--seed NUMBER]");
+    }
+    const auto scene = Luminumbra::Filesystem::PathFromUtf8(argv[2]);
+    const auto preview = Luminumbra::World::EcotopePreview::Open(scene, {-2, -2, 4, 4}, seed);
+    auto sites = nlohmann::json::array();
+    for (const auto& entry : preview.sites()) {
+        const auto& site = entry.placement;
+        const auto& rule = preview.descriptions()[entry.rule];
+        sites.push_back({{"ecotope", rule.ecotope},
+                         {"rule", rule.index},
+                         {"pool", rule.pool},
+                         {"pass", static_cast<int>(site.pass)},
+                         {"fields", rule.fields},
+                         {"authority", entry.authority},
+                         {"part", site.part},
+                         {"x", site.x},
+                         {"z", site.z},
+                         {"variant_seed", site.seed}});
+    }
+    std::cout << nlohmann::json{{"seed", seed}, {"sites", std::move(sites)}}.dump(2) << '\n';
+}
+} // namespace
 
 int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "--ecotope") {
+            InspectEcotope(argc, argv);
+            return 0;
+        }
         std::string project, generation, manifest, instance;
         glm::dmat4 placement(1.0);
         bool have_placement = false;
@@ -18,7 +61,9 @@ int main(int argc, char** argv) {
                        "numbers]']\n"
                        "Loads a pinned compiled generation and instantiates its real ECS "
                        "hierarchy.\n"
-                       "Headless inspection only; no rendering, physics, scripts or save writes.\n";
+                       "Headless inspection only; no rendering, physics, scripts or save writes.\n"
+                       "luminumbra_prefab_inspect --ecotope SCENE [--seed NUMBER]\n"
+                       "Lists placement sites in the central four by four cells.\n";
                 return 0;
             }
             if (++i == argc)
