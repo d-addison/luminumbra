@@ -2661,20 +2661,34 @@ void GameSession::UpdateRegionalWaterFromSimulation() {
     }
 }
 
+namespace {
+template<typename Fn>
+void MeasureTickSlot(SimulationTickTiming* timing,
+                     double SimulationTickTiming::*slot,
+                     const Fn& run) {
+    if (!timing) {
+        run();
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    run();
+    timing->*slot +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+template<typename Fn>
+void MeasureTickSlotIf(bool enabled,
+                       SimulationTickTiming* timing,
+                       double SimulationTickTiming::*slot,
+                       const Fn& run) {
+    if (enabled)
+        MeasureTickSlot(timing, slot, run);
+}
+} // namespace
+
 std::uint32_t GameSession::TickSimulation(double frame_dt,
                                           bool defer_water_authority,
                                           SimulationTickTiming* timing) {
-    const auto measure = [timing](double SimulationTickTiming::*slot, const auto& run) {
-        if (!timing) {
-            run();
-            return;
-        }
-        const auto start = std::chrono::steady_clock::now();
-        run();
-        timing->*slot +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
-                .count();
-    };
     if (m_regionFault)
         return 0;
     // Queued work belongs to this next tick; only reentrant batches must refuse.
@@ -2731,8 +2745,10 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             SettleWaterAuthority(defer_water_authority);
             return i; // Retry this unconsumed tick with the same simulation inputs.
         }
-        if (SimulationHostIntegrationEnabled())
-            measure(&SimulationTickTiming::physics_ms, [&] { StepHostPhysics(); });
+        MeasureTickSlotIf(SimulationHostIntegrationEnabled(),
+                          timing,
+                          &SimulationTickTiming::physics_ms,
+                          [&] { StepHostPhysics(); });
         if (i != 0 && m_foliageStep) {
             // Each fixed simulation update has its own replay allowance, even
             // when several updates share one host frame.
@@ -2965,7 +2981,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                     // terrain-resolved position (gravity/collision/slopes) back into the
                     // transform. Gated on a physics system + at least one physics creature, so
                     // the canonical roster (none) keeps world_hash byte-identical.
-                    measure(&SimulationTickTiming::physics_ms, [&] {
+                    MeasureTickSlot(timing, &SimulationTickTiming::physics_ms, [&] {
                         if (m_physicsSystem) {
                             StepCreatureControllers(controllers, counts);
                         }
@@ -2974,9 +2990,10 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
 
                     // The shared body step: the same dispatch the creature-free branch below
                     // runs, here after every wish is blended and before mating resolves.
-                    if (!m_bodyRoster.empty())
-                        measure(&SimulationTickTiming::body_step_ms,
-                                [&] { StepBodyRoster(current_tick, creature_admission); });
+                    MeasureTickSlotIf(!m_bodyRoster.empty(),
+                                      timing,
+                                      &SimulationTickTiming::body_step_ms,
+                                      [&] { StepBodyRoster(current_tick, creature_admission); });
 
                     // 2e-mate: SEXUAL reproduction, phase B (after the pair has moved together via
                     // the bridge). Ready adjacent opposite-sex pairs accumulate courtship; once a
@@ -3005,8 +3022,9 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 } else if (!m_bodyRoster.empty()) {
                     // A world with no creatures still steps its bodies: an empty creature
                     // view must not skip the dispatch.
-                    measure(&SimulationTickTiming::body_step_ms,
-                            [&] { StepBodyRoster(current_tick, creature_admission); });
+                    MeasureTickSlot(timing, &SimulationTickTiming::body_step_ms, [&] {
+                        StepBodyRoster(current_tick, creature_admission);
+                    });
                 }
             }
 
@@ -3473,9 +3491,9 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             if (m_regionFault) {
                 return i + 1;
             }
-            if (RegionalWaterEnabled())
-                measure(&SimulationTickTiming::water_ms,
-                        [&] { UpdateRegionalWaterFromSimulation(); });
+            MeasureTickSlotIf(RegionalWaterEnabled(), timing, &SimulationTickTiming::water_ms, [&] {
+                UpdateRegionalWaterFromSimulation();
+            });
             // All tick consumers/callbacks have finished and staged decay is live.
             // Later hash/render consumers build fresh views of the published roster.
             luminumbra::ai::CleanupNewbornCarcasses(m_registry);
