@@ -50,6 +50,7 @@
 #include "kit/KitTextures.h"
 #include "kit/MorphImport.h"
 #include "luminumbra_client/rendering/TreeLod.h"
+#include "luminumbra_common/animation/BodyPalette.h"
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
@@ -1250,26 +1251,36 @@ bool CollectInfluences(const cgltf_primitive& primitive, std::vector<InfluenceSe
 bool ReadInfluences(const std::vector<InfluenceSet>& sets,
                     size_t vertexIndex,
                     const std::vector<uint8_t>& remap,
-                    SkinnedVertexData& vertex) {
+                    SkinnedVertexData& vertex,
+                    size_t limit) {
     std::bitset<kMaxJointsPerSkeleton> seen;
+    size_t positive = 0;
     double kept[4]{};
     for (const auto& [joints, weights] : sets) {
         cgltf_uint indices[4]{};
         float values[4]{};
         if (!cgltf_accessor_read_uint(joints, vertexIndex, indices, 4) ||
-            !cgltf_accessor_read_float(weights, vertexIndex, values, 4))
+            !cgltf_accessor_read_float(weights, vertexIndex, values, 4)) {
             return ImportError("skin.accessor", "Cannot decode the skin's vertex attributes.");
+        }
         for (size_t lane = 0; lane < 4; ++lane) {
             const auto index = indices[lane];
-            if (index >= remap.size() || !std::isfinite(values[lane]) || values[lane] < 0)
+            if (index >= remap.size() || !std::isfinite(values[lane]) || values[lane] < 0) {
                 return ImportError(
                     "skin.weights",
                     "Weights must be finite and nonnegative with valid joint indices.");
+            }
             if (values[lane] > 0) {
-                if (seen.test(index))
+                if (seen.test(index)) {
                     return ImportError(sets.size() == 1 ? "skin.weights" : "skin.influences",
                                        "Merge duplicate nonzero influences before export.");
+                }
                 seen.set(index);
+                ++positive;
+                if (positive > limit) {
+                    return ImportError("skin.lod.influences",
+                                       "Too many positive weights for this detail level.");
+                }
             }
             // Recover exact integer ratios after cgltf's float conversion.
             // Both UNORM8 and UNORM16 have an integral numerator over 65535.
@@ -1287,98 +1298,69 @@ bool ReadInfluences(const std::vector<InfluenceSet>& sets,
                     }
                     --slot;
                 }
-                if (slot == 4)
+                if (slot == 4) {
                     continue;
+                }
             }
             kept[slot] = weight;
             vertex.joints[slot] = remap[index];
         }
     }
     const double total = kept[0] + kept[1] + kept[2] + kept[3];
-    if (total == 0 || total > double(FLT_MAX) * 65535)
+    if (total == 0 || total > double(FLT_MAX) * 65535) {
         return ImportError("skin.weights", "Provide a positive, representable weight sum.");
+    }
     QuantizeWeights(kept, total, vertex.weights);
     return true;
 }
 
-// Skinned (.lmesh v2 / LMS2) path: preserves joints/weights through the
-// meshoptimizer remap and writes the skeleton block plus sibling.lanim clips.
-bool process_skinned_gltf(cgltf_data* data,
-                          const std::string& input_path,
-                          const std::string& output_path) {
-    std::vector<const cgltf_node*> selected;
-    if (!SelectedSceneNodes(data, selected))
-        return false;
-    const cgltf_skin* skin = nullptr;
-    for (const auto* node : selected) {
-        if (!node->mesh)
-            continue;
-        if (!node->skin)
-            return ImportError("skin.mixed_geometry",
-                               "Export unskinned attachments as separate assets.");
-        if (node->has_mesh_gpu_instancing)
-            return ImportError("skin.gpu_instances",
-                               "Realize GPU instances before skin conversion.");
-        if (skin && skin != node->skin)
-            return ImportError("skin.multiple",
-                               "Export each active skin as a separate LMS2 asset.");
-        skin = node->skin;
+namespace anim = luminumbra::animation;
+
+nlohmann::json SkinExtras(const cgltf_data& data, const cgltf_extras& extras) {
+    // cgltf decodes target names specially and only records offsets for mesh extras.
+    if (extras.start_offset >= extras.end_offset || extras.end_offset > data.json_size) {
+        return {};
     }
-    if (!skin)
-        return ImportError("skin.missing", "No skinned mesh belongs to the selected scene.");
-    std::vector<Lms2Joint> joints;
-    std::vector<uint8_t> jointRemap;
-    std::vector<ImportMatrix> bindPalette;
-    std::vector<std::string> jointNames;
-    if (!ImportSkeleton(data, skin, selected, joints, jointRemap, bindPalette, jointNames))
-        return false;
+    return nlohmann::json::parse(
+        data.json + extras.start_offset, data.json + extras.end_offset, nullptr, false);
+}
 
-    // An authored rig source beside the input opts the import into a complete generation.
-    RigImport rig;
-    if (!PrepareRigImport(input_path, jointNames, joints, rig))
-        return false;
-
-    std::vector<SkinnedVertexData> master_raw_vertices;
-    std::vector<uint32_t> master_indices;
-    for (const auto* node : selected) {
-        if (!node->mesh)
-            continue;
-        for (size_t p = 0; p < node->mesh->primitives_count; ++p) {
-            const auto& primitive = node->mesh->primitives[p];
-            std::vector<InfluenceSet> influences;
-            if (!CollectInfluences(primitive, influences))
-                return false;
-            std::vector<Vertex> geometry;
-            std::vector<uint32_t> indices;
-            // glTF skinning ignores the mesh node's transform; joint globals
-            // provide placement. Reuse static geometry/UV validation at identity.
-            const StaticInstance instance{
-                node->mesh, kImportIdentity, static_cast<size_t>(node - data->nodes)};
-            if (!AppendStaticPrimitive(primitive, instance, p, geometry, indices))
-                return false;
-            const size_t offset = master_raw_vertices.size();
-            if (geometry.size() > UINT32_MAX - offset ||
-                indices.size() > UINT32_MAX - master_indices.size())
-                return ImportError("skin.limit", "Geometry exceeds the 32-bit mesh format.");
-            for (size_t v = 0; v < geometry.size(); ++v) {
-                SkinnedVertexData vertex{};
-                std::copy_n(geometry[v].pos, 3, vertex.pos);
-                std::copy_n(geometry[v].norm, 3, vertex.norm);
-                std::copy_n(geometry[v].uv, 2, vertex.uv);
-                if (!ReadInfluences(influences, v, jointRemap, vertex))
-                    return false;
-                master_raw_vertices.push_back(vertex);
-            }
-            for (const uint32_t index : indices)
-                master_indices.push_back(static_cast<uint32_t>(offset + index));
+bool SkinProfile(const cgltf_data& data, uint32_t& role, std::vector<size_t>& levels) {
+    const auto asset = SkinExtras(data, data.asset.extras);
+    if (asset.contains("body_role")) {
+        const auto& name = asset.at("body_role");
+        if (!name.is_string()) {
+            return ImportError("skin.lod.role", "Supply a string body_role.");
         }
+        const auto found = std::ranges::find(anim::kSkinRoles,
+                                             std::string_view(name.get_ref<const std::string&>()));
+        if (found == anim::kSkinRoles.end()) {
+            return ImportError("skin.lod.role", "Unknown skinned body_role.");
+        }
+        if (data.skins_count != 1) {
+            return ImportError("skin.lod.role", "A body asset requires exactly one skin.");
+        }
+        role = static_cast<uint32_t>(found - anim::kSkinRoles.begin());
     }
-
-    if (master_raw_vertices.empty()) {
-        std::cerr << "Error: No valid skinned primitives found in " << input_path << std::endl;
-        return false;
+    for (size_t i = 0; i < data.meshes_count; ++i) {
+        const auto mesh = SkinExtras(data, data.meshes[i].extras);
+        if (role == UINT32_MAX && !mesh.contains("body_lod")) {
+            levels.push_back(0);
+            continue;
+        }
+        if (role == UINT32_MAX || !mesh.contains("body_lod") ||
+            !mesh.at("body_lod").is_number_unsigned() || mesh.at("body_lod").get<uint64_t>() > 4) {
+            return ImportError("skin.lod.level",
+                               "Declare asset body_role and body_lod 0 through 4 on each mesh.");
+        }
+        levels.push_back(mesh.at("body_lod").get<size_t>());
     }
+    return true;
+}
 
+void OptimizeSkinGeometry(anim::SkinLod& lod) {
+    const auto& master_raw_vertices = lod.vertices;
+    const auto& master_indices = lod.indices;
     // meshoptimizer pipeline with the skinned stride so joints/weights survive
     // the remap untouched.
     std::vector<unsigned int> remap(master_raw_vertices.size());
@@ -1418,29 +1400,256 @@ bool process_skinned_gltf(cgltf_data* data,
                                 unique_vertex_count,
                                 sizeof(SkinnedVertexData));
 
-    float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
-    float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    for (const auto& v : optimized_vertices) {
-        for (size_t row = 0; row < 3; ++row) {
-            float position = 0;
-            for (size_t lane = 0; lane < 4; ++lane) {
-                if (v.weights[lane] == 0)
-                    continue;
-                const auto& matrix = bindPalette[v.joints[lane]];
-                float component = matrix[12 + row];
-                for (size_t col = 0; col < 3; ++col)
-                    component += matrix[col * 4 + row] * v.pos[col];
-                position += component * (static_cast<float>(v.weights[lane]) / 255.0f);
+    lod.vertices = std::move(optimized_vertices);
+    lod.indices = std::move(optimized_indices);
+}
+
+// Protect all bound frames and the complete joint paths to them. Reverse skeleton
+// order visits children before parents, so a removal always collapses a leaf.
+bool ReduceSkinLevels(std::vector<anim::SkinLod>& chain,
+                      const std::vector<Lms2Joint>& joints,
+                      const std::vector<std::string>& names,
+                      const RigImport& rig) {
+    namespace body = luminumbra::body;
+    std::vector<bool> required(joints.size(), false);
+    required.front() = true;
+    std::vector<body::PaletteAnchor> anchors;
+    if (rig.enabled) {
+        anchors = body::ProtectedPaletteAnchors(rig.companion);
+        for (const auto& binding : rig.companion.visual->bindings) {
+            required[binding.joint] = true;
+        }
+    }
+    std::vector<bool> detail(joints.size(), false);
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto name = names[i];
+        for (char& ch : name) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch + ('a' - 'A'));
             }
-            if (!std::isfinite(position))
-                return ImportError("skin.bounds",
-                                   "Skinned bind positions overflow the mesh format.");
-            min_ext[row] = std::min(min_ext[row], position);
-            max_ext[row] = std::max(max_ext[row], position);
+        }
+        for (const auto* token : {"finger",
+                                  "thumb",
+                                  "index",
+                                  "middle",
+                                  "ring",
+                                  "pinky",
+                                  "face",
+                                  "brow",
+                                  "lip",
+                                  "jaw",
+                                  "twist"}) {
+            if (name.find(token) != std::string::npos) {
+                detail[i] = true;
+            }
+        }
+    }
+    std::vector<bool> retained(joints.size(), true);
+    anim::SkinnedMeshAsset source;
+    source.joints = joints;
+    for (size_t level = 1; level < chain.size(); ++level) {
+        size_t count = static_cast<size_t>(std::ranges::count(retained, true));
+        // First collapse cosmetic leaves, even on small skeletons. Then prune
+        // remaining optional leaves only as far as this level requires.
+        for (const bool cosmetic : {true, false}) {
+            auto keep = required;
+            for (size_t j = joints.size(); j-- > 0;) {
+                if (!retained[j]) {
+                    continue;
+                }
+                const bool removeLeaf =
+                    cosmetic ? static_cast<bool>(detail[j]) : count > anim::kSkinBoneCaps[level];
+                if (!keep[j] && removeLeaf) {
+                    retained[j] = false;
+                    --count;
+                } else if (joints[j].parentIndex >= 0) {
+                    keep[static_cast<size_t>(joints[j].parentIndex)] = true;
+                }
+            }
+        }
+        if (count > anim::kSkinBoneCaps[level]) {
+            return ImportError("skin.lod.bones", "Gameplay frames exceed the LOD bone budget.");
+        }
+        auto& lod = chain[level];
+        source.vertices = std::move(lod.vertices);
+        body::BodyPalette reduced;
+        body::PaletteError error;
+        if (!body::ReducePalette(
+                source, retained, anchors, body::PaletteTier::Near, reduced, error)) {
+            return ImportError(error.rule.c_str(), error.message);
+        }
+        lod.slots = std::move(reduced.slots);
+        lod.vertices = std::move(reduced.vertices);
+    }
+    return true;
+}
+
+void WriteSkinLods(std::ostream& out, uint32_t role, std::span<const anim::SkinLod> chain) {
+    const auto write = [&out](const auto& values) {
+        out.write(reinterpret_cast<const char*>(values.data()),
+                  static_cast<std::streamsize>(values.size() * sizeof(*values.data())));
+    };
+    write(std::to_array<uint32_t>({role, static_cast<uint32_t>(chain.size())}));
+    for (const auto& lod : chain.subspan(1)) {
+        write(std::to_array<uint32_t>({static_cast<uint32_t>(lod.slots.size()),
+                                       static_cast<uint32_t>(lod.vertices.size()),
+                                       static_cast<uint32_t>(lod.indices.size())}));
+        write(lod.slots);
+        write(lod.vertices);
+        write(lod.indices);
+    }
+}
+
+// Skinned (.lmesh v2 / LMS2) path: preserves joints/weights through the
+// meshoptimizer remap and writes the skeleton block plus sibling.lanim clips.
+bool process_skinned_gltf(cgltf_data* data,
+                          const std::string& input_path,
+                          const std::string& output_path,
+                          uint32_t role,
+                          const std::vector<size_t>& levels) {
+    std::vector<const cgltf_node*> selected;
+    if (!SelectedSceneNodes(data, selected)) {
+        return false;
+    }
+    const cgltf_skin* skin = nullptr;
+    for (const auto* node : selected) {
+        if (!node->mesh) {
+            continue;
+        }
+        if (!node->skin) {
+            return ImportError("skin.mixed_geometry",
+                               "Export unskinned attachments as separate assets.");
+        }
+        if (node->has_mesh_gpu_instancing) {
+            return ImportError("skin.gpu_instances",
+                               "Realize GPU instances before skin conversion.");
+        }
+        if (skin && skin != node->skin) {
+            return ImportError("skin.multiple",
+                               "Export each active skin as a separate LMS2 asset.");
+        }
+        skin = node->skin;
+    }
+    if (!skin) {
+        return ImportError("skin.missing", "No skinned mesh belongs to the selected scene.");
+    }
+    std::vector<Lms2Joint> joints;
+    std::vector<uint8_t> jointRemap;
+    std::vector<ImportMatrix> bindPalette;
+    std::vector<std::string> jointNames;
+    if (!ImportSkeleton(data, skin, selected, joints, jointRemap, bindPalette, jointNames)) {
+        return false;
+    }
+
+    // An authored rig source beside the input opts the import into a complete generation.
+    RigImport rig;
+    if (!PrepareRigImport(input_path, jointNames, joints, rig)) {
+        return false;
+    }
+
+    const bool budgeted = role != UINT32_MAX;
+    if (budgeted && joints.size() > anim::kSkinBoneCaps.front()) {
+        return ImportError("skin.lod.bones", "LOD0 exceeds the expanded skeleton budget.");
+    }
+    std::vector<anim::SkinLod> chain(1);
+    for (const auto* node : selected) {
+        if (!node->mesh) {
+            continue;
+        }
+        const size_t level = levels[static_cast<size_t>(node->mesh - data->meshes)];
+        if (chain.size() <= level) {
+            chain.resize(level + 1);
+        }
+        auto& master_raw_vertices = chain[level].vertices;
+        auto& master_indices = chain[level].indices;
+        const size_t limit = budgeted ? anim::kSkinInfluences[level] : kMaxJointsPerSkeleton;
+        for (size_t p = 0; p < node->mesh->primitives_count; ++p) {
+            const auto& primitive = node->mesh->primitives[p];
+            std::vector<InfluenceSet> influences;
+            if (!CollectInfluences(primitive, influences)) {
+                return false;
+            }
+            std::vector<Vertex> geometry;
+            std::vector<uint32_t> indices;
+            // glTF skinning ignores the mesh node's transform; joint globals
+            // provide placement. Reuse static geometry/UV validation at identity.
+            const StaticInstance instance{
+                node->mesh, kImportIdentity, static_cast<size_t>(node - data->nodes)};
+            if (!AppendStaticPrimitive(primitive, instance, p, geometry, indices)) {
+                return false;
+            }
+            const size_t offset = master_raw_vertices.size();
+            if (geometry.size() > UINT32_MAX - offset ||
+                indices.size() > UINT32_MAX - master_indices.size()) {
+                return ImportError("skin.limit", "Geometry exceeds the 32-bit mesh format.");
+            }
+            for (size_t v = 0; v < geometry.size(); ++v) {
+                SkinnedVertexData vertex{};
+                std::copy_n(geometry[v].pos, 3, vertex.pos);
+                std::copy_n(geometry[v].norm, 3, vertex.norm);
+                std::copy_n(geometry[v].uv, 2, vertex.uv);
+                if (!ReadInfluences(influences, v, jointRemap, vertex, limit)) {
+                    return false;
+                }
+                master_raw_vertices.push_back(vertex);
+            }
+            for (const uint32_t index : indices) {
+                master_indices.push_back(static_cast<uint32_t>(offset + index));
+            }
         }
     }
 
+    std::vector<uint32_t> triangles;
+    for (const auto& lod : chain) {
+        if (lod.vertices.empty() || lod.indices.empty()) {
+            return ImportError("skin.lod.missing", "Provide nonempty contiguous skin levels.");
+        }
+        triangles.push_back(static_cast<uint32_t>(lod.indices.size() / 3));
+    }
+    if (budgeted && !anim::ValidSkinChain(role, triangles)) {
+        return ImportError("skin.lod.chain", "Invalid triangle budget or final detail level.");
+    }
+    if (budgeted && !ReduceSkinLevels(chain, joints, jointNames, rig)) {
+        return false;
+    }
+    const auto rawCount = chain.front().vertices.size();
+    for (auto& lod : chain) {
+        OptimizeSkinGeometry(lod);
+    }
+    const auto& optimized_vertices = chain.front().vertices;
+    const auto& optimized_indices = chain.front().indices;
+    const auto unique_vertex_count = optimized_vertices.size();
+    float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+    float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const auto& lod : chain) {
+        for (const auto& v : lod.vertices) {
+            for (size_t row = 0; row < 3; ++row) {
+                float position = 0;
+                for (size_t lane = 0; lane < 4; ++lane) {
+                    if (v.weights[lane] == 0) {
+                        continue;
+                    }
+                    const auto slot = v.joints[lane];
+                    const auto& matrix = bindPalette[lod.slots.empty() ? slot : lod.slots[slot]];
+                    float component = matrix[12 + row];
+                    for (size_t col = 0; col < 3; ++col) {
+                        component += matrix[col * 4 + row] * v.pos[col];
+                    }
+                    position += component * (static_cast<float>(v.weights[lane]) / 255.0f);
+                }
+                if (!std::isfinite(position)) {
+                    return ImportError("skin.bounds",
+                                       "Skinned bind positions overflow the mesh format.");
+                }
+                min_ext[row] = std::min(min_ext[row], position);
+                max_ext[row] = std::max(max_ext[row], position);
+            }
+        }
+    }
     Lms2Header header;
+    if (budgeted) {
+        header.version = anim::kLms2LodVersion;
+    }
     header.vertexCount = static_cast<uint32_t>(unique_vertex_count);
     header.indexCount = static_cast<uint32_t>(optimized_indices.size());
     header.jointCount = static_cast<uint32_t>(joints.size());
@@ -1454,15 +1663,18 @@ bool process_skinned_gltf(cgltf_data* data,
 
     if (!std::all_of(std::begin(header.boundingSphere),
                      std::end(header.boundingSphere),
-                     [](float v) { return std::isfinite(v); }))
+                     [](float v) { return std::isfinite(v); })) {
         return ImportError("skin.bounds", "The bind-pose bounding sphere overflows.");
+    }
 
     std::vector<PreparedClip> clips;
-    if (!PrepareAnimationClips(data, output_path, joints, clips))
+    if (!PrepareAnimationClips(data, output_path, joints, clips)) {
         return false;
+    }
     std::vector<StagedRootPath> rootPaths;
-    if (!PrepareRootPaths(output_path, rig, joints, clips, rootPaths))
+    if (!PrepareRootPaths(output_path, rig, joints, clips, rootPaths)) {
         return false;
+    }
 
     const auto writeMesh = [&](const std::string& path) {
         std::ofstream outFile(path, std::ios::binary);
@@ -1478,22 +1690,26 @@ bool process_skinned_gltf(cgltf_data* data,
                       static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
         outFile.write(reinterpret_cast<const char*>(joints.data()),
                       static_cast<std::streamsize>(joints.size() * sizeof(Lms2Joint)));
+        if (budgeted) {
+            WriteSkinLods(outFile, role, chain);
+        }
         outFile.close();
         return static_cast<bool>(outFile);
     };
 
     if (rig.enabled) {
-        if (!PublishRigGeneration(input_path, output_path, rig, clips, rootPaths, writeMesh))
+        if (!PublishRigGeneration(input_path, output_path, rig, clips, rootPaths, writeMesh)) {
             return false;
+        }
     } else {
-        if (!writeMesh(output_path))
+        if (!writeMesh(output_path)) {
             return false;
+        }
     }
 
     std::cout << "Successfully processed skinned '" << input_path << "' -> '" << output_path
               << "' (LMS2)" << std::endl;
-    std::cout << "  - Vertices: " << master_raw_vertices.size() << " -> " << unique_vertex_count
-              << std::endl;
+    std::cout << "  - Vertices: " << rawCount << " -> " << unique_vertex_count << std::endl;
     std::cout << "  - Indices: " << optimized_indices.size() << std::endl;
     std::cout << "  - Joints: " << joints.size() << std::endl;
 
@@ -2200,6 +2416,12 @@ static bool ProcessMesh(const std::string& input_path,
     // Skinned assets take the LMS2 path; unskinned input continues through the
     // static writer below. Identity geometry retains its existing byte layout;
     // scene instances and transforms are now baked into the static geometry.
+    uint32_t skinRole = UINT32_MAX;
+    std::vector<size_t> skinLevels;
+    if (!SkinProfile(*data, skinRole, skinLevels)) {
+        cgltf_free(data);
+        return false;
+    }
     if (data->skins_count > 0) {
         std::vector<const cgltf_node*> selected;
         if (!SelectedSceneNodes(data, selected)) {
@@ -2215,12 +2437,21 @@ static bool ProcessMesh(const std::string& input_path,
                 cgltf_free(data);
                 return ImportError("kit.lod.static", "Generation requires static geometry.");
             }
-            const bool ok = process_skinned_gltf(data, input_path, output_path);
+            if (skinRole != UINT32_MAX && emit_lods) {
+                cgltf_free(data);
+                return ImportError("skin.lod.chain", "Supply authored levels without --emit-lods.");
+            }
+            const bool ok =
+                process_skinned_gltf(data, input_path, output_path, skinRole, skinLevels);
             cgltf_free(data);
             return ok;
         }
     }
 
+    if (skinRole != UINT32_MAX) {
+        cgltf_free(data);
+        return ImportError("skin.lod.role", "A body_role requires skinned geometry.");
+    }
     std::vector<GlassImport::Material> optics(data->materials_count);
     if (!GlassImport::Read({data->json, data->json_size}, data->textures_count, optics, kit)) {
         cgltf_free(data);

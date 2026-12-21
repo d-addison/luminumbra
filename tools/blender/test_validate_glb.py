@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
@@ -142,6 +144,56 @@ class ValidateGlbTests(unittest.TestCase):
         check = validator.Validator(path, document, binary)
         check.validate()
         self.assertEqual([f["rule_id"] for f in check.findings], ["accessor.data"])
+
+    def body_report(self, role, counts, weights=None):
+        fixture = runpy.run_path(str(FIXTURE_GENERATOR))
+        doc, binary = fixture["make_document"](skinned=True, weights=weights)
+        doc["asset"]["extras"] = {"body_role": role}
+        base = doc["meshes"].pop()
+        for level, count in enumerate(counts):
+            mesh = copy.deepcopy(base)
+            mesh["extras"] = {"body_lod": level}
+            indices = struct.pack("<3H", 0, 1, 2) * count
+            binary += bytes(-len(binary) % 4)
+            doc["bufferViews"].append({"buffer": 0, "byteOffset": len(binary),
+                                       "byteLength": len(indices)})
+            binary += indices
+            mesh["primitives"][0]["indices"] = len(doc["accessors"])
+            doc["accessors"].append({"bufferView": len(doc["bufferViews"]) - 1,
+                                     "type": "SCALAR", "componentType": 5123, "count": count * 3})
+            doc["meshes"].append(mesh)
+            if level:
+                doc["scenes"][0]["nodes"].append(len(doc["nodes"]))
+                doc["nodes"].append({"mesh": level, "skin": 0})
+        doc["buffers"][0]["byteLength"] = len(binary)
+        path = self.fixture_dir / "body.glb"
+        fixture["write_glb"](path, doc, binary)
+        return load_validator_module().report_for_path(path)[0]
+
+    def test_body_triangle_limits_and_tail(self):
+        for role, counts, rule in (
+            ("player", [50001, 20000, 10000, 4000], "skin.lod.triangles"),
+            ("mob", [35001, 20000, 10000, 4000], "skin.lod.triangles"),
+            ("creature", [35000, 21000, 12250, 7000], "skin.lod.chain"),
+            ("hero_creature", [40000, 20000, 10000, 4000, 3000], "skin.lod.chain"),
+            ("unknown", [4, 3, 2, 1], "skin.lod.role"),
+            ("large_creature", [50000, 30000, 17500, 8000], None),
+            ("npc", [40000, 20000, 10000, 4000], None),
+            ("mob", [35000, 21000, 12250, 7000, 5600], None),
+        ):
+            with self.subTest(role=role, counts=counts):
+                report = self.body_report(role, counts)
+                if rule:
+                    self.assertIn(rule, {row["rule_id"] for row in report["findings"]})
+                else:
+                    self.assertTrue(report["valid"], report)
+                    self.assertEqual(report["body"], {"role": role, "triangles": counts})
+
+    def test_body_influences_count_tiny_positive_lanes(self):
+        report = self.body_report("player", [12000, 11000, 10000, 9000, 8000],
+                                  [0.5, 0.49999, 0.00001, 0.0] * 3)
+        self.assertEqual({row["location"]["mesh"] for row in report["findings"]
+                          if row["rule_id"] == "skin.lod.influences"}, {2, 3, 4})
 
     def test_clean_skinned(self) -> None:
         result, report = self.validate("clean_skinned.glb")
