@@ -362,7 +362,8 @@ class Validator:
                 and not self.document.get("skins") and not self.document.get("animations")):
             count = len(textures) if isinstance(textures, list) else 0
             for index, material in enumerate(materials):
-                if not isinstance(material, dict) or not glass_finish()["candidate"](material):
+                if (not isinstance(material, dict) or "extensions" not in material
+                        or not glass_finish()["candidate"](material)):
                     continue
                 self._glass_accepted[id(material)] = (
                     material["extensions"].keys() & glass_finish()["FIELDS"].keys()

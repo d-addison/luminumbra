@@ -33,13 +33,14 @@ int Unsigned(const Json& row, const char* key, int low, int high) {
     return value.get<int>();
 }
 
+constexpr auto influenceFields = std::to_array<std::string_view>(
+    {"near:road", "near:log", "near:water", "near:structure", "trodden"});
+
 std::size_t Field(const Json& value) {
-    constexpr std::array<std::string_view, 5> fields{
-        "near:road", "near:log", "near:water", "near:structure", "trodden"};
     const auto name = value.get<std::string>();
-    const auto it = std::find(fields.begin(), fields.end(), name);
-    Require(it != fields.end(), "unknown influence field " + name);
-    return static_cast<std::size_t>(it - fields.begin());
+    const auto it = std::find(influenceFields.begin(), influenceFields.end(), name);
+    Require(it != influenceFields.end(), "unknown influence field " + name);
+    return static_cast<std::size_t>(it - influenceFields.begin());
 }
 
 // Compile the intersection once. An empty result suppresses the candidate before
@@ -88,7 +89,14 @@ EcotopeRules EcotopeRules::Load(std::span<const std::filesystem::path> paths,
     for (const auto& path : paths) {
         auto& bytes = files.emplace_back();
         Require(read(path, bytes), "cannot read ecotope file " + path.string());
-        Require(bytes.size() <= 65536, "ecotope file exceeds 64 KiB");
+        Require(bytes.size() <= maxFileBytes, "ecotope file exceeds 64 KiB");
+        if (path.extension() == ".luau") {
+            try {
+                bytes = LowerLuau(bytes);
+            } catch (const std::invalid_argument& error) {
+                throw std::invalid_argument(path.string() + ": " + error.what());
+            }
+        }
     }
     return Compile(files, biomes, pools, classify);
 }
@@ -102,18 +110,17 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
             "ecotope rules require biomes and part tiers");
     auto result = std::make_shared<Program>();
     result->kit = pools.kitId;
-    std::map<std::string, std::pair<Json, std::string_view>> ordered;
+    std::map<std::string, Json> ordered;
     for (const auto& file : files) {
-        Require(file.size() <= 65536, "ecotope file exceeds 64 KiB");
+        Require(file.size() <= maxFileBytes, "ecotope file exceeds 64 KiB");
         auto document = Parse(file);
         const auto id = Id(document, "id");
-        Require(ordered.try_emplace(id, std::move(document), file).second,
+        Require(ordered.try_emplace(id, std::move(document)).second,
                 "duplicate ecotope file " + id);
     }
     int serverOrdinal = 0;
     int clientOrdinal = 0;
-    for (const auto& [id, input] : ordered) {
-        const auto& [root, bytes] = input;
+    for (auto& [id, root] : ordered) {
         Fields(root, {"schema", "kit_id", "id", "tier", "ecotopes"});
         Require(root.at("schema") == "luminumbra.ecotope.v1", "unsupported ecotope schema");
         Require(Id(root, "kit_id") == pools.kitId, "ecotope kit_id mismatch");
@@ -122,14 +129,15 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
         const bool server = tierName == "sim_data";
         const auto tier = server ? ModTier::SimData : ModTier::ClientCosmetic;
         auto& ordinal = server ? serverOrdinal : clientOrdinal;
-        const auto& rows = root.at("ecotopes");
+        auto& rows = root.at("ecotopes");
         Require(rows.is_array() && !rows.empty(), "expected ecotopes");
         Names ids;
         Names referenced;
         const auto start = result->rules.size();
-        for (const auto& row : rows) {
+        for (auto& row : rows) {
             Fields(row, {"id", "biome", "channel", "cultures", "rules"});
-            Require(ids.insert(Id(row, "id")).second, "duplicate ecotope");
+            const auto ecotope = id + "/" + Id(row, "id");
+            Require(ids.insert(ecotope).second, "duplicate ecotope");
             const auto biome = Id(row, "biome");
             const auto& definitions = biomes.biomes();
             const auto found =
@@ -156,9 +164,10 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
             const auto* kit = biomes.culture_for(found->id);
             const bool matches = kit && kit->kit_id == pools.kitId &&
                                  (unique.empty() || unique.contains(kit->key));
-            const auto& rules = row.at("rules");
+            auto& rules = row.at("rules");
             Require(rules.is_array() && !rules.empty(), "expected ecotope rules");
-            for (const auto& spec : rules) {
+            std::size_t index = 0;
+            for (auto& spec : rules) {
                 FieldsOptional(spec,
                                {"pass",
                                 "pool",
@@ -194,8 +203,14 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
                 ordinal += rule.attempts;
                 Require(serverOrdinal + clientOrdinal <= EcotopePlacement::candidatesPerCell,
                         "ecotope rules exceed 64 candidates per 32 m cell");
-                rule.density = static_cast<std::uint32_t>(
-                    Number(spec.at("density"), 0, 1, "density") * 16777216.0);
+                auto& density = spec.at("density");
+                const double densityValue = Number(density, 0, 1, "density");
+                rule.density = static_cast<std::uint32_t>(densityValue * 16777216.0);
+                // Luau has one numeric type. Spell integral densities identically
+                // for JSON inputs such as 1.0 and -0.0 without rounding fractions.
+                if (densityValue == 0 || densityValue == 1) {
+                    density = static_cast<unsigned>(densityValue);
+                }
                 Require(spec.contains("at") == (rule.pass == EcotopePass::Authored),
                         "only pass zero requires an authored position");
                 if (spec.contains("at")) {
@@ -246,13 +261,25 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
                 conditions("requires", Program::Mode::Require);
                 conditions("excludes", Program::Mode::Exclude);
                 conditions("falloff", Program::Mode::Falloff);
+                rule.description = result->descriptions.size();
+                Names channels;
+                for (const auto field : rule.writes)
+                    channels.emplace(influenceFields.at(field));
+                for (const auto& condition : rule.conditions) {
+                    if (condition.pool.empty())
+                        channels.emplace(influenceFields.at(condition.field));
+                }
+                result->descriptions.push_back(
+                    {ecotope, index++, rule.pool, rule.pass, {channels.begin(), channels.end()}});
                 result->rules.push_back(std::move(rule));
             }
         }
         // Pin only the pools used by this file. A cosmetic sidecar edit cannot
         // perturb the server's revision even when both tiers share a kit.
+        const auto& bytes = result->canonicalFiles.emplace_back(root.dump());
+        Require(bytes.size() <= maxFileBytes, "canonical ecotope file exceeds 64 KiB");
         Props::Codec::Writer content;
-        content.blob(bytes, 65536);
+        content.blob(bytes, maxFileBytes);
         for (const auto& pool : referenced) {
             content.id(pool);
             const auto& members = pools.sets.at(pool)->pool;
@@ -287,6 +314,19 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
     return admitted;
 } catch (const Json::exception& error) {
     throw std::invalid_argument(std::string("invalid ecotope JSON: ") + error.what());
+}
+
+std::span<const EcotopeRuleInfo> EcotopeRules::descriptions() const {
+    if (!program)
+        return {};
+    return program->descriptions;
+}
+
+std::span<const std::string> EcotopeRules::canonicalFiles() const {
+    if (!program) {
+        return {};
+    }
+    return program->canonicalFiles;
 }
 
 void EcotopeRules::Program::link() {

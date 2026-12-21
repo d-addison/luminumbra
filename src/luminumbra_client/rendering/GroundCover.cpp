@@ -35,10 +35,51 @@ CoverCard Card(const Json& node, const std::string& key) {
     card.color = {color[0], color[1], color[2]};
     card.half_width = Positive(node, "half_width");
     card.height = Positive(node, "height");
+    card.seasonRamp = SeasonRamp::Parse(node);
     card.loaded = true;
     return card;
 }
+void Append(GroundCover& table, CoverCard card) {
+    if (card.seasonRamp) {
+        const auto packed = card.seasonRamp->Pack();
+        table.packedRamps.insert(table.packedRamps.end(), packed.begin(), packed.end());
+        card.rampIndex = static_cast<float>(table.packedRamps.size() / packed.size());
+    }
+    table.cards.emplace_back(std::move(card));
+}
 } // namespace
+
+std::optional<SeasonRamp> SeasonRamp::Parse(const Json& material) {
+    if (!material.contains("season_ramp"))
+        return std::nullopt;
+    const auto& keys = material.at("season_ramp");
+    Require(keys.is_array() && keys.size() == 4, "season_ramp needs four RGB keys");
+    SeasonRamp ramp;
+    int key = 0;
+    for (const auto& rgb : keys) {
+        Require(rgb.is_array() && rgb.size() == 3, "season_ramp needs RGB triples");
+        int channel = 0;
+        for (const auto& component : rgb) {
+            Require(component.is_number(), "non-numeric season tint");
+            const float value = component.get<float>();
+            Require(value >= 0 && value <= 255.f / 64.f, "season tint out of range");
+            ramp.keys[key][channel++] = value;
+        }
+        ramp.keys[key++].w = 1;
+    }
+    return ramp;
+}
+
+std::array<std::uint32_t, 3> SeasonRamp::Pack() const {
+    std::array<std::uint32_t, 3> packed{};
+    for (int key = 0; key < 4; ++key) {
+        for (int channel = 0; channel < 3; ++channel) {
+            const auto value = static_cast<std::uint32_t>(std::round(keys[key][channel] * 64.f));
+            packed[static_cast<std::size_t>(channel)] |= value << (8 * key);
+        }
+    }
+    return packed;
+}
 
 void GroundCover::bindEcotopes(const World::EcotopeResult& result) {
     if (!result.replacesCover) {
@@ -89,7 +130,7 @@ GroundCover GroundCover::Compile(const Json& document,
             card.density_weight = Positive(node, "density_weight");
             row.keys.push_back({table.cards.size(), 1, card.density_weight, card.density_weight});
             row.total += card.density_weight;
-            table.cards.push_back(std::move(card));
+            Append(table, std::move(card));
         }
         return table;
     }
@@ -153,7 +194,7 @@ GroundCover GroundCover::Compile(const Json& document,
             card.tip_weight = std::round(wind[1] * 255.0f) / 255.0f;
             card.sways = card.tip_weight > 0;
             clearance = std::max(clearance, 1.2f * (card.half_width + 0.45f * card.height));
-            table.cards.push_back(std::move(card));
+            Append(table, std::move(card));
         }
         // Reserve room for the largest shape in the key. Reweighting the
         // variants must not add or remove anchors along the spawn route.

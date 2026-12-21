@@ -1073,6 +1073,7 @@ variables in CMake are build options, not these runtime environment controls.
 | `LUMIN_MOON_WRAP_FLOOR` | Float, default `0.25`; parse failure retains the default. The C++ environment parser does not clamp it. | Once per process on first lighting use |
 | `LUMIN_CAVE_AO` | `enabled,maxDist,floor,steps,thickness`; defaults `1,24,0.06,8,1.5` (on). Parses a float prefix with an integer fourth field; unparsed fields retain defaults. This is screen-space cave/sky-visibility AO, independent of terrain cave generation. | Once per process on first lighting use |
 | `LUMIN_SCENT_DECAL` | On when absent. Exactly `0` disables the scent ground decal; other values enable it. Requires scent data to display. | Cached on first scent-decal initialization |
+| `LUMIN_TRACE_FIELDS` | On by default. Exactly `0` disables ground traces and grass wear. | Client startup |
 | `LUMIN_FRAME_SCAN_SETTLE` | Frame-scan capture default `90` frames. A positive `atoi` result overrides the settle target; other values leave it unchanged. This diagnostic override is not set by the gates. | Client argument/capture setup |
 | `LUMIN_GL_DEBUG` | Off if absent, empty or exactly `0`. Other values install synchronous GL debug output when KHR_debug entry points exist; exactly `verbose` also enables notification messages (low/medium warnings are already enabled). | Callback installation; subsequent calls return immediately once installed |
 | `LUMIN_RHI` | Selector default `gl`; case-insensitive `gl`/`opengl`, `vulkan`/`vk`. Empty or unknown values select GL. Exposed by the RHI selector helper; the shipping client does not call it and it does not switch its renderer. | Each `SelectedBackendFromEnv()` call; no static cache |
@@ -1087,6 +1088,26 @@ flag, default on: explicit false selects Medium, with 8×8 cells per 16 m chunk 
 16×16 (1 m cells). It changes hashed water state and must match on every peer.
 `GameSession` applies the chosen resolution at world creation/load; the underlying
 solver also supports amortized grid resizing. See the [water limits](known-limitations.md).
+
+### Ground traces
+
+The client samples grounded walking, combustion transitions and predator catches
+after simulation ticks. Each entry into a one-metre cell increases soil tint and
+reduces grass density and height. Four crossings leave about a quarter of the
+blades at a quarter of their height. Fire suppresses grass and darkens the soil
+until 900 simulation ticks (30 seconds) after burnout. Regrowth restores any
+underlying path or blood stain.
+
+World authors can supply `worlds/atlas/ecotopes/<worldType>.json` with an
+`old_roads` array of world-space ground positions in metres. For example,
+`{"old_roads":[[12,8,-5],[13,8,-5]]}` seeds two fully worn cells. Missing
+inputs leave the ground untouched.
+
+The renderer publishes up to 256 changed cells per frame, including seeds and
+expirations. Bursts drain over subsequent frames. A 512 by 512 cache checks
+world tile and ground height before applying each stamp. Distant cells sharing
+a slot evict one another. Traces reset on world entry and never enter simulation
+authority, saves or replication.
 
 ## Install and embed the runtime {#installed-runtime-sdk}
 

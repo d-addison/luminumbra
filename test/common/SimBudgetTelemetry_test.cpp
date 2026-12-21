@@ -111,6 +111,49 @@ TEST(SimBudgetTelemetry, SmokeArtifactFullDeviceReturnsFailure) {
 }
 #endif
 
+TEST(ServerTickTiming, ExclusiveSubsystemMeansAndCheckpointSurviveSmokeSerialization) {
+    const Luminumbra::TestSupport::ScopedTempFile file("tick_timings_", ".json");
+    ServerCliOptions options;
+    Luminumbra::Server::SmokeRunResult first, replay;
+    FixedSmokeInputs(0, options, first, replay);
+    options.artifact_path = file.Path().string();
+    first.ticks.wall_seconds = 0.1;
+    auto& timing = first.ticks.timing;
+    timing.ticks = 2;
+    timing.physics_ms = 8;
+    timing.AddSimulation(20, {.physics_ms = 2, .body_step_ms = 3, .water_ms = 4});
+    timing.AddSimulation(10, {.body_step_ms = 1, .water_ms = 2});
+    timing.AddStreaming(20, 6, 4, 2);
+    timing.AddStreaming(8, 2, 2, 0);
+    timing.replication_ms = 2;
+    timing.autosave_ms = 4;
+    timing.replay_checkpoint_ms = 30;
+    EXPECT_DOUBLE_EQ(timing.OtherMs(100), 20);
+    replay.ticks.timing.ticks = 2;
+    replay.ticks.timing.replay_checkpoint_ms = 8;
+
+    ASSERT_EQ(Luminumbra::Server::WriteSmokeArtifact(options, first, replay), 0);
+    std::ifstream input(file.Path());
+    const auto artifact = nlohmann::json::parse(input);
+    EXPECT_TRUE(artifact.at("deterministic").get<bool>());
+    const auto& runs = artifact.at("runs");
+    const nlohmann::json expected = {{"physics", 5},
+                                     {"simulation", 9},
+                                     {"body_step", 2},
+                                     {"terrain", 10},
+                                     {"water", 8},
+                                     {"activation", 3},
+                                     {"replication", 1},
+                                     {"autosave", 2},
+                                     {"other", 10},
+                                     {"replay_checkpoint", 15}};
+    EXPECT_EQ(runs.at(0).at("tick_subsystem_ms"), expected);
+    const auto& second = runs.at(1).at("tick_subsystem_ms");
+    EXPECT_EQ(second.at("replay_checkpoint"), 4);
+    EXPECT_EQ(second.at("body_step"), 0);
+    EXPECT_EQ(second.at("other"), 1250);
+}
+
 TEST(SimBudgetTelemetry, DisabledProductionArtifactMatchesDevelBytes) {
     namespace fs = std::filesystem;
     const Luminumbra::TestSupport::ScopedTempFile file("smoke_artifact_", ".json");
@@ -1031,6 +1074,9 @@ TEST(SimBudgetTelemetry, StreamingIncludesNoWaterUpdateAndTailAfterLastInnerTime
     observer.Record(++tick, {}, 0, 0, 0.0);
     EXPECT_EQ(updates, 1);
     EXPECT_EQ(Clock::Reads(), reads_before);
+    Luminumbra::Server::ServerStreamingBudget<Clock> smoke(telemetry, true);
+    smoke.MeasureUpdate([] { Clock::Work(9); });
+    EXPECT_DOUBLE_EQ(smoke.UpdateMs(), 9.0);
     for (const auto& samples : telemetry.SamplesByStage())
         EXPECT_TRUE(samples.empty());
 }

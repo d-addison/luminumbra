@@ -1,4 +1,6 @@
 #version 450 core
+#include "season_ramp.glsl"
+uniform mat4 u_leafRamp;
 layout (location = 0) in vec3 aPos;
 layout (location = 1) in vec3 aNormal;
 layout (location = 2) in vec2 aUV; // Mesh UV for the static-model texture lane.
@@ -100,6 +102,8 @@ void main()
     vs_out.PropStory = aPropStory;
     vs_out.PropMarks = vec4(aPropMarks, aInstanceMatrix[3].y);
     vs_out.Tint = aTint;
+    if (u_leafRamp[0].w > 0.0)
+        vs_out.Tint *= seasonTint(u_leafRamp, aInstanceMatrix[3].xz);
     vs_out.FarRelativeWorldPos = vec3(0.0);
     vs_out.FarTileLocalPos = vec3(0.0);
     vs_out.FarRecord = 0u;

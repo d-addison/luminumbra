@@ -3897,11 +3897,6 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
         float distance_sq = 0.0f;
     };
 
-    std::vector<MeshingCandidate> meshing_candidates;
-    meshing_candidates.reserve(MAX_CHUNKS_TO_PROCESS_PER_FRAME * 2);
-    std::vector<MeshingWorkItem> chunks_to_mesh_jobs;
-    chunks_to_mesh_jobs.reserve(MAX_CHUNKS_TO_PROCESS_PER_FRAME);
-
     //  streaming elision GATE. Run the Step-2/3 meshing-candidate pass only when something
     // the pass cares about changed since it last fully drained. RUN signals are deterministic +
     // main-thread-observed (NO job-completion timing — the attempt-#1 trap): a dirty-generation
@@ -3919,9 +3914,13 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                                    activation_ran_this_tick || !m_last_pass_drained;
     propagate_column_water_mesh_invalidations();
     const bool water_mesh_dirty = m_water_system && !m_water_system->mesh_invalidations().empty();
-    m_last_anchor_positions = anchor_positions;
+    if (anchor_changed)
+        m_last_anchor_positions = anchor_positions;
     m_last_chunk_count = m_streaming_state.chunks.size();
     if (full_meshing_scan || water_mesh_dirty || deferred_meshing_pending()) {
+        std::vector<MeshingCandidate> meshing_candidates;
+        meshing_candidates.reserve(MAX_CHUNKS_TO_PROCESS_PER_FRAME * 2);
+        std::vector<MeshingWorkItem> chunks_to_mesh_jobs;
         const auto required_transition_faces = [this](const Chunk& chunk, int lod_level) {
             return RequiredTransitionFaces(
                 m_activation_index, chunk, lod_level, get_lod_step_for_level(lod_level));
@@ -4248,6 +4247,7 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
             const std::size_t budget =
                 std::min(meshing_candidates.size(),
                          static_cast<std::size_t>(m_last_streaming_budget_stats.meshing_budget));
+            chunks_to_mesh_jobs.reserve(budget);
             for (std::size_t i = 0; i < budget; ++i) {
                 // The sort places hole-fill candidates (no active mesh) first,
                 // nearest surface band first, so the capped High prefix is

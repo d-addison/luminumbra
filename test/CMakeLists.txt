@@ -1047,6 +1047,8 @@ target_include_directories(octa_impostor_test PRIVATE
 
 target_link_libraries(octa_impostor_test PRIVATE
     gtest_main
+    glm
+    nlohmann_json
 )
 
 # the mixer/ducking envelope math. The header under test
@@ -1107,6 +1109,17 @@ target_include_directories(environmental_audio_model_test PRIVATE
 target_link_libraries(environmental_audio_model_test PRIVATE
     gtest_main
 )
+
+# Exercise the actual variation loader and ecotope sampler without a client or audio backend.
+add_executable(soundscape_test
+    audio/soundscape_test.cpp
+    ../src/luminumbra_client/audio/Soundscape.cpp
+    ../src/luminumbra_common/authoring/VariationSet.cpp
+)
+target_compile_definitions(soundscape_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(soundscape_test PRIVATE ../include ../src)
+target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support)
+luminumbra_configure_first_party_target(soundscape_test)
 
 # world-dressing placement determinism. Compiles the
 # extracted client-side WorldDressing.cpp directly (it depends only on
@@ -1449,6 +1462,7 @@ add_executable(pass_context_test
     # Evidence reuse, stable surface slots and column-local invalidation on both backends.
     rendering/foliage_rebuild_test.cpp
     rendering/ground_cover_test.cpp
+    rendering/trace_field_test.cpp
     rendering/atlas_layers_test.cpp
     rendering/plant_bake_test.cpp
     rendering/plant_visual_test.cpp
@@ -2989,6 +3003,7 @@ target_link_libraries(eventbus_order_gate_test PRIVATE
 
 add_executable(prop_foundations_test
     common/Ecotope_test.cpp
+    common/EcotopePreview_test.cpp
     common/PropIslandFoundation_test.cpp
     common/PropStateFoundation_test.cpp
     common/Vignette_test.cpp
@@ -3412,6 +3427,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     # day/night soundscape + reverb mapping math
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
+    soundscape_test
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).

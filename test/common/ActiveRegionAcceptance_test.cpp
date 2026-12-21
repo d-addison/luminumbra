@@ -1,4 +1,5 @@
 #include "../support/ActiveRegionAcceptanceWorld.h"
+#include "luminumbra_client/app/TraceEvents.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/net/ReplicationProtocol.h"
@@ -283,6 +284,105 @@ std::map<std::string, std::string> SaveMembers(const fs::path& save) {
         members.emplace(Luminumbra::Filesystem::GenericPathString(relative), std::move(bytes));
     }
     return members;
+}
+
+TEST(TraceFields, BoundedPublicationCoalescesAndDrainsBurnBursts) {
+    using Luminumbra::Rendering::TraceFieldRenderMirror;
+    TraceFieldRenderMirror mirror;
+    for (int i = 0; i < 400; ++i) {
+        const Vec3 pos(static_cast<float>(i), 1, -1);
+        mirror.burn(pos, 2);
+        mirror.burn(pos, 3);
+        mirror.step(pos);
+    }
+    mirror.publish(3);
+    EXPECT_EQ(mirror.updates().size(), 256u);
+    EXPECT_EQ(mirror.sample({255, 1, -.1f}), 9u);
+    EXPECT_EQ(mirror.sample({256, 1, -.1f}), 0u);
+    mirror.publish(4);
+    EXPECT_EQ(mirror.updates().size(), 144u);
+    EXPECT_EQ(mirror.sample({399, 1, -.1f}), 9u);
+    mirror.publish(2 + TraceFieldRenderMirror::regrowth_ticks);
+    EXPECT_TRUE(mirror.updates().empty());
+    mirror.publish(3 + TraceFieldRenderMirror::regrowth_ticks);
+    EXPECT_EQ(mirror.updates().size(), 256u);
+    mirror.publish(4 + TraceFieldRenderMirror::regrowth_ticks);
+    EXPECT_EQ(mirror.updates().size(), 144u);
+    for (int i = 0; i < 400; ++i)
+        EXPECT_EQ(mirror.sample({static_cast<float>(i), 1, -.1f}), 1u);
+}
+
+TEST(TraceFields, ExpirationsAndNewStampsShareOneFrameBudget) {
+    using Luminumbra::Rendering::TraceFieldRenderMirror;
+    TraceFieldRenderMirror field;
+    for (int i = 0; i < 200; ++i)
+        field.burn({static_cast<float>(i), 0, 0}, 1);
+    field.publish(1);
+    ASSERT_TRUE(field.active());
+    for (int i = 0; i < 200; ++i)
+        field.stain({static_cast<float>(i), 0, 1});
+    field.publish(1 + TraceFieldRenderMirror::regrowth_ticks);
+    EXPECT_EQ(field.updates().size(), 256u);
+    EXPECT_EQ(field.sample({199, 0, 0}), 0u);
+    EXPECT_EQ(field.sample({55, 0, 1}), TraceFieldRenderMirror::spill);
+    EXPECT_EQ(field.sample({56, 0, 1}), 0u);
+    field.publish(2 + TraceFieldRenderMirror::regrowth_ticks);
+    EXPECT_EQ(field.updates().size(), 144u);
+    EXPECT_EQ(field.sample({199, 0, 1}), TraceFieldRenderMirror::spill);
+}
+
+TEST(TraceFields, RoadSeedingAndTileReplacementDoNotProjectAcrossLayersOrWorldTiles) {
+    Luminumbra::Client::TraceEvents events;
+    events.seed(nlohmann::json::parse(R"({"old_roads":[[-0.5,4,-0.5],null,["bad",2,3],[1,2]]})"));
+    auto& field = events.mirror;
+    field.publish(0);
+    ASSERT_EQ(field.updates().size(), 1u);
+    EXPECT_EQ(field.sample({-.5f, 4, -.5f}), 4u);
+    EXPECT_EQ(field.sample({-.5f, 10, -.5f}), 0u);
+    EXPECT_EQ(field.sample({511.5f, 4, -.5f}), 0u);
+    field.stain({511.5f, 4, -.5f});
+    field.publish(1);
+    EXPECT_EQ(field.sample({-.5f, 4, -.5f}), 0u);
+    EXPECT_EQ(field.sample({511.5f, 4, -.5f}),
+              Luminumbra::Rendering::TraceFieldRenderMirror::spill);
+}
+
+TEST(ActiveRegionAcceptance, TraceFieldsLeaveAuthorityReplicationAndSaveBytesUnchanged) {
+    ActiveRegionAcceptanceWorld fixture(1);
+    GameSession control, varied;
+    for (auto* session : {&control, &varied}) {
+        fixture.Configure(*session, false);
+        ActiveRegionAcceptanceWorld::AdoptAuthority(*session);
+    }
+    Luminumbra::Client::TraceEvents events;
+    events.mirror.burn({8, 0, 6}, 1);
+    events.mirror.stain({9, 0, 6});
+    for (int i = 0; i < 3; ++i) {
+        for (auto* session : {&control, &varied})
+            ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+        const auto tick = varied.GetSimulationTickCount();
+        events.observe(varied.GetRegistry(), tick, Vec3(static_cast<float>(i), 0, 6));
+        events.mirror.publish(tick);
+        ASSERT_FALSE(events.mirror.updates().empty());
+    }
+    EXPECT_EQ(events.mirror.sample({2, 0, 6}), 1u);
+    EXPECT_EQ(Luminumbra::World::BuildEntityReplStates(varied.GetRegistry()),
+              Luminumbra::World::BuildEntityReplStates(control.GetRegistry()));
+    const auto baseline = control.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
+    const auto actual = varied.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
+    ASSERT_TRUE(baseline.capture.has_value());
+    ASSERT_TRUE(actual.capture.has_value());
+    if (!baseline.capture || !actual.capture)
+        return;
+    ASSERT_FALSE(baseline.capture->composite.empty());
+    EXPECT_EQ(actual.capture->composite, baseline.capture->composite);
+    const auto save = fixture.path() / "plain";
+    const auto other = fixture.path() / "traced";
+    ASSERT_TRUE(control.SaveWorldStateTo(save));
+    ASSERT_TRUE(varied.SaveWorldStateTo(other));
+    const auto members = SaveMembers(save);
+    ASSERT_FALSE(members.empty());
+    EXPECT_EQ(SaveMembers(other), members);
 }
 
 TEST(ActiveRegionAcceptance, PropVariationLeavesAuthorityAndSaveBytesUnchanged) {

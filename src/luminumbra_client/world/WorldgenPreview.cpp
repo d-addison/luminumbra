@@ -14,6 +14,7 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/Chunk.h" // Luminumbra::Chunk (renderable chunk coords)
+#include "luminumbra_common/world/PreviewCamera.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "rendering/Camera.h"
 #include "rendering/FoliageSurface.h" // Rendering::FoliageScatterContext / FoliageSurfaceQuery
@@ -433,7 +434,7 @@ void WorldgenPreview::configure_camera(Rendering::Camera& cam) const {
     // Camera Front must point from Position toward center: invert the offset.
     cam.Yaw = m_yaw + 180.0f;
     cam.Pitch = -m_pitch;
-    cam.Zoom = 50.0f; // diorama FOV
+    cam.Zoom = World::PreviewCamera::verticalFov;
     cam.updateCameraVectors();
 }
 

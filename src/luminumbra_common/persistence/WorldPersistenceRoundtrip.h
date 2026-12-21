@@ -45,6 +45,8 @@ struct AuthorityHashWork {
     std::size_t serialized_mesh_elements = 0;
     // Wind/weather/aether/state hash evaluations performed by GameSession.
     std::size_t runtime_hashes = 0;
+    // Direct writer visits, counting shared terrain values only once per encoding.
+    std::size_t serialized_terrain_elements = 0;
 };
 
 struct WorldPersistenceRoundtripCheck {
@@ -265,12 +267,14 @@ struct WorldStreamingStateSubHashes {
 
 // Computes the chunk-derived per-system sub-hashes (terrain/mesh/water). Pure
 // projection of the same snapshot and cursor the top-level hash uses. The
-// entities field is left empty.
+// entities field is left empty. A non-null streamed output requests the world
+// projection at the same boundary, sharing sorted chunks and terrain encoding.
 WorldStreamingStateSubHashes
 ComputeWorldStreamingStateSubHashes(const WorldStreamingState& state,
                                     std::uint64_t water_sim_cursor = 0,
                                     AuthoritySubHashMask requested = AuthoritySubHashMask::All,
-                                    AuthorityHashWork* work = nullptr);
+                                    AuthorityHashWork* work = nullptr,
+                                    std::string* streamed = nullptr);
 
 // Overload that also fills the entities sub-hash from a serialized ECS entity
 // snapshot (the canonical SerializeEntityRegistrySnapshotJson output), checksummed

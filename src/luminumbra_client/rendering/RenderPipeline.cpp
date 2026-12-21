@@ -349,6 +349,11 @@ void RenderPipeline::UpdateScentDecals(const ScentFieldRenderMirror& mirror) {
         m_ground_decal_pass->update_scent(mirror);
 }
 
+void RenderPipeline::UpdateGroundTraces(const TraceFieldRenderMirror& mirror) {
+    if (m_ground_decal_pass && m_foliage_pass)
+        m_foliage_pass->set_traces(m_ground_decal_pass->update_traces(mirror));
+}
+
 // Box decals: render-only, derived from retained part state each frame (docs/decals.md).
 void RenderPipeline::SetDecalInstances(std::vector<DecalWorldInstance> instances) {
     if (m_decal_box_pass)
@@ -397,7 +402,7 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
     if (m_started)
         throw std::logic_error("canopy replacement requires startup");
     const auto& parts = kit.speciesVariants.at(anchor);
-    if (parts.size() != trees.size() || parts.size() < 3 || parts.size() > 5)
+    if (parts.size() != trees.size() || parts.empty() || parts.size() > 5)
         throw std::invalid_argument("missing canopy variants for " + anchor);
     decltype(m_canopies) ordered;
     for (const auto& part : parts) {
@@ -1285,6 +1290,7 @@ RenderContext RenderPipeline::make_particle_context(const Camera& camera) {
 // sun/ambient/moon/cloud light state, screen, per-frame time for shader sway).
 RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     RenderContext ctx;
+    ctx.season_phase = m_seasonPhase;
     ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.camera = &camera;
@@ -1369,7 +1375,8 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.aether_glow_color = m_aetherGlowColor;                   // the glow grade
     ctx.aether_glow_intensity = m_aetherGlowIntensity;           // (defaults == GLSL consts)
     ctx.aether_material_modulation = m_aetherMaterialModulation; //  (0 = identical)
-    ctx.snow_cover = m_snowCover;                                // snow ground cover
+    ctx.surface_weather = &m_surfaceWeather;
+    ctx.snow_cover = m_snowCover; // snow ground cover
 
     // Group H — light/atmosphere scalars & vectors.
     ctx.sun = m_sun;
@@ -1593,6 +1600,7 @@ RenderContext RenderPipeline::make_luminance_meter_context() {
 RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
                                                    const glm::vec4 frustum_planes[6]) {
     RenderContext ctx;
+    ctx.season_phase = m_seasonPhase;
     ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
@@ -3842,23 +3850,20 @@ void RenderPipeline::prepare_surface_weather(const Camera& camera) {
         ResolveWeatherOverlayState(m_weather_state, m_weather_type, m_weather_intensity);
     auto& frame = m_surfaceWeather;
     frame.Prepare(weather.surface, weather.wetness);
-    frame.roof = glm::vec4(0);
-    if (!weather.surface.tick && weather.wetness <= 0.0f)
+    auto& local = frame.local;
+    local.roof = glm::vec4(0);
+    if (!weather.surface.tick && weather.wetness <= 0.0f && m_snowCover <= .001f)
         return;
 
-    // Coarse top-down sky visibility near the viewer. World-space samples
-    // stay registered as the camera rotates. AO handles smaller crevices.
-    constexpr float step = 3.0f;
-    const float left = (std::floor(camera.Position.x / step) - 1.5f) * step;
-    const float top = (std::floor(camera.Position.z / step) - 1.5f) * step;
-    frame.roof = {left, top, 1 / step, 1};
-    for (int row = 0; row < 4; ++row) {
-        for (int col = 0; col < 4; ++col) {
-            const float x = left + step * static_cast<float>(col);
-            const float z = top + step * static_cast<float>(row);
-            frame.heights[row][col] = m_frame_prepared.world_system->GetTerrainHeightAt(x, z);
-        }
-    }
+    local.Terrain({camera.Position.x, camera.Position.z}, [&](float x, float z) {
+        return m_frame_prepared.world_system->GetTerrainHeightAt(x, z);
+    });
+    m_gbuffer_pass->prepare_static_props(*m_frame_prepared.registry, m_far_world_paired);
+    m_gbuffer_pass->shelter_ground(local, glm::vec4(m_treeImpostorCenter, m_treeImpostorRadius));
+
+    constexpr float step = LocalPrecipitation::step;
+    const float left = local.roof.x;
+    const float top = local.roof.y;
     if (m_authored_draws) {
         for (const auto& draw : m_authored_draws->draws) {
             const auto& box = draw.world_bounds;
@@ -3871,8 +3876,8 @@ void RenderPipeline::prepare_surface_weather(const Camera& camera) {
                     const float z = top + step * static_cast<float>(row);
                     if (box.minimum[0] <= x && x <= box.maximum[0] && box.minimum[2] <= z &&
                         z <= box.maximum[2])
-                        frame.heights[row][col] =
-                            std::max(frame.heights[row][col], static_cast<float>(box.maximum[1]));
+                        local.heights[row][col] =
+                            std::max(local.heights[row][col], static_cast<float>(box.maximum[1]));
                 }
             }
         }
@@ -4059,12 +4064,8 @@ void RenderPipeline::finish_gbuffer_stage() {
 
 void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
     PassGl::ScopedDebugGroup group("ground_decals");
-    // 2c. PHEROMONE GROUND DECALS (, render-only sim->render mirror).
-    // Additively tint the ALBEDO attachment where forager food/home scent trails
-    // exist, AFTER the G-buffer is fully populated but BEFORE SSAO + lighting, so the
-    // trails are AO-darkened and lit as ground detail. Determinism-neutral: reads the
-    // one-way ScentFieldRenderMirror, never the sim. No-op (zero draws) until a valid,
-    // non-empty mirror is uploaded (default-OFF), so the render stays byte-identical.
+    // Blend ground traces into albedo before the additive pheromone trails.
+    // Both mirrors are client-only and share the G-buffer projection.
     record_frame_stage("ground_decals");
     if (m_ground_decal_pass && m_ground_decal_pass->active()) {
         glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
@@ -4079,9 +4080,16 @@ void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
         glDepthMask(GL_FALSE);
         glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE); // additive trail tint
         RenderContext decal_ctx = make_ground_decal_context(camera);
-        m_ground_decal_pass->execute(decal_ctx);
+        for (const bool trace : {true, false}) {
+            if (trace && !m_ground_decal_pass->traces_active())
+                continue;
+            glBlendFuncSeparate(GL_SRC_ALPHA,
+                                trace ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE,
+                                trace ? GL_ZERO : GL_SRC_ALPHA,
+                                GL_ONE);
+            m_ground_decal_pass->execute(decal_ctx, trace);
+        }
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
         glEnable(GL_DEPTH_TEST);
@@ -6858,6 +6866,7 @@ void RenderPipeline::register_static_model_textures() {
             tex.physicalMaterial = m.value("physical_material",
                                            m.value("finish", tex.alphaTest ? "fibre" : "wood_dry"));
             tex.retentionMask = m.value("retention_mask", false);
+            tex.seasonRamp = SeasonRamp::Parse(m);
             m_staticModelTextures[mesh] = tex;
         }
         LUMINUMBRA_CORE_INFO("Static-model textures registered ({} models).",

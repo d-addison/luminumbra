@@ -254,7 +254,7 @@ void main() { color = vec4(.75, .25, .5, 1); })");
             static_cast<GLuint>(buffer), 0, static_cast<GLsizeiptr>(bytes.size()), data.data());
         EXPECT_TRUE(std::ranges::equal(bytes, std::as_bytes(std::span(pass.instances()))));
         capture.plane(
-            label + "_records", static_cast<unsigned>(count), 1, "Blade36", bytes.size(), bytes);
+            label + "_records", static_cast<unsigned>(count), 1, "Blade40", bytes.size(), bytes);
         if (!gpu) {
             EXPECT_EQ(BladeProbe::next, count);
             return;
@@ -555,7 +555,7 @@ layout(local_size_x=1) in;
 layout(std430,binding=2) buffer Blades { uint data[]; };
 layout(std430,binding=3) buffer Command { uint args[]; };
 void main() {
-    for (int i=0; i<9; ++i) data[i]=0u;
+    for (int i=0; i<10; ++i) data[i]=0u;
     args[0]=1u; args[1]=12u; args[2]=1u; args[3]=0u; args[4]=0u;
 })");
     ASSERT_TRUE(writer.program);
