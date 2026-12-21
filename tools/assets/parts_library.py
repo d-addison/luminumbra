@@ -333,7 +333,8 @@ def validate_parts(kit, directory, processor, library=None):
     return profiles
 
 
-def admit(kit, directory, checker, processor, library_args=None, *, strict=False):
+def admit(kit, directory, checker, processor, library_args=None, *, strict=False,
+          renderer=None, lod_reports=None):
     manifest = parse_json((directory / MANIFEST).read_bytes())
     # Only apply the migration gate to the requested bundle. A legacy kit
     # elsewhere in the reviewed catalog must not block a strict v2 import.
@@ -368,6 +369,11 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
                 subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
                                 ROOT / "data/common/physical_materials.json"], check=True)
                 compiled = kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
+                if renderer is not None:
+                    from kit_turntable import compare_lods
+                    reports = lod_reports if lod_reports is not None else directory.parent / "lod-reports"
+                    compare_lods(directory, Path(work), processor, renderer, compiled,
+                                 reports / f"{kit.name}.json")
                 for levels in compiled["parts"].values():
                     for level in levels:
                         if not level["generated"]:
@@ -460,8 +466,12 @@ def main():
             command.add_argument("--strict", action="store_true", help="reject legacy single-part species")
             command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
             command.add_argument("--checker", type=Path, help="world_content_kit_test binary, required for Atlas")
+            command.add_argument("--renderer", type=Path, help="gate static LOD chains with kit_turntable")
+            command.add_argument("--lod-reports", type=Path, help="directory for LOD visual reports")
         command.add_argument("--processor", type=Path, required=action == "admit", help="asset_processor binary")
     args = parser.parse_args()
+    if args.action == "admit" and args.lod_reports and not args.renderer:
+        parser.error("--lod-reports requires --renderer")
     if args.action == "pack":
         pack(args.source, args.output)
         print(f"{args.output.name} {args.output.stat().st_size} {file_digest(args.output)}")
@@ -477,7 +487,8 @@ def main():
                           processor=args.processor)
         print(f"Verified {name} at {directory}", flush=True)
         if args.action == "admit":
-            compiled = admit(kit, directory, args.checker, args.processor, args.matlib, strict=args.strict)
+            compiled = admit(kit, directory, args.checker, args.processor, args.matlib,
+                             strict=args.strict, renderer=args.renderer, lod_reports=args.lod_reports)
             if compiled is not None:
                 print(json.dumps(compiled, sort_keys=True, separators=(",", ":")))
 

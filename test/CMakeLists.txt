@@ -873,14 +873,24 @@ add_test(NAME WorldContentKitMeshoptAdmission
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_meshopt_bundle.py"
             --processor "$<TARGET_FILE:asset_processor>" --checker "$<TARGET_FILE:world_content_kit_test>"
             MeshoptBundle.test_pinned_bundle MeshoptBundle.test_prop_bundle)
+set(kit_visual_options)
+if(TARGET kit_turntable)
+    set(kit_visual_options --renderer "$<TARGET_FILE:kit_turntable>"
+        --lod-reports "${CMAKE_BINARY_DIR}/test-artifacts/kit-lod-visual")
+endif()
 add_test(NAME WorldContentKitAdmission
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/parts_library.py" admit
             --root "${CMAKE_BINARY_DIR}/parts-library"
             --checker "$<TARGET_FILE:world_content_kit_test>"
-            --processor "$<TARGET_FILE:asset_processor>")
+            --processor "$<TARGET_FILE:asset_processor>" ${kit_visual_options})
 
 if(TARGET kit_turntable)
     add_dependencies(world_content_kit_test kit_turntable)
+    add_test(NAME WorldContentKitLodVisual
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_lod_visual.py"
+                --processor "$<TARGET_FILE:asset_processor>" --renderer "$<TARGET_FILE:kit_turntable>")
+    set_tests_properties(WorldContentKitLodVisual PROPERTIES
+        LABELS "rendering;software-gl" RESOURCE_LOCK luminumbra_gl_context)
     add_test(NAME WorldContentKitTurntableControls
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_turntable.py"
                 --processor "$<TARGET_FILE:asset_processor>" --renderer "$<TARGET_FILE:kit_turntable>")

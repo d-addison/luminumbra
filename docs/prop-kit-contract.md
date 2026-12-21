@@ -860,6 +860,46 @@ level from the previous one, accumulates error across levels, locks borders
 on modular seams and weights UVs well above normals. Every LOD is checked at
 its switch distance against LOD0 by silhouette and per-pixel difference.
 
+### Visual admission at the switch distance
+
+On Linux, pass `--renderer` to `tools/assets/parts_library.py admit` to check
+static v2 prop bundles. The Linux admission CTest supplies the renderer.
+The engine fixture test `WorldContentKitLodVisual` runs without a download.
+
+```sh
+python3 -I -B tools/assets/parts_library.py admit "$bundle" \
+  --processor build/release/bin/asset_processor \
+  --renderer build/release/bin/kit_turntable \
+  --lod-reports build/test-artifacts/kit-lod-visual
+```
+
+The turntable uses llvmpipe and a 512 × 512 perspective view with a 60°
+vertical field of view. It samples six azimuths 60° apart at the equator,
+then looks down from 60° above the front and up from 60° below the back.
+For each comparison, the camera targets the LOD0 bounding sphere centre
+and both draws use the same view, projection and studio light. A positive
+deviation sets the distance through the runtime projection rule with unit
+bias. For zero or missing deviation there is no measured switch. The
+harness still compares the level at three LOD0 radii and records
+`distance_source` as `reference_fit`.
+
+Admission writes `<bundle>.json` with schema `luminumbra.kit_lod_visual.v1`
+even when a comparison fails. Each level records the maximum of each metric
+across views and the zero-based `worst_view`. The largest fraction of either
+limit wins, with ties going to the first view.
+
+* `silhouette_px` is the symmetric Hausdorff distance between foreground
+  masks in eight-neighbour pixel steps. It must fit the 2 px world or
+  1 px held and hero limit. Depth marks opaque and cutout pixels. Glass
+  also counts where any RGB channel differs from the empty view by more than
+  one code value. Each view includes the raw disagreement area in
+  `mask_xor_pixels`. A one-sided empty mask costs the frame width. LOD0
+  must be visible in at least one view.
+* `rgb_mae` is the mean absolute channel difference on shared foreground
+  pixels in the graded 8-bit RGB images. It is zero for empty overlap.
+  The studio tolerance is four code values per allowed pixel, giving
+  limits of eight for world parts and four for held and hero parts.
+
 ### Transitions {#prop-kit-lod-transitions}
 
 LODs switch hard, with a 10% distance band: move to the coarser level beyond

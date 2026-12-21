@@ -98,6 +98,22 @@ def panel(path, n=16, *, pin=None, wind=False, response=False, extra_triangle=Fa
     return expected
 
 
+def peaked_triangle(path, peak):
+    builder = GlbBuilder()
+    positions = [0, 0, 0, 1, 0, 0, 0, 1, 0, .25, .25, peak]
+    attrs = {"POSITION": builder.accessor("f", positions, "VEC3", 5126, count=4),
+             "NORMAL": builder.accessor("f", [0, 0, 1] * 4, "VEC3", 5126, count=4),
+             "TEXCOORD_0": builder.accessor("f", [0, 0, 1, 0, 0, 1, .25, .25],
+                                            "VEC2", 5126, count=4)}
+    faces = builder.accessor("I", [0, 1, 3, 3, 1, 2, 0, 3, 2], "SCALAR", 5125, count=9)
+    draw = dict(attributes=attrs, indices=faces, material=0)
+    doc = dict(asset={"version": "2.0"}, buffers=[{}], bufferViews=builder.views,
+               accessors=builder.accessors, meshes=[{"primitives": [draw]}],
+               nodes=[{"mesh": 0}], scenes=[{"nodes": [0]}], scene=0,
+               materials=[surface("matte_dielectric")])
+    write_glb(path, *texture((doc, bytes(builder.binary)), "baseColorTexture", [(150, 150, 150)]))
+
+
 def mesh(path):
     data = path.read_bytes()
     info = parts.mesh_info(data)
@@ -521,20 +537,7 @@ class KitLods(unittest.TestCase):
         # Each possible collapse of the interior peak leaves the same ordered
         # triangle. Its plane is exactly the peak height from the source vertex.
         peak = 1 / 1024
-        builder = GlbBuilder()
-        positions = [0, 0, 0, 1, 0, 0, 0, 1, 0, .25, .25, peak]
-        attrs = {"POSITION": builder.accessor("f", positions, "VEC3", 5126, count=4),
-                 "NORMAL": builder.accessor("f", [0, 0, 1] * 4, "VEC3", 5126, count=4),
-                 "TEXCOORD_0": builder.accessor("f", [0, 0, 1, 0, 0, 1, .25, .25],
-                                                "VEC2", 5126, count=4)}
-        faces = builder.accessor("I", [0, 1, 3, 3, 1, 2, 0, 3, 2], "SCALAR", 5125, count=9)
-        draw = dict(attributes=attrs, indices=faces, material=0)
-        doc = dict(asset={"version": "2.0"}, buffers=[{}], bufferViews=builder.views,
-                   accessors=builder.accessors, meshes=[{"primitives": [draw]}],
-                   nodes=[{"mesh": 0}], scenes=[{"nodes": [0]}], scene=0,
-                   materials=[surface("matte_dielectric")])
-        write_glb(self.base, *texture((doc, bytes(builder.binary)), "baseColorTexture",
-                                      [(150, 150, 150)]))
+        peaked_triangle(self.base, peak)
         kit, tree = self.bundle()
         result = self.compile(tree, "peak", kit.world_content_sha256)
         self.assertEqual(result.returncode, 0, result.stderr)

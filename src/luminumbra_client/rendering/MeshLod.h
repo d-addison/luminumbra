@@ -51,6 +51,10 @@ struct MeshLodChain {
     bool hero = false;
 };
 
+inline constexpr int LodPixelLimit(bool held, bool hero) {
+    return held || hero ? 1 : 2;
+}
+
 struct LodChoice {
     int level;
     int history; // Unshifted level, or -1 before the first measured selection.
@@ -82,7 +86,8 @@ inline LodChoice SelectMeshLod(const LodView& view,
             continue;
         }
         measured = true;
-        const float d = view.switch_distance(error * scale, held || hero ? 1.f : 2.f);
+        const auto limit = static_cast<float>(LodPixelLimit(held, hero));
+        const float d = view.switch_distance(error * scale, limit);
         const bool eligible = previous < 0       ? distance >= d
                               : previous < level ? distance > (1.f + band) * d
                                                  : distance >= (1.f - band) * d;
