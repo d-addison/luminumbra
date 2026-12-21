@@ -2630,6 +2630,12 @@ if(BUILD_TESTING)
     set_tests_properties(SlowestTestsScriptContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
+        NAME AcousticMaterialsContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_validate_acoustic_materials.py")
+    set_tests_properties(AcousticMaterialsContract
+        PROPERTIES LABELS "audio;tools" TIMEOUT 30)
+    add_test(
         NAME UiLayoutSourceContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ui_layout_contract.py")
     set_tests_properties(UiLayoutSourceContract

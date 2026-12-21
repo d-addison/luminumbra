@@ -1,0 +1,198 @@
+{
+  "schema": "luminumbra.acoustic_materials.v1",
+  "bands": {
+    "low_hz": [0, 800],
+    "mid_hz": [800, 8000],
+    "high_hz": [8000, 24000]
+  },
+  "default_dynamic_material": "dynamic_body",
+  "materials": {
+    "dynamic_body": {
+      "absorption": {
+        "low": 0.12,
+        "mid": 0.28,
+        "high": 0.42
+      },
+      "scattering": {
+        "low": 0.18,
+        "mid": 0.28,
+        "high": 0.36
+      },
+      "transmission": {
+        "low": 0.22,
+        "mid": 0.14,
+        "high": 0.08
+      }
+    },
+    "flesh_cloth": {
+      "absorption": {
+        "low": 0.16,
+        "mid": 0.44,
+        "high": 0.62
+      },
+      "scattering": {
+        "low": 0.20,
+        "mid": 0.28,
+        "high": 0.35
+      },
+      "transmission": {
+        "low": 0.25,
+        "mid": 0.16,
+        "high": 0.09
+      }
+    },
+    "foliage": {
+      "absorption": {
+        "low": 0.10,
+        "mid": 0.40,
+        "high": 0.72
+      },
+      "scattering": {
+        "low": 0.25,
+        "mid": 0.55,
+        "high": 0.75
+      },
+      "transmission": {
+        "low": 0.75,
+        "mid": 0.50,
+        "high": 0.25
+      }
+    },
+    "glass": {
+      "absorption": {
+        "low": 0.06,
+        "mid": 0.03,
+        "high": 0.02
+      },
+      "scattering": {
+        "low": 0.02,
+        "mid": 0.02,
+        "high": 0.03
+      },
+      "transmission": {
+        "low": 0.15,
+        "mid": 0.08,
+        "high": 0.03
+      }
+    },
+    "metal": {
+      "absorption": {
+        "low": 0.02,
+        "mid": 0.02,
+        "high": 0.02
+      },
+      "scattering": {
+        "low": 0.05,
+        "mid": 0.05,
+        "high": 0.06
+      },
+      "transmission": {
+        "low": 0.18,
+        "mid": 0.03,
+        "high": 0.01
+      }
+    },
+    "snow": {
+      "absorption": {
+        "low": 0.15,
+        "mid": 0.55,
+        "high": 0.85
+      },
+      "scattering": {
+        "low": 0.20,
+        "mid": 0.35,
+        "high": 0.45
+      },
+      "transmission": {
+        "low": 0.10,
+        "mid": 0.04,
+        "high": 0.01
+      }
+    },
+    "soil": {
+      "absorption": {
+        "low": 0.15,
+        "mid": 0.40,
+        "high": 0.55
+      },
+      "scattering": {
+        "low": 0.30,
+        "mid": 0.40,
+        "high": 0.50
+      },
+      "transmission": {
+        "low": 0.03,
+        "mid": 0.012,
+        "high": 0.008
+      }
+    },
+    "stone": {
+      "absorption": {
+        "low": 0.02,
+        "mid": 0.03,
+        "high": 0.04
+      },
+      "scattering": {
+        "low": 0.10,
+        "mid": 0.15,
+        "high": 0.20
+      },
+      "transmission": {
+        "low": 0.02,
+        "mid": 0.01,
+        "high": 0.005
+      }
+    },
+    "water": {
+      "absorption": {
+        "low": 0.01,
+        "mid": 0.01,
+        "high": 0.02
+      },
+      "scattering": {
+        "low": 0.03,
+        "mid": 0.05,
+        "high": 0.08
+      },
+      "transmission": {
+        "low": 0.01,
+        "mid": 0.005,
+        "high": 0.002
+      }
+    },
+    "wood": {
+      "absorption": {
+        "low": 0.12,
+        "mid": 0.08,
+        "high": 0.06
+      },
+      "scattering": {
+        "low": 0.10,
+        "mid": 0.15,
+        "high": 0.18
+      },
+      "transmission": {
+        "low": 0.12,
+        "mid": 0.05,
+        "high": 0.02
+      }
+    },
+    "wood_crate": {
+      "absorption": {
+        "low": 0.18,
+        "mid": 0.12,
+        "high": 0.09
+      },
+      "scattering": {
+        "low": 0.14,
+        "mid": 0.20,
+        "high": 0.24
+      },
+      "transmission": {
+        "low": 0.24,
+        "mid": 0.12,
+        "high": 0.06
+      }
+    }
+  }
+}
