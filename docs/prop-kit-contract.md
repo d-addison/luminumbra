@@ -151,15 +151,75 @@ moss. The offline mirror exposes `load_variation_sets` and `select_variation`.
 Validate a sidecar with
 `python3 -B tools/assets/asset_kit.py MANIFEST.json --variations SETS.json`.
 
+### Ambient one-shots
+
+The client reads `data/audio/soundscape.json` after loading the audio banks.
+Its `variations` object uses the variation set format above. For the
+`sfx_main` inventory each part names a spatial one-shot event. A kit host
+can instead pass a resolver from part ID to `PartSounds` event to
+`Soundscape::Load`.
+
+Each `soundscape` binding has a `no_repeat` count. The scheduler excludes
+that many recent events from the binding and renormalizes the remaining
+weights in file order. Aliases of one event share the exclusion. The count
+must be smaller than the number of distinct positive-weight events.
+Zero permits repeats. Silent intervals leave the history intact.
+
+Every four seconds of live play the client samples a nearby 2 m square.
+The biome at that site selects a `pool` binding and an ecotope `channel`.
+The client blends the biome's `day` and `night` probabilities with the bed
+crossfade, then multiplies by the channel byte divided by 255. Channel 0
+tracks vegetation away from rivers, 1 takes the greater of vegetation and
+river influence, and 2 tracks exposed ground away from rivers. Unlisted
+biomes stay silent. World replacement clears the timer and histories.
+
 ## Ecotope placement {#prop-kit-ecotopes}
 
-A host opts in by passing JSON rule paths to `EcotopeRules::Load`. The files
-follow `docs/schemas/ecotope.v1.schema.json`. Load the complete kit's variation
-sidecar first with `Authoring::LoadVariationSets` on the server or
+A host opts in by passing JSON or `.luau` rule paths to `EcotopeRules::Load`.
+Both produce documents following `docs/schemas/ecotope.v1.schema.json`.
+Load the complete kit's variation sidecar first with
+`Authoring::LoadVariationSets` on the server or
 `WorldContentKit::loadVariationSets` on the client. Each rule names a set ID
 in `pool`. The host classifies the referenced parts from the pinned kit.
 Collision, loot, interaction and persistent parts require a `sim_data` file.
 A `client_cosmetic` file can only select presentation parts.
+
+### Authoring with Luau
+
+Return one table per script. Use the JSON field names and dense lists starting at
+index one. An empty table represents an empty list. `ecotope.file` supplies the
+schema when omitted. `ecotope.rule` supplies empty lists for omitted `requires`,
+`excludes`, `falloff` and `writes`. Both helpers return the table they update.
+
+```luau
+local logs = ecotope.rule {
+    pass = 2, pool = "logs", attempts = 8, density = 0.75,
+    writes = { "near:log" },
+}
+return ecotope.file {
+    id = "deadwood", kit_id = "atlas", tier = "sim_data",
+    ecotopes = {
+        {
+            id = "forest_floor", biome = "woodland", channel = 3,
+            cultures = { "forest" }, rules = { logs },
+        },
+    },
+}
+```
+
+Use numeric `for` loops to generate lists. The sandbox rejects generic iteration
+and all globals except the read-only `ecotope` table. It opens no libraries and
+provides no clock, I/O or gameplay bindings. For a repeatable draw in `[0, 1)`,
+pass two unsigned 32-bit integers to `ecotope.random(seed, index)`. Each file
+gets a fresh VM with a 2 MiB allocation limit and 200,000 instruction steps.
+Source and generated JSON are each limited to 64 KiB per file.
+
+Admission runs each script once and checks the combined rule set, including
+cross-file dependencies. Package the JSON returned by `canonicalFiles()` in
+file ID order. Pass these strings to `EcotopeRules::Compile` to admit a shipped
+pack without executing Luau. Placement retains no script or VM.
+
+### Placement and identity
 
 The host supplies a frozen sampler for the centre of each 2 m square. Use
 the local `BiomeTable` ID, eight byte weights and a culture ID. An ecotope
@@ -167,8 +227,11 @@ matches the named biome and any listed culture. An empty culture list matches
 all cultures. Multiply each rule's density by the selected channel divided by
 255. The scheduler assigns ordinals separately per tier in file ID and array
 order. The world seed, file revision, signed cell and ordinal determine each
-candidate. File revisions include the exact JSON bytes and the ordered
-part IDs and weights of the referenced sets.
+candidate. File revisions include the canonical JSON bytes and the ordered
+part IDs and weights of the referenced sets. Canonical JSON sorts object keys,
+preserves list order, omits whitespace and writes integral densities as `0`
+or `1`. Repacking older files whose original bytes differed from this encoding
+changes their revisions and can change generated sites.
 
 | Pass | Content |
 | --- | --- |
@@ -203,6 +266,45 @@ rules depend on them. Send the finished client result to
 active cover pass replaces scatter for the supplied snapshot, even when
 it emits no sites. Empty rule lists leave existing scatter and identity
 unchanged.
+
+### Preview a region {#prop-kit-ecotope-preview}
+
+Open the developer console, run `widget show assets.kits` and select
+**World preview**. The default scene is
+`test/fixtures/world_content/ecotope_preview.json`. It brings its own
+biome table, variation pools and part classifications. You can preview it
+without loading a world or fetching kit bundles.
+
+Drag **Seed** or step through adjacent seeds. **Cell XZ** sets the minimum
+corner of a four by four cell region. **Top-down** fits all 128 metres on
+each axis. **Walk** places the eye 1.65 metres above a flat plane. Move
+with **East** and **South** and turn with **Heading**. Zero faces north
+(negative Z). The markers show placement centres. Hover for the part, rule,
+tier and world coordinates. The look-dev rigs tint the sky and ground while
+the rule colours stay fixed.
+
+Use **Solo** to isolate a rule, pass, field or ecotope. A field includes
+both writers and readers. Unchecking a layer hides all its sites, so hiding
+logs still lets you inspect the mushrooms that depend on them. Rule labels
+give the file ID, ecotope ID, zero-based rule index and pool. The preview
+polls the listed rule files every quarter second. A rejected edit leaves
+the last good footprint visible and reports the error until the next valid
+edit.
+
+To preview your own rules, copy the scene, supply the kit's part tiers,
+and set the biome, culture and eight channel weights for the uniform sample.
+Paths in the scene resolve relative to its directory. Enter the scene path
+and choose **Open scene**. Reopen after changing the inventory, sample,
+biome table, pools or list of files. Hosts with spatially varying samples
+can pass their frozen sampler directly in `EcotopePreviewInput`.
+
+With `LUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON`, inspect the same default region
+without a graphics context. The JSON report includes the world seed, every
+site's integer XZ coordinates, selected part and variation seed.
+
+```sh
+luminumbra_prefab_inspect --ecotope test/fixtures/world_content/ecotope_preview.json --seed 17
+```
 
 ## Story vignettes {#prop-kit-vignettes}
 
@@ -1126,11 +1228,20 @@ role’s indices when present.
 
 ### Variety {#prop-kit-variety}
 
-Each v2 plant or tree species declares **3 to 5 distinct scatter part IDs**
-in the top-level `species_variants` object. A four-part example follows.
+Declare ordered lists of one to five distinct scatter part IDs in the v2
+`species_variants` object. Aim for three to five variants per tree and at
+least two for other scatter. The optional `tree_species` array identifies
+tree anchors. Each must occur once and resolve in the same bundle. Omitting
+the array keeps the three-variant minimum for every vegetation group.
 
 ```json
-{"species_variants": {"fern": ["fern", "fern_b", "fern_c", "fern_d"]}}
+{
+  "species_variants": {
+    "rock": ["rock", "rock_b"],
+    "oak": ["oak", "oak_b", "oak_c"]
+  },
+  "tree_species": ["oak"]
+}
 ```
 
 The key is the first part ID. Biome scatter bindings and plant profiles
@@ -1140,11 +1251,37 @@ belongs to exactly one list in its bundle. The list order is significant.
 Admission checks ownership and references before checking the content pin.
 Prop-only and surface-only manifests need no lists.
 
-The closed v1 format still admits single-part species during producer migration.
-The loader records a warning for each in `WorldContentKit::warnings`. Both
-`tools/assets/asset_kit.py` and the offline checker report these warnings.
-Use `--strict` on either checker or on `parts_library.py admit` to refuse them.
-The C++ equivalent is `KitLoadOptions::strictVariants`. V2 always enforces the limits.
+**Admission policy** comes from the caller. Both checkers default to `--admission mod`
+and report variety warnings. Use `--admission first-party` for project assets or
+`--admission official-server-list` for listed mods. Either policy rejects a kit
+with any variety finding. Release receipt checks remain independent of this choice.
+Malformed groups, unresolved references and repeated IDs always fail.
+
+| Source | Variety check |
+| --- | --- |
+| Scatter groups | At least two variants, or three for trees. A v1 scatter part counts as one. |
+| [Variation sets](@ref prop-kit-variation-sets) | Each cover key and vignette slot needs two positive weights. Canopy keys need three. |
+| All weighted pools | A part may carry at most 60% of the total, inclusive. Check a shared pool once and report each short binding separately. |
+| [Library materials](@ref prop-kit-matlib) | Enable macro tint above four distinct parts per material ID. Slots, strips, LODs and fracture meshes of a part count once across the merged kit. |
+
+Supply `--glb-dir` to `tools/assets/asset_kit.py`. It reads `variation_sets.json`
+in that directory when present. Use `--variations FILE` for a separate sidecar.
+For the offline checker, include the optional `variation_sets.json` in the delivery
+and its receipt. Supply `--matlib DIR SHA256 REGISTRY` for library references.
+Check every complete kit in a listing together. A failure in any input rejects the set.
+
+```sh
+python3 -I -B tools/blender/kit_check.py --admission official-server-list --input grove shore
+```
+
+Set `KitLoadOptions::admission` to `KitAdmission::FirstParty` or
+`KitAdmission::OfficialServerList` for the same checks in C++. Resolve
+`hasMacroTint` against the slot's pinned library and strip. An absent resolver
+counts as disabled. Mod warnings appear in `WorldContentKit::warnings`.
+`ValidateOfficialModSet` checks the currently bound pools of previously loaded
+mods. A rejected sidecar replacement preserves the previous bindings and warnings.
+The narrower `--strict` and `KitLoadOptions::strictVariants` options still reject
+undersized species groups, including legacy singletons.
 
 The renderer chooses the zero-based slot with
 `DeterministicRng::mix(seed ^ 0x56415249414E5401) % count`. The choice consumes
@@ -1238,6 +1375,7 @@ Never reassign an ID. The schema tag changes for incompatible formats.
 | `texels_per_m`, `repeat_m` | Positive density and horizontal repeat distance. Their product must match the edge within 1%. A square tile repeats at that distance on both axes. |
 | `maps` | Digests keyed by `base_color`, `normal`, `orm` and optionally `height`. Files are named `<id>.<key>.rgb8` except `<id>.height.r8`. |
 | `strips` (optional) | Makes the entry a trim sheet. Give 1–32 bands in increasing row order, each with a unique `id`, zero-based `first_row` and `rows` of at least two. Partition the entire height without gaps or overlaps. |
+| `macro_amplitude` (optional) | World-space tint strength from 0 through 0.5. A positive value enables tint for the whole tile or trim sheet without a wear bake. Zero or omission disables it. |
 
 Supply tightly packed headerless bytes, top row first, no padding. Base RGB
 is sRGB. Normal is linear tangent-space XYZ encoded as 0–255 for −1 to +1

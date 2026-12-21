@@ -229,5 +229,27 @@ TEST(MaterialLibraryGL, SharedPartsAndLinearTile) {
     }
     EXPECT_EQ(counts.uploads, 2u);
     EXPECT_EQ(counts.binds, 8u);
+
+    // The world-space tint must affect a shared tile even without baked vertex wear.
+    auto tinted = std::make_shared<StaticDrawSnapshot>();
+    auto& tile = tinted->draws.emplace_back(scene->draws.front());
+    ASSERT_TRUE(tile.mesh->wear.empty());
+    auto material = std::make_shared<StaticMaterial>(*tile.material);
+    material->wear.enabled = true;
+    material->wear.macro_amplitude = 0.5;
+    tile.material = material;
+    ASSERT_EQ(renderer.Render(View(), tinted).uploaded_textures, 0u);
+    std::vector<float> result(pixels.size());
+    glReadBuffer(GL_COLOR_ATTACHMENT2);
+    glReadPixels(0, 0, 64, 64, GL_RGBA, GL_FLOAT, result.data());
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    double difference = 0;
+    for (size_t i = 0; i < frame.coverage8.size(); ++i) {
+        if (!frame.coverage8[i])
+            continue;
+        difference += std::abs(result[4 * i] - pixels[4 * i]);
+        EXPECT_EQ(result[4 * i + 3], pixels[4 * i + 3]);
+    }
+    EXPECT_GT(difference / covered, .001);
 }
 } // namespace

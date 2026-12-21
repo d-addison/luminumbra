@@ -616,8 +616,11 @@ void submit(const auto& batch,
                     Value(draw.story_origin_y));
         set_uniform(program, "u_hasWearBake", prepared.mesh->has_wear ? 1 : 0);
         const auto& wear = material.wear;
-        set_uniform(program, "u_wearActive", prepared.mesh->has_wear && wear.enabled ? 1 : 0);
-        if (prepared.mesh->has_wear && wear.enabled) {
+        // Library tiles can use world-space tint without a baked wear channel.
+        const bool active = wear.enabled && (prepared.mesh->has_wear ||
+                                             (prepared.library && wear.macro_amplitude > 0));
+        set_uniform(program, "u_wearActive", active ? 1 : 0);
+        if (active) {
             set_uniform(program,
                         "u_wearEdge",
                         glm::vec4(Value(wear.edge_gain),

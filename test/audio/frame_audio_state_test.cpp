@@ -138,6 +138,9 @@ TEST(FrameAudioState, RustleUpdatesOneSiteAndRetiresOnChangeLossAndReset) {
 }
 
 void ExpectFresh(const FrameAudioState& audio) {
+    EXPECT_TRUE(audio.soundscape.recent.empty());
+    EXPECT_EQ(audio.soundscape.attempt, 0u);
+    EXPECT_DOUBLE_EQ(audio.soundscape.seconds, 0.);
     EXPECT_TRUE(audio.pendingThunder.empty());
     EXPECT_TRUE(audio.stride.empty());
     EXPECT_FALSE(audio.footInitialized);
@@ -168,6 +171,9 @@ TEST(FrameAudioState, WorldReplacementDoesNotInheritReusedEntityStrideOrTimers) 
         EXPECT_FALSE(audio.PlayerFootstep({0.0f, 0.0f, 0.0f}, 0.5f));
         EXPECT_FALSE(audio.PlayerFootstep({1.5f, 0.0f, 0.0f}, 0.5f));
         audio.AdvanceTimers(0.49f);
+        audio.soundscape.seconds = 2.5;
+        audio.soundscape.attempt = 4;
+        audio.soundscape.recent["forest"] = {"owl"};
         audio.thunderTimer = 21.5f;
         audio.sunUp = 1;
         audio.pendingThunder.push_back(
