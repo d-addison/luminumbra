@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <luminumbra/rendering/StaticScene.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -56,6 +57,10 @@ public:
     glm::vec4 boundingSphere;    // x, y, z, radius
 };
 
+struct MeshMaps {
+    StaticTextureBinding base, emission;
+};
+
 // CPU-only ownership: safe to prepare and destroy on a JobSystem worker.
 // Payload storage is bounded by the validated file's exact vertex/index counts.
 struct MeshPayload {
@@ -69,6 +74,7 @@ struct MeshPayload {
     luminumbra::animation::MorphBinding morph{};
     Authoring::LMeshMaterial material;
     Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
+    MeshMaps maps;
     std::string resolvedPath;
     std::vector<uint32_t> jointSlots;
     std::vector<MeshPayload> skinLods;

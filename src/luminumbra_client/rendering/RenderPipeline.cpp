@@ -4025,7 +4025,7 @@ void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
         // SAME G-buffer the static meshes just wrote. The combined world-space mesh
         // is baked + pushed by the client (set_plants); OFF by default, so this is a
         // no-op (zero GL work) and the render is byte-identical. Bind the G-buffer
-        // FBO + its 4 draw buffers and depth-test (GL_GREATER) so the plants occlude /
+        // FBO + its surface outputs and depth-test (GL_GREATER) so the plants occlude /
         // are occluded correctly, mirroring the far-field injection below.
         // NOTE : the GBuffer GPU-timer bracket spans gbuffer -> plant_procgen (it
         // opened in execute_stage_gbuffer and closes here) — preserved verbatim.
@@ -4033,12 +4033,15 @@ void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
         if (m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
             m_plant_procgen_pass->index_count() > 0) {
             glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
-            const GLenum pp_bufs[4] = {GL_COLOR_ATTACHMENT0,
-                                       GL_COLOR_ATTACHMENT1,
-                                       GL_COLOR_ATTACHMENT2,
-                                       GL_COLOR_ATTACHMENT3};
+            const GLenum pp_bufs[] = {GL_COLOR_ATTACHMENT0,
+                                      GL_COLOR_ATTACHMENT1,
+                                      GL_COLOR_ATTACHMENT2,
+                                      GL_COLOR_ATTACHMENT3,
+                                      GL_NONE,
+                                      GL_COLOR_ATTACHMENT5};
             PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer_pass->gbuffer().fbo_id);
-            glDrawBuffers(4, pp_bufs);
+            // A nearer plant must also occlude any emission behind it.
+            glDrawBuffers(m_gbuffer_pass->gbuffer().authored_texture ? 6 : 4, pp_bufs);
             glViewport(0,
                        0,
                        static_cast<GLsizei>(m_internal_width),

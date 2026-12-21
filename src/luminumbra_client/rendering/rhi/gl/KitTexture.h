@@ -2,6 +2,7 @@
 
 #include "../../kit/KitTexture.h"
 
+#include <array>
 #include <glad/glad.h>
 #include <string_view>
 
@@ -32,7 +33,38 @@ inline Kit::TextureSupport KitTextureSupport() {
             .bc6h = sampled(GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT)};
 }
 
-// The static pass owns binding and pixel-unpack state.
+// Both mesh adoption and the static pass may inherit arbitrary host pixel state.
+class TextureUnpack {
+    GLint unpack_buffer{};
+    static constexpr auto unpack_names = std::to_array<GLenum>({GL_UNPACK_ALIGNMENT,
+                                                                GL_UNPACK_ROW_LENGTH,
+                                                                GL_UNPACK_SKIP_ROWS,
+                                                                GL_UNPACK_SKIP_PIXELS,
+                                                                GL_UNPACK_IMAGE_HEIGHT,
+                                                                GL_UNPACK_SKIP_IMAGES,
+                                                                GL_UNPACK_SWAP_BYTES,
+                                                                GL_UNPACK_LSB_FIRST});
+    std::array<GLint, unpack_names.size()> unpack_values{};
+
+public:
+    TextureUnpack() {
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
+        for (std::size_t i = 0; i < unpack_names.size(); ++i) {
+            glGetIntegerv(unpack_names[i], &unpack_values[i]);
+            glPixelStorei(unpack_names[i], i == 0 ? 1 : 0);
+        }
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+    ~TextureUnpack() {
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack_buffer));
+        for (std::size_t i = 0; i < unpack_names.size(); ++i)
+            glPixelStorei(unpack_names[i], unpack_values[i]);
+    }
+    TextureUnpack(const TextureUnpack&) = delete;
+    TextureUnpack& operator=(const TextureUnpack&) = delete;
+};
+
+// The caller owns binding and pixel-unpack state.
 inline void UploadStaticTexture(const StaticTexture& texture) {
     const bool srgb = texture.encoding == StaticEncoding::Srgb;
     const GLenum format = texture.storage == StaticStorage::Bc1   ? kBc1Srgb

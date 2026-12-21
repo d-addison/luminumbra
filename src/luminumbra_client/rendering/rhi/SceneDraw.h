@@ -9,6 +9,7 @@
 #include <utility>
 
 namespace Luminumbra::Rendering {
+struct MeshMaps;
 struct Vertex;
 struct SkinnedVertex;
 
@@ -31,7 +32,8 @@ public:
 
     static SceneGeometry upload(std::span<const Vertex>,
                                 std::span<const u32> indices = {},
-                                std::span<const std::array<std::uint8_t, 4>> wind = {});
+                                std::span<const std::array<std::uint8_t, 4>> wind = {},
+                                const MeshMaps* maps = nullptr);
     static SceneGeometry upload(std::span<const SkinnedVertex>,
                                 u32 joint_count,
                                 std::span<const u32> indices = {},
