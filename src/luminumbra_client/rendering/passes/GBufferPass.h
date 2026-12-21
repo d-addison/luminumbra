@@ -303,11 +303,11 @@ private:
     std::unique_ptr<IndirectProps> m_indirect;
     void recover_instance_history();
     bool prepare_instance_bins(const RenderContext& ctx,
-                                const GBufferPassInput& input,
-                                const Rhi::GBufferBegin& stage,
-                                std::span<const std::size_t> candidates,
-                                CullView view,
-                                InstanceSubmissionStats& stats);
+                               const GBufferPassInput& input,
+                               const Rhi::GBufferBegin& stage,
+                               std::span<const std::size_t> candidates,
+                               CullView view,
+                               InstanceSubmissionStats& stats);
     std::unique_ptr<Shader> m_tree_impostor_shader;
     struct ImpostorBatch {
         std::vector<ImpostorInstance> instances;

@@ -5083,13 +5083,13 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
         desc.internal_format = GL_RGBA8;
         return RenderResourceRegistry::texture_allocation_bytes(desc, 32);
     };
-    const auto model_bytes = m_staticModelContentEnabled
-                                 ? 3 * array_bytes(kStaticModelTextureResolution,
-                                                   kStaticModelTextureLayers)
-                                 : 0;
+    const auto model_bytes =
+        m_staticModelContentEnabled
+            ? 3 * array_bytes(kStaticModelTextureResolution, kStaticModelTextureLayers)
+            : 0;
     constexpr auto layers = static_cast<u32>(kTerrainLayers.size());
-    const auto full = 3 * array_bytes(kTerrainTextureResolution, layers) +
-                      model_bytes + array_bytes(kSkinnedTextureResolution, 2) + 256 * 4 * 4;
+    const auto full = 3 * array_bytes(kTerrainTextureResolution, layers) + model_bytes +
+                      array_bytes(kSkinnedTextureResolution, 2) + 256 * 4 * 4;
     const unsigned first = full >= m_texture_pool.budget * 9 / 10 ? 1u : 0u;
     if (first != m_terrain_first_mip) {
         m_terrain_first_mip = first;

@@ -73,7 +73,7 @@ struct UserSettings {
     std::string window_mode = "borderless"; // windowed | borderless | fullscreen
     bool vsync = true;                      // Saved user choices override this default.
     bool lod_crossfade_all = false;
-    int frame_cap = 0;                      // 0 = unlimited; choices in kFrameCaps.
+    int frame_cap = 0; // 0 = unlimited; choices in kFrameCaps.
     float fov = 45.0f;
     float render_scale = 1.0f; // Compatibility mirror on load; graphics owns persistence.
     float text_scale = 1.0f;

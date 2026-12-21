@@ -24,11 +24,11 @@ inline TexturePoolConfig TexturePoolFor(std::uint64_t capacity,
                                         std::uint64_t available,
                                         int requested_mib,
                                         bool debug = false) {
-    const auto budget = available && capacity ? std::min(available, capacity)
-                                              : std::max(available, capacity);
+    const auto budget =
+        available && capacity ? std::min(available, capacity) : std::max(available, capacity);
     const auto automatic = budget ? std::max(64 * kTextureMiB, budget / 2) : 512 * kTextureMiB;
-    return {.budget = requested_mib > 0 ? static_cast<unsigned>(requested_mib) * kTextureMiB
-                                        : automatic,
+    return {.budget =
+                requested_mib > 0 ? static_cast<unsigned>(requested_mib) * kTextureMiB : automatic,
             .small_gpu = capacity && capacity <= 6144 * kTextureMiB,
             .debug = debug};
 }
@@ -91,12 +91,13 @@ inline TextureResidency PlanTexturePool(TexturePoolConfig pool,
                                         bool previously_reduced) {
     TextureResidency result;
     for (auto* map : requests) {
-        map->first = pool.small_gpu && map->hero_held && map->edge == 4096 && map->levels > 1
-                         ? 1u
-                         : 0u;
+        map->first =
+            pool.small_gpu && map->hero_held && map->edge == 4096 && map->levels > 1 ? 1u : 0u;
         result.bytes += map->resident_bytes();
     }
-    const auto used = [&] { return pool.pinned + result.bytes; };
+    const auto used = [&] {
+        return pool.pinned + result.bytes;
+    };
     const auto trim = [&](TextureDemand& map) {
         result.bytes -= map.bytes[map.first++];
     };

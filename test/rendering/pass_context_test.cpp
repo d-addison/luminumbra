@@ -2815,8 +2815,7 @@ TEST(PassContext, AuthoredStaticDrawsRespectTerrainIsolation) {
     for (unsigned edge = 4096; edge > 0; edge /= 2) {
         const auto bytes = edge * edge * 4;
         full_bytes += bytes;
-        map->mips.push_back(
-            {edge, edge, std::vector<std::uint8_t>(bytes, edge == 4096 ? 0 : 255)});
+        map->mips.push_back({edge, edge, std::vector<std::uint8_t>(bytes, edge == 4096 ? 0 : 255)});
     }
     auto hero = std::make_shared<StaticMaterial>();
     hero->identity = "held-material";
@@ -5763,12 +5762,11 @@ TEST(PassContext, LuminanceMeterPrewarmCompileFailureLeavesNoProgramAndCanRetry)
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
-const std::vector<std::string> kGlassShaderFiles = {
-    "glass_oit.vert",
-    "glass_oit.frag",
-    "lod_fade.glsl",
-    "volumetric_lighting.vert",
-    "glass_oit_resolve.frag"};
+const std::vector<std::string> kGlassShaderFiles = {"glass_oit.vert",
+                                                    "glass_oit.frag",
+                                                    "lod_fade.glsl",
+                                                    "volumetric_lighting.vert",
+                                                    "glass_oit_resolve.frag"};
 
 // The accumulation fragment shader with u_opaqueScene declared as a cube sampler: it still
 // compiles and links, but the pass adopts that sampler as a 2D texture, so layout

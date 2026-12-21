@@ -365,9 +365,9 @@ void CheckPropFade(bool hero) {
         if (level > 1)
             continue;
         const auto vertices = std::to_array<Vertex>({{{-16, -8, 0}, {0, 0, 1}, {0, 0}},
-                                                       {{16, -8, 0}, {0, 0, 1}, {1, 0}},
-                                                       {{0, 16, 0}, {0, 0, 1}, {.5f, 1}},
-                                                       {{-16, 16, 0}, {0, 0, 1}, {0, 1}}});
+                                                     {{16, -8, 0}, {0, 0, 1}, {1, 0}},
+                                                     {{0, 16, 0}, {0, 0, 1}, {.5f, 1}},
+                                                     {{-16, 16, 0}, {0, 0, 1}, {0, 1}}});
         const auto indices = std::to_array<std::uint32_t>({0, 1, 2, 0, 2, 3});
         const auto header = std::to_array<std::uint32_t>({0x48534d4c, 4, level ? 3u : 6u});
         const auto sphere = std::to_array<float>({0, 0, 0, 24});
@@ -384,8 +384,9 @@ void CheckPropFade(bool hero) {
     rows.at(1)["max_deviation_m"] = .25f;
     std::ofstream(scene.input.root_path / "kit.lods.json") << doc;
     for (int i = 0; i < kStaticPropLodCount; ++i) {
-        if (!scene.pass.prepare_meshes(
-                scene.entities, scene.input.root_path, UploadPresentation::Settled).pending)
+        if (!scene.pass
+                 .prepare_meshes(scene.entities, scene.input.root_path, UploadPresentation::Settled)
+                 .pending)
             break;
     }
     ASSERT_TRUE(scene.pass.cached_mesh(mesh.meshPath));
@@ -406,7 +407,9 @@ void CheckPropFade(bool hero) {
         EXPECT_EQ(stats.static_prop_triangles, expected == 2 ? 3u : indices == 6 ? 2u : 1u);
         return scene.record(label).depth;
     };
-    const auto covered = [](float z) { return z > 0; };
+    const auto covered = [](float z) {
+        return z > 0;
+    };
     scene.ctx.temporal_resolve = true;
     EXPECT_TRUE(std::ranges::all_of(render(32, 6, 1, false), covered));
     if (!hero) {

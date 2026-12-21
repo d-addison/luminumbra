@@ -602,8 +602,8 @@ void submit(const auto& batch,
     if (glass) {
         glass_parameters(program, material);
     } else {
-        const auto first = prepared.library ? prepared.library->first
-                                            : prepared.bindings.front().texture->first;
+        const auto first =
+            prepared.library ? prepared.library->first : prepared.bindings.front().texture->first;
         set_uniform(program, "u_firstMip", static_cast<float>(first));
         set_uniform(program, "u_glowResponse", Value(material.glow_response));
         set_uniform(program, "u_metallicFactor", Value(material.metallic));
@@ -872,8 +872,8 @@ struct StaticResources::Storage {
             for (const auto& plane : batch.view.frustum_planes()) {
                 double distance = plane[3];
                 for (unsigned axis = 0; axis < 3; ++axis)
-                    distance += plane[axis] * (plane[axis] < 0 ? bounds.minimum[axis]
-                                                               : bounds.maximum[axis]);
+                    distance += plane[axis] *
+                                (plane[axis] < 0 ? bounds.minimum[axis] : bounds.maximum[axis]);
                 if (distance < 0) {
                     visible = false;
                     break;
@@ -977,8 +977,8 @@ bool Gl::draw_static(const StaticBatch& batch) {
     }
     auto next = storage.residency;
     // External inspection hosts request the unmodified authored chain.
-    const auto pool = batch.caller ? batch.caller->texture_pool
-                                   : TexturePoolConfig{.budget = 2048 * kTextureMiB};
+    const auto pool =
+        batch.caller ? batch.caller->texture_pool : TexturePoolConfig{.budget = 2048 * kTextureMiB};
     // Frustum changes cannot affect a full set below the reclamation threshold.
     const bool replan = changed || pool.small_gpu || next.dropped || next.loading_stopped ||
                         pool.pinned + next.bytes >= pool.budget / 2;
@@ -1020,8 +1020,8 @@ bool Gl::draw_static(const StaticBatch& batch) {
             }
         }
         const auto bias = static_cast<float>(next.bias);
-        const bool set_bias = next.bias != storage.residency.bias || changed ||
-                              batch.stats.uploaded_textures != 0;
+        const bool set_bias =
+            next.bias != storage.residency.bias || changed || batch.stats.uploaded_textures != 0;
         if (set_bias) {
             for (const auto& [key, sampler] : storage.samplers)
                 glSamplerParameterf(sampler.name, GL_TEXTURE_LOD_BIAS, bias);

@@ -136,8 +136,7 @@ inline bool InstanceOccluded(const Hiz::Pyramid& depth,
     auto first = glm::uvec2((lo * .5f + .5f) * size);
     auto last = glm::uvec2((hi * .5f + .5f) * size);
     std::size_t level = 0;
-    while (level + 1 < depth.levels.size() &&
-           (last.x - first.x > 1 || last.y - first.y > 1)) {
+    while (level + 1 < depth.levels.size() && (last.x - first.x > 1 || last.y - first.y > 1)) {
         first >>= 1u;
         last >>= 1u;
         ++level;
@@ -145,8 +144,8 @@ inline bool InstanceOccluded(const Hiz::Pyramid& depth,
     const auto mip = depth.extents[level];
     for (auto y = first.y; y <= last.y; ++y) {
         for (auto x = first.x; x <= last.x; ++x) {
-            const auto i = Hiz::TexelIndex(
-                std::min(x, mip.width - 1), std::min(y, mip.height - 1), mip.width);
+            const auto i =
+                Hiz::TexelIndex(std::min(x, mip.width - 1), std::min(y, mip.height - 1), mip.width);
             if (!(nearest + .00001f < depth.levels[level][i]))
                 return false;
         }

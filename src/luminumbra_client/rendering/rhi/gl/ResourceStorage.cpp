@@ -332,8 +332,16 @@ u32 available_video_memory_kib() {
 
 void clear_array_level(int level, u32 format) {
     // Redefining a mutable base does not retire levels above the new 1x1 tail.
-    glTexImage3D(GL_TEXTURE_2D_ARRAY, level, static_cast<GLint>(format), 0, 0, 0, 0,
-                 GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                 level,
+                 static_cast<GLint>(format),
+                 0,
+                 0,
+                 0,
+                 0,
+                 GL_RGBA,
+                 GL_UNSIGNED_BYTE,
+                 nullptr);
 }
 
 float query_max_texture_anisotropy(float cap) {

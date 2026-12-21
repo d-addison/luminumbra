@@ -24,9 +24,9 @@ void InstanceCullPass::terrain(CullView& view,
                                const HizPyramidPass::Input& depth,
                                const std::filesystem::path& root,
                                u64 frame) {
-    const bool consecutive = m_valid && frame == m_frame + 1 &&
-                             m_depth[m_latest].level_extent(0) ==
-                                 Hiz::Extent{depth.width, depth.height};
+    const bool consecutive =
+        m_valid && frame == m_frame + 1 &&
+        m_depth[m_latest].level_extent(0) == Hiz::Extent{depth.width, depth.height};
     m_latest = 1 - m_latest;
     auto& pass = m_depth[m_latest];
     pass.set_enabled(true);
@@ -48,19 +48,18 @@ bool InstanceCullPass::prepare(const std::filesystem::path& root) {
     source << file.rdbuf();
     auto program = create_compute_program(source.str().c_str());
     using Rhi::Access;
-    if (!program ||
-        !Rhi::prepare_compute(
-            program.handle(),
-            {.name = "instance_cull",
-             .samples = {{"priorDepth", Rhi::ViewDimension::Image2D, true},
-                         {"currentDepth", Rhi::ViewDimension::Image2D, true}},
-             .buffers = {{0, Access::Read, sizeof(CullView)},
-                         {1, Access::Read, sizeof(CullInstance)},
-                         {2, Access::Read, sizeof(CullGroup)},
-                         {3, Access::Read, sizeof(CullBin)},
-                         {4, Access::ReadWrite, sizeof(int)},
-                         {5, Access::Write, sizeof(Rhi::IndexedRange)},
-                         {6, Access::ReadWrite, sizeof(CullCounters) + sizeof(u32)}}}))
+    if (!program || !Rhi::prepare_compute(
+                        program.handle(),
+                        {.name = "instance_cull",
+                         .samples = {{"priorDepth", Rhi::ViewDimension::Image2D, true},
+                                     {"currentDepth", Rhi::ViewDimension::Image2D, true}},
+                         .buffers = {{0, Access::Read, sizeof(CullView)},
+                                     {1, Access::Read, sizeof(CullInstance)},
+                                     {2, Access::Read, sizeof(CullGroup)},
+                                     {3, Access::Read, sizeof(CullBin)},
+                                     {4, Access::ReadWrite, sizeof(int)},
+                                     {5, Access::Write, sizeof(Rhi::IndexedRange)},
+                                     {6, Access::ReadWrite, sizeof(CullCounters) + sizeof(u32)}}}))
         return false;
     program.label("shader.instance_cull");
     m_program = std::move(program);
@@ -99,12 +98,18 @@ bool InstanceCullPass::dispatch(const std::filesystem::path& root,
     };
     view.count = static_cast<u32>(items.size());
     if ((!m_view.handle() && !m_view.allocate(sizeof(view), "instance.view")) ||
-        !reserve(m_items, m_item_capacity, items.size_bytes(), "instance.data",
-                 BufferUsage::Vertex) ||
-        !reserve(m_groups, m_group_capacity, groups.size_bytes(), "instance.groups",
+        !reserve(
+            m_items, m_item_capacity, items.size_bytes(), "instance.data", BufferUsage::Vertex) ||
+        !reserve(m_groups,
+                 m_group_capacity,
+                 groups.size_bytes(),
+                 "instance.groups",
                  BufferUsage::Storage) ||
-        !reserve(m_commands, m_command_capacity, total * sizeof(Rhi::IndexedRange),
-                 "instance.commands", BufferUsage::Indirect))
+        !reserve(m_commands,
+                 m_command_capacity,
+                 total * sizeof(Rhi::IndexedRange),
+                 "instance.commands",
+                 BufferUsage::Indirect))
         return false;
     if (bins.size() > m_bin_capacity) {
         const auto capacity = std::bit_ceil(bins.size());
@@ -159,8 +164,13 @@ Rhi::InstanceIndirect InstanceCullPass::indirect(u32 bin) const {
     if (!m_count || bin >= m_ranges.size())
         return {};
     const auto& range = m_ranges[bin];
-    return {m_items.handle(), m_commands.handle(), m_counts.handle(), m_count,
-            range.first, range.capacity, bin};
+    return {m_items.handle(),
+            m_commands.handle(),
+            m_counts.handle(),
+            m_count,
+            range.first,
+            range.capacity,
+            bin};
 }
 
 void InstanceCullPass::collect(std::span<int> snapshot, InstanceSubmissionStats& stats) {
@@ -187,7 +197,8 @@ void InstanceCullPass::observe(u64 frame,
         m_readback.shutdown();
         stats.source_frame = frame;
         const auto bytes = std::as_writable_bytes(std::span(&stats.completed, 1));
-        stats.has_readback = m_counts.read_capture(bytes) && (snapshot.empty() || history(snapshot));
+        stats.has_readback =
+            m_counts.read_capture(bytes) && (snapshot.empty() || history(snapshot));
         return;
     }
     collect(snapshot, stats);

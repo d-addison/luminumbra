@@ -284,8 +284,16 @@ bool RenderWithDevice(IRenderDevice* device,
     device->CreateTexture(sky, nullptr, &empty);
     auto* depth = empty ? empty->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE) : nullptr;
     Rendering::Rhi::DiligentBackend::InstanceDraw indirect;
-    if (!file || !indirect.dispatch(*device, *context, kernel.str().c_str(), visibility,
-                                    items, std::span(&family, 1), bins, history, depth, depth)) {
+    if (!file || !indirect.dispatch(*device,
+                                    *context,
+                                    kernel.str().c_str(),
+                                    visibility,
+                                    items,
+                                    std::span(&family, 1),
+                                    bins,
+                                    history,
+                                    depth,
+                                    depth)) {
         out.diagnostic = "Instance culling failed";
         return false;
     }

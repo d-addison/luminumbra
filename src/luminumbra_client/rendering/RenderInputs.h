@@ -12,8 +12,8 @@
 #include "GBufferInstanceData.h"
 #include "HeldItemBudget.h"
 #include "InstanceSubmissionStats.h"
-#include "StaticModelTex.h"        // namespace-scope StaticModelTex (the lookup return)
-#include "TerrainSubmit.h"         // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "StaticModelTex.h" // namespace-scope StaticModelTex (the lookup return)
+#include "TerrainSubmit.h"  // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "TexturePool.h"
 #include "luminumbra/core/Types.h" // u32
 

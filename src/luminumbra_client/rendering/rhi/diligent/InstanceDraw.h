@@ -52,9 +52,8 @@ public:
         ComputePipelineStateCreateInfo pipeline;
         pipeline.PSODesc.Name = shader.Desc.Name;
         pipeline.PSODesc.PipelineType = PIPELINE_TYPE_COMPUTE;
-        const ImmutableSamplerDesc samplers[]{
-            {SHADER_TYPE_COMPUTE, "priorDepth", SamplerDesc{}},
-            {SHADER_TYPE_COMPUTE, "currentDepth", SamplerDesc{}}};
+        const ImmutableSamplerDesc samplers[]{{SHADER_TYPE_COMPUTE, "priorDepth", SamplerDesc{}},
+                                              {SHADER_TYPE_COMPUTE, "currentDepth", SamplerDesc{}}};
         pipeline.PSODesc.ResourceLayout.ImmutableSamplers = samplers;
         pipeline.PSODesc.ResourceLayout.NumImmutableSamplers = 2;
         pipeline.pCS = compute;

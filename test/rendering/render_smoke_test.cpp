@@ -15870,11 +15870,13 @@ TEST(RenderSmokeTest, TexturePoolResizeReconcilesLiveMipStorageAndReturnsToBasel
         const auto meter = pipeline.texture_pool_meter();
         const auto ledger = pipeline.allocation_ledger();
         std::size_t bytes = 0;
-        for (const auto name : {"terrain_albedo", "terrain_normal", "terrain_roughness",
-                                "skinned_array", "material_lut"}) {
-            const auto entry = std::find_if(ledger.begin(), ledger.end(), [&](const auto& row) {
-                return row.name == name;
-            });
+        for (const auto name : {"terrain_albedo",
+                                "terrain_normal",
+                                "terrain_roughness",
+                                "skinned_array",
+                                "material_lut"}) {
+            const auto entry = std::find_if(
+                ledger.begin(), ledger.end(), [&](const auto& row) { return row.name == name; });
             ASSERT_NE(entry, ledger.end());
             EXPECT_EQ(entry->bytes, GlTextureAllocationBytes(entry->gl_id));
             bytes += entry->bytes;

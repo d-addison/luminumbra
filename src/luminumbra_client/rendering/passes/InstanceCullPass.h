@@ -32,10 +32,8 @@ public:
 
     Rhi::InstanceIndirect indirect(u32 bin) const;
     void collect(std::span<int> snapshot, InstanceSubmissionStats& stats);
-    void observe(u64 frame,
-                 InstanceSubmissionStats& stats,
-                 std::span<int> snapshot,
-                 bool synchronous);
+    void
+    observe(u64 frame, InstanceSubmissionStats& stats, std::span<int> snapshot, bool synchronous);
     bool history(std::span<int> values) const;
     bool readback(std::span<u32> counts, std::span<Rhi::IndexedRange> commands) const;
 

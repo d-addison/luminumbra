@@ -561,16 +561,21 @@ struct IndirectStreams {
 
     bool resolve(const InstanceIndirect& args) {
         if (!args.instances || args.instances > kStaticInstanceCapacity || !args.capacity ||
-            args.capacity > args.instances ||
-            args.first + args.capacity < args.first ||
+            args.capacity > args.instances || args.first + args.capacity < args.first ||
             args.first + args.capacity > kStaticPropLodCount * args.instances ||
             args.bin >= kStaticPropLodCount * args.instances)
             return false;
-        items = Gl::transitioned_buffer(args.items, BufferUsage::Vertex, NextUse::Vertex,
+        items = Gl::transitioned_buffer(args.items,
+                                        BufferUsage::Vertex,
+                                        NextUse::Vertex,
                                         args.instances * sizeof(CullInstance));
-        commands = Gl::transitioned_buffer(args.commands, BufferUsage::Indirect, NextUse::Indirect,
+        commands = Gl::transitioned_buffer(args.commands,
+                                           BufferUsage::Indirect,
+                                           NextUse::Indirect,
                                            (args.first + args.capacity) * sizeof(IndexedRange));
-        counts = Gl::transitioned_buffer(args.counts, BufferUsage::Indirect, NextUse::Indirect,
+        counts = Gl::transitioned_buffer(args.counts,
+                                         BufferUsage::Indirect,
+                                         NextUse::Indirect,
                                          sizeof(CullCounters) + (args.bin + 1) * sizeof(u32));
         return items && commands && counts;
     }
@@ -589,12 +594,21 @@ struct IndirectStreams {
             glBindBuffer(parameter, counts);
             const auto counter =
                 static_cast<GLintptr>(sizeof(CullCounters) + args.bin * sizeof(u32));
-            AttributedGl::Submit(counted, GLenum{GL_TRIANGLES}, GLenum{GL_UNSIGNED_INT},
-                                 offset, counter, limit, GLsizei{0});
+            AttributedGl::Submit(counted,
+                                 GLenum{GL_TRIANGLES},
+                                 GLenum{GL_UNSIGNED_INT},
+                                 offset,
+                                 counter,
+                                 limit,
+                                 GLsizei{0});
             glBindBuffer(parameter, static_cast<GLuint>(old));
         } else {
-            AttributedGl::Submit(glMultiDrawElementsIndirect, GLenum{GL_TRIANGLES},
-                                 GLenum{GL_UNSIGNED_INT}, offset, limit, GLsizei{0});
+            AttributedGl::Submit(glMultiDrawElementsIndirect,
+                                 GLenum{GL_TRIANGLES},
+                                 GLenum{GL_UNSIGNED_INT},
+                                 offset,
+                                 limit,
+                                 GLsizei{0});
         }
         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, static_cast<GLuint>(saved));
     }
@@ -788,15 +802,14 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     const auto mesh = Resources::mesh_names(batch.geometry);
     const auto* texture = draw.texture;
     IndirectStreams indirect;
-    if (draw.indirect && (draw.split_ids || !batch.matrices.empty() ||
-                          !indirect.resolve(*draw.indirect)))
+    if (draw.indirect &&
+        (draw.split_ids || !batch.matrices.empty() || !indirect.resolve(*draw.indirect)))
         return false;
     if (!storage || pipeline.producer != GBufferProducer::Static || !bound_target(pipeline.stage) ||
         !active_program(pipeline.program) || !valid_layout(pipeline) ||
         !(draw.indirect ? Gl::valid_static_mesh(mesh, batch.indices)
                         : valid_instances(batch, mesh)) ||
-        batch.matrices.size() != draw.surfaces.size() ||
-        (draw.split_ids && !pipeline.diagnostic))
+        batch.matrices.size() != draw.surfaces.size() || (draw.split_ids && !pipeline.diagnostic))
         return false;
     const auto& samples = pipeline.stage.samples;
     const auto& models = pipeline.models;
