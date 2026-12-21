@@ -930,6 +930,14 @@ target_include_directories(rendering_defaults_test PRIVATE ../src)
 target_link_libraries(rendering_defaults_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
+# GL-free tiered raster reflection and probe fallback model.
+add_executable(raster_reflections_test
+    rendering/raster_reflections_test.cpp
+    ../src/luminumbra_client/rendering/RasterReflections.cpp)
+target_include_directories(raster_reflections_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(raster_reflections_test PRIVATE gtest_main glm::glm)
+luminumbra_configure_first_party_target(raster_reflections_test)
+
 # Render-owned history and reconstruction contracts need no client or graphics device.
 add_executable(motion_history_test
     rendering/render_history_test.cpp
@@ -3407,6 +3415,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     storm_reload_evidence_test
     tree_lod_test
     rendering_defaults_test
+    raster_reflections_test
     motion_history_test
     sky_deck_metrics_test
     sky_band_metrics_test
