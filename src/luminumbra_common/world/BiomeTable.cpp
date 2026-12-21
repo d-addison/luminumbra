@@ -388,6 +388,27 @@ u64 BiomeTable::compute_content_hash() const {
         FnvMixValue(hash, biome.palette.filler);
         FnvMixValue(hash, biome.palette.depth);
         FnvMixValue(hash, biome.palette.underwater);
+        // Preserve historical bytes without bindings. Include the resolved selection
+        // per row so renaming or swapping rows also invalidates cached terrain.
+        if (has_cultures()) {
+            const auto mix_name = [&](const std::string& name) {
+                FnvMixValue(hash, static_cast<u64>(name.size()));
+                FnvMix(hash, name.data(), name.size());
+            };
+            const auto* kit = culture_for(biome.id);
+            FnvMixValue(hash, static_cast<u8>(kit != nullptr));
+            if (kit) {
+                mix_name(kit->key);
+                FnvMixValue(hash, static_cast<u64>(kit->structures.size()));
+                for (const auto& [type, pieces] : kit->structures) {
+                    mix_name(type);
+                    FnvMixValue(hash, static_cast<u64>(pieces.size()));
+                    for (const auto& piece : pieces) {
+                        mix_name(piece);
+                    }
+                }
+            }
+        }
     }
     return hash;
 }

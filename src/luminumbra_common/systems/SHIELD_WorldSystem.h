@@ -642,9 +642,13 @@ public:
     const std::vector<World::StructureTemplatePool>& structure_pools() const {
         return m_structure_pools;
     }
+    // Assemble at the supplied Y, applying the same culture and footprint checks
+    // used by stamping, occupancy and collision sampling.
+    std::vector<World::StructureVoxel> AssembleSite(const World::StructureTemplatePool& pool,
+                                                    const World::StructureSite& site) const;
     // Nearest structure site of the given type to (world_x, world_z) within the
     // search radius (cells), or nullopt. Deterministic; pure function of the
-    // world seed + the type's grid. Used by gates and locate(type, near).
+    // world seed, biome culture and the type's grid. Used by gates and locate(type, near).
     std::optional<World::StructureSite> LocateStructure(const std::string& type,
                                                         int world_x,
                                                         int world_z,
@@ -656,6 +660,12 @@ public:
     // kNoBiome (255) when biomes are disabled or no row matches, so callers
     // fall back to the legacy single-material classifier.
     u8 BiomeIdAt(float world_x, float world_z) const;
+    const World::CultureKit* CultureAt(float world_x, float world_z) const {
+        return m_biome_table.culture_for(BiomeIdAt(world_x, world_z));
+    }
+    bool AllowsItemAt(float world_x, float world_z, const std::string& item) const {
+        return m_biome_table.allows_item(BiomeIdAt(world_x, world_z), item);
+    }
 
     // environmental-audio reverb profile for the biome at a column.
     // Returns the active biome's reverb when biomes are enabled, else the

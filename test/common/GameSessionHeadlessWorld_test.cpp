@@ -8851,6 +8851,37 @@ TEST(GameSessionHeadlessWorldTest, RefusedGroundSpawnsCountRejectionsAndConsumeN
     EXPECT_EQ(SpawnGround(session, 5200, -1500), 1u);
 }
 
+TEST(GameSessionHeadlessWorldTest, CultureRefusesForeignGroundItemsBeforeIdAllocation) {
+    const HeadlessRoot root;
+    const auto common = root.path() / "data/common";
+    fs::create_directories(common / "items");
+    fs::copy_file(fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/items/items.json",
+                  common / "items/items.json");
+    std::ofstream(common / "local.json") << R"({
+        "biomes":[{"name":"fields","id":42,"surface":{}}]
+    })";
+    std::ofstream(common / "cultures.json") << R"({
+        "schema":"luminumbra.culture_table.v1",
+        "cultures":[{"key":"farm","structures":{},"props":[],"items":["farming-seed"]}],
+        "bindings":[{"biome":"fields","culture":"farm"}]
+    })";
+    auto preset = nlohmann::json::parse(ReadClockTestFile(SourcePresetPath()));
+    auto& biomes = preset["generation_params"]["biomes"];
+    biomes["table"] = "common/local.json";
+    biomes["culture_table"] = "common/cultures.json";
+    const auto text = preset.dump();
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+    EnableSnapshotSession(session, root, jobs);
+    ASSERT_TRUE(session.CreateWorld("Local items", "1337", "default", &text))
+        << session.GetWorldOpenError();
+    EXPECT_EQ(SpawnGround(session, 5200, -1500), 0u);
+    EXPECT_EQ(session.GetRegionInputRejections().ground_spawns, 1u);
+    constexpr auto allowed = luminumbra::game::ItemTypeId("farming-seed");
+    EXPECT_EQ(session.SpawnGroundObject(allowed, 5200, 0, -1500, 0, 0), 1u);
+}
+
 TEST(GameSessionHeadlessWorldTest, GroundSpawnRegionAdmissionRetainsSaveableLedger) {
     using Luminumbra::world::ActiveRegionLedger;
     const HeadlessRoot root;

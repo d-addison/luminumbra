@@ -146,6 +146,33 @@ moss. The offline mirror exposes `load_variation_sets` and `select_variation`.
 Validate a sidecar with
 `python3 -B tools/assets/asset_kit.py MANIFEST.json --variations SETS.json`.
 
+## Biome culture and ownership
+
+Set `generation_params.biomes.culture_table` alongside `biomes.table` in a
+world preset. Both paths and each culture's `kit` path are relative to the
+runtime data directory. See `docs/schemas/culture-table.v1.schema.json`
+and the two-biome example in `test/fixtures/world_content/cultures.json`.
+
+Each binding assigns one culture key to an exact biome row name. Multiple
+biomes can share a key. Unbound rows and unmatched columns are unrestricted.
+The loader rejects ambiguous biome names, repeated bindings, unknown keys
+and unresolved entries. An empty list grants no choices in that category.
+
+* `structures` maps enabled pool names to piece names. The seeded grid stays
+  fixed. Root and socket draws use eligible pieces in pool order. A missing
+  type produces no site. A footprint crossing a culture boundary is skipped
+  in full, including when only a socket attachment crosses.
+* `props` names placed props or scatter parts from the referenced asset kit
+  manifest. A nonempty list requires a kit. The ecotope compiler intersects
+  each variation pool with the local kit and part list, preserving relative
+  weights. Empty intersections emit no sites or influence fields.
+* `items` names entries in `common/items/items.json`. Ground spawns check the
+  local list before allocating an ID. Existing saved objects keep their state.
+
+The preset captures the table, referenced manifests and any required item
+catalogue with its other dependencies. Omit `culture_table` to keep the
+original generation streams, preset identity and save format.
+
 ## Ecotope placement {#prop-kit-ecotopes}
 
 A host opts in by passing JSON rule paths to `EcotopeRules::Load`. The files
@@ -157,13 +184,15 @@ Collision, loot, interaction and persistent parts require a `sim_data` file.
 A `client_cosmetic` file can only select presentation parts.
 
 The host supplies a frozen sampler for the centre of each 2 m square. Use
-the local `BiomeTable` ID, eight byte weights and a culture ID. An ecotope
-matches the named biome and any listed culture. An empty culture list matches
+the local `BiomeTable` ID and eight byte weights. Pass the world's captured
+biome table to the compiler so it resolves the culture by name. Without a
+culture table the sampler supplies the culture ID. An ecotope matches the
+named biome and any listed culture. An empty culture list matches
 all cultures. Multiply each rule's density by the selected channel divided by
 255. The scheduler assigns ordinals separately per tier in file ID and array
 order. The world seed, file revision, signed cell and ordinal determine each
 candidate. File revisions include the exact JSON bytes and the ordered
-part IDs and weights of the referenced sets.
+part IDs and weights of the referenced sets, plus any culture-filtered choices.
 
 | Pass | Content |
 | --- | --- |

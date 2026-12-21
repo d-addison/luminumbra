@@ -58,6 +58,7 @@ struct TerrainBiomesPreset {
     bool enabled = true;                      // a non-empty "table" was supplied
     std::string table = "common/biomes.json"; // verbatim relative path from the preset
     std::string resolved_table_path;          // absolute UTF-8 path handed to TerrainGenParams
+    std::string culture_table;                // optional data-root-relative culture bindings
     float temperature_frequency = 0.005f;
     float humidity_frequency = 0.005f;
     bool relief_enabled = true; //  temperature-driven ridge scaling
@@ -161,9 +162,9 @@ bool LoadTerrainPresetOverride(const std::filesystem::path& preset_path,
 // structure pools must be readable and valid; absent tables use legacy classification.
 // Disabled features require no files. `provenance` only
 // labels diagnostics. Identity binds the selected
-// biome table and enabled structure placement/piece files through portable paths.
+// biome table, optional cultures and enabled structure files through portable paths.
 // The status reader queries links themselves and permits deterministic I/O failure coverage.
-// A supplied dependency reader must provide every consumed biome, structure and
+// A supplied dependency reader must provide every consumed biome, culture, kit, item, structure and
 // species file; bounded hosts can serve validated snapshots without reopening bytes.
 TerrainPresetLoadResult LoadTerrainPresetFromJson(
     const nlohmann::json& data,
