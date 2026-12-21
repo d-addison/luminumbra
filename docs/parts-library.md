@@ -215,6 +215,12 @@ sun and sky ambient. Columns start at +Z and orbit toward +X in 45° steps.
 The orthographic frame stays fixed around the transformed LOD0 bounds.
 Backs and edges of single-sided cards can be empty.
 
+In the studio, metals reflect a neutral floor, bright ceiling and two fixed
+softboxes. Rougher finishes spread the reflections. The renderer evaluates
+the environment analytically, with no image files or random samples. The
+`studio_reflections` field records which rig uses it. Dawn views and the
+flat specular measurements keep their own lighting.
+
 For a closer look, open `<part>/dawn-15-090.png` or another full 192 × 192
 frame beside `<part>/part.json`. Compare matching views and renderer versions
 across deliveries. The sidecar records the archive and manifest pins, GLB
@@ -248,7 +254,10 @@ ctest --preset release -R '^WorldContentKitTurntable' --no-tests=error --output-
 
 Omit the bundle key for every pin. `WorldContentKitTurntableControls` runs
 the renderer twice on the same textured v2 prop and compares every PNG,
-the contact sheet and the sidecar byte for byte.
+the contact sheet and the sidecar byte for byte. Its `Turntable.test_finish_spheres`
+control generates local spheres and checks the darkest studio view of each
+polished conductor, including gold. It also measures neighbouring pixels at
+the brushed pole and the change in slope across the subsurface terminator.
 
 ## Canopy qualification {#parts-canopy}
 

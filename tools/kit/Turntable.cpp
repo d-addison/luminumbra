@@ -283,6 +283,7 @@ void Capture(const std::string& root,
     studio.light_direction = {.35f, -.55f, -.75f};
     studio.light_color = {1, 1, 1};
     studio.sky_ambient = {.22f, .22f, .22f};
+    studio.studio_reflections = true;
     auto dawn = Dawn();
     const bool has_glass =
         std::any_of(snapshot->draws.begin(), snapshot->draws.end(), [](const auto& draw) {
@@ -307,7 +308,8 @@ void Capture(const std::string& root,
         const std::string name = rig == &studio ? "studio" : "dawn";
         report["rigs"][name] = {{"direction", rig->light_direction},
                                 {"color", rig->light_color},
-                                {"sky_ambient", rig->sky_ambient}};
+                                {"sky_ambient", rig->sky_ambient},
+                                {"studio_reflections", rig->studio_reflections}};
         for (int elevation : {15, 45}) {
             for (int azimuth = 0; azimuth < 360; azimuth += 45) {
                 const auto frame =

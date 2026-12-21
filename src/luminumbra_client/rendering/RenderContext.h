@@ -48,6 +48,7 @@ struct RenderContext {
     // Validated neutral view used verbatim by the static geometry/lighting path.
     const RenderView* render_view = nullptr;
     bool static_studio = false;
+    bool studio_reflections = false;
     glm::vec3 studio_background{0.02f, 0.025f, 0.03f};
     TextureHandle authored_surface{}; // RGB emission, A authored-material selector
 

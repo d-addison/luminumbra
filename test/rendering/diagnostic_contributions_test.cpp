@@ -972,8 +972,8 @@ TEST_F(DiagnosticContributionsGl, FroxelShadowSkipPreservesBoundedInscatterAcros
 TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte) {
     const auto lighting = Source("res/shaders/lighting_pass.frag");
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
-    // Includes the lunar terrain colour response and light transmitted through leaves.
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x6b6eda4c68ee5786ULL);
+    // Includes the studio reflection probe and smooth subsurface lobes.
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x98e492079f167773ULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap and the specular AA roughness widening of mapped normals.

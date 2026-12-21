@@ -300,6 +300,8 @@ The limits can require explicit values, including finite attenuation distance.
 - [Anisotropy](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_anisotropy)
   uses `anisotropyStrength` 0.10–1 and `anisotropyRotation` within one
   turn either way in radians. Preset 0.65 and 0. Use non-degenerate UVs.
+  Where U converges at a curved UV pole, the highlight fades to isotropic
+  as the tangent loses its direction.
 - [Diffuse transmission](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_diffuse_transmission)
   uses `diffuseTransmissionFactor` 0.05–0.80, preset 0.35. Base colour
   tints both sides. Use MASK for holes. The sheet still writes depth.
@@ -315,6 +317,8 @@ Use OPAQUE or MASK. No thickness map, specular transmission or refraction.
 
 The sheet keeps its sharp cosine boundary. Subsurface spreads the front
 diffuse lobe across the terminator with a normalised wrap of 0.45.
+Both diffuse lobes ease into shadow over a half-width of 0.45 in light
+cosine, preserving each lobe's integral and avoiding a crease at grazing light.
 Backlighting uses the transmitted fraction times
 `attenuationColor ^ (thicknessFactor / attenuationDistance)` per channel.
 This approximates scattering locally at one depth. There is no transport

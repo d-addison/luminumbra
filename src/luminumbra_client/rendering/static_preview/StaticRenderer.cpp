@@ -321,6 +321,7 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
         context.sun.direction = glm::normalize(glm::make_vec3(inspection->light_direction.data()));
         context.sun.color = glm::make_vec3(inspection->light_color.data());
         context.sky_ambient_color = glm::make_vec3(inspection->sky_ambient.data());
+        context.studio_reflections = inspection->studio_reflections;
         auto& controls = DebugViewPass::controls();
         struct Restore {
             DebugViewPass::Controls saved;

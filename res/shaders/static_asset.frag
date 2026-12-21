@@ -65,10 +65,24 @@ uint quantize(float value, uint top) {
     return uint(round(clamp(value, 0.0, 1.0) * float(top)));
 }
 
-vec3 brushAxis(vec3 normal) {
+vec3 brushAxis(vec3 normal, inout float strength) {
     vec3 dx = dFdx(worldPosition), dy = dFdy(worldPosition);
     vec2 du = dFdx(rawUv), dv = dFdy(rawUv);
     vec3 t = dx * dv.y - dy * du.y;
+    vec3 v = dy * du.x - dx * dv.x;
+
+    // Longitude collapses at a UV pole. Fade to isotropic before normalizing
+    // the spinning tangent. Both partials carry the same UV determinant, so
+    // their ratio is independent of distance, scale and camera orientation.
+    float aspect = length(t) / max(length(v), 1e-16);
+    // A flat strip or cylinder can also have stretched UVs, but its normals
+    // sweep no solid angle. Compensate for the shrinking U span when
+    // measuring that angle so even finely tessellated caps fade out.
+    float uvArea = abs(du.x * dv.y - du.y * dv.x);
+    float normalArea = length(cross(dFdx(worldNormal), dFdy(worldNormal)));
+    float curved = smoothstep(0.0, .1, normalArea / max(uvArea * aspect, 1e-16));
+    strength *= mix(1.0, smoothstep(.20, .80, aspect), curved);
+
     t -= normal * dot(normal, t);
     if (dot(t,t) < 1e-16) {
         vec3 axis = abs(normal.z) < .9 ? vec3(0,0,1) : vec3(0,1,0);
@@ -76,7 +90,7 @@ vec3 brushAxis(vec3 normal) {
     }
     t = normalize(t);
     vec3 b = cross(normal, t);
-    if (dot(b, dy * du.x - dx * dv.x) < 0.0) b = -b;
+    if (dot(b, v) < 0.0) b = -b;
     float angle = u_finishLayer.y;
     return t * cos(angle) + b * sin(angle);
 }
@@ -99,7 +113,7 @@ void writeFinish(vec3 normal) {
     } else if (u_finishKind == 5) {
         bits |= quantize(layer.x, 255u) << 8;
     } else if (u_finishKind == 7) { // Brushed: octahedral tangent and strength
-        vec2 axis = octahedral(u_normalView * brushAxis(normal)) * .5 + .5;
+        vec2 axis = octahedral(u_normalView * brushAxis(normal, layer.x)) * .5 + .5;
         bits = quantize(layer.x, 255u) | (quantize(axis.x, 255u) << 8)
              | (quantize(axis.y, 255u) << 16);
     }
@@ -149,7 +163,6 @@ void main() {
     // Derivatives run before the alpha-mask discard so the quad stays complete.
     float roughness = filteredRoughness(mr.g * u_roughnessFactor, normal, texelLength,
                                         u_hasNormal != 0);
-    if (u_mask != 0 && base.a < u_alphaCutoff) discard;
     gPosition = viewPosition;
     gNormalMaterial = vec4(octahedral(normalize(u_normalView * normal)) * .5 + .5, 0.0, 0.0);
     vec3 albedo = base.rgb;
@@ -167,6 +180,7 @@ void main() {
                             authoredTag(SurfaceFinish(0u, 0u)) + u_glowResponse);
     // A finish tag replaces the glow response lane; finish materials keep the authored factor.
     if (u_finishKind != 0) writeFinish(normal);
+    if (u_mask != 0 && base.a < u_alphaCutoff) discard;
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
 #endif
