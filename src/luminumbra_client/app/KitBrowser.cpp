@@ -325,6 +325,12 @@ void KitBrowser::Select(const std::string& key,
         scene.Replace("preview", std::move(prefab), Rendering::kStaticIdentity, 0);
         candidate = scene.Snapshot();
     }
+    if (level != 0) {
+        auto tagged = std::make_shared<Rendering::StaticDrawSnapshot>(*candidate);
+        for (auto& draw : tagged->draws)
+            draw.lod_level = static_cast<std::uint8_t>(level);
+        candidate = std::move(tagged);
+    }
     const auto bounds = Bounds(*candidate);
     const auto low = glm::make_vec3(bounds.minimum.data());
     const auto high = glm::make_vec3(bounds.maximum.data());

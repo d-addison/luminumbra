@@ -1639,6 +1639,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 2912,
+      "license": "MIT",
+      "path": "test/fixtures/skinned_morph.glb",
+      "sha256": "a1dd7e9a0a8de5b5ba8a3129acaa6d4cda87146e529049de9ae87cf838b93ab8",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3064,
       "license": "MIT",
       "path": "test/fixtures/smoke_artifact/FixedInputs.h",
@@ -1811,6 +1818,13 @@
       "license": "MIT",
       "path": "test/fixtures/world_content/make_glbs.py",
       "sha256": "a3ae1a3b26a25aafbcbc7d4ace0ebdafc132a5c7de71e31e8f81fab3f2c0b1ad",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2083,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/make_kit_materials.py",
+      "sha256": "c323eedb3da3cf4d2ec4ad3ae210ffeadb3f790cce3dce33f16b0e84adf6af6f",
       "source": "Luminumbra test fixtures"
     },
     {

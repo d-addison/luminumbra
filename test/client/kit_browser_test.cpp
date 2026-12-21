@@ -240,6 +240,7 @@ TEST(KitBrowser, ForcedLodChangesGeometryWithoutStaleSelection) {
     const auto near = browser.Frame(glm::dmat4(1), 0, false);
     ASSERT_EQ(near.draws->draws.size(), 1u);
     EXPECT_EQ(near.draws->draws.front().mesh->indices.size(), 6u);
+    EXPECT_EQ(near.draws->draws.front().lod_level, 0u);
     EXPECT_EQ(near.draws, browser.Frame(glm::dmat4(1), 0, false).draws);
     const auto debug = browser.Frame(glm::dmat4(1), 0, true);
     EXPECT_NE(debug.draws->draws.front().material->base_color,
@@ -248,6 +249,7 @@ TEST(KitBrowser, ForcedLodChangesGeometryWithoutStaleSelection) {
     const auto far = browser.Frame(glm::dmat4(1), 90, false);
     ASSERT_EQ(far.draws->draws.size(), 1u);
     EXPECT_EQ(far.draws->draws.front().mesh->indices.size(), 3u);
+    EXPECT_EQ(far.draws->draws.front().lod_level, 1u);
     EXPECT_NEAR(far.bounds.maximum[0] - far.bounds.minimum[0], 0, 1e-6);
     EXPECT_THROW(browser.ForceLod(2), std::out_of_range);
     EXPECT_EQ(browser.Frame(glm::dmat4(1), 0, false).draws->draws.front().mesh,

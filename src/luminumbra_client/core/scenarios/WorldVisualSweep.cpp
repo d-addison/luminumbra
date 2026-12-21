@@ -25,6 +25,7 @@
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include "rendering/Camera.h"
 #include "rendering/LightningBolt.h"
+#include "rendering/ModelDetailJson.h"
 #include "rendering/SkyBandMetrics.h"
 #include "rendering/SkyDeckMetrics.h"
 #include "rendering/TemporalSweep.h"
@@ -86,6 +87,7 @@ struct SweepCell {
     std::uint64_t water_indices_drawn = 0;
     bool lightning_active = false;
     double cloud_coverage = 0.0;
+    Luminumbra::Rendering::ModelDetailFrame model_detail;
     Luminumbra::Rendering::SkyDeckMetrics deck;
     Luminumbra::Rendering::HorizonRowStepMetrics horizon_step;
     Luminumbra::Rendering::AuroraColumnMetrics aurora_step;
@@ -570,6 +572,7 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
                     if (ok && fb_w > 0 && fb_h > 0) {
                         const RenderPipeline::RenderPassFrameStats& stats =
                             pipeline->get_last_render_pass_stats();
+                        cell.model_detail = stats.model_detail;
                         cell.foliage_draws = stats.foliage_draws;
                         cell.foliage_instances = stats.foliage_instances_drawn;
                         cell.particle_draws = stats.particle_draws;
@@ -635,6 +638,7 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
     // The gate guards PRODUCTION + PRESENCE; real visual quality is judged by the
     // orchestrator from the montages. Required, per the matrix design:
     //   * every expected cell PPM produced + non-black,
+    //   * camera model submissions within budget independently for opaque and glass,
     //   * foliage_draws > 0 in the down-pitched DAYTIME cells,
     //   * particle_draws > 0 AND lightning active in the STORM cells,
     //   * cloud coverage > 0 in the up-pitched STORM cells,
@@ -676,6 +680,12 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
         }
         if (c.water_aimed && (c.water_draws == 0 || c.water_indices_drawn == 0)) {
             failures.push_back("no_water_geometry:" + c.file);
+        }
+        if (c.produced && c.model_detail.gbuffer.over_budget()) {
+            failures.push_back("triangles_per_visible_instance:gbuffer:" + c.file);
+        }
+        if (c.produced && c.model_detail.glass.over_budget()) {
+            failures.push_back("triangles_per_visible_instance:glass:" + c.file);
         }
         if (c.deck.streaks()) {
             failures.push_back("sky_deck_streaks:" + c.file);
@@ -734,6 +744,7 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
             {"produced", c.produced},
             {"non_black", c.non_black},
             {"mean_luminance", c.mean_luminance},
+            {"model_detail", c.model_detail},
             {"foliage_draws", c.foliage_draws},
             {"foliage_instances", c.foliage_instances},
             {"particle_draws", c.particle_draws},
