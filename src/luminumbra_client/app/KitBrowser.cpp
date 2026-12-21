@@ -262,15 +262,15 @@ void KitBrowser::Select(const std::string& key,
     distance = std::max(.3, 1.4 * glm::length(high - low));
     pivot = {};
     placeable = entry.prop.has_value();
-    if (placeable) {
-        const auto& prop = *entry.prop;
-        pivot = glm::make_vec3(prop.bench.origin.data());
-        for (std::size_t i = 0; i < prop.itemOrigin.size(); ++i)
-            pivot += prop.itemOrigin[i] * glm::make_vec3(prop.bench.axes[i].data());
-    }
     appearance = {};
-    if (entry.prop)
-        appearance = {entry.prop->variation, seed};
+    if (entry.prop.has_value()) {
+        const auto& prop = *entry.prop;
+        appearance = {prop.variation, seed};
+        pivot = glm::make_vec3(prop.bench.origin.data());
+        for (std::size_t i = 0; i < prop.itemOrigin.size(); ++i) {
+            pivot += prop.itemOrigin[i] * glm::make_vec3(prop.bench.axes[i].data());
+        }
+    }
     selectedKit = key;
     selectedPart = part;
     selectedLevel = level;
@@ -287,17 +287,28 @@ KitViewControls KitBrowser::SelectCapture(std::string_view request) {
     if (!std::isfinite(controls.yaw))
         throw std::invalid_argument("Expected a finite kit rotation");
     const auto seed = args.value("seed", Json(0u));
-    if (!seed.is_number_unsigned())
+    if (!seed.is_number_unsigned()) {
         throw std::invalid_argument("Expected an unsigned kit instance seed");
+    }
+    const auto placement = args.find("placement_tick");
+    if (placement != args.end() && !placement->is_number_unsigned()) {
+        throw std::invalid_argument("Expected an unsigned kit placement tick");
+    }
     Select(args.at("bundle").get<std::string>(),
            args.at("part").get<std::string>(),
            level.get<std::size_t>(),
            seed.get<std::uint64_t>());
+    if (placeable && placement != args.end()) {
+        appearance = Rendering::PropAppearance::Cosmetic(
+            appearance.ranges, appearance.seed, placement->get<std::uint64_t>());
+    }
     return controls;
 }
 
 void KitBrowser::ForceLod(std::size_t level) {
+    const auto story = appearance.story;
     Select(selectedKit, selectedPart, level, appearance.seed);
+    appearance.story = story;
 }
 
 glm::vec3 KitBrowser::FinishColor(std::string_view finish) {

@@ -1730,6 +1730,27 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 644,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope.json",
+      "sha256": "fdd05bf38df3db15edb6c97bbef6ec8e9cdc9441caa28c0a30f2a55c266da686",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 424,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope_cover.json",
+      "sha256": "3df1aea01615b1d1f64b9213832de0376569c61a80e8ab6658bdee39ff4b0b32",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 814,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope_pools.json",
+      "sha256": "0c894167c763d973621a9890367cadb17f024b2de41808372ab16c507b4602ce",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3443,
       "license": "MIT",
       "path": "test/fixtures/world_content/kit_browser.py",
@@ -1772,6 +1793,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 1692,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/story_stamps.json",
+      "sha256": "27d49d3f7ed739e26a43d59d960b47b658388a118c2f6b95e2fccd111e8b81f0",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 1212,
       "license": "MIT",
       "path": "test/fixtures/world_content/terrain_layers.json",
@@ -1790,6 +1818,20 @@
       "license": "MIT",
       "path": "test/fixtures/world_content/variation_sets.json",
       "sha256": "0d643edfb96aa1819d60ef397957bc10e90b5dfea62da3d5d3516388e43c069e",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1271,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/vignette.json",
+      "sha256": "0d21957dc75d45f26071b8740e9ae926ef94a2cef6c9fe2d4176fc7cd08b4811",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1115,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/vignette_sets.json",
+      "sha256": "691d1e40a0c03072906899e94ada087a45b8d3bbe3dbe260d8c8481557cdfe88",
       "source": "Luminumbra test fixtures"
     },
     {

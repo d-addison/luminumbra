@@ -120,7 +120,8 @@ bool valid_program(GLuint program, bool diagnostic) {
     for (const auto* name : sampler_names)
         if (!matches(name, GL_SAMPLER_2D))
             return false;
-    return matches("u_propVariation", GL_FLOAT_VEC3) && matches("u_hasWearBake", GL_BOOL);
+    return matches("u_propVariation", GL_FLOAT_VEC3) && matches("u_hasWearBake", GL_BOOL) &&
+           matches("u_propStory", GL_FLOAT_VEC3) && matches("u_propMarks", GL_FLOAT_VEC4);
 }
 
 constexpr GLuint base_unit = 5, data_unit = 6;
@@ -352,6 +353,7 @@ void validate_texture(const StaticTexture& texture) {
 }
 
 void validate_draw(const StaticDraw& draw) {
+    Value(draw.story_origin_y);
     for (auto value : draw.model)
         Value(value);
     for (auto value : draw.normal)
@@ -557,7 +559,10 @@ void glass_parameters(ProgramHandle program, const StaticMaterial& material) {
     set_uniform(program, "u_roughnessFactor", Value(material.roughness));
 }
 
-void submit(const auto& batch, const StaticDraw& draw, const Prepared& prepared) {
+void submit(const auto& batch,
+            const StaticDraw& draw,
+            const Prepared& prepared,
+            std::uint64_t world_tick = 0) {
     const auto program = batch.program;
     const auto& material = *draw.material;
     set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
@@ -600,6 +605,15 @@ void submit(const auto& batch, const StaticDraw& draw, const Prepared& prepared)
         set_uniform(program,
                     "u_propVariation",
                     glm::vec3(variation.tint, variation.dirt, variation.edgeWear));
+        const auto story = draw.story.At(world_tick);
+        set_uniform(
+            program, "u_propStory", story.age / 255.f, story.neglect / 255.f, story.burn / 255.f);
+        set_uniform(program,
+                    "u_propMarks",
+                    story.flood_line / 255.f,
+                    story.FractureWeight(),
+                    story.flags / 255.f,
+                    Value(draw.story_origin_y));
         set_uniform(program, "u_hasWearBake", prepared.mesh->has_wear ? 1 : 0);
         const auto& wear = material.wear;
         set_uniform(program, "u_wearActive", prepared.mesh->has_wear && wear.enabled ? 1 : 0);
@@ -919,7 +933,7 @@ bool Gl::draw_static(const StaticBatch& batch) {
             glBindSampler(data_unit, 0);
             bound = library;
         }
-        submit(batch, draws[i], storage.prepared[i]);
+        submit(batch, draws[i], storage.prepared[i], batch.caller ? batch.caller->world_tick : 0);
         ++batch.stats.draws;
         batch.stats.indices += draws[i].mesh->indices.size();
     }

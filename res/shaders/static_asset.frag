@@ -33,6 +33,8 @@ uniform mat3 u_normalView;
 uniform vec4 u_baseFactor;
 uniform vec3 u_emissiveFactor;
 uniform float u_glowResponse;
+uniform vec3 u_propStory;
+uniform vec4 u_propMarks;
 uniform float u_metallicFactor;
 uniform float u_roughnessFactor;
 uniform float u_normalScale;
@@ -170,14 +172,19 @@ void main() {
     vec3 albedo = base.rgb;
     float metallic = mr.b * u_metallicFactor;
     float ao = mix(1.0, sharedTile ? mr.r : texture(u_occlusion, sampleUv(3)).r, u_occlusionStrength);
-    tintProp(u_propVariation, albedo);
+    vec3 variation = propWear(u_propVariation, u_propStory);
+    tintProp(variation, albedo);
+    propStamps(rawUv, u_propStory, u_propMarks, albedo, roughness);
     if (u_wearActive != 0) {
-        applyStaticWear(worldPosition, albedo, roughness, metallic, ao);
-    } else if (u_propVariation.y > 0.0 || u_propVariation.z > 0.0) {
+        applyStaticWear(worldPosition, variation, albedo, roughness, metallic, ao);
+    } else if (variation.y > 0.0 || variation.z > 0.0) {
         float edge = u_hasWearBake ? wearData.x : propBevel(worldDx, worldDy, worldNormal);
         float dirt = u_hasWearBake ? max(wearData.y, 1.0 - wearData.z) : 1.0 - 0.5 * ao;
-        applyPropPatina(u_propVariation, edge, dirt, albedo, roughness);
+        applyPropPatina(variation, edge, dirt, albedo, roughness);
     }
+    float side = u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0;
+    propDeposits(worldPosition, side * normalize(worldNormal).y, ao, metallic,
+                 u_propStory, u_propMarks, albedo, roughness);
     gAlbedoRoughness = vec4(albedo, roughness);
     gMetallicAO = vec2(metallic, ao);
     applySurfaceWeather(gAlbedoRoughness, worldPosition,

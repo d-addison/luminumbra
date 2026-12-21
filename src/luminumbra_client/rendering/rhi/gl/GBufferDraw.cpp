@@ -538,8 +538,8 @@ void finish_skinned() {
 
 namespace {
 bool valid_surface_layout(GLuint program) {
-    constexpr std::array<std::pair<const char*, GLint>, 2> inputs{
-        {{"aTint", 7}, {"aPropVariation", 9}}};
+    constexpr std::array<std::pair<const char*, GLint>, 4> inputs{
+        {{"aTint", 7}, {"aPropVariation", 9}, {"aPropStory", 10}, {"aPropMarks", 11}}};
     constexpr GLenum properties[]{GL_LOCATION, GL_TYPE, GL_ARRAY_SIZE};
     for (const auto& [name, location] : inputs) {
         const auto index = glGetProgramResourceIndex(program, GL_PROGRAM_INPUT, name);
@@ -603,7 +603,7 @@ bool Gl::valid_static_mesh(MeshNames mesh, u32 indices) {
         indices > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
         buffer_size(mesh.ebo) != static_cast<GLint64>(indices) * 4)
         return false;
-    // Static geometry reserves attribute slots 3..9. Never reconfigure an LMS2 palette.
+    // Static geometry reserves attribute slots 3..11. Never reconfigure an LMS2 palette.
     GLint elements = 0, stride = 0, source = 0;
     glGetVertexArrayiv(mesh.vao, GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
     glGetVertexArrayIndexediv(mesh.vao, 0, GL_VERTEX_BINDING_STRIDE, &stride);
@@ -824,6 +824,19 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
             sizeof(StaticInstanceSurface),
             reinterpret_cast<const void*>(offsetof(StaticInstanceSurface, variation)));
         glVertexAttribDivisor(9, 1);
+        const auto story_attribute = [](GLuint attr_location, std::size_t field_offset) {
+            glEnableVertexAttribArray(attr_location);
+            glVertexAttribPointer(attr_location,
+                                  3,
+                                  GL_UNSIGNED_BYTE,
+                                  GL_TRUE,
+                                  sizeof(StaticInstanceSurface),
+                                  reinterpret_cast<const void*>(field_offset));
+            glVertexAttribDivisor(attr_location, 1);
+        };
+        constexpr auto story = offsetof(StaticInstanceSurface, story);
+        story_attribute(10, story);
+        story_attribute(11, story + offsetof(Props::StoryState, flood_line));
         if (draw.split_ids) {
             for (GLuint instance = 0; instance < count; ++instance) {
                 draw.identity(pipeline.program);
