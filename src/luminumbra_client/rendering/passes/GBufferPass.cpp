@@ -1876,36 +1876,56 @@ bool sphere_culled_by_frustum(const glm::vec3& center, float radius, const glm::
     return false;
 }
 
-DiagnosticSubmission BuildStaticDiagnosticSubmission(const std::string& base_path,
-                                                     const std::string& draw_path,
-                                                     int canopy_level,
-                                                     bool identity_path_unrecordable,
-                                                     FarWorldMode far_mode,
-                                                     std::string& generated_key) {
-    std::uint32_t resolved_lod = static_cast<std::uint32_t>(canopy_level);
-    for (int level = 1; !identity_path_unrecordable && level < kStaticPropLodCount; ++level) {
-        if (draw_path == LodMeshPath(base_path, level)) {
-            resolved_lod = static_cast<std::uint32_t>(level);
-            break;
-        }
+void UploadStaticSeasonAndWeather(Shader& shader,
+                                  const RenderContext& ctx,
+                                  const GBufferPassInput& input,
+                                  const StaticModelTex* material,
+                                  const StaticModelTex* texture,
+                                  const std::string& base_path,
+                                  bool leaf) {
+    // Procedural leaves can share the packed tree's palette without changing
+    // their existing texture bindings or cutout policy.
+    const auto* seasonal = material;
+    if (!seasonal && leaf && base_path.starts_with("procgen://tree") && input.static_model_tex) {
+        seasonal = input.static_model_tex(Canopy::Key(2));
     }
-    const bool generated = draw_path.starts_with("procgen://");
-    const bool unattributed = identity_path_unrecordable;
-    generated_key = generated && !identity_path_unrecordable ? "procedural/" + draw_path.substr(10)
-                                                             : std::string{};
-    const std::string_view variant = identity_path_unrecordable ? "static_mesh_identity_path_limit"
-                                     : far_mode == FarWorldMode::Ladder
-                                         ? "instanced_static_mesh_ladder"
-                                         : "instanced_static_mesh";
-    return {.mesh_path = unattributed || generated ? std::string_view{} : draw_path,
-            .shader_variant = variant,
-            .chunk = {},
-            .lod = resolved_lod,
-            .ownership = DiagnosticOwnership::Live,
-            .pass = DiagnosticPass::GBuffer,
-            .provenance =
-                unattributed ? DiagnosticProvenance::Unsupported : DiagnosticProvenance::Mesh,
-            .generated_mesh = generated_key};
+    shader.setMat4("u_leafRamp",
+                   seasonal && seasonal->seasonRamp ? seasonal->seasonRamp->keys : glm::mat4(0));
+    if (const auto* frame = ctx.surface_weather) {
+        const std::string_view fallback = leaf ? "fibre" : "matte_dielectric";
+        shader.setVec4(
+            "u_surfaceResponse",
+            frame->Profile(material ? std::string_view(material->physicalMaterial) : fallback));
+        shader.setInt("u_retentionMask", texture && texture->retentionMask ? 1 : 0);
+    }
+}
+
+void UploadImpostorParameters(Shader& impostor_program,
+                              const RenderContext& ctx,
+                              const GBufferPassInput& input,
+                              const Canopy* canopy,
+                              const glm::mat4& static_view,
+                              const glm::vec2& static_taau_jit,
+                              const glm::vec3& camera_pos,
+                              int grid,
+                              int material) {
+    impostor_program.setMat4("u_view", static_view);
+    UploadSurfaceWeather(impostor_program, ctx.surface_weather, "fibre");
+    const auto* leaves = input.static_model_tex ? input.static_model_tex(Canopy::Key(2)) : nullptr;
+    impostor_program.setFloat("u_seasonPhase", ctx.season_phase);
+    impostor_program.setMat4(
+        "u_leafRamp", leaves && leaves->seasonRamp ? leaves->seasonRamp->keys : glm::mat4(0));
+    impostor_program.setMat4("u_prev_view_proj", ctx.prev_view_proj);
+    impostor_program.setVec2("u_jitter_ndc",
+                             ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
+    impostor_program.setVec2("u_quadExtent", canopy ? canopy->quadExtent : glm::vec2(1));
+    impostor_program.setVec3("u_cameraPos", camera_pos);
+    impostor_program.setFloat("u_radius", canopy ? canopy->radius : input.tree_impostor_radius);
+    impostor_program.setVec3("u_center", canopy ? canopy->center : input.tree_impostor_center);
+    impostor_program.setFloat("u_grid", static_cast<float>(grid));
+    impostor_program.setFloat("u_materialId", static_cast<float>(material) / 255.0f);
+    impostor_program.setInt("u_albedo", 0);
+    impostor_program.setInt("u_normal", 1);
 }
 
 std::uint64_t CountHeldGlassTriangles(const std::vector<glm::mat4>& matrices,
@@ -2179,15 +2199,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             input.static_model_tex ? input.static_model_tex(batch.basePath) : nullptr;
         const auto* texture = pipeline.models.albedo ? material : nullptr;
         const bool leaf = batch.basePath.ends_with("_leaf");
-        // Procedural leaves can share the packed tree's palette without changing
-        // their existing texture bindings or cutout policy.
-        const auto* seasonal = material;
-        if (!seasonal && leaf && batch.basePath.starts_with("procgen://tree") &&
-            input.static_model_tex)
-            seasonal = input.static_model_tex(Canopy::Key(2));
-        shader->setMat4("u_leafRamp",
-                        seasonal && seasonal->seasonRamp ? seasonal->seasonRamp->keys
-                                                         : glm::mat4(0));
+        UploadStaticSeasonAndWeather(*shader, ctx, input, material, texture, batch.basePath, leaf);
         const bool bush = batch.basePath.starts_with("procgen://bush_");
         const bool distant = batch.drawPath.find(".lod") != std::string::npos;
         const bool cards = leaf || (bush && !distant);
@@ -2195,23 +2207,37 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         const float wind = texture || mesh->hasWind ? batch.windStrength : (cards ? .85f : 0.f);
         const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);
 
-        if (const auto* frame = ctx.surface_weather) {
-            const std::string_view fallback = leaf ? "fibre" : "matte_dielectric";
-            shader->setVec4(
-                "u_surfaceResponse",
-                frame->Profile(material ? std::string_view(material->physicalMaterial) : fallback));
-            shader->setInt("u_retentionMask", texture && texture->retentionMask ? 1 : 0);
-        }
-
         DiagnosticSubmission submission{};
         std::string generated_key;
         if (capture) {
-            submission = BuildStaticDiagnosticSubmission(batch.basePath,
-                                                         batch.drawPath,
-                                                         batch.canopyLevel,
-                                                         identity_path_unrecordable,
-                                                         input.far_selection.effective,
-                                                         generated_key);
+            std::uint32_t resolved_lod = static_cast<std::uint32_t>(batch.canopyLevel);
+            for (int level = 1; !identity_path_unrecordable && level < kStaticPropLodCount;
+                 ++level) {
+                if (batch.drawPath == LodMeshPath(batch.basePath, level)) {
+                    resolved_lod = static_cast<std::uint32_t>(level);
+                    break;
+                }
+            }
+            const bool generated = batch.drawPath.starts_with("procgen://");
+            const bool unattributed = identity_path_unrecordable;
+            generated_key = generated && !identity_path_unrecordable
+                                ? "procedural/" + batch.drawPath.substr(10)
+                                : std::string{};
+            const std::string_view variant = identity_path_unrecordable
+                                                 ? "static_mesh_identity_path_limit"
+                                             : input.far_selection.effective == FarWorldMode::Ladder
+                                                 ? "instanced_static_mesh_ladder"
+                                                 : "instanced_static_mesh";
+            submission = {.mesh_path =
+                              unattributed || generated ? std::string_view{} : batch.drawPath,
+                          .shader_variant = variant,
+                          .chunk = {},
+                          .lod = resolved_lod,
+                          .ownership = DiagnosticOwnership::Live,
+                          .pass = DiagnosticPass::GBuffer,
+                          .provenance = unattributed ? DiagnosticProvenance::Unsupported
+                                                     : DiagnosticProvenance::Mesh,
+                          .generated_mesh = generated_key};
         }
         if (mesh->material.alpha_mode == Authoring::LMeshAlphaMode::Blend) {
             // Forward glass samples the opaque snapshot. Writing its depth here
@@ -2286,30 +2312,16 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             const auto grid = canopy ? canopy->grid.gridResolution : input.tree_impostor_grid;
             const auto images = i ? input.tree_variant_images[i - 1] : input.tree_impostor_images;
             const auto parameters = [&](Rhi::ProgramHandle) {
-                impostor_program->setMat4("u_view", static_view);
-                UploadSurfaceWeather(*impostor_program, ctx.surface_weather, "fibre");
-                const auto* leaves =
-                    input.static_model_tex ? input.static_model_tex(Canopy::Key(2)) : nullptr;
-                impostor_program->setFloat("u_seasonPhase", ctx.season_phase);
-                impostor_program->setMat4("u_leafRamp",
-                                          leaves && leaves->seasonRamp ? leaves->seasonRamp->keys
-                                                                       : glm::mat4(0));
                 impostor_program->setMat4("u_proj", static_proj);
-                impostor_program->setMat4("u_prev_view_proj", ctx.prev_view_proj);
-                impostor_program->setVec2(
-                    "u_jitter_ndc", ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
-                impostor_program->setVec2("u_quadExtent",
-                                          canopy ? canopy->quadExtent : glm::vec2(1));
-                impostor_program->setVec3("u_cameraPos", cameraPos);
-                impostor_program->setFloat("u_radius",
-                                           canopy ? canopy->radius : input.tree_impostor_radius);
-                impostor_program->setVec3("u_center",
-                                          canopy ? canopy->center : input.tree_impostor_center);
-                impostor_program->setFloat("u_grid", static_cast<float>(grid));
-                impostor_program->setFloat("u_materialId",
-                                           static_cast<float>(atlas.material) / 255.0f);
-                impostor_program->setInt("u_albedo", 0);
-                impostor_program->setInt("u_normal", 1);
+                UploadImpostorParameters(*impostor_program,
+                                         ctx,
+                                         input,
+                                         canopy,
+                                         static_view,
+                                         static_taau_jit,
+                                         cameraPos,
+                                         grid,
+                                         atlas.material);
             };
             if (!encoder.draw_impostors({stage,
                                          impostor_program->handle(),
