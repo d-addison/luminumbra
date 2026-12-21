@@ -75,6 +75,8 @@ configure_package_config_file("${CMAKE_CURRENT_LIST_DIR}/LuminumbraStaticPreview
     INSTALL_DESTINATION lib/cmake/LuminumbraStaticPreview)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/LuminumbraStaticPreviewConfig.cmake"
     DESTINATION lib/cmake/LuminumbraStaticPreview COMPONENT StaticPreview)
+install(FILES "${STATIC_PREVIEW_ROOT}/include/luminumbra/PropStory.h"
+    DESTINATION include/luminumbra COMPONENT StaticPreview)
 install(FILES "${STATIC_PREVIEW_ROOT}/include/luminumbra/rendering/RenderView.h"
               "${STATIC_PREVIEW_ROOT}/include/luminumbra/rendering/StaticRenderer.h"
               "${STATIC_PREVIEW_ROOT}/include/luminumbra/rendering/PropVariation.h"
@@ -176,6 +178,7 @@ list(APPEND PREVIEW_IDENTITY_INPUTS ${PREVIEW_SOURCES} "${CMAKE_CURRENT_LIST_FIL
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/world/FarTierTable.h"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/world/FarWantedSet.h"
     "${STATIC_PREVIEW_ROOT}/include/luminumbra/core/Types.h"
+    "${STATIC_PREVIEW_ROOT}/include/luminumbra/PropStory.h"
     "${STATIC_PREVIEW_ROOT}/tools/prefab_runtime/CMakeLists.txt"
     "${STATIC_PREVIEW_ROOT}/tools/static_scene/CMakeLists.txt")
 foreach(shader IN ITEMS static_asset.vert static_asset.frag prop_variation.glsl static_wear.glsl surface_weather.glsl lighting_pass.vert lighting_pass.frag

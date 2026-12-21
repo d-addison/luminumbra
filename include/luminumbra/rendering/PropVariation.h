@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <luminumbra/PropStory.h>
 #include <stdexcept>
 
 namespace Luminumbra::Rendering {
@@ -46,8 +47,24 @@ struct PropVariationRanges {
 struct PropAppearance {
     PropVariationRanges ranges{};
     std::uint64_t seed = 0;
+    Props::StoryPlacement story{};
+
+    // Cosmetic placements reconstruct initial wear from their stable seed.
+    // Leave the default constructor neutral for parts without a story.
+    [[nodiscard]] static constexpr PropAppearance
+    Cosmetic(PropVariationRanges ranges, std::uint64_t seed, std::uint64_t placement_tick) {
+        const auto initial = PropVariationRanges{0, 1, 1}.Sample(seed);
+        Props::StoryState base;
+        base.age = static_cast<std::uint8_t>(initial.edgeWear * 32.f);
+        base.neglect = static_cast<std::uint8_t>(initial.dirt * 32.f);
+        base.flags = Props::StoryState::decay;
+        return {ranges, seed, {base, placement_tick}};
+    }
 
     [[nodiscard]] constexpr PropVariation Sample() const {
+        if (!story.base.Valid()) {
+            throw std::invalid_argument("Invalid prop story flags or padding");
+        }
         return ranges.Sample(seed);
     }
 };

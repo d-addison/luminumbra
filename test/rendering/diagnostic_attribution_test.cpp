@@ -10,6 +10,7 @@
 #include "rendering/RenderPipeline.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
+#include "rendering/SurfaceWeatherFrame.h"
 #include "rendering/passes/GBufferPass.h"
 #include "rendering/passes/GlassOitPass.h"
 #include "rendering/passes/WaterPass.h"
@@ -359,13 +360,13 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
-    // Includes the per-instance variation input and its G-buffer application.
+    // Includes the per-instance variation and story inputs and their G-buffer application.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0xc3554c65090533e0ull);
+              0xd11212f2c4894145ull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows at low sun.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x1cb794c663e0bbbaull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe48965911b372ea3ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xb90506a8067a8587ull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");
@@ -2143,11 +2144,15 @@ TEST_F(DiagnosticAttributionGl, PropVariationReachesBakedAndInstancedSurfaces) {
                 part.materialId = 23; // Untextured, outside the terrain macro tint band.
             }
         }
-        const auto render = [&](PropVariationRanges ranges, bool diagnostic = false) {
+        using Luminumbra::Props::StoryPlacement;
+        using Luminumbra::Props::StoryState;
+        const auto place = [&](PropVariationRanges ranges, StoryState left) {
             auto snapshot = std::make_shared<StaticDrawSnapshot>();
             for (std::size_t i = 0; i < seeds.size(); ++i) {
+                const StoryPlacement story{i == 0 ? left : StoryState{}, 75};
                 if (baked) {
                     StaticDraw draw;
+                    draw.story = story;
                     draw.key = {std::to_string(i), "face", 0};
                     draw.mesh = mesh;
                     draw.material = material;
@@ -2156,20 +2161,24 @@ TEST_F(DiagnosticAttributionGl, PropVariationReachesBakedAndInstancedSurfaces) {
                     draw.variation = ranges.Sample(seeds[i]);
                     snapshot->draws.push_back(draw);
                 } else {
-                    entities_.emplace_or_replace<PropAppearance>(entities[i],
-                                                                 PropAppearance{ranges, seeds[i]});
+                    entities_.emplace_or_replace<PropAppearance>(
+                        entities[i], PropAppearance{ranges, seeds[i], story});
                 }
             }
-            if (baked)
+            if (baked) {
                 input.authored_draws = snapshot;
+            }
+        };
+        const auto readback = [&](bool diagnostic = false) {
             table_.clear();
             std::optional<GBufferDiagnosticCapture> capture;
-            if (diagnostic)
+            if (diagnostic) {
                 capture.emplace(targets_, table_);
+            }
             const auto stats = pass_.execute(ctx_, entities_, input);
             EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
             EXPECT_EQ(stats.authored_draws, baked ? 2u : 0u);
-            if (capture) {
+            if (capture.has_value()) {
                 EXPECT_TRUE(capture->complete());
                 EXPECT_NE(table_.resolve(2), nullptr);
             }
@@ -2181,6 +2190,10 @@ TEST_F(DiagnosticAttributionGl, PropVariationReachesBakedAndInstancedSurfaces) {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
             EXPECT_EQ(glGetError(), GL_NO_ERROR);
             return pair;
+        };
+        const auto render = [&](PropVariationRanges ranges, bool diagnostic = false) {
+            place(ranges, {});
+            return readback(diagnostic);
         };
         const auto plain = render({});
         EXPECT_EQ(plain[0], plain[1]);
@@ -2197,8 +2210,128 @@ TEST_F(DiagnosticAttributionGl, PropVariationReachesBakedAndInstancedSurfaces) {
         EXPECT_GT(edges[1][3] - edges[0][3], 10);
         EXPECT_EQ(render({.edgeWear = 1}, true), edges);
         EXPECT_EQ(render({}), plain);
+
+        place({}, {.age = 255});
+        const auto worn = readback();
+        EXPECT_LT(worn[0][3] + 25, plain[0][3]);
+        EXPECT_EQ(worn[1], plain[1]);
+        EXPECT_EQ(readback(true), worn);
+        place({}, {.neglect = 255});
+        const auto dirty = readback();
+        EXPECT_LT(dirty[0][2] + 10, plain[0][2]);
+        place({}, {.burn = 255});
+        const auto burnt = readback();
+        EXPECT_LT(burnt[0][0] + 40, plain[0][0]);
+        EXPECT_GT(burnt[0][3], plain[0][3]);
+        EXPECT_EQ(burnt[1], plain[1]);
+
+        // Leave both the ECS and the immutable draw snapshot untouched.
+        place({}, {.flags = StoryState::decay});
+        ctx_.world_tick = 75;
+        EXPECT_EQ(readback(), plain);
+        ctx_.world_tick += 255 * 5400;
+        const auto elapsed = readback();
+        EXPECT_NE(elapsed[0], plain[0]);
+        EXPECT_EQ(elapsed[1], plain[1]);
+        EXPECT_EQ(readback(), elapsed);
+        ctx_.world_tick = 75;
+        EXPECT_EQ(readback(), plain);
     }
     glDeleteTextures(1, &lut);
+}
+
+TEST_F(DiagnosticAttributionGl, StoryCoverageFollowsExposureAndWorldHeight) {
+    using Luminumbra::Props::StoryState;
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glViewport(0, 0, 32, 32);
+    glDisable(GL_DITHER);
+    glDisable(GL_BLEND);
+    RenderViewDescription description;
+    description.width = description.height = 32;
+    description.revision = 1;
+    const auto projection = glm::perspectiveRH_ZO(
+        glm::radians(45.0), 1.0, description.far_plane, description.near_plane);
+    std::copy_n(glm::value_ptr(projection), 16, description.projection.begin());
+    const auto view = RenderView::Validate(description);
+    input_.authored_view = &view;
+
+    // Isolate exposure from bevels and crevices with a flat, open wear bake.
+    auto mesh = std::make_shared<StaticMesh>();
+    mesh->identity = "story-panel";
+    mesh->vertices = {{{-1, -1, -5}, {0, 1, 0}, {0, 0}},
+                      {{1, -1, -5}, {0, 1, 0}, {1, 0}},
+                      {{1, 1, -5}, {0, 1, 0}, {1, 1}},
+                      {{-1, 1, -5}, {0, 1, 0}, {0, 1}}};
+    mesh->indices = {0, 1, 2, 0, 2, 3};
+    mesh->wear.assign(4, {0, 0, 255, 128});
+    mesh->bounds = {{-1, -1, -5}, {1, 1, -5}};
+    auto material = std::make_shared<StaticMaterial>();
+    material->identity = "story-paint";
+    material->base_color = {.5, .5, .5, 1};
+    material->roughness = .5;
+    material->metallic = 0;
+    StaticDrawSnapshot source;
+    auto& draw = source.draws.emplace_back();
+    draw.key = {"panel", "face", 0};
+    draw.mesh = mesh;
+    draw.material = material;
+    using Pixel = std::array<unsigned char, 4>;
+    const auto render = [&](StoryState story) {
+        input_.authored_draws = PlaceStaticDraws(
+            source, "panel", kStaticIdentity, 1, PropAppearance{.story = {story, 0}});
+        const auto stats = pass_.execute(ctx_, entities_, input_);
+        EXPECT_EQ(stats.authored_draws, 1u);
+        std::array<std::array<Pixel, 12>, 12> pixels{};
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, pass_.gbuffer().fbo_id);
+        glReadBuffer(GL_COLOR_ATTACHMENT2);
+        glReadPixels(10, 10, 12, 12, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return pixels;
+    };
+    ctx_.world_tick = 2000000;
+    const auto plain = render({});
+    const auto aged = render({.age = 255});
+    EXPECT_EQ(render({.age = 255}), aged);
+    for (std::size_t y = 0; y < plain.size(); ++y) {
+        for (std::size_t x = 0; x < plain[y].size(); ++x) {
+            EXPECT_EQ(plain[y][x], (Pixel{128, 128, 128, 128}));
+            EXPECT_GT(aged[y][x][1], aged[y][x][2] + 10);
+            EXPECT_GT(aged[y][x][3], plain[y][x][3] + 20);
+        }
+    }
+    SurfaceWeatherFrame shelter;
+    shelter.profiles["matte_dielectric"] = glm::vec4(0);
+    shelter.roof = {-1, -6, 1, 1};
+    for (int i = 0; i < 4; ++i) {
+        shelter.heights[i] = glm::vec4(4);
+    }
+    ctx_.surface_weather = &shelter;
+    EXPECT_EQ(render({.age = 255}), plain);
+    auto metal = std::make_shared<StaticMaterial>(*material);
+    metal->identity = "story-iron";
+    metal->metallic = 1;
+    shelter.profiles["painted_worn_metal"] = glm::vec4(0);
+    draw.material = metal;
+    const auto rusty = render({.age = 255});
+    EXPECT_GT(rusty[6][6][0], rusty[6][6][1] + 25);
+    EXPECT_GT(rusty[6][6][3], plain[6][6][3]);
+    draw.material = material;
+    ctx_.surface_weather = nullptr;
+    EXPECT_EQ(render({.age = 255}), aged);
+
+    // Row six is 6.47 cm above the placement. Row four is below the waterline.
+    const auto flood = render({.flood_line = 8});
+    EXPECT_EQ(flood[10], plain[10]);
+    EXPECT_LT(flood[6][6][0], flood[4][6][0]);
+    EXPECT_LT(flood[4][6][0], plain[4][6][0]);
+    EXPECT_GT(flood[4][6][3], plain[4][6][3]);
+    const auto cracked = render({.damage = 255});
+    const auto patched = render({.damage = 255, .flags = StoryState::repaired});
+    EXPECT_LT(cracked[6][5][0], plain[6][5][0]);
+    EXPECT_GT(patched[6][5][0], plain[6][5][0]);
+    EXPECT_EQ(cracked[0][0], plain[0][0]);
+    EXPECT_EQ(render({}), plain);
 }
 
 TEST_F(DiagnosticAttributionGl, SuccessfulInstancesRecordDistinctIdentitiesAndResolvedLods) {
@@ -3203,8 +3336,8 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
     // Includes specular AA roughness widening, finish glow bloom threshold, authored variation
-    // uniform and baked wear path.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0xad1344c5a6fa189full);
+    // uniform, story state and baked wear path.
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x601cd3c2c552fa73ull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");

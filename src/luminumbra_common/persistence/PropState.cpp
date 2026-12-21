@@ -151,6 +151,28 @@ const Components& Base(const Defaults& defaults, const Record& record) {
     Require(it != defaults.parts.end());
     return it->second;
 }
+void WriteStory(Writer& w, StoryState state) {
+    Require(state.Valid());
+    w.put(state.age);
+    w.put(state.neglect);
+    w.put(state.burn);
+    w.put(state.flood_line);
+    w.put(state.damage);
+    w.put(state.flags);
+    w.put(state.reserved);
+}
+StoryState ReadStory(Reader& r) {
+    StoryState state{r.get<std::uint8_t>(),
+                     r.get<std::uint8_t>(),
+                     r.get<std::uint8_t>(),
+                     r.get<std::uint8_t>(),
+                     r.get<std::uint8_t>(),
+                     r.get<std::uint8_t>(),
+                     r.get<std::uint16_t>()};
+    Require(state.Valid());
+    return state;
+}
+
 std::string Root(const Record& record, const Defaults* defaults = nullptr) {
     Writer w;
     const auto& c = record.creation;
@@ -188,6 +210,11 @@ std::string Root(const Record& record, const Defaults* defaults = nullptr) {
     // Full presence survives compaction, including deletion of a default section.
     w.put(Mask(record.components));
     Sections(w, changed);
+    // Length-delimited extension. Keep every legacy root and projection byte intact.
+    if (record.story != StoryState{}) {
+        Require(record.decision == Decision::Accepted);
+        WriteStory(w, record.story);
+    }
     Require(w.bytes.size() <= kRootBytes);
     return std::move(w.bytes);
 }
@@ -212,6 +239,10 @@ Record Root(Reader r, const Defaults* defaults = nullptr) {
     rec.reason = r.get<std::uint32_t>();
     const auto mask = r.get<std::uint32_t>();
     rec.components = Sections(r);
+    if (!r.bytes.empty()) {
+        rec.story = ReadStory(r);
+        Require(rec.story != StoryState{} && rec.decision == Decision::Accepted);
+    }
     r.finish();
     if (defaults)
         for (const auto& [tag, section] : Base(*defaults, rec))
@@ -461,10 +492,11 @@ void WriteChange(Writer& w, const Change& c) {
     Require((c.operation == Operation::Create) == c.creation.has_value() &&
             (c.operation == Operation::Transfer) == c.destination.has_value() &&
             (c.operation == Operation::Remove) == (c.reason != 0));
-    if (c.operation != Operation::Update)
-        Require(c.values.empty() && !c.reset);
-    else
-        Require(!c.values.empty() || c.reset);
+    if (c.operation != Operation::Update) {
+        Require(c.values.empty() && !c.reset && !c.story.has_value());
+    } else {
+        Require(!c.values.empty() || c.reset || c.story.has_value());
+    }
     w.put(static_cast<std::uint8_t>(c.operation));
     w.put(c.id);
     w.put(c.generation);
@@ -473,12 +505,17 @@ void WriteChange(Writer& w, const Change& c) {
     w.put(c.reason);
     w.put(c.feedback);
     w.put(c.reset);
-    if (c.creation)
+    if (c.creation.has_value()) {
         w.blob(Root(*c.creation), kRootBytes);
-    if (c.destination)
+    }
+    if (c.destination.has_value()) {
         Pair(w, *c.destination);
+    }
     Writer values;
     Sections(values, c.values);
+    if (c.story.has_value()) {
+        WriteStory(values, *c.story);
+    }
     w.blob(values.bytes, kRootBytes);
 }
 Change ReadChange(Reader& r) {
@@ -497,6 +534,9 @@ Change ReadChange(Reader& r) {
         c.destination = Pair(r);
     Reader values{r.blob(kRootBytes)};
     c.values = Sections(values);
+    if (!values.bytes.empty()) {
+        c.story = ReadStory(values);
+    }
     values.finish();
     return c;
 }
@@ -569,7 +609,7 @@ bool Apply(State& state, std::string_view bytes, const Defaults& defaults) {
         }
         for (const auto& c : d.changes) {
             const auto it = std::ranges::find(next.roots, c.id, &Record::id);
-            if (c.creation) {
+            if (c.creation.has_value()) {
                 const auto& rec = *c.creation;
                 Require(it == next.roots.end() && c.id >= state.allocator && c.previous == 0 &&
                         c.id == rec.id && c.generation == rec.generation &&
@@ -581,12 +621,17 @@ bool Apply(State& state, std::string_view bytes, const Defaults& defaults) {
                         it->generation == c.generation && it->revision == c.previous);
                 auto& rec = *it;
                 rec.revision = c.revision;
-                if (c.destination)
+                if (c.story.has_value()) {
+                    rec.story = *c.story;
+                }
+                if (c.destination.has_value()) {
                     rec.owner = *c.destination;
+                }
                 if (c.operation == Operation::Remove) {
                     rec.decision = Decision::Removed;
                     rec.reason = c.reason;
                     rec.components.clear();
+                    rec.story = {};
                     if (rec.group == rec.id)
                         next.islands.erase(rec.id);
                 }

@@ -3,6 +3,7 @@
 #include "AuthorityContributor.h"
 #include <array>
 #include <cstdint>
+#include <luminumbra/PropStory.h>
 #include <map>
 #include <optional>
 #include <span>
@@ -103,6 +104,11 @@ struct Record {
     Decision decision{};
     std::uint32_t reason{};
     Components components;
+    StoryState story{};
+
+    [[nodiscard]] StoryPlacement Placement() const {
+        return {story, creation.birth_tick};
+    }
     bool operator==(const Record&) const = default;
 };
 struct Receipt {
@@ -139,6 +145,7 @@ struct Change {
     std::uint32_t
         reset{}; // restore entire named sections from immutable defaults, including absence
     std::uint32_t reason{}, feedback{};
+    std::optional<StoryState> story{}; // Explicit base edit only. Zero clears the story.
 };
 struct Delta {
     Identity identity;

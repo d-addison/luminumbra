@@ -1765,6 +1765,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 1692,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/story_stamps.json",
+      "sha256": "27d49d3f7ed739e26a43d59d960b47b658388a118c2f6b95e2fccd111e8b81f0",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 1212,
       "license": "MIT",
       "path": "test/fixtures/world_content/terrain_layers.json",
