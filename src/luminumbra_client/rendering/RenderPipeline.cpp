@@ -3744,19 +3744,23 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         shadow_ctx.camera = &camera;
         shadow_ctx.time_seconds = m_wall_clock_time;
         shadow_ctx.frustum_planes = m_frame_prepared.frustum_planes;
-        shadow_ctx.lod_view = LodView::FromProjection(static_cast<float>(m_screen_height),
-                                                      m_frame_prepared.projection[1][1],
-                                                      m_lod_policy,
-                                                      m_gbuffer_pass->aiming_down_sights());
+        shadow_ctx.lod_view =
+            LodView::FromProjection(static_cast<float>(m_screen_height),
+                                    m_frame_prepared.projection[1][1],
+                                    m_lod_policy,
+                                    m_gbuffer_pass && m_gbuffer_pass->aiming_down_sights());
         shadow_ctx.world_system = m_frame_prepared.world_system;
-        if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired) {
+        if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired && m_gbuffer_pass &&
+            m_frame_prepared.registry) {
             m_gbuffer_pass->prepare_shadow_casters(
                 shadow_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
         }
         m_shadow_pass->set_tree_caster_frame(
-            camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions().empty());
+            camera.Position,
+            m_wall_clock_time,
+            m_gbuffer_pass && !m_gbuffer_pass->shadow_caster_positions().empty());
         ShadowPassInput shadow_input;
-        if (!m_far_world_paired &&
+        if (!m_far_world_paired && m_gbuffer_pass && m_frame_prepared.registry &&
             m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain) &&
             m_gbuffer_pass->prepare_held_items(shadow_ctx, *m_frame_prepared.registry)) {
             shadow_input.held_items = m_gbuffer_pass.get();
