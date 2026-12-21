@@ -1875,6 +1875,50 @@ bool sphere_culled_by_frustum(const glm::vec3& center, float radius, const glm::
     }
     return false;
 }
+
+DiagnosticSubmission BuildStaticDiagnosticSubmission(const std::string& base_path,
+                                                     const std::string& draw_path,
+                                                     int canopy_level,
+                                                     bool identity_path_unrecordable,
+                                                     FarWorldMode far_mode,
+                                                     std::string& generated_key) {
+    std::uint32_t resolved_lod = static_cast<std::uint32_t>(canopy_level);
+    for (int level = 1; !identity_path_unrecordable && level < kStaticPropLodCount; ++level) {
+        if (draw_path == LodMeshPath(base_path, level)) {
+            resolved_lod = static_cast<std::uint32_t>(level);
+            break;
+        }
+    }
+    const bool generated = draw_path.starts_with("procgen://");
+    const bool unattributed = identity_path_unrecordable;
+    generated_key = generated && !identity_path_unrecordable ? "procedural/" + draw_path.substr(10)
+                                                             : std::string{};
+    const std::string_view variant = identity_path_unrecordable ? "static_mesh_identity_path_limit"
+                                     : far_mode == FarWorldMode::Ladder
+                                         ? "instanced_static_mesh_ladder"
+                                         : "instanced_static_mesh";
+    return {.mesh_path = unattributed || generated ? std::string_view{} : draw_path,
+            .shader_variant = variant,
+            .chunk = {},
+            .lod = resolved_lod,
+            .ownership = DiagnosticOwnership::Live,
+            .pass = DiagnosticPass::GBuffer,
+            .provenance =
+                unattributed ? DiagnosticProvenance::Unsupported : DiagnosticProvenance::Mesh,
+            .generated_mesh = generated_key};
+}
+
+std::uint64_t CountHeldGlassTriangles(const std::vector<glm::mat4>& matrices,
+                                      std::uint32_t index_count) {
+    std::uint64_t total = 0;
+    for (const auto& model : matrices) {
+        const auto determinant = glm::determinant(glm::mat3(model));
+        if (std::isfinite(determinant) && determinant != 0) {
+            total += index_count / 3u;
+        }
+    }
+    return total;
+}
 } // namespace
 
 void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
@@ -2162,46 +2206,19 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         DiagnosticSubmission submission{};
         std::string generated_key;
         if (capture) {
-            std::uint32_t resolved_lod = static_cast<std::uint32_t>(batch.canopyLevel);
-            for (int level = 1; !identity_path_unrecordable && level < kStaticPropLodCount;
-                 ++level) {
-                if (batch.drawPath == LodMeshPath(batch.basePath, level)) {
-                    resolved_lod = static_cast<std::uint32_t>(level);
-                    break;
-                }
-            }
-            const bool generated = batch.drawPath.starts_with("procgen://");
-            const bool unattributed = identity_path_unrecordable;
-            generated_key = generated && !identity_path_unrecordable
-                                ? "procedural/" + batch.drawPath.substr(10)
-                                : std::string{};
-            const std::string_view variant = identity_path_unrecordable
-                                                 ? "static_mesh_identity_path_limit"
-                                             : input.far_selection.effective == FarWorldMode::Ladder
-                                                 ? "instanced_static_mesh_ladder"
-                                                 : "instanced_static_mesh";
-            submission = {.mesh_path =
-                              unattributed || generated ? std::string_view{} : batch.drawPath,
-                          .shader_variant = variant,
-                          .chunk = {},
-                          .lod = resolved_lod,
-                          .ownership = DiagnosticOwnership::Live,
-                          .pass = DiagnosticPass::GBuffer,
-                          .provenance = unattributed ? DiagnosticProvenance::Unsupported
-                                                     : DiagnosticProvenance::Mesh,
-                          .generated_mesh = generated_key};
+            submission = BuildStaticDiagnosticSubmission(batch.basePath,
+                                                         batch.drawPath,
+                                                         batch.canopyLevel,
+                                                         identity_path_unrecordable,
+                                                         input.far_selection.effective,
+                                                         generated_key);
         }
         if (mesh->material.alpha_mode == Authoring::LMeshAlphaMode::Blend) {
             // Forward glass samples the opaque snapshot. Writing its depth here
             // would both hide the background and reject the later glass draw.
             if (batch.held) {
                 // The forward glass encoder skips singular normal transforms.
-                for (const auto& model : matrices) {
-                    const auto determinant = glm::determinant(glm::mat3(model));
-                    if (std::isfinite(determinant) && determinant != 0) {
-                        m_heldGlassTriangles += mesh->indexCount / 3u;
-                    }
-                }
+                m_heldGlassTriangles += CountHeldGlassTriangles(matrices, mesh->indexCount);
             }
             m_runtime_glass.push_back({mesh->geometry(),
                                        mesh->indexCount,
