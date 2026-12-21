@@ -1485,6 +1485,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 4689,
+      "license": "MIT",
+      "path": "test/fixtures/audio/loudness_spectral_reference.json",
+      "sha256": "4fcd25ef4e4e5c1a01cb8a5442c116b37652b873bc01221a046e56b2273ccfc5",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 168,
       "license": "LicenseRef-Public-Domain",
       "path": "test/fixtures/dem/.gitignore",
