@@ -1034,6 +1034,8 @@ target_include_directories(octa_impostor_test PRIVATE
 
 target_link_libraries(octa_impostor_test PRIVATE
     gtest_main
+    glm
+    nlohmann_json
 )
 
 # the mixer/ducking envelope math. The header under test
