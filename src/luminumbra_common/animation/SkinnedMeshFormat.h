@@ -13,7 +13,9 @@
 //   -.lanim tracks are keyed by the FNV-1a 32-bit hash of the joint name.
 
 #include "../core/CaptureContentPaths.h"
+#include "SkinLod.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +40,7 @@ inline constexpr uint32_t kLanimMagic =
     (static_cast<uint32_t>('N') << 16) | (static_cast<uint32_t>('M') << 24);
 
 inline constexpr uint32_t kLms2Version = 1;
+inline constexpr uint32_t kLms2LodVersion = 2;
 inline constexpr uint32_t kLanimLegacyVersion = 1;
 inline constexpr uint32_t kLanimVersion = 2;
 inline constexpr uint32_t kMaxJointsPerSkeleton = 256;
@@ -124,11 +127,19 @@ static_assert(sizeof(LanimHeader) == 16, "LANM header is 16 bytes");
 static_assert(sizeof(LanimTrackHeader) == 16, "LANM track header is 16 bytes");
 static_assert(sizeof(LanimTrackHeaderV2) == 20, "LANM v2 track header is 20 bytes");
 
+struct SkinLod {
+    std::vector<uint32_t> slots; // compact slot -> original skeleton joint
+    std::vector<SkinnedVertexData> vertices;
+    std::vector<uint32_t> indices;
+};
+
 struct SkinnedMeshAsset {
     Lms2Header header;
     std::vector<SkinnedVertexData> vertices;
     std::vector<uint32_t> indices;
     std::vector<Lms2Joint> joints;
+    uint32_t role = UINT32_MAX; // legacy meshes have no role
+    std::vector<SkinLod> lods;  // LOD1 onward
 };
 
 struct AnimTrack {
@@ -194,29 +205,122 @@ inline bool ValidInverseBind(std::span<const float, 16> matrix) {
     return std::abs(determinant) > 1e-12 * scale;
 }
 
+inline bool ValidSkinGeometry(std::span<const SkinnedVertexData> vertices,
+                              std::span<const uint32_t> indices,
+                              uint32_t jointCount,
+                              size_t influences) {
+    for (const auto& vertex : vertices) {
+        unsigned sum = 0;
+        size_t used = 0;
+        for (size_t lane = 0; lane < 4; ++lane) {
+            if (vertex.joints[lane] >= jointCount) {
+                return false;
+            }
+            sum += vertex.weights[lane];
+            if (vertex.weights[lane]) {
+                ++used;
+            }
+        }
+        if (sum != 255 || used > influences) {
+            return false;
+        }
+        const auto finite = [](float value) {
+            return std::isfinite(value);
+        };
+        if (!std::ranges::all_of(vertex.pos, finite) || !std::ranges::all_of(vertex.norm, finite) ||
+            !std::ranges::all_of(vertex.uv, finite)) {
+            return false;
+        }
+    }
+    return std::ranges::all_of(indices, [&](uint32_t index) { return index < vertices.size(); });
+}
+
+// The extension follows the ordinary skeleton. Validate counts before allocation and
+// require successively nested, parent-closed palettes in original joint order.
+inline bool ReadSkinLods(std::istream& in, SkinnedMeshAsset& mesh) {
+    const auto read = [&in](auto& values) {
+        in.read(reinterpret_cast<char*>(values.data()),
+                static_cast<std::streamsize>(values.size() * sizeof(*values.data())));
+        return static_cast<bool>(in);
+    };
+    std::array<uint32_t, 2> chain{};
+    if (!read(chain) || chain[0] >= kSkinRoles.size() || chain[1] < 4 || chain[1] > 5) {
+        return false;
+    }
+    mesh.role = chain[0];
+    std::vector<uint32_t> triangles{mesh.header.indexCount / 3};
+    std::vector<bool> retained(mesh.joints.size(), true);
+    for (size_t level = 1; level < chain[1]; ++level) {
+        std::array<uint32_t, 3> counts{};
+        if (!read(counts)) {
+            return false;
+        }
+        const auto [bones, vertices, indices] = counts;
+        if (!bones || bones > kSkinBoneCaps[level] || !vertices || vertices > indices ||
+            indices > mesh.header.indexCount || indices % 3 != 0) {
+            return false;
+        }
+        triangles.push_back(indices / 3);
+        auto& lod = mesh.lods.emplace_back();
+        lod.slots.resize(bones);
+        lod.vertices.resize(vertices);
+        lod.indices.resize(indices);
+        if (!read(lod.slots) || !read(lod.vertices) || !read(lod.indices) ||
+            !ValidSkinGeometry(lod.vertices, lod.indices, bones, kSkinInfluences[level])) {
+            return false;
+        }
+        std::vector<bool> next(retained.size(), false);
+        for (size_t i = 0; i < lod.slots.size(); ++i) {
+            const auto joint = lod.slots[i];
+            if (joint >= retained.size() || !retained[joint] || (i && joint <= lod.slots[i - 1])) {
+                return false;
+            }
+            const auto parent = mesh.joints[joint].parentIndex;
+            if (parent >= 0 && !next[static_cast<size_t>(parent)]) {
+                return false;
+            }
+            next[joint] = true;
+        }
+        retained = std::move(next);
+    }
+    return ValidSkinChain(mesh.role, triangles);
+}
+
 inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out) {
     Luminumbra::Filesystem::ContentInput in(path, std::ios::binary | std::ios::ate);
-    if (!in)
+    if (!in) {
         return false;
+    }
     const auto size = in.tellg();
-    if (size < static_cast<std::streamoff>(sizeof(Lms2Header)))
+    if (size < static_cast<std::streamoff>(sizeof(Lms2Header))) {
         return false;
+    }
     in.seekg(0);
     SkinnedMeshAsset candidate;
     auto& h = candidate.header;
     in.read(reinterpret_cast<char*>(&h), sizeof(h));
-    if (!in || h.magic != kLms2Magic || h.version != kLms2Version || h.jointCount == 0 ||
-        h.jointCount > kMaxJointsPerSkeleton || h.vertexCount == 0 || h.indexCount == 0 ||
-        h.indexCount % 3 != 0 || h.boundingSphere[3] < 0)
+    const bool hasLods = h.version == kLms2LodVersion;
+    if (!in || h.magic != kLms2Magic || (!hasLods && h.version != kLms2Version) ||
+        h.jointCount == 0 || h.jointCount > kMaxJointsPerSkeleton || h.vertexCount == 0 ||
+        h.indexCount == 0 || h.indexCount % 3 != 0 || h.boundingSphere[3] < 0) {
         return false;
-    for (const float value : h.boundingSphere)
-        if (!std::isfinite(value))
+    }
+    for (const float value : h.boundingSphere) {
+        if (!std::isfinite(value)) {
             return false;
+        }
+    }
     const uint64_t expected =
         sizeof(Lms2Header) + uint64_t(h.vertexCount) * sizeof(SkinnedVertexData) +
         uint64_t(h.indexCount) * sizeof(uint32_t) + uint64_t(h.jointCount) * sizeof(Lms2Joint);
-    if (expected != static_cast<uint64_t>(size))
+    if (hasLods) {
+        if (expected >= static_cast<uint64_t>(size) || h.jointCount > kSkinBoneCaps.front() ||
+            h.indexCount > 150000 || h.vertexCount > h.indexCount) {
+            return false;
+        }
+    } else if (expected != static_cast<uint64_t>(size)) {
         return false;
+    }
     candidate.vertices.resize(h.vertexCount);
     candidate.indices.resize(h.indexCount);
     candidate.joints.resize(h.jointCount);
@@ -226,47 +330,39 @@ inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out)
             static_cast<std::streamsize>(candidate.indices.size() * sizeof(uint32_t)));
     in.read(reinterpret_cast<char*>(candidate.joints.data()),
             static_cast<std::streamsize>(candidate.joints.size() * sizeof(Lms2Joint)));
-    if (!in)
+    if (!in) {
         return false;
-    for (const auto& vertex : candidate.vertices) {
-        unsigned sum = 0;
-        for (size_t lane = 0; lane < 4; ++lane) {
-            if (vertex.joints[lane] >= h.jointCount)
-                return false;
-            sum += vertex.weights[lane];
-        }
-        if (sum != 255)
-            return false;
-        for (const float value : vertex.pos)
-            if (!std::isfinite(value))
-                return false;
-        for (const float value : vertex.norm)
-            if (!std::isfinite(value))
-                return false;
-        for (const float value : vertex.uv)
-            if (!std::isfinite(value))
-                return false;
     }
-    for (const uint32_t index : candidate.indices)
-        if (index >= h.vertexCount)
-            return false;
+    if (!ValidSkinGeometry(candidate.vertices, candidate.indices, h.jointCount, 4)) {
+        return false;
+    }
     std::unordered_set<uint32_t> identities;
     for (size_t j = 0; j < candidate.joints.size(); ++j) {
         const auto& joint = candidate.joints[j];
         if (joint.parentIndex < (j == 0 ? -1 : 0) || joint.parentIndex >= static_cast<int32_t>(j) ||
-            !identities.insert(joint.nameHash).second || !ValidInverseBind(joint.inverseBind))
+            !identities.insert(joint.nameHash).second || !ValidInverseBind(joint.inverseBind)) {
             return false;
-        for (const float value : joint.localTranslation)
-            if (!std::isfinite(value))
+        }
+        for (const float value : joint.localTranslation) {
+            if (!std::isfinite(value)) {
                 return false;
-        for (const float value : joint.localScale)
-            if (!std::isfinite(value))
+            }
+        }
+        for (const float value : joint.localScale) {
+            if (!std::isfinite(value)) {
                 return false;
+            }
+        }
         double norm = 0;
-        for (const float value : joint.localRotation)
+        for (const float value : joint.localRotation) {
             norm += double(value) * value;
-        if (!std::isfinite(norm) || norm == 0)
+        }
+        if (!std::isfinite(norm) || norm == 0) {
             return false;
+        }
+    }
+    if (hasLods && (!ReadSkinLods(in, candidate) || in.tellg() != size)) {
+        return false;
     }
     out = std::move(candidate);
     return true;
