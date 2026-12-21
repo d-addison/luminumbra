@@ -494,6 +494,13 @@ struct GBufferPass::MeshPreparation {
     // Stable slots allow an asynchronous base mesh to arrive after cache construction.
     std::map<std::string, std::optional<MeshLodChain>> chains;
     std::uint64_t generation = 1;
+    bool needsEmission = false;
+
+    void note_material(const Mesh& mesh) {
+        if (mesh.material.alpha_mode != Authoring::LMeshAlphaMode::Blend &&
+            mesh.material.emission_intensity > 0)
+            needsEmission = true;
+    }
     std::weak_ptr<StaticPropCacheEvents> staticProps;
     std::uint64_t staticPropsRevision = 0;
     FarTileVisibility::Roots roots;
@@ -650,6 +657,7 @@ CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) con
 
 void GBufferPass::register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh) {
     if (mesh) {
+        m_mesh_preparation->note_material(*mesh);
         m_meshCache[key] = std::move(mesh);
         if (const auto it = m_mesh_preparation->chains.find(key);
             it != m_mesh_preparation->chains.end()) {
@@ -823,6 +831,7 @@ GBufferPass::prepare_meshes(entt::registry& registry,
         if (!resident && task.payload) {
             resident = MeshLoader::Adopt(*task.payload);
             if (resident) {
+                preparation.note_material(*resident);
                 if (task.chain.has_value()) {
                     preparation.chains[pending.key] = task.chain;
                     m_heldDirty = m_heldDirty || task.chain->held;
@@ -949,7 +958,7 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path, bool
 }
 
 void GBufferPass::init_gbuffer(RenderResourceRegistry& registry, u32 width, u32 height) {
-    CreateGBufferTargets(m_gbuffer, registry, width, height);
+    CreateGBufferTargets(m_gbuffer, registry, width, height, m_mesh_preparation->needsEmission);
 }
 
 void GBufferPass::destroy_gbuffer(RenderResourceRegistry& registry) {
@@ -1068,13 +1077,17 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             throw std::logic_error("Replay cannot allocate authored resources");
         if (!m_authored_pass)
             m_authored_pass = std::make_unique<StaticDrawPass>(input.root_path);
-        if (!m_gbuffer.authored_texture) {
-            DestroyGBufferTargets(m_gbuffer, *resources);
-            CreateGBufferTargets(m_gbuffer, *resources, ctx.internal_w(), ctx.internal_h(), true);
-        }
     } else if (!ctx.frozen_replay) {
         // Closing the kit browser must release the last snapshot and its GPU resources.
         m_authored_pass.reset();
+    }
+    // Instanced LMS4 draws use the same linear HDR plane as prefab draws
+    // without requiring an inspection camera or disabling temporal rendering.
+    if ((authored || m_mesh_preparation->needsEmission) && !m_gbuffer.authored_texture) {
+        if (ctx.frozen_replay || (!authored && !m_gbuffer.fbo_id))
+            return refuse_target();
+        DestroyGBufferTargets(m_gbuffer, *resources);
+        CreateGBufferTargets(m_gbuffer, *resources, ctx.internal_w(), ctx.internal_h(), true);
     }
     // An authored view can create the first target on entry.
     if (!m_gbuffer.fbo_id)
@@ -2198,7 +2211,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                      .leaf_surface = !texture && bush,
                                      .cull = cull_was_enabled && !two_sided,
                                      .split_ids = capture != nullptr,
-                                     .identity = Rhi::ParameterWriter(join)})) {
+                                     .identity = Rhi::ParameterWriter(join),
+                                     .compiled_material = mesh->material})) {
             refuse();
         } else if (batch.held) {
             stats.held_items.main_triangles += (mesh->indexCount / 3u) * matrices.size();

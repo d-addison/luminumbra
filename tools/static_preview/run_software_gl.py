@@ -30,6 +30,7 @@ EXPECTED_CASES = frozenset({
         "PolishedConductorRetainsSharpReflection",
         "BrushedConductorHighlightFollowsUvRotation",
         "FinishTagsPreserveModerateGlowAcrossTheBloomThreshold",
+        "EmissionProfileDrivesHdrInDarknessWithoutStackingSourceStrength",
         "MaskedHdrTileBloomsAcrossTheUnlitEdge",
         "SubsurfaceSphereWrapsTheTerminatorAndTransmitsTintedBacklight",
         "OrthographicSpecularUsesParallelRaysAndPerspectiveRestoresPointEye",

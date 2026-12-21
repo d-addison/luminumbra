@@ -68,8 +68,8 @@ using luminumbra::animation::Lms2Header;
 using luminumbra::animation::Lms2Joint;
 using luminumbra::animation::SkinnedVertexData;
 using Luminumbra::Authoring::LMeshAlphaMode;
-using Luminumbra::Authoring::LMeshGlass;
 using Luminumbra::Authoring::LMeshHeader;
+using Luminumbra::Authoring::LMeshMaps;
 using Luminumbra::Authoring::LMeshMaterial;
 namespace GlassImport = Luminumbra::KitGlassImport;
 
@@ -438,7 +438,8 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            std::vector<Vertex>& vertices,
                            std::vector<uint32_t>& indices,
                            int glassUv = -1,
-                           KitWind wind = {}) {
+                           KitWind wind = {},
+                           bool emissionOnly = false) {
     const std::string owner = instance.nodeIndex == SIZE_MAX
                                   ? "mesh library"
                                   : "node " + std::to_string(instance.nodeIndex);
@@ -455,8 +456,11 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         return fail("scene.singular_transform", "Remove zero-scale or singular transforms.");
     const cgltf_texture_view* color = nullptr;
     int wantedUv = 0;
-    if (primitive.material && primitive.material->has_pbr_metallic_roughness) {
+    if (primitive.material && primitive.material->has_pbr_metallic_roughness)
         color = &primitive.material->pbr_metallic_roughness.base_color_texture;
+    if (primitive.material && emissionOnly)
+        color = &primitive.material->emissive_texture;
+    if (color) {
         wantedUv = color->has_transform && color->transform.has_texcoord ? color->transform.texcoord
                                                                          : color->texcoord;
     }
@@ -2141,8 +2145,7 @@ static bool ParseTextureMode(const std::string& value) {
 static bool WriteStaticMeshFile(const std::string& output_path,
                                 std::span<const Vertex> optimized_vertices,
                                 std::span<const uint32_t> optimized_indices,
-                                const LMeshMaterial& material,
-                                const LMeshGlass& glass,
+                                const Luminumbra::Kit::LodSurface& surface,
                                 bool wrote_texture_index,
                                 bool windStream) {
     if (!wrote_texture_index && Luminumbra::Kit::HasKitTextureCompanions(output_path))
@@ -2158,7 +2161,8 @@ static bool WriteStaticMeshFile(const std::string& output_path,
                            "Compiled bounding sphere exceeds the finite mesh format.");
     }
 
-    const bool has_material = material != LMeshMaterial{} || glass.transmission > 0;
+    const auto& [material, glass, maps] = surface;
+    const bool has_material = material != LMeshMaterial{} || glass.transmission > 0 || maps.roles;
     if (windStream && (g_bake_wear || has_material))
         return ImportError("mesh.wind", "Wind requires a standalone kit geometry stream.");
     if (g_bake_wear && has_material) {
@@ -2213,6 +2217,8 @@ static bool WriteStaticMeshFile(const std::string& output_path,
                       static_cast<std::streamsize>(wear.size() * sizeof(wear[0])));
     } else if (has_material) {
         outFile.write(reinterpret_cast<const char*>(&material), sizeof(material));
+        if (maps.roles)
+            outFile.write(reinterpret_cast<const char*>(&maps), sizeof(maps));
         if (glass.transmission > 0)
             outFile.write(reinterpret_cast<const char*>(&glass), sizeof(glass));
     }
@@ -2466,10 +2472,9 @@ static bool ProcessMesh(const std::string& input_path,
     std::vector<Vertex> master_raw_vertices;
     std::vector<uint32_t> master_indices;
     std::vector<Luminumbra::Kit::LodPrimitive> primitives;
-    LMeshMaterial material;
-    LMeshGlass glass;
+    Luminumbra::Kit::LodSurface surface;
     bool selected_material = false;
-    const bool embed_material = !kit && !emit_lods && !linked;
+    bool mixed = false;
     // --primitive keeps identifying a source mesh primitive, independently of
     // node traversal order. Every selected instance of that primitive is baked.
     std::vector<size_t> primitiveOffsets(data->meshes_count, 0);
@@ -2493,14 +2498,30 @@ static bool ProcessMesh(const std::string& input_path,
                 cgltf_free(data);
                 return ImportError("material.glass_volume", "Expected positive glass coverage.");
             }
-            if (embed_material && selected_material &&
-                (part != material || properties.optics != glass)) {
-                cgltf_free(data);
-                return ImportError("material.mixed",
-                                   "Use --primitive to compile distinct kit materials separately.");
+            LMeshMaps maps;
+            if (kit && source && (part != LMeshMaterial{} || source->emissive_texture.texture)) {
+                const auto& base = source->pbr_metallic_roughness.base_color_texture;
+                const auto& emission = source->emissive_texture;
+                if (base.texture && emission.texture && base.texcoord != emission.texcoord) {
+                    cgltf_free(data);
+                    return ImportError("material.uv", "Base and emission maps need one UV set.");
+                }
+                maps.roles = (base.texture ? LMeshMaps::kBase : 0u) |
+                             (emission.texture ? LMeshMaps::kEmissive : 0u);
+                if (maps.roles)
+                    maps.material = static_cast<std::uint32_t>(cgltf_material_index(data, source));
             }
-            material = part;
-            glass = properties.optics;
+            if (selected_material && (part != surface.material ||
+                                      properties.optics != surface.glass || maps != surface.maps)) {
+                mixed = true;
+                if (!kit && !emit_lods) {
+                    cgltf_free(data);
+                    return ImportError(
+                        "material.mixed",
+                        "Use --primitive to compile distinct kit materials separately.");
+                }
+            }
+            surface = {part, properties.optics, maps};
             selected_material = true;
             if (!AppendStaticPrimitive(instance.mesh->primitives[i],
                                        instance,
@@ -2508,7 +2529,8 @@ static bool ProcessMesh(const std::string& input_path,
                                        master_raw_vertices,
                                        master_indices,
                                        properties.uv,
-                                       wind)) {
+                                       wind,
+                                       maps.roles == LMeshMaps::kEmissive)) {
                 cgltf_free(data);
                 return false;
             }
@@ -2527,6 +2549,12 @@ static bool ProcessMesh(const std::string& input_path,
     }
 
     cgltf_free(data);
+    // One LMS4 record describes one surface. Multi-draw kits keep their
+    // separate prefab/range bindings. Never apply the last slot to every draw.
+    if (mixed || linked || emit_lods || (kit && (windStream || g_bake_wear)))
+        surface = {};
+    if (lods)
+        lods->surface = surface;
     LibraryLodStage stage;
     std::string mesh_path = output_path;
     if (linked && lods && !stage.Begin(mesh_path, *lods))
@@ -2623,13 +2651,10 @@ static bool ProcessMesh(const std::string& input_path,
                   << g_max_tris << ", rel error " << result_error << ")" << std::endl;
     }
 
-    const LMeshMaterial write_material = embed_material ? material : LMeshMaterial{};
-    const LMeshGlass write_glass = embed_material ? glass : LMeshGlass{};
     if (!WriteStaticMeshFile(mesh_path,
                              optimized_vertices,
                              optimized_indices,
-                             write_material,
-                             write_glass,
+                             surface,
                              write_texture_index,
                              windStream))
         return false;
@@ -2658,9 +2683,10 @@ static bool ProcessMesh(const std::string& input_path,
 bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
                                       std::span<const LodVertex> optimized_vertices,
                                       std::span<const uint32_t> optimized_indices,
-                                      bool windStream) {
+                                      bool windStream,
+                                      const LodSurface& surface) {
     return WriteStaticMeshFile(
-        output_path, optimized_vertices, optimized_indices, {}, {}, false, windStream);
+        output_path, optimized_vertices, optimized_indices, surface, false, windStream);
 }
 
 bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {

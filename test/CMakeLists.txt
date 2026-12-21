@@ -723,6 +723,25 @@ add_custom_command(OUTPUT ${canopy_files}
     VERBATIM)
 add_custom_target(canopy_fixture DEPENDS ${canopy_files})
 
+set(kit_material_dir "${kit_fixture_dir}/materials")
+set(kit_material_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_kit_materials.py")
+set(kit_material_files "${kit_material_dir}/lamp.lmesh.0.ktx2"
+    "${kit_material_dir}/glass.lmesh.0.ktx2" "${kit_material_dir}/glass.lmesh.1.ktx2")
+foreach(level RANGE 1 4)
+    list(APPEND kit_material_files "${kit_material_dir}/lamp.lod${level}.lmesh")
+endforeach()
+foreach(part lamp mask glass)
+    list(APPEND kit_material_files "${kit_material_dir}/${part}.lmesh"
+        "${kit_material_dir}/${part}.lmesh.textures.json")
+endforeach()
+add_custom_command(OUTPUT ${kit_material_files}
+    COMMAND "${Python3_EXECUTABLE}" -B "${kit_material_script}" "${kit_material_dir}"
+            "$<TARGET_FILE:asset_processor>"
+    DEPENDS asset_processor "${kit_material_script}" "${CMAKE_SOURCE_DIR}/tools/blender/test_part_admission.py"
+            "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
+    VERBATIM)
+add_custom_target(kit_material_fixture DEPENDS ${kit_material_files})
+
 # The audio manager and its spatial cluster compile once for every test that needs
 # a device-free manager (constructor only; Init() never opens a device).
 add_library(audio_manager_test_support STATIC
@@ -851,6 +870,7 @@ add_test(NAME WorldContentKitTextures COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tools/blender/test_kit_textures.py" --processor "$<TARGET_FILE:asset_processor>")
 if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)
     add_executable(kit_texture_render_test rendering/kit_texture_render_test.cpp)
+    target_include_directories(kit_texture_render_test PRIVATE ../src)
     target_link_libraries(kit_texture_render_test PRIVATE luminumbra_render_static glm)
     target_compile_definitions(kit_texture_render_test PRIVATE KIT_SHADER_ROOT="${CMAKE_SOURCE_DIR}")
     luminumbra_configure_first_party_target(kit_texture_render_test)
@@ -1458,7 +1478,7 @@ add_executable(pass_context_test
     rendering/hiz_pyramid_test.cpp
 )
 
-add_dependencies(pass_context_test world_content_fixture canopy_fixture)
+add_dependencies(pass_context_test world_content_fixture canopy_fixture kit_material_fixture)
 target_compile_definitions(pass_context_test PRIVATE
     KIT_FIXTURE_DIR="${kit_fixture_dir}"
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"

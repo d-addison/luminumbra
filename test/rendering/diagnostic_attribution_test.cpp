@@ -362,7 +362,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
     // Includes the per-instance variation and story inputs and their G-buffer application.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0xd11212f2c4894145ull);
+              0xab365e7b838095a6ull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows at low sun.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x1cb794c663e0bbbaull);
@@ -4078,8 +4078,8 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(instances, ".generated_mesh = batch.generated_mesh");
     Contains(instances, ".lod = batch.lod");
     Contains(instances, ".pass = DiagnosticPass::Forward");
-    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0x6e37f92a734f2f69ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x0a1f2e1f0da07398ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0xc8e902709bf6be69ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0xa88a2155f65f37dbull);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
                          Body(adapter, "bool Gl::resolve_glass(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);

@@ -172,7 +172,7 @@ def mesh_info(data):
     # LMS3 is LMSH plus four wear bytes per vertex after the indices.
     # LMS5 uses the same offsets for the normalized four-byte wind stream.
     vertex_trailer = magic in (b"LMS3", b"LMS5")
-    # LMS4 is LMSH plus a 40-byte material record and an optional 56-byte GLS1 trailer.
+    # LMS4 is LMSH plus a 40-byte material record plus optional KTX1 bindings and GLS1 optics.
     material = magic == b"LMS4"
     if skinned:
         version, vertices, indices, joints = reader.take("4I")
@@ -186,6 +186,9 @@ def mesh_info(data):
             "output.mesh", "Invalid mesh counts or bounding sphere.")
     vertex_bytes = 40 if skinned else 36 if vertex_trailer else 32
     size = vertices * vertex_bytes + indices * 4 + joints * 112 + (40 if material else 0)
+    mapped = material and len(data) - reader.at - size in (16, 72)
+    if mapped:
+        size += 16
     optical = material and len(data) - reader.at == size + 56
     if skinned and version == 2:
         require(vertices <= indices <= 150000 and joints <= 128, "output.skin", "Invalid body counts.")
@@ -205,6 +208,10 @@ def mesh_info(data):
         mode, *factors, intensity = reader.take("I9f")
         require(mode <= 2 and all(0 <= x <= 1 for x in factors) and 0 <= intensity <= 8,
                 "output.material", "Invalid compiled alpha mode, factors or emission intensity.")
+        if mapped:
+            tag, _, roles, level = reader.take("4s3I")
+            require(tag == b"KTX1" and 1 <= roles <= 3 and level <= 4,
+                    "output.material", "Invalid kit texture bindings.")
         if optical:
             tag, transmission, ior, thickness, distance, *rest = reader.take("4s8f5I")
             require(tag == b"GLS1" and mode == 2 and factors[3] > 0 and 0 < transmission <= 1
