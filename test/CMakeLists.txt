@@ -1109,6 +1109,25 @@ target_link_libraries(environmental_audio_model_test PRIVATE
     gtest_main
 )
 
+# Offline loudness and per-band spectral regression on rendered stereo audio.
+# Pure C++20 DSP + EnvironmentalAudioModel + MixerModel (no audio device, no GL).
+add_executable(audio_loudness_spectral_regression_test
+    audio/audio_loudness_spectral_regression_test.cpp
+    ../src/luminumbra_client/audio/OfflineAudioRegression.cpp
+)
+target_include_directories(audio_loudness_spectral_regression_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+)
+target_compile_definitions(audio_loudness_spectral_regression_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_link_libraries(audio_loudness_spectral_regression_test PRIVATE
+    gtest
+    nlohmann_json
+)
+luminumbra_configure_first_party_target(audio_loudness_spectral_regression_test)
+
 # world-dressing placement determinism. Compiles the
 # extracted client-side WorldDressing.cpp directly (it depends only on
 # luminumbra_common's DeterministicRng / plant-genome / creature-build headers +
@@ -3414,6 +3433,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     # day/night soundscape + reverb mapping math
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
+    audio_loudness_spectral_regression_test
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).
@@ -3588,6 +3608,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             NO_PRETTY_VALUES
             TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS
             PROPERTIES TIMEOUT 1800)
+    elseif(_lum_gtest_target STREQUAL audio_loudness_spectral_regression_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            PROPERTIES LABELS "audio" TIMEOUT 30
+            TEST_LIST ${_lum_gtest_target}_TESTS)
     elseif(_lum_gtest_target IN_LIST LUMINUMBRA_GL_GTEST_TARGETS)
         # GL tests read attached shader sources and inject link failures, which a
         # program binary cache hit skips, and must not write the user's cache
