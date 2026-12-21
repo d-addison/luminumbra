@@ -15,6 +15,7 @@
 #include "audio/MiniaudioManager.h"
 #include "audio/MixerModel.h"
 #include "audio/NullAudioManager.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/BiomeTable.h"
 
 #include <glm/vec3.hpp>
