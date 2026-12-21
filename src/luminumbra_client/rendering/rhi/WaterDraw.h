@@ -25,6 +25,8 @@ struct WaterInventory {
 WaterInventory water_inventory(const RenderResourceRegistry&, const WaterTextures&);
 
 struct CausticsDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Water;
+
     ProgramHandle program;
     TargetHandle target;
     GeometryHandle quad;
@@ -36,6 +38,8 @@ struct CausticsDraw {
 // consumes both spans synchronously. The attribution hook runs only on the
 // first traversal, after setting the per-chunk transform.
 struct WaterDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Water;
+
     RenderResourceRegistry& resources;
     ProgramHandle program;
     TargetHandle target;

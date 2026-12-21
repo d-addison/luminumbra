@@ -14,6 +14,8 @@ namespace Rhi {
 
 class DecalDraw {
 public:
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
     DecalDraw();
     ~DecalDraw();
     void init_buffers();

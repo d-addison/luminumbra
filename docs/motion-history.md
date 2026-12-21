@@ -5,6 +5,28 @@ It supersedes previous-world-position varyings as the interface between passes.
 The shipping passes are unchanged. The implementation lives under
 `src/luminumbra_client/rendering/`.
 
+## Draw history
+
+`DrawHistory.h` maps each `HistoryClass` to its stable name and motion path
+with `HistoryRouteFor`. Fixed commands declare a static `history_class`.
+Shared scene and far-region commands carry the class supplied by the producer.
+For fullscreen draws, instances and mixed far tiles, call `history_class()`
+on the command, passing the tile-local index offset for a mixed tile.
+
+Rigid surfaces use the previous model and camera transforms. Skinned meshes
+also need the previous palette, and wind-driven instances need the previous
+deformation. Water tracks surface motion and flow. Particles track their
+previous positions. Sky uses camera rotation. Transparent layers, including
+glass, retain the underlying vector and use reactive and composition masks.
+The `other` path preserves scene motion for operations such as postprocessing,
+diagnostics and UI. A tag describes responsibility for motion. Only a completed
+write published by `RenderHistory` makes a history plane readable.
+
+When adding a draw, update the pass, command and submission inventories in
+`test/rendering/test_draw_history_inventory.py`. The `DrawHistoryInventory`
+CTest compares them with the pipeline, RHI and client raster calls, including
+indirect draws and calls outside the scheduled frame.
+
 ## Render ownership
 
 Keep one `RenderHistory` per stable history set id. Only the renderer advances
