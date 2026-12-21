@@ -3128,6 +3128,7 @@ int main(int argc, char* argv[]) {
     // sky-dome quality once the GL targets exist. No-op at 0 (full).
     renderPipeline.set_cloud_quality(cloud_quality); // default 1 (half); env can set 0
     renderPipeline.set_ssao_quality(ssao_quality);   // default 2 (GTAO High); env can set 0
+    renderPipeline.set_lod_crossfade_all(g_systemConfig.user().lod_crossfade_all);
     //  TAAU: enable the temporal resolve from the render.taau flag (default OFF -> byte-identical).
     renderPipeline.set_taau_enabled(!g_app.capture.render_parity_active &&
                                     terrain_coverage_dir.empty() &&
@@ -4116,7 +4117,10 @@ int main(int argc, char* argv[]) {
             g_app.overlay.wireframe_mode = std::get<bool>(args[0]);
         else if (name == "render wireframe-toggle")
             g_app.overlay.wireframe_mode = !g_app.overlay.wireframe_mode;
-        else if (name == "time scale")
+        else if (name == "render lod-crossfade-all") {
+            g_systemConfig.user().lod_crossfade_all = std::get<bool>(args[0]);
+            renderPipeline.set_lod_crossfade_all(g_systemConfig.user().lod_crossfade_all);
+        } else if (name == "time scale")
             g_app.capture.timeScale = std::get<float>(args[0]);
         else if (name == "time slower")
             g_app.capture.timeScale =

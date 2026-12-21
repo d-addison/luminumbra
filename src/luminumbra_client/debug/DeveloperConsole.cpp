@@ -384,6 +384,10 @@ void DeveloperConsole::RegisterCommands() {
     host_command("render debug-cycle", "Cycle G-buffer views", {}, true);
     host_command(
         "render wireframe", "Set wireframe effect", {{"enabled", ArgumentType::Bool}}, true);
+    host_command("render lod-crossfade-all",
+                 "Fade every mesh LOD change with temporal AA",
+                 {{"enabled", ArgumentType::Bool}},
+                 true);
     host_command("render wireframe-toggle", "Toggle wireframe effect", {}, true);
     host_command(
         "time scale", "Set runtime time scale (0–16)", {{"value", ArgumentType::Float}}, false);

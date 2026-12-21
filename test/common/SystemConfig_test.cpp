@@ -895,6 +895,17 @@ TEST(SystemConfig, UserVideoDefaults) {
     EXPECT_EQ(u.frame_cap, 0);
 }
 
+TEST(SystemConfig, LodCrossfadeIsAnOptInVideoPreference) {
+    Luminumbra::TestSupport::ScopedTempFile file("lod_fade_", ".json");
+    auto config = SystemConfig::Defaults();
+    EXPECT_FALSE(config.user().lod_crossfade_all);
+    config.user().lod_crossfade_all = true;
+    ASSERT_TRUE(config.SaveUserOverlay(file.Path()));
+    const auto loaded = SystemConfig::LoadLayered("", file.Path());
+    EXPECT_TRUE(loaded.user().lod_crossfade_all);
+    EXPECT_EQ(loaded.ComputeConfigSubHash(), SystemConfig::Defaults().ComputeConfigSubHash());
+}
+
 TEST(SystemConfig, FramePacingPersistsEverySupportedChoice) {
     for (const int cap : {0, 30, 60, 120, 144, 165, 240}) {
         for (const bool vsync : {false, true}) {

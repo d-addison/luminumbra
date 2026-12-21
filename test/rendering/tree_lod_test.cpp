@@ -15,6 +15,7 @@
 //     fewer triangles with LOD on than the all-LOD0 baseline.
 
 #include "luminumbra_client/rendering/HeldItemBudget.h"
+#include "luminumbra_client/rendering/LodFade.h"
 #include "luminumbra_client/rendering/MeshLod.h"
 #include "luminumbra_client/rendering/TreeLod.h"
 
@@ -41,6 +42,43 @@ TreeLodConfig MakeConfig() {
 }
 
 } // namespace
+
+TEST(TreeLod, CrossfadeReversesWithoutChangingPixelOwnershipAndExpires) {
+    Luminumbra::Rendering::LodFade fade;
+    fade.select(1, 0, true);
+    EXPECT_EQ(fade.mask(), 0);
+    fade.select(2, 3, true);
+    fade.select(3, 3, true);
+    EXPECT_EQ(fade.mask(), 2);
+    fade.select(3, 3, true);
+    EXPECT_EQ(fade.mask(), 2);
+    fade.select(4, 0, true);
+    EXPECT_EQ(fade.mask(), -2);
+    EXPECT_EQ(fade.source, 3);
+    fade.select(5, 0, true);
+    EXPECT_EQ(fade.mask(), -1);
+    fade.select(6, 0, true);
+    EXPECT_EQ(fade.mask(), 0);
+    EXPECT_EQ(fade.source, -1);
+    fade.select(7, 3, true);
+    fade.select(8, 3, false);
+    EXPECT_EQ(fade.mask(), 0);
+    fade.select(10, 0, true);
+    EXPECT_EQ(fade.mask(), 0);
+}
+
+TEST(TreeLod, OscillationCannotExtendTheDualDrawBudget) {
+    using Luminumbra::Rendering::LodFade;
+    LodFade fade;
+    fade.select(1, 0, true);
+    for (int i = 1; i < LodFade::steps; ++i) {
+        fade.select(i + 1, i % 2, true);
+        EXPECT_NE(fade.mask(), 0);
+    }
+    fade.select(LodFade::steps + 1, 0, true);
+    EXPECT_EQ(fade.mask(), 0);
+    EXPECT_EQ(fade.target, 0);
+}
 
 TEST(TreeLod, NearInstancesUseLod0) {
     const auto cfg = MakeConfig();

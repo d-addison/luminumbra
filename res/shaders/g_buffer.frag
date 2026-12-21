@@ -1,4 +1,5 @@
 #version 450 core
+#include "lod_fade.glsl"
 #include "prop_variation.glsl"
 #include "specular_aa.glsl"
 #include "surface_weather.glsl"
@@ -937,6 +938,7 @@ void main()
     float propSide = u_staticDoubleSided == 1 && !gl_FrontFacing ? -1.0 : 1.0;
     propDeposits(fs_in.WorldPos, propSide * normalize(fs_in.WorldNormal).y, ao, metallic,
                  fs_in.PropStory, fs_in.PropMarks, albedo, roughness);
+    if (lodMasked()) discard;
     gAlbedoRoughness = vec4(albedo * fs_in.Tint, roughness);
     if (fs_in.MaterialID != 200u) {
         vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);

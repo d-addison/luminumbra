@@ -969,6 +969,7 @@ void GBufferPass::destroy_skinned_mesh() {
     std::erase_if(m_mesh_preparation->pending, [](const auto& pending) { return pending.skinned; });
     m_mesh_preparation->inventory.reset();
     m_mesh_preparation->changes.reset();
+    m_skinFades.clear();
     m_skinnedMeshCache.clear();
 }
 
@@ -1041,8 +1042,17 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     // An isolated or refused frame must not redraw either source of glass.
     m_static_glass = {};
     m_runtime_glass.clear();
+    m_propGlassDraws = 0;
+    m_propGlassTriangles = 0;
     m_heldGlassTriangles = 0;
     GBufferDrawStats stats;
+    if (!ctx.frozen_replay) {
+        ++m_lodFrame;
+        std::erase_if(m_skinFades, [&](const auto& entry) {
+            return !ctx.temporal_resolve || !ctx.lod_crossfade_all ||
+                   entry.second.fade.frame + 1 != m_lodFrame;
+        });
+    }
     const bool heldPlanned = std::exchange(m_heldPlanned, false);
     if (heldPlanned) {
         stats.held_items = m_heldStats;
@@ -1351,7 +1361,8 @@ template<class Props, class ResolveLod>
 StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
                                                    const ResolveLod& resolveLod,
                                                    const glm::vec3& impostorCenter,
-                                                   float impostorRadius) {
+                                                   float impostorRadius,
+                                                   bool allLodBounds) {
     std::vector<StaticPropSpatialIndex::Item> items;
     if (props.size() > items.max_size())
         throw std::length_error("Static prop bounds too large");
@@ -1379,8 +1390,8 @@ StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
                                           impostorRadius * cp.maxScale);
             }
         }
-        if (cp.lodChain && *cp.lodChain) {
-            // Zoom and hysteresis can select any measured mesh within a legacy band.
+        if (allLodBounds || cp.authoredTree || (cp.lodChain && *cp.lodChain)) {
+            // Zoom, hysteresis and outgoing levels can cross legacy band bounds.
             StaticPropBounds all;
             for (const auto& bounds : item.lodBounds)
                 all.Include(bounds);
@@ -1438,8 +1449,10 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
     // Publish the acknowledgement last. A partial rebuild must be retried even
     // when the component population and event revision have not changed again.
     m_staticPropCachePopulation = SIZE_MAX;
-    if (preparation.staticProps.lock() != *events)
+    if (preparation.staticProps.lock() != *events) {
         m_staticPropCache.clear();
+        m_skinFades.clear();
+    }
     build_static_prop_cache(registry);
     preparation.staticProps = *events;
     preparation.staticPropsRevision = (*events)->revision;
@@ -1457,10 +1470,15 @@ const glm::mat4* GBufferPass::cached_static_prop_model(entt::entity entity) cons
 // streams are invalidated together before any instance indices can be reused.
 void GBufferPass::build_static_prop_cache(entt::registry& registry) {
     // Unrelated spawns or transform edits must not reset a stationary prop's band.
-    std::unordered_map<entt::entity, std::pair<std::uint64_t, int>> history;
+    struct History {
+        std::uint64_t path;
+        int band;
+        LodFade fade;
+    };
+    std::unordered_map<entt::entity, History> history;
     for (const auto& cp : m_staticPropCache) {
-        if (cp.previousLod >= 0)
-            history.emplace(cp.entity, std::pair{cp.baseMeshHash, cp.previousLod});
+        if (cp.previousLod >= 0 || cp.fade.target >= 0)
+            history.emplace(cp.entity, History{cp.baseMeshHash, cp.previousLod, cp.fade});
     }
     m_staticPropCache.clear();
     m_heldMain.clear();
@@ -1470,7 +1488,7 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
     m_mesh_preparation->roots = {};
     m_staticPropIndexValid = false;
     m_impostorBatches.clear();
-    m_impostorBatches.resize(std::max(std::size_t{1}, m_canopies.size()));
+    m_impostorBatches.resize(std::max(std::size_t{1}, m_canopies.size()) * LodFade::steps);
     m_propMeshPaths.clear();
     m_propLodPaths.clear();
     m_resolveMemo.clear();
@@ -1579,8 +1597,10 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         if (!cp.impostorTree && !bp.starts_with("procgen://"))
             cp.lodChain = &m_mesh_preparation->chains[bp];
         if (const auto it = history.find(entity);
-            it != history.end() && it->second.first == cp.baseMeshHash)
-            cp.previousLod = it->second.second;
+            it != history.end() && it->second.path == cp.baseMeshHash) {
+            cp.previousLod = it->second.band;
+            cp.fade = it->second.fade;
+        }
         cp.materialId = mesh_info.materialId;
         if (cp.impostorTree && cp.authoredTree)
             m_mesh_preparation->roots.Include(cp.position);
@@ -1822,7 +1842,9 @@ GBufferPass::static_prop_candidates(const RenderContext& ctx,
                                                                input.tree_impostor_center.y,
                                                                input.tree_impostor_center.z,
                                                                input.tree_impostor_radius});
+    const bool allLodBounds = ctx.temporal_resolve && ctx.lod_crossfade_all;
     if (!m_staticPropIndexValid || m_staticPropImpostorBounds != impostorBounds ||
+        m_allLodBounds != allLodBounds ||
         m_staticPropIndexGeneration != m_mesh_preparation->generation) {
         if (ctx.frozen_replay)
             throw std::logic_error("Replay cannot rebuild static spatial bounds");
@@ -1832,7 +1854,9 @@ GBufferPass::static_prop_candidates(const RenderContext& ctx,
                 return resolve_static_prop_lod(ctx, input, cp, lod)->second.first;
             },
             input.tree_impostor_center,
-            input.tree_impostor_radius);
+            input.tree_impostor_radius,
+            allLodBounds);
+        m_allLodBounds = allLodBounds;
         m_staticPropImpostorBounds = impostorBounds;
         m_staticPropIndexGeneration = m_mesh_preparation->generation;
         m_staticPropIndexValid = true;
@@ -1968,6 +1992,12 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     }
     for (auto& atlas : m_impostorBatches)
         atlas.selection.Begin();
+    // Held shadow draws and the selected main levels have first claim on the cap.
+    std::uint64_t heldCost = 0;
+    for (const auto& draw : m_heldMain)
+        heldCost += draw.cost();
+    for (const auto& draw : m_heldShadows)
+        heldCost += draw.cost();
     for (const std::size_t propIndex : candidates) {
         const CachedStaticProp& cp = m_staticPropCache[propIndex];
         const float dist = glm::length(cp.position - cameraPos);
@@ -1987,7 +2017,12 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         if (cp.impostorTree && !authoredTree) {
             lod = std::min(lod, 2);
         }
-        bool impostor_candidate = false;
+        // An outgoing atlas must still have terrain support at this camera.
+        const bool treeAtlas = authoredTree && cp.impostorTree;
+        const bool leavingAtlas =
+            ctx.temporal_resolve && treeAtlas &&
+            (cp.fade.target == 3 || (cp.fade.source == 3 && cp.fade.target == lod));
+        bool impostor_candidate = impostorsOn && leavingAtlas;
         if (impostorsOn && authoredTree && lod == 3 && cp.impostorTree) {
             impostor_candidate = true; // a tree part -> impostor replaces it at LOD3
         }
@@ -2014,69 +2049,112 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                            {cp.position.x, cp.position.y, cp.position.z}));
         const auto submission = SelectStaticPropSubmission(
             input.far_selection, impostor_candidate, live_terrain_owned, far_terrain_resident);
+        const bool atlasAvailable = submission == StaticPropSubmission::Impostor;
         if (submission == StaticPropSubmission::Refused) {
             // Refusing the billboard must not remove its leaf, bark or trunk parts.
             // Rejoin ordinary mesh batching with the same transform/material/attribution.
-            lod = 2;
+            if (lod == 3)
+                lod = 2;
         }
-        if (submission == StaticPropSubmission::Impostor) {
-            if (cp.impostorLeaf) { // the per-tree representative; bark/trunk are folded into the
-                                   // billboard
-                const auto center = cp.canopy ? cp.canopy->center : input.tree_impostor_center;
-                const glm::vec3 c(cp.model * glm::vec4(center, 1.0f));
-                const float r =
-                    (cp.canopy ? cp.canopy->radius : input.tree_impostor_radius) * cp.maxScale;
-                if (!sphere_culled_by_frustum(c, r, frustum_planes)) {
-                    auto& atlas = m_impostorBatches[cp.variant];
-                    auto& impostorInstances = atlas.instances;
-                    if (atlas.selection.Select(propIndex)) {
-                        impostorInstances.resize(atlas.selection.size() - 1);
-                        impostorInstances.push_back({cp.model, glm::vec4(cp.surface.tint, 1.0f)});
-                    }
-                    atlas.material = static_cast<int>(cp.materialId);
-                }
+        const bool hero = cp.lodChain && cp.lodChain->has_value() && cp.lodChain->value().hero;
+        const bool eligible = ctx.temporal_resolve &&
+                              (ctx.lod_crossfade_all || hero || atlasAvailable) &&
+                              (!leavingAtlas || atlasAvailable) &&
+                              !(cp.heldSlot != SIZE_MAX && m_heldAiming);
+        auto fade = cp.fade;
+        fade.select(m_lodFrame, lod, eligible);
+        if (fade.step) {
+            // A missing variant can resolve to the exact same resident mesh.
+            // Never mask a lone draw or submit that fallback twice.
+            const auto resident = [&](int level) -> Mesh* {
+                return resolve_static_prop_lod(ctx, input, cp, level)->second.first;
+            };
+            const bool atlasPair = treeAtlas && (lod == 3 || fade.source == 3);
+            const auto* from = atlasPair && fade.source == 3 ? nullptr : resident(fade.source);
+            const auto* to = atlasPair && lod == 3 ? nullptr : resident(lod);
+            if (from == to || (!atlasPair && (!from || !to))) {
+                fade.select(m_lodFrame, lod, false);
+            } else if (cp.heldSlot != SIZE_MAX && from) {
+                const auto extra = from->indexCount / 3u;
+                if (heldCost + extra > kHeldItemTriangleBudget)
+                    fade.select(m_lodFrame, lod, false);
+                else
+                    heldCost += extra;
             }
-            continue; // all LOD3 tree parts are folded into the billboard
         }
-        const auto rit = resolve_static_prop_lod(ctx, input, cp, lod);
-        const std::uint64_t rkey = rit->first;
-        Mesh* mesh = rit->second.first;
-        if (!mesh)
-            continue;
-        const glm::vec3 world_sphere_center =
-            glm::vec3(cp.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.0f));
-        const float radius = mesh->boundingSphere.w * cp.maxScale +
-                             (cp.canopy ? cp.canopy->windBound : (mesh->hasWind ? .1f : 0.f));
-        const bool culled = sphere_culled_by_frustum(world_sphere_center, radius, frustum_planes);
-        if (culled)
-            continue;
-        if (!static_prop_supported(ctx, cp))
-            continue;
-        // Group by a cheap uint64 (no per-instance string alloc/copy/compare).
-        const std::uint64_t gkey =
-            rkey ^ (static_cast<std::uint64_t>(cp.materialId) * std::uint64_t{0x100000001B3ull});
-        auto& batch = BeginStaticPropBatch(m_visibleGroups, gkey);
-        if (batch.mesh != mesh) { // adoption can replace a temporary LOD fallback
-            batch.drawPath = rit->second.second;
-            batch.basePath = m_propMeshPaths[cp.materialPathIndex];
-            batch.materialId = cp.materialId;
-            batch.windStrength = cp.canopy ? cp.canopy->windStrength : 1.f;
-            batch.canopyLevel = cp.canopy ? lod : 0;
-            batch.mesh = mesh; // acknowledge only after the allocating string assignments
-        }
-        batch.held = cp.heldSlot != SIZE_MAX;
-        batch.active = true;
-        if (batch.selection.Select(propIndex)) {
-            batch.mats.resize(batch.selection.size() - 1);
-            batch.surfaces.resize(batch.selection.size() - 1);
-            batch.mats.push_back(cp.model);
-            batch.surfaces.push_back(cp.surface);
-        }
-        // Selection can reuse an unchanged prefix. Resolve from the cached base
-        // even then, so advancing or rewinding the clock never compounds wear.
-        if (cp.surface.story.flags & Props::StoryState::decay) {
-            batch.surfaces[batch.selection.size() - 1].story =
-                Props::CosmeticDecay(cp.placement_tick, ctx.world_tick, cp.surface.story);
+        // Avoid retaining ordinary prop history across cache rebuilds when
+        // temporal resolve is off. A new temporal sequence starts fully covered.
+        if (!ctx.frozen_replay)
+            cp.fade = ctx.temporal_resolve ? fade : LodFade{};
+        for (int side = 0; side < (fade.step ? 2 : 1); ++side) {
+            lod = side ? fade.source : fade.target;
+            const int mask = side ? -fade.mask() : fade.mask();
+            if (atlasAvailable && lod == 3) {
+                // A single leaf representative draws the entire tree.
+                if (cp.impostorLeaf) {
+                    const auto center = cp.canopy ? cp.canopy->center : input.tree_impostor_center;
+                    const glm::vec3 c(cp.model * glm::vec4(center, 1.0f));
+                    const float r =
+                        (cp.canopy ? cp.canopy->radius : input.tree_impostor_radius) * cp.maxScale;
+                    if (!sphere_culled_by_frustum(c, r, frustum_planes)) {
+                        const auto slot =
+                            cp.variant * LodFade::steps + static_cast<std::size_t>(mask);
+                        auto& atlas = m_impostorBatches[slot];
+                        atlas.fade = mask;
+                        auto& impostorInstances = atlas.instances;
+                        if (atlas.selection.Select(propIndex)) {
+                            impostorInstances.resize(atlas.selection.size() - 1);
+                            impostorInstances.push_back(
+                                {cp.model, glm::vec4(cp.surface.tint, 1.0f)});
+                        }
+                        atlas.material = static_cast<int>(cp.materialId);
+                    }
+                }
+                continue; // all LOD3 tree parts are folded into the billboard
+            }
+            const auto rit = resolve_static_prop_lod(ctx, input, cp, lod);
+            const std::uint64_t rkey = rit->first;
+            Mesh* mesh = rit->second.first;
+            if (!mesh)
+                continue;
+            const glm::vec3 world_sphere_center =
+                glm::vec3(cp.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.0f));
+            const float radius = mesh->boundingSphere.w * cp.maxScale +
+                                 (cp.canopy ? cp.canopy->windBound : (mesh->hasWind ? .1f : 0.f));
+            const bool culled =
+                sphere_culled_by_frustum(world_sphere_center, radius, frustum_planes);
+            if (culled)
+                continue;
+            if (!static_prop_supported(ctx, cp))
+                continue;
+            // Group by a cheap uint64 (no per-instance string alloc/copy/compare).
+            const std::uint64_t gkey =
+                rkey ^ (static_cast<std::uint64_t>(cp.materialId) * 0x100000001B3ull) ^
+                (static_cast<std::uint64_t>(mask) * 0xD6E8FEB86659FD93ull);
+            auto& batch = BeginStaticPropBatch(m_visibleGroups, gkey);
+            if (batch.mesh != mesh) { // adoption can replace a temporary LOD fallback
+                batch.drawPath = rit->second.second;
+                batch.basePath = m_propMeshPaths[cp.materialPathIndex];
+                batch.materialId = cp.materialId;
+                batch.windStrength = cp.canopy ? cp.canopy->windStrength : 1.f;
+                batch.canopyLevel = cp.canopy ? lod : 0;
+                batch.mesh = mesh; // acknowledge only after the allocating string assignments
+            }
+            batch.fade = mask;
+            batch.held = cp.heldSlot != SIZE_MAX;
+            batch.active = true;
+            if (batch.selection.Select(propIndex)) {
+                batch.mats.resize(batch.selection.size() - 1);
+                batch.surfaces.resize(batch.selection.size() - 1);
+                batch.mats.push_back(cp.model);
+                batch.surfaces.push_back(cp.surface);
+            }
+            // Selection can reuse an unchanged prefix. Resolve from the cached base
+            // even then, so advancing or rewinding the clock never compounds wear.
+            if (cp.surface.story.flags & Props::StoryState::decay) {
+                batch.surfaces[batch.selection.size() - 1].story =
+                    Props::CosmeticDecay(cp.placement_tick, ctx.world_tick, cp.surface.story);
+            }
         }
     }
     release_anchor_chunks();
@@ -2092,7 +2170,10 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     const bool cull_was_enabled = caller.cull_enabled;
     // A debug surface replay traverses the same batches again.
     m_runtime_glass.clear();
+    m_propGlassDraws = 0;
+    m_propGlassTriangles = 0;
     m_heldGlassTriangles = 0;
+    int lastMask = LodFade::steps;
     const auto submitBatch = [&](const InstanceBatchCached& batch) {
         const std::vector<glm::mat4>& matrices = batch.mats;
         Mesh* mesh = batch.mesh;
@@ -2169,13 +2250,14 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         if (mesh->material.alpha_mode == Authoring::LMeshAlphaMode::Blend) {
             // Forward glass samples the opaque snapshot. Writing its depth here
             // would both hide the background and reject the later glass draw.
-            if (batch.held) {
-                // The forward glass encoder skips singular normal transforms.
-                for (const auto& model : matrices) {
-                    const auto determinant = glm::determinant(glm::mat3(model));
-                    if (std::isfinite(determinant) && determinant != 0) {
+            // The forward glass encoder skips singular normal transforms.
+            for (const auto& model : matrices) {
+                const auto determinant = glm::determinant(glm::mat3(model));
+                if (std::isfinite(determinant) && determinant != 0) {
+                    ++m_propGlassDraws;
+                    m_propGlassTriangles += mesh->indexCount / 3u;
+                    if (batch.held)
                         m_heldGlassTriangles += mesh->indexCount / 3u;
-                    }
                 }
             }
             m_runtime_glass.push_back({mesh->geometry(),
@@ -2185,7 +2267,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                        matrices,
                                        std::string(submission.mesh_path),
                                        std::move(generated_key),
-                                       submission.lod});
+                                       submission.lod,
+                                       batch.fade});
             return;
         }
         const auto join = [&](Rhi::ProgramHandle) {
@@ -2194,6 +2277,10 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         };
         const Rhi::InstanceBatch instances{
             m_instances.handle(), mesh->geometry(), mesh->indexCount, matrices};
+        if (lastMask != batch.fade) {
+            shader->setInt("u_lodFade", batch.fade);
+            lastMask = batch.fade;
+        }
         if (!encoder.draw_instances({.pipeline = pipeline,
                                      .batch = instances,
                                      .surfaces = batch.surfaces,
@@ -2207,8 +2294,13 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                      .split_ids = capture != nullptr,
                                      .identity = Rhi::ParameterWriter(join)})) {
             refuse();
-        } else if (batch.held) {
-            stats.held_items.main_triangles += (mesh->indexCount / 3u) * matrices.size();
+        } else {
+            const auto triangles = (mesh->indexCount / 3u) * matrices.size();
+            stats.static_prop_triangles += triangles;
+            stats.static_prop_draws +=
+                capture ? matrices.size() : 1 + (matrices.size() - 1) / kStaticInstanceCapacity;
+            if (batch.held)
+                stats.held_items.main_triangles += triangles;
         }
     };
     // Draw nearer canopy bands first so their depth occludes the more
@@ -2224,9 +2316,11 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     }
     Rhi::finish_instances(cull_was_enabled);
 
-    // Retain one instance stream per atlas, in declared part order.
-    for (std::size_t i = 0; i < m_impostorBatches.size(); ++i) {
-        const auto& atlas = m_impostorBatches[i];
+    // The atlas is always the coarser side. Keep one retained stream for
+    // each coverage threshold, including the ordinary unmasked draw.
+    for (std::size_t slot = 0; slot < m_impostorBatches.size(); ++slot) {
+        const auto& atlas = m_impostorBatches[slot];
+        const auto i = slot / LodFade::steps;
         const auto& impostorInstances = atlas.instances;
         if (impostorsOn && !impostorInstances.empty()) {
             PassGl::ScopedDebugGroup impostor_group("tree_impostors");
@@ -2244,6 +2338,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             const auto grid = canopy ? canopy->grid.gridResolution : input.tree_impostor_grid;
             const auto images = i ? input.tree_variant_images[i - 1] : input.tree_impostor_images;
             const auto parameters = [&](Rhi::ProgramHandle) {
+                impostor_program->setInt("u_lodFade", atlas.fade);
                 impostor_program->setMat4("u_view", static_view);
                 UploadSurfaceWeather(*impostor_program, ctx.surface_weather, "fibre");
                 impostor_program->setMat4("u_proj", static_proj);
@@ -2274,6 +2369,9 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 refuse();
                 return;
             }
+            stats.static_prop_triangles += 2 * impostorInstances.size();
+            stats.static_prop_draws +=
+                1 + (impostorInstances.size() - 1) / kStaticInstanceCapacity;
             Rhi::finish_instances(cull_was_enabled);
         }
     }
@@ -2417,25 +2515,26 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
     shader->setInt("u_terrainRoughnessValid", ctx.terrain_roughness_valid);
     SetSpecularAntialiasing(*shader, m_specular_aa);
 
+    int lastMask = LodFade::steps;
     std::vector<float> reduced;
     for (auto entity : view) {
         auto const& transform = view.get<const Components::TransformComponent>(entity);
         auto const& mesh_info = view.get<const Components::SkinnedMeshComponent>(entity);
         auto const& player = view.get<const anim::AnimationPlayerComponent>(entity);
 
-        const Mesh* mesh =
+        const Mesh* base =
             lookup_mesh(mesh_info.meshPath, true, ctx.frozen_replay, input.root_path);
-        if (!mesh || mesh->jointCount == 0) {
+        if (!base || base->jointCount == 0) {
             continue;
         }
 
         const bool body = m_bodyFrame && entity == m_bodyOwner;
-        BodyDrawPlan plan;
+        BodyDrawPlan basePlan;
         if (body) {
-            plan = PlanBodyDraw(*m_bodyFrame, m_bodyPass, mesh->jointCount, mesh->indexCount);
+            basePlan = PlanBodyDraw(*m_bodyFrame, m_bodyPass, base->jointCount, base->indexCount);
         } else {
-            plan.palette = player.palette;
-            plan.ranges.front() = {0, mesh->indexCount};
+            basePlan.palette = player.palette;
+            basePlan.ranges.front() = {0, base->indexCount};
         }
 
         glm::mat4 model = glm::translate(glm::mat4(1.0f), transform.position);
@@ -2447,61 +2546,81 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         // Bind-pose bounds share the draw's complete model transform, with
         // the existing animation-sway padding applied to the world radius.
         if (!body &&
-            InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
+            InstanceSphereCulled(TransformInstanceSphere(model, base->boundingSphere, 1.5f),
                                  frustum_planes)) {
             continue;
         }
         const bool local = body && m_bodyPass == BodyPass::Local && !m_bodyFrame->third_person;
-        const auto level =
-            local || mesh->skinLods.empty()
+        const auto requested =
+            local || base->skinLods.empty()
                 ? 0
                 : anim::SelectSkinLod(glm::distance(camera.Position, glm::vec3(model[3])),
-                                      mesh->skinLods.size());
-        mesh = SkinDrawMesh(mesh, level, plan, reduced);
-        if (!mesh) {
-            continue;
+                                      base->skinLods.size());
+        const bool enabled = ctx.temporal_resolve && ctx.lod_crossfade_all && !local &&
+                             !base->skinLods.empty();
+        LodFade fade;
+        if (enabled) {
+            const auto prev = m_skinFades.find(entity);
+            if (prev != m_skinFades.end() && prev->second.mesh == base)
+                fade = prev->second.fade;
         }
-        const auto identity = [&](Rhi::ProgramHandle) {
-            if (capture) {
-                capture->write(
-                    *shader,
-                    {.mesh_path = mesh_info.meshPath,
-                     .shader_variant = input.far_selection.effective == FarWorldMode::Ladder
-                                           ? "skinned_mesh_ladder"
-                                           : "skinned_mesh",
-                     .chunk = {},
-                     .lod = static_cast<uint32_t>(level),
-                     .ownership = DiagnosticOwnership::Live,
-                     .pass = DiagnosticPass::GBuffer,
-                     .provenance = DiagnosticProvenance::Mesh});
-            }
-        };
-        std::array<Rhi::IndexRange, plan.ranges.size()> ranges;
-        std::ranges::transform(plan.ranges, ranges.begin(), [](const BodyIndexRange& range) {
-            return Rhi::IndexRange{range.first, range.count};
-        });
-        if (!encoder.draw_skinned({pipeline,
-                                   mesh->geometry(),
-                                   m_palette.handle(),
-                                   mesh->indexCount,
-                                   mesh->jointCount,
-                                   plan.palette,
-                                   model,
-                                   static_cast<int>(mesh_info.materialId),
-                                   {mesh_info.tintR, mesh_info.tintG, mesh_info.tintB},
-                                   ctx.frozen_replay,
-                                   Rhi::ParameterWriter(identity),
-                                   ranges})) {
-            stats.refusal = FarWorldRefusal::HostAttachFailed;
-            if (capture)
-                capture->abort();
-            continue;
-        }
-        for (const auto& range : ranges) {
-            if (!range.count)
+        fade.select(m_lodFrame, static_cast<int>(requested), enabled);
+        if (enabled && !ctx.frozen_replay)
+            m_skinFades[entity] = {base, fade};
+        for (int side = 0; side < (fade.step ? 2 : 1); ++side) {
+            const auto level = static_cast<std::size_t>(side ? fade.source : fade.target);
+            const int mask = side ? -fade.mask() : fade.mask();
+            auto plan = basePlan;
+            const auto* mesh = SkinDrawMesh(base, level, plan, reduced);
+            if (!mesh) {
                 continue;
-            stats.skinned_draws++;
-            stats.skinned_indices += range.count;
+            }
+            if (lastMask != mask) {
+                shader->setInt("u_lodFade", mask);
+                lastMask = mask;
+            }
+            const auto identity = [&](Rhi::ProgramHandle) {
+                if (capture) {
+                    capture->write(
+                        *shader,
+                        {.mesh_path = mesh_info.meshPath,
+                         .shader_variant = input.far_selection.effective == FarWorldMode::Ladder
+                                               ? "skinned_mesh_ladder"
+                                               : "skinned_mesh",
+                         .chunk = {},
+                         .lod = static_cast<uint32_t>(level),
+                         .ownership = DiagnosticOwnership::Live,
+                         .pass = DiagnosticPass::GBuffer,
+                         .provenance = DiagnosticProvenance::Mesh});
+                }
+            };
+            std::array<Rhi::IndexRange, plan.ranges.size()> ranges;
+            std::ranges::transform(plan.ranges, ranges.begin(), [](const BodyIndexRange& range) {
+                return Rhi::IndexRange{range.first, range.count};
+            });
+            if (!encoder.draw_skinned({pipeline,
+                                       mesh->geometry(),
+                                       m_palette.handle(),
+                                       mesh->indexCount,
+                                       mesh->jointCount,
+                                       plan.palette,
+                                       model,
+                                       static_cast<int>(mesh_info.materialId),
+                                       {mesh_info.tintR, mesh_info.tintG, mesh_info.tintB},
+                                       ctx.frozen_replay,
+                                       Rhi::ParameterWriter(identity),
+                                       ranges})) {
+                stats.refusal = FarWorldRefusal::HostAttachFailed;
+                if (capture)
+                    capture->abort();
+                continue;
+            }
+            for (const auto& range : ranges) {
+                if (!range.count)
+                    continue;
+                stats.skinned_draws++;
+                stats.skinned_indices += range.count;
+            }
         }
     }
     Rhi::finish_skinned();

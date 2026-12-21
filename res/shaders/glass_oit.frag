@@ -1,4 +1,5 @@
 #version 450 core
+#include "lod_fade.glsl"
 // the WBOIT glass accumulation. Each pane writes its
 // premultiplied color weighted by the McGuire-Bavoil depth weight (OitModel.h -
 // the GLSL mirror) into ACCUM (blend ONE/ONE) and its coverage into REVEAL
@@ -142,6 +143,7 @@ void main() {
     float d = max(vViewDepth, 1e-2) / 200.0;
     float w = clamp(0.03 / (1e-5 + d * d * d * d), 1e-2, 3e3) * alpha;
 
+    if (lodMasked()) discard;
     outAccum = vec4(color * alpha * w, alpha * w);
     outReveal = vec4(0.0, 0.0, 0.0, alpha); // ZERO/ONE_MINUS_SRC_ALPHA -> product
 #ifdef LUMIN_DIAG_IDS

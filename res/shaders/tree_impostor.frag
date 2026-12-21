@@ -1,4 +1,5 @@
 #version 450 core
+#include "lod_fade.glsl"
 #include "surface_weather.glsl"
 layout (location = 5) out vec4 gAuthoredSurface; // RGB emission, A material lane
 //  far-field tree impostor fragment. Selects the octahedral atlas tile from the world view
@@ -58,6 +59,7 @@ void main() {
     // Empty texels are transparent black in both atlases. Divide by coverage
     // before decoding material values so leaf edges acquire no background tint.
     vec4 normalSample = clamp(texture(u_normal, atlasUV) / alb.a, 0.0, 1.0);
+    if (lodMasked()) discard;
     vec2 oct = normalSample.rg * 2.0 - 1.0;
     vec3 worldN = vec3(oct, 1.0 - abs(oct.x) - abs(oct.y));
     if (worldN.z < 0.0) worldN.xy = octWrap(worldN.xy);
