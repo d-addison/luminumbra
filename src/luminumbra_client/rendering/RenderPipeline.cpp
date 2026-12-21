@@ -266,7 +266,9 @@ RenderPipeline::RenderPipeline()
                  .time_seconds = m_shadow_pass->tree_caster_time(),
                  .cascade = cascade,
                  .static_model_texture_array = static_model_texture_array(),
-                 .static_model_tex = lookup});
+                 .static_model_tex = lookup,
+                 .detail = &m_last_render_pass_stats.model_detail.shadow_cascades.at(
+                     static_cast<std::size_t>(cascade))});
         });
     m_foliage_pass->begin_ground_frame();
     m_render_registry.track_backing_allocation("terrain_pool",
@@ -3770,6 +3772,7 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain) &&
             m_gbuffer_pass->prepare_held_items(shadow_ctx, *m_frame_prepared.registry)) {
             shadow_input.held_items = m_gbuffer_pass.get();
+            shadow_input.cascade_detail = m_last_render_pass_stats.model_detail.shadow_cascades;
             shadow_input.static_model_texture_array = static_model_texture_array();
             shadow_input.static_model_tex = [this](const std::string& path) {
                 return static_model_tex(path);
@@ -3997,6 +4000,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             m_frame_far_selection.refusal = gstats.refusal;
         // Held totals already include every scheduled depth layer.
         m_last_render_pass_stats.held_items = gstats.held_items;
+        m_last_render_pass_stats.model_detail.gbuffer.merge(gstats.model_detail);
         m_last_render_pass_stats.terrain_visible_chunks = gstats.terrain_visible_chunks;
         m_last_render_pass_stats.terrain_draws += gstats.terrain_draws;
         m_last_render_pass_stats.terrain_indices_drawn += gstats.terrain_indices;
@@ -4026,7 +4030,7 @@ void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
         // SAME G-buffer the static meshes just wrote. The combined world-space mesh
         // is baked + pushed by the client (set_plants); OFF by default, so this is a
         // no-op (zero GL work) and the render is byte-identical. Bind the G-buffer
-        // FBO + its 4 draw buffers and depth-test (GL_GREATER) so the plants occlude /
+        // FBO + its surface outputs and depth-test (GL_GREATER) so the plants occlude /
         // are occluded correctly, mirroring the far-field injection below.
         // NOTE : the GBuffer GPU-timer bracket spans gbuffer -> plant_procgen (it
         // opened in execute_stage_gbuffer and closes here) — preserved verbatim.
@@ -4034,12 +4038,15 @@ void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
         if (m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
             m_plant_procgen_pass->index_count() > 0) {
             glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
-            const GLenum pp_bufs[4] = {GL_COLOR_ATTACHMENT0,
-                                       GL_COLOR_ATTACHMENT1,
-                                       GL_COLOR_ATTACHMENT2,
-                                       GL_COLOR_ATTACHMENT3};
+            const GLenum pp_bufs[] = {GL_COLOR_ATTACHMENT0,
+                                      GL_COLOR_ATTACHMENT1,
+                                      GL_COLOR_ATTACHMENT2,
+                                      GL_COLOR_ATTACHMENT3,
+                                      GL_NONE,
+                                      GL_COLOR_ATTACHMENT5};
             PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer_pass->gbuffer().fbo_id);
-            glDrawBuffers(4, pp_bufs);
+            // A nearer plant must also occlude any emission behind it.
+            glDrawBuffers(m_gbuffer_pass->gbuffer().authored_texture ? 6 : 4, pp_bufs);
             glViewport(0,
                        0,
                        static_cast<GLsizei>(m_internal_width),
@@ -4424,6 +4431,7 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
         reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
     if (m_glass_oit_pass->accumulated()) {
+        m_last_render_pass_stats.model_detail.glass.merge(m_gbuffer_pass->glass_detail());
         m_last_render_pass_stats.held_items.main_triangles +=
             m_gbuffer_pass->held_glass_triangles();
     }

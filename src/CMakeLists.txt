@@ -59,6 +59,7 @@ target_link_libraries(luminumbra_client PUBLIC
     imgui
     stb_headers
     PRIVATE
+    kit_texture
     lod_deviation
 )
 

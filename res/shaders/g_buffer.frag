@@ -104,6 +104,13 @@ layout(binding = 5) uniform sampler2DArray u_staticNormals;
 uniform int u_staticNormalsBound = 0;
 layout(binding = 6) uniform sampler2DArray u_staticSurface;
 uniform int u_staticSurfaceLayer = -1;
+// LMS4 material, alpha test, base texture and emission mask respectively.
+uniform int u_kitFlags = 0;
+uniform vec4 u_kitBaseFactor;
+uniform vec4 u_kitEmission; // linear RGB and independent HDR intensity
+uniform float u_kitCutoff;
+layout(binding = 7) uniform sampler2D u_kitBase;
+layout(binding = 8) uniform sampler2D u_kitMask;
 uniform int u_staticDoubleSided = 0;
 uniform float u_staticMetallicFactor = 1.0;
 uniform int u_skinnedAlbedoLayer = -1;
@@ -770,7 +777,7 @@ void main()
         }
         // Closed distant shrub hulls keep the inverse-transposed view-space
         // normal: their instances are scaled nonuniformly.
-    } else if (u_skinnedAlbedoLayer >= 0) {
+    } else if (u_skinnedAlbedoLayer >= 0 || u_kitFlags != 0) {
         // UV-mapped skinned/creature texturing. Samples the skinned
         // texture array by the mesh UVs; optionally perturbs the normal by a
         // tangent-derivative-free approximation (UV-space normal map, applied in
@@ -779,8 +786,19 @@ void main()
 #ifdef LUMIN_DIAG_SURFACE
         diagnosticRecordMip(diagnosticUvMips.x);
 #endif
-        vec4 baseColor = sampleBias(u_skinnedTextures, vec3(fs_in.UV, float(u_skinnedAlbedoLayer)));
-        if (u_alphaTest == 3 && baseColor.a < 0.5) discard;
+        vec4 baseColor = vec4(1.0);
+        if ((u_kitFlags & 4) != 0)
+            baseColor = texture(u_kitBase, fs_in.UV, u_lodBias);
+        else if (u_skinnedAlbedoLayer >= 0)
+            baseColor = sampleBias(u_skinnedTextures, vec3(fs_in.UV, float(u_skinnedAlbedoLayer)));
+        if (u_kitFlags != 0) {
+            baseColor *= u_kitBaseFactor;
+            vec3 emission = u_kitEmission.rgb * u_kitEmission.a;
+            if ((u_kitFlags & 8) != 0)
+                emission *= texture(u_kitMask, fs_in.UV, u_lodBias).rgb;
+            if ((u_kitFlags & 2) != 0 && baseColor.a < u_kitCutoff) discard;
+            if (u_kitEmission.a > 0.0) gAuthoredSurface = vec4(emission, 1.0);
+        } else if (u_alphaTest == 3 && baseColor.a < 0.5) discard;
         albedo = baseColor.rgb * u_albedo_tint;
         if (u_staticSurfaceLayer >= 0) {
 #ifdef LUMIN_DIAG_SURFACE

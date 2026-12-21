@@ -291,6 +291,7 @@ std::optional<ClusterProxy> BuildClusterProxy(std::span<const StaticDraw* const>
     ClusterProxy proxy;
     auto& draw = proxy.draw;
     draw.key = first->key;
+    draw.merged_proxy = true;
     draw.normal = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     for (int axis = 0; axis < 3; ++axis) {
         const auto i = static_cast<std::size_t>(axis);

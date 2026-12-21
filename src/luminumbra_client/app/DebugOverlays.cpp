@@ -795,6 +795,20 @@ void DrawFarmDiagnosticsContents(ClientAppContext& app) {
                 app.hud.farming.total_yield);
 }
 
+static void DrawModelDetail(const char* pass, const Rendering::ModelDetailStats& detail) {
+    ImGui::Text("%s   %llu instances   %.2f tris/instance",
+                pass,
+                static_cast<unsigned long long>(detail.visible_instances()),
+                detail.triangles_per_visible_instance());
+    ImGui::TextUnformatted("  LOD0..4");
+    for (const auto count : detail.lod_histogram) {
+        ImGui::SameLine();
+        ImGui::Text("%llu", static_cast<unsigned long long>(count));
+    }
+    ImGui::SameLine();
+    ImGui::Text("merged %llu", static_cast<unsigned long long>(detail.merged_proxies));
+}
+
 void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
                              Luminumbra::Client::Rml_UIManager* uiManager) {
     const auto& gp = renderPipeline.get_last_render_pass_stats();
@@ -827,6 +841,14 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
     row("aerial", gp.aerial_gpu_ms);
     row("skybox", gp.skybox_gpu_ms);
     row("final_blit", gp.final_blit_gpu_ms);
+    ImGui::Separator();
+    DrawModelDetail("Camera G-buffer", gp.model_detail.gbuffer);
+    DrawModelDetail("Camera glass", gp.model_detail.glass);
+    for (std::size_t i = 0; i < gp.model_detail.shadow_cascades.size(); ++i) {
+        ImGui::Text("Cascade %zu", i);
+        ImGui::SameLine();
+        DrawModelDetail("shadow", gp.model_detail.shadow_cascades[i]);
+    }
     ImGui::Separator();
     ImGui::Text("terrain: %5zu draws  %5zu chunks  %7zu tris",
                 gp.terrain_draws,
