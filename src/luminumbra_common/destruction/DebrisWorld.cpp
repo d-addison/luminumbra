@@ -1,15 +1,24 @@
 #include "destruction/DebrisWorld.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <tuple>
+#include <vector>
 
 #include <Jolt/Jolt.h>
 
 #include <Jolt/Core/JobSystemSingleThreaded.h>
 #include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
+#include <Jolt/Physics/Collision/EstimateCollisionResponse.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -75,6 +84,89 @@ JPH::RefConst<JPH::Shape> make_box_shape(const float center[3], const float half
     return result.IsValid() ? result.Get() : JPH::RefConst<JPH::Shape>();
 }
 
+JPH::RVec3 avatar_position(const AvatarProxy& proxy) {
+    return JPH::RVec3(static_cast<float>(proxy.center_mm[0]) * 0.001f,
+                      static_cast<float>(proxy.center_mm[1]) * 0.001f,
+                      static_cast<float>(proxy.center_mm[2]) * 0.001f);
+}
+
+std::int32_t milli(double value) {
+    return static_cast<std::int32_t>(
+        std::lround(std::clamp(value * 1000.0, -2147483648.0, 2147483647.0)));
+}
+
+std::array<std::int32_t, 3> quantise(const auto& v) {
+    return {milli(v.GetX()), milli(v.GetY()), milli(v.GetZ())};
+}
+
+// Only the single-threaded Jolt job system writes this buffer. No world locks,
+// ECS access, game callbacks or damage delivery inside the contact callbacks.
+class ImpactListener final : public JPH::ContactListener {
+public:
+    std::array<ContactIdentity, kDebrisMaxBodies> owners{};
+    std::vector<DebrisImpact> contacts;
+
+    void OnContactAdded(const JPH::Body& a,
+                        const JPH::Body& b,
+                        const JPH::ContactManifold& manifold,
+                        JPH::ContactSettings& settings) override {
+        record(a, b, manifold, settings);
+    }
+
+    void OnContactPersisted(const JPH::Body& a,
+                            const JPH::Body& b,
+                            const JPH::ContactManifold& manifold,
+                            JPH::ContactSettings& settings) override {
+        // A speculative contact may first close on a later sub-step.
+        record(a, b, manifold, settings);
+    }
+
+private:
+    void record(const JPH::Body& a,
+                const JPH::Body& b,
+                const JPH::ContactManifold& manifold,
+                const JPH::ContactSettings& settings) {
+        const auto& first = owners[a.GetID().GetIndex()];
+        const auto& second = owners[b.GetID().GetIndex()];
+        const bool flip = !a.IsDynamic() || (b.IsDynamic() && second < first);
+        const auto normal = manifold.mWorldSpaceNormal;
+        float closing = 0.0f;
+        for (JPH::uint i = 0; i < manifold.mRelativeContactPointsOn1.size(); ++i) {
+            const auto va = a.GetPointVelocity(manifold.GetWorldSpaceContactPointOn1(i));
+            const auto vb = b.GetPointVelocity(manifold.GetWorldSpaceContactPointOn2(i));
+            closing = std::max(closing, (va - vb).Dot(normal));
+        }
+        // Gravity adds about 0.16 m/s per sub-step, even on very heavy resting boxes.
+        if (closing < 1.0f || -manifold.mPenetrationDepth > closing * kDebrisStepSeconds * 0.5f) {
+            return;
+        }
+
+        JPH::CollisionEstimationResult response;
+        JPH::EstimateCollisionResponse(
+            a, b, manifold, response, settings.mCombinedFriction, settings.mCombinedRestitution);
+        float impulse = 0.0f;
+        auto point = JPH::Vec3::sZero();
+        for (JPH::uint i = 0; i < response.mImpulses.size(); ++i) {
+            const auto weight = response.mImpulses[i].mContactImpulse;
+            const auto offset = flip ? manifold.mRelativeContactPointsOn1[i]
+                                     : manifold.mRelativeContactPointsOn2[i];
+            point += offset * weight;
+            impulse += weight;
+        }
+        const auto strength = milli(impulse);
+        if (strength < kMinImpactMilliNs) {
+            return;
+        }
+        DebrisImpact impact;
+        impact.source = flip ? second : first;
+        impact.target = flip ? first : second;
+        impact.position_mm = quantise(manifold.mBaseOffset + point / impulse);
+        impact.normal_milli = quantise(flip ? -normal : normal);
+        impact.impulse_milli_ns = strength;
+        contacts.push_back(impact);
+    }
+};
+
 } // namespace
 
 struct DebrisWorld::Impl {
@@ -85,6 +177,7 @@ struct DebrisWorld::Impl {
     ObjectPair object_pair;
     JPH::TempAllocatorImpl temp{32u * 1024u * 1024u};
     JPH::JobSystemSingleThreaded jobs{JPH::cMaxPhysicsJobs};
+    ImpactListener listener;
     JPH::PhysicsSystem physics;
     std::uint32_t bodies = 0;
     std::uint32_t dynamic_bodies = 0;
@@ -98,7 +191,26 @@ struct DebrisWorld::Impl {
                      broad_phase,
                      object_vs_broad_phase,
                      object_pair);
+        physics.SetContactListener(&listener);
         physics.SetGravity(JPH::Vec3(0.0f, -9.81f, 0.0f));
+    }
+
+    std::uint32_t add(const JPH::BodyCreationSettings& settings, ContactIdentity owner) {
+        if (bodies >= kDebrisMaxBodies) {
+            return 0;
+        }
+        const bool dynamic = settings.mMotionType == JPH::EMotionType::Dynamic;
+        const auto id = bodies_if().CreateAndAddBody(
+            settings, dynamic ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
+        if (id.IsInvalid()) {
+            return 0;
+        }
+        listener.owners[id.GetIndex()] = owner;
+        ++bodies;
+        if (dynamic) {
+            ++dynamic_bodies;
+        }
+        return to_handle(id);
     }
 
     JPH::BodyInterface& bodies_if() {
@@ -123,9 +235,6 @@ DebrisWorld::~DebrisWorld() {
 }
 
 std::uint32_t DebrisWorld::add_box(const DebrisBox& box, bool dynamic) {
-    if (m_impl->bodies >= kDebrisMaxBodies) {
-        return 0;
-    }
     const auto shape = make_box_shape(box.center, box.half_extents);
     if (shape == nullptr) {
         return 0;
@@ -143,22 +252,11 @@ std::uint32_t DebrisWorld::add_box(const DebrisBox& box, bool dynamic) {
     settings.mRestitution = 0.0f;
     settings.mLinearDamping = 0.05f;
     settings.mAngularDamping = 0.1f;
-    const JPH::BodyID id = m_impl->bodies_if().CreateAndAddBody(
-        settings, dynamic ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
-    if (id.IsInvalid()) {
-        return 0;
-    }
-    ++m_impl->bodies;
-    if (dynamic) {
-        ++m_impl->dynamic_bodies;
-    }
-    return to_handle(id);
+    settings.mMotionQuality = JPH::EMotionQuality::LinearCast;
+    return m_impl->add(settings, box.owner);
 }
 
 std::uint32_t DebrisWorld::add_ground(float y, float x, float z, float half_extent) {
-    if (m_impl->bodies >= kDebrisMaxBodies) {
-        return 0;
-    }
     const float half[3] = {half_extent, 1.0f, half_extent};
     const float centre[3] = {0.0f, 0.0f, 0.0f};
     const auto shape = make_box_shape(centre, half);
@@ -172,13 +270,62 @@ std::uint32_t DebrisWorld::add_ground(float y, float x, float z, float half_exte
                                        Layers::NonMoving);
     settings.mFriction = 0.8f;
     settings.mRestitution = 0.0f;
-    const JPH::BodyID id =
-        m_impl->bodies_if().CreateAndAddBody(settings, JPH::EActivation::DontActivate);
-    if (id.IsInvalid()) {
+    return m_impl->add(settings, {});
+}
+
+std::uint32_t DebrisWorld::add_terrain(std::int32_t x_mm,
+                                       std::int32_t z_mm,
+                                       const TerrainHeightSampler& sampler) {
+    constexpr std::int32_t spacing = 500;
+    constexpr std::int32_t side = kTerrainTileMm / spacing + 1;
+    std::array<float, side * side> samples{};
+    auto sample = samples.begin();
+    for (std::int32_t z = 0; z < side; ++z) {
+        for (std::int32_t x = 0; x < side; ++x) {
+            const auto height = sampler(x_mm + x * spacing, z_mm + z * spacing);
+            *sample++ = static_cast<float>(height) * 0.001f;
+        }
+    }
+    JPH::HeightFieldShapeSettings field(
+        samples.data(), JPH::Vec3::sZero(), JPH::Vec3(0.5f, 1.0f, 0.5f), side);
+    field.mBlockSize = 2;
+    auto shape = field.Create();
+    if (!shape.IsValid()) {
         return 0;
     }
-    ++m_impl->bodies;
-    return to_handle(id);
+    JPH::BodyCreationSettings settings(
+        shape.Get(),
+        JPH::RVec3(static_cast<float>(x_mm) * 0.001f, 0.0f, static_cast<float>(z_mm) * 0.001f),
+        JPH::Quat::sIdentity(),
+        JPH::EMotionType::Static,
+        Layers::NonMoving);
+    settings.mFriction = 0.8f;
+    return m_impl->add(settings, {});
+}
+
+std::uint32_t DebrisWorld::add_avatar(const AvatarProxy& proxy) {
+    JPH::CapsuleShapeSettings capsule(static_cast<float>(proxy.half_height_mm) * 0.001f,
+                                      static_cast<float>(proxy.radius_mm) * 0.001f);
+    auto shape = capsule.Create();
+    if (!shape.IsValid()) {
+        return 0;
+    }
+    JPH::BodyCreationSettings settings(shape.Get(),
+                                       avatar_position(proxy),
+                                       JPH::Quat::sIdentity(),
+                                       JPH::EMotionType::Kinematic,
+                                       Layers::NonMoving);
+    settings.mRestitution = 0.4f;
+    return m_impl->add(settings, {ContactKind::Avatar, proxy.stable_id});
+}
+
+void DebrisWorld::move_avatar(std::uint32_t handle, const AvatarProxy& proxy) {
+    m_impl->bodies_if().MoveKinematic(
+        to_id(handle), avatar_position(proxy), JPH::Quat::sIdentity(), kDebrisStepSeconds);
+}
+
+std::array<std::int32_t, 3> DebrisWorld::center_mm(std::uint32_t handle) const {
+    return quantise(m_impl->bodies_if().GetCenterOfMassPosition(to_id(handle)));
 }
 
 void DebrisWorld::remove(std::uint32_t handle) {
@@ -263,11 +410,27 @@ bool DebrisWorld::read(std::uint32_t handle, DebrisBodyState& out) const {
     return true;
 }
 
-void DebrisWorld::step() {
+std::span<const DebrisImpact> DebrisWorld::step() {
+    auto& contacts = m_impl->listener.contacts;
+    contacts.clear();
     if (m_impl->dynamic_bodies == 0) {
-        return;
+        return {};
     }
     m_impl->physics.Update(kDebrisStepSeconds, 2, &m_impl->temp, &m_impl->jobs);
+    // Coalesce sub-steps and terrain seams without relying on callback order.
+    const auto key = [](const DebrisImpact& hit) {
+        return std::tuple{
+            hit.source, hit.target, -hit.impulse_milli_ns, hit.position_mm, hit.normal_milli};
+    };
+    std::sort(contacts.begin(), contacts.end(), [&](const auto& a, const auto& b) {
+        return key(a) < key(b);
+    });
+    const auto end =
+        std::unique(contacts.begin(), contacts.end(), [](const auto& a, const auto& b) {
+            return a.source == b.source && a.target == b.target;
+        });
+    contacts.erase(end, contacts.end());
+    return contacts;
 }
 
 std::uint32_t DebrisWorld::body_count() const {
@@ -275,7 +438,11 @@ std::uint32_t DebrisWorld::body_count() const {
 }
 
 std::uint32_t DebrisWorld::awake_dynamic_count() const {
-    return m_impl->physics.GetNumActiveBodies(JPH::EBodyType::RigidBody);
+    JPH::BodyIDVector active;
+    m_impl->physics.GetActiveBodies(JPH::EBodyType::RigidBody, active);
+    return static_cast<std::uint32_t>(std::count_if(active.begin(), active.end(), [&](auto id) {
+        return m_impl->listener.owners[id.GetIndex()].kind == ContactKind::Destructible;
+    }));
 }
 
 } // namespace Luminumbra::Destruction
