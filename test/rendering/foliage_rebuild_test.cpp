@@ -2305,6 +2305,8 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
             glGetUniformuiv(program, location, uploaded.data());
             const auto& fern = pass.archetype(2);
             ASSERT_TRUE(fern.seasonRamp);
+            if (!fern.seasonRamp)
+                return;
             EXPECT_EQ(uploaded, fern.seasonRamp->Pack());
         }
     }
