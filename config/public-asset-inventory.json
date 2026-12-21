@@ -1730,10 +1730,17 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 3103,
+      "bytes": 3405,
       "license": "MIT",
       "path": "test/fixtures/world_content/kit_browser.py",
-      "sha256": "ef8a7d9ed140e37b96c1760193ba371c35cc2f2525866b8d7300c35e77ad3701",
+      "sha256": "027729f702b6b70296e3dc7e2b48a3ed3ba8379a5a40287a05ab25becda41a6d",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 3875,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/kit_materials.py",
+      "sha256": "058450803ec72bcbdbfac000b966f497392e48cbdc8befed029d1abd68468f93",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1762,6 +1769,20 @@
       "license": "MIT",
       "path": "test/fixtures/world_content/terrain_layers.json",
       "sha256": "2eadb373952e9cd3565045cec8fd2bed8bb4390f98e10fc7a077698ef2fc3ac3",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2188,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/variation_cases.json",
+      "sha256": "d52385cc02448b9861625ea316a9f83ae8b4a087d680358ca785b8742baa4089",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 857,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/variation_sets.json",
+      "sha256": "0d643edfb96aa1819d60ef397957bc10e90b5dfea62da3d5d3516388e43c069e",
       "source": "Luminumbra test fixtures"
     },
     {
