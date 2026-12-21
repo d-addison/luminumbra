@@ -435,6 +435,12 @@ if(BUILD_TESTING)
     set_tests_properties(PublicTreeValidatorContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
+        NAME SecuritySbomAuditContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/security/test_audit_sbom.py")
+    set_tests_properties(SecuritySbomAuditContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
         NAME RepeatQualificationContract
         COMMAND "${Python3_EXECUTABLE}"
                 -I -u "${CMAKE_CURRENT_SOURCE_DIR}/qualify/test_repeat_qualification.py" -v)

@@ -1331,6 +1331,9 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
 - [Performance measurement](performance.md) for relative regression gates.
 - [Visual regression](visual-regression.md) for capture evidence.
 - [SHIELD SDF contract](shield/sdf-contract.md) for terrain invariants.
+- [Security threat model](security-threat-model.md) for trust boundaries,
+  untrusted input mitigations, fuzzing coverage, third-party SBOM policy, and
+  crash-capture rules.
 
 ## Shipping defaults
 
