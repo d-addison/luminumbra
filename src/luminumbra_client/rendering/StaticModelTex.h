@@ -1,4 +1,5 @@
 #pragma once
+#include "SeasonRamp.h"
 #include <string>
 
 //  (Batch-0 struct extraction). Hoisted OUT of the nested
@@ -26,6 +27,7 @@ struct StaticModelTex {
     float metallicFactor = 1.0f;
     std::string physicalMaterial;
     bool retentionMask = false;
+    std::optional<SeasonRamp> seasonRamp{};
 };
 
 } // namespace Luminumbra::Rendering

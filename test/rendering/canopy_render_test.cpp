@@ -7,6 +7,7 @@
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h"
 #include "rendering/ImpostorBake.h"
+#include "rendering/LocalPrecipitation.h"
 #include "rendering/Mesh.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/RenderResourceRegistry.h"
@@ -381,6 +382,55 @@ TEST_F(CanopyRender, SpeciesVariantsBatchEachMeshChainAndAtlasSeparately) {
         images.retire(stand.resources);
 }
 
+TEST_F(CanopyRender, LeafRampTracksTheClockOnRetainedMeshesAndImpostors) {
+    Stand stand;
+    ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
+    stand.init();
+    stand.plant({});
+    auto& leaf = stand.materials.parts.back();
+    stand.input.static_model_tex = [&](const std::string& path) {
+        return path == Canopy::Key(2) ? &leaf : &stand.materials.parts.front();
+    };
+    const auto render = [&](Camera& camera, float phase) {
+        stand.ctx.season_phase = phase;
+        const auto counts = stand.draw(camera);
+        EXPECT_EQ(counts.quads, camera.Position.z > 90.f ? 1u : 0u);
+        std::vector<std::array<std::uint8_t, 4>> pixels(side * side);
+        glGetTextureImage(stand.pass.gbuffer().albedo_texture,
+                          0,
+                          GL_RGBA,
+                          GL_UNSIGNED_BYTE,
+                          static_cast<GLsizei>(pixels.size() * sizeof(pixels.front())),
+                          pixels.data());
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+        return pixels;
+    };
+    const auto green = [](const auto& pixels) {
+        std::uint64_t total = 0;
+        for (const auto& pixel : pixels)
+            total += pixel[1];
+        return total;
+    };
+    for (const float distance : {6.f, 100.f}) {
+        Camera camera({0, 2, distance}, {0, 1, 0}, -90, 0);
+        leaf.seasonRamp.reset();
+        const auto plain = render(camera, 0);
+        EXPECT_EQ(plain, render(camera, .25f));
+        leaf.seasonRamp.emplace();
+        leaf.seasonRamp->keys =
+            glm::mat4(glm::vec4(1), glm::vec4(1), glm::vec4(1, .25f, 0, 1), glm::vec4(1));
+        EXPECT_EQ(plain, render(camera, 0));
+        const auto autumn = render(camera, .25f);
+        EXPECT_GT(green(plain), green(autumn));
+    }
+
+    LocalPrecipitation local;
+    local.Terrain(glm::vec2(0), [](float, float) { return 0.f; });
+    stand.pass.shelter_ground(local, {});
+    EXPECT_LT(local.catchment[1][1], 0.f);
+    EXPECT_EQ(local.catchment[0][0], 0.f);
+}
+
 TEST_F(CanopyRender, OneQuadPerTransformAndCameraHistory) {
     Stand stand;
     ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
@@ -467,8 +517,13 @@ TEST_F(CanopyRender, AtlasTransferRollsBackOnlyItsOwnImages) {
 
 void LinkWindProgram(GLuint program, bool shadow) {
     auto source = Read(root / "res/shaders" / (shadow ? "shadow_map.vert" : "instanced_mesh.vert"));
-    if (shadow)
+    if (shadow) {
         source.insert(source.find('\n') + 1, "#define LUMIN_SHADOW_CASTER 1\n");
+    } else {
+        const std::string directive = "#include \"season_ramp.glsl\"";
+        source.replace(
+            source.find(directive), directive.size(), Read(root / "res/shaders/season_ramp.glsl"));
+    }
     const auto* text = source.c_str();
     const auto vertex = glCreateShader(GL_VERTEX_SHADER);
     glShaderSource(vertex, 1, &text, nullptr);

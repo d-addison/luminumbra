@@ -268,8 +268,10 @@ TEST(DiagnosticContributions, LiveTermsNeverRequestIdentityReplayOrInspectorRead
 
 std::string ReferenceLightingSource() {
     auto source = Source("res/shaders/lighting_pass.frag");
-    for (const std::string name :
-         {"far_world_position.glsl", "config_constants.gen.glsl", "gbuffer_finish.glsl"}) {
+    for (const std::string name : {"far_world_position.glsl",
+                                   "config_constants.gen.glsl",
+                                   "gbuffer_finish.glsl",
+                                   "surface_weather.glsl"}) {
         const std::string directive = "#include \"" + name + "\"";
         const auto include = source.find(directive);
         if (include == std::string::npos) {
@@ -972,8 +974,8 @@ TEST_F(DiagnosticContributionsGl, FroxelShadowSkipPreservesBoundedInscatterAcros
 TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte) {
     const auto lighting = Source("res/shaders/lighting_pass.frag");
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
-    // Includes the studio reflection probe and smooth subsurface lobes.
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x98e492079f167773ULL);
+    // Includes studio reflections, smooth subsurface lobes and local snow coverage.
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x2203abaac558c6a7ULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap, specular AA and per-instance variation.

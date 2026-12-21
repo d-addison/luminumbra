@@ -365,7 +365,8 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Foliage separates diffuse sky attenuation from direct cloud shadows at low sun.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x1cb794c663e0bbbaull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe48965911b372ea3ull);
+    // Instanced leaves sample the seasonal ramp at the world-space root.
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xfebd890219598bf2ull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");

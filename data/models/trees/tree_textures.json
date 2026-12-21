@@ -24,6 +24,7 @@
       "albedo": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_leaves_albedo_512.ltex",
       "normal": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_leaves_normal_512.ltex",
       "alpha_test": true,
+      "season_ramp": [[1.12, 1.14, 0.88], [1, 1, 1], [3.5, 0.78, 0.28], [1.4, 0.62, 0.56]],
       "surface": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_leaves_arm_512.ltex",
       "double_sided": true,
       "metallic_factor": 0.0

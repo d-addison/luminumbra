@@ -614,6 +614,30 @@ LodChoice GBufferPass::prop_level(const CachedStaticProp& prop,
                          chain.hero);
 }
 
+void GBufferPass::shelter_ground(LocalPrecipitation& local, glm::vec4 fallbackSphere) const {
+    const float mid = 1.5f * LocalPrecipitation::step;
+    m_treeCasterIndex->Visit({local.roof.x + mid, local.roof.y + mid},
+                             32.f,
+                             kTreeCasterCandidateBudget,
+                             [&](std::size_t index) {
+                                 const auto& cp = m_staticPropCache[index];
+                                 if (!cp.impostorLeaf)
+                                     return true;
+                                 glm::vec4 sphere = fallbackSphere;
+                                 if (cp.canopy) {
+                                     sphere = {cp.canopy->center, cp.canopy->radius};
+                                 } else {
+                                     const auto mesh =
+                                         m_meshCache.find(m_propLodPaths[cp.pathIndex].front());
+                                     if (mesh != m_meshCache.end() && mesh->second)
+                                         sphere = mesh->second->boundingSphere;
+                                 }
+                                 const glm::vec3 center(cp.model * glm::vec4(glm::vec3(sphere), 1));
+                                 local.Shelter(center, sphere.w * cp.maxScale);
+                                 return true;
+                             });
+}
+
 CanopySource GBufferPass::canopy_source(const glm::vec3& camera, bool atlas) const {
     CanopySource result;
     if (m_canopies.empty())
@@ -1754,6 +1778,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                          : 0.0f);
     shader->setMat3("u_normalViewMatrix", glm::mat3(static_view));
     UploadSurfaceWeather(*shader, ctx.surface_weather, "matte_dielectric");
+    shader->setFloat("u_seasonPhase", ctx.season_phase);
     shader->setInt("u_skinnedAlbedoLayer", -1);
     shader->setInt("u_skinnedNormalLayer", -1);
     shader->setInt("u_alphaTest", 0); // Overridden per group below.
@@ -1931,10 +1956,19 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         }
         // Look up the base material even on a coarser mesh. Procedural cards
         // and distant shrub hulls keep distinct wind and reflectance policies.
-        const auto* texture = input.static_model_tex && pipeline.models.albedo
-                                  ? input.static_model_tex(batch.basePath)
-                                  : nullptr;
+        const auto* material =
+            input.static_model_tex ? input.static_model_tex(batch.basePath) : nullptr;
+        const auto* texture = pipeline.models.albedo ? material : nullptr;
         const bool leaf = batch.basePath.ends_with("_leaf");
+        // Procedural leaves can share the packed tree's palette without changing
+        // their existing texture bindings or cutout policy.
+        const auto* seasonal = material;
+        if (!seasonal && leaf && batch.basePath.starts_with("procgen://tree") &&
+            input.static_model_tex)
+            seasonal = input.static_model_tex(Canopy::Key(2));
+        shader->setMat4("u_leafRamp",
+                        seasonal && seasonal->seasonRamp ? seasonal->seasonRamp->keys
+                                                         : glm::mat4(0));
         const bool bush = batch.basePath.starts_with("procgen://bush_");
         const bool distant = batch.drawPath.find(".lod") != std::string::npos;
         const bool cards = leaf || (bush && !distant);
@@ -1943,8 +1977,6 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);
 
         if (const auto* frame = ctx.surface_weather) {
-            const auto* material =
-                input.static_model_tex ? input.static_model_tex(batch.basePath) : nullptr;
             const std::string_view fallback = leaf ? "fibre" : "matte_dielectric";
             shader->setVec4(
                 "u_surfaceResponse",
@@ -2052,6 +2084,12 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             const auto parameters = [&](Rhi::ProgramHandle) {
                 impostor_program->setMat4("u_view", static_view);
                 UploadSurfaceWeather(*impostor_program, ctx.surface_weather, "fibre");
+                const auto* leaves =
+                    input.static_model_tex ? input.static_model_tex(Canopy::Key(2)) : nullptr;
+                impostor_program->setFloat("u_seasonPhase", ctx.season_phase);
+                impostor_program->setMat4("u_leafRamp",
+                                          leaves && leaves->seasonRamp ? leaves->seasonRamp->keys
+                                                                       : glm::mat4(0));
                 impostor_program->setMat4("u_proj", static_proj);
                 impostor_program->setMat4("u_prev_view_proj", ctx.prev_view_proj);
                 impostor_program->setVec2(

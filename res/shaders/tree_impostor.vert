@@ -1,4 +1,6 @@
 #version 450 core
+#include "season_ramp.glsl"
+uniform mat4 u_leafRamp;
 //  far-field tree impostor. One camera-facing billboard quad per distant tree, drawn instanced.
 // gl_VertexID gives the quad corner (triangle strip); the per-instance attribute carries the tree's
 // world base position + uniform scale. The quad faces the camera with WORLD-UP orientation so it lines
@@ -49,6 +51,8 @@ void main() {
     vViewDir = transpose(orientation) * vd;
     vObjectToWorld = orientation;
     vTint = iTint.rgb;
+    if (u_leafRamp[0].w > 0.0)
+        vTint *= seasonTint(u_leafRamp, iModel[3].xz);
     // The baked silhouette is static. Reproject its visible surface through
     // the previous camera using the same world-space convention as the mesh.
     vCurrClip = gl_Position;

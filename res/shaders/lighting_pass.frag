@@ -2,6 +2,7 @@
 #include "far_world_position.glsl"
 #include "config_constants.gen.glsl"
 #include "gbuffer_finish.glsl"
+#include "surface_weather.glsl"
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
 layout(location = 0)
 #endif
@@ -842,7 +843,7 @@ void main() {
     // derive from them. u_snowCover == 0 (the default) touches nothing:
     // byte-identical. The far-water sheet (200) keeps its authored look.
     if (!authored && u_snowCover > 0.001 && MaterialID != 200u) {
-        float snowAmt = u_snowCover * clamp(Normal.y, 0.0, 1.0);
+        float snowAmt = localSnowCover(u_snowCover, FragPos, Normal.y);
         Albedo = mix(Albedo, vec3(0.88, 0.91, 0.96), snowAmt);
         Roughness = mix(Roughness, 0.95, snowAmt);
     }

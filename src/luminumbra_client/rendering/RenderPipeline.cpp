@@ -1285,6 +1285,7 @@ RenderContext RenderPipeline::make_particle_context(const Camera& camera) {
 // sun/ambient/moon/cloud light state, screen, per-frame time for shader sway).
 RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     RenderContext ctx;
+    ctx.season_phase = m_seasonPhase;
     ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.camera = &camera;
@@ -1369,7 +1370,8 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.aether_glow_color = m_aetherGlowColor;                   // the glow grade
     ctx.aether_glow_intensity = m_aetherGlowIntensity;           // (defaults == GLSL consts)
     ctx.aether_material_modulation = m_aetherMaterialModulation; //  (0 = identical)
-    ctx.snow_cover = m_snowCover;                                // snow ground cover
+    ctx.surface_weather = &m_surfaceWeather;
+    ctx.snow_cover = m_snowCover; // snow ground cover
 
     // Group H — light/atmosphere scalars & vectors.
     ctx.sun = m_sun;
@@ -1593,6 +1595,7 @@ RenderContext RenderPipeline::make_luminance_meter_context() {
 RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
                                                    const glm::vec4 frustum_planes[6]) {
     RenderContext ctx;
+    ctx.season_phase = m_seasonPhase;
     ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
@@ -3827,23 +3830,20 @@ void RenderPipeline::prepare_surface_weather(const Camera& camera) {
         ResolveWeatherOverlayState(m_weather_state, m_weather_type, m_weather_intensity);
     auto& frame = m_surfaceWeather;
     frame.Prepare(weather.surface, weather.wetness);
-    frame.roof = glm::vec4(0);
-    if (!weather.surface.tick && weather.wetness <= 0.0f)
+    auto& local = frame.local;
+    local.roof = glm::vec4(0);
+    if (!weather.surface.tick && weather.wetness <= 0.0f && m_snowCover <= .001f)
         return;
 
-    // Coarse top-down sky visibility near the viewer. World-space samples
-    // stay registered as the camera rotates. AO handles smaller crevices.
-    constexpr float step = 3.0f;
-    const float left = (std::floor(camera.Position.x / step) - 1.5f) * step;
-    const float top = (std::floor(camera.Position.z / step) - 1.5f) * step;
-    frame.roof = {left, top, 1 / step, 1};
-    for (int row = 0; row < 4; ++row) {
-        for (int col = 0; col < 4; ++col) {
-            const float x = left + step * static_cast<float>(col);
-            const float z = top + step * static_cast<float>(row);
-            frame.heights[row][col] = m_frame_prepared.world_system->GetTerrainHeightAt(x, z);
-        }
-    }
+    local.Terrain({camera.Position.x, camera.Position.z}, [&](float x, float z) {
+        return m_frame_prepared.world_system->GetTerrainHeightAt(x, z);
+    });
+    m_gbuffer_pass->prepare_static_props(*m_frame_prepared.registry, m_far_world_paired);
+    m_gbuffer_pass->shelter_ground(local, glm::vec4(m_treeImpostorCenter, m_treeImpostorRadius));
+
+    constexpr float step = LocalPrecipitation::step;
+    const float left = local.roof.x;
+    const float top = local.roof.y;
     if (m_authored_draws) {
         for (const auto& draw : m_authored_draws->draws) {
             const auto& box = draw.world_bounds;
@@ -3856,8 +3856,8 @@ void RenderPipeline::prepare_surface_weather(const Camera& camera) {
                     const float z = top + step * static_cast<float>(row);
                     if (box.minimum[0] <= x && x <= box.maximum[0] && box.minimum[2] <= z &&
                         z <= box.maximum[2])
-                        frame.heights[row][col] =
-                            std::max(frame.heights[row][col], static_cast<float>(box.maximum[1]));
+                        local.heights[row][col] =
+                            std::max(local.heights[row][col], static_cast<float>(box.maximum[1]));
                 }
             }
         }
@@ -6830,6 +6830,7 @@ void RenderPipeline::register_static_model_textures() {
             tex.physicalMaterial = m.value("physical_material",
                                            m.value("finish", tex.alphaTest ? "fibre" : "wood_dry"));
             tex.retentionMask = m.value("retention_mask", false);
+            tex.seasonRamp = SeasonRamp::Parse(m);
             m_staticModelTextures[mesh] = tex;
         }
         LUMINUMBRA_CORE_INFO("Static-model textures registered ({} models).",

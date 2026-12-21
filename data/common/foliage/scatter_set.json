@@ -28,6 +28,7 @@
     },
     {
       "name": "fern",
+      "season_ramp": [[1.1, 1.2, 0.9], [1, 1, 1], [2.5, 0.8, 0.4], [1.1, 0.55, 0.6]],
       "color": [
         0.15,
         0.31,
@@ -129,8 +130,10 @@
       "fern": {
         "part": "fern", "sound_id": "sound_fern", "rustle": "ambient_forest", "lod_count": 2, "weight": 1,
         "variants": [
-          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.07, "height": 0.28, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0.85]},
-          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.082, "height": 0.25, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0.85]}
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.07, "height": 0.28,
+           "season_ramp": [[1.1, 1.2, 0.9], [1, 1, 1], [2.5, 0.8, 0.4], [1.1, 0.55, 0.6]], "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0.85]},
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.082, "height": 0.25,
+           "season_ramp": [[1.1, 1.2, 0.9], [1, 1, 1], [2.5, 0.8, 0.4], [1.1, 0.55, 0.6]], "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0.85]}
         ]
       },
       "moss": {

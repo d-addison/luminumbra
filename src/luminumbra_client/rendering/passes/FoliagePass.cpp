@@ -1104,6 +1104,7 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
         rec.sway[1] = 0.0f;
         rec.phase = encode_f16(hash_unit(h1) * 6.2831853f);
         rec.facing = encode_f16(hash_unit(h0) * 6.2831853f);
+        rec.rampIndex = arch.rampIndex;
         slot.records.push_back(rec);
     }
 
@@ -1366,7 +1367,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
             pal.push_back(a.half_width);
             pal.push_back(a.height);
             pal.push_back(a.tip_weight);
-            pal.push_back(0.0f);
+            pal.push_back(a.rampIndex);
         }
         m_palette_total_weight = total_weight;
         m_palette_dirty = false;
@@ -1754,7 +1755,7 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
         }
     });
     m_last_draw_calls = 0;
-    if (!m_enabled || !m_shader || !m_shader->IsValid() || m_draw_instance_limit == 0 ||
+    if (!m_enabled || !m_cover || !m_shader || !m_shader->IsValid() || m_draw_instance_limit == 0 ||
         !m_draw.handle()) {
         return 0;
     }
@@ -1810,7 +1811,9 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
                           .fade_end = m_fade_end_m,
                           .cull_enabled = caller.cull_enabled != 0,
                           .instance_limit = m_draw_instance_limit,
-                          .surface_weather = ctx.surface_weather};
+                          .surface_weather = ctx.surface_weather,
+                          .season_phase = ctx.season_phase,
+                          .packed_ramps = m_cover->packedRamps};
     if (m_gpu_active) {
         draw.indirect = Rhi::FoliageIndirect{
             m_blade_ssbo.handle(), m_count_ssbo.handle(), kGrassDrawCommandOffsetBytes};

@@ -116,8 +116,8 @@ public:
     // --- Pinned capacities. ---
     static constexpr std::size_t kMaxInstances =
         Rhi::FoliageBuffers::capacity; // global scatter pool
-    // Instance stride: pos(12) + size(8) + color(4) + sway(8) + phase(2) + facing(2).
-    static constexpr std::size_t kInstanceStride = 36;
+    // Instance stride: pos(12) + size(8) + color(4) + sway(8) + phase(2) + facing(2) + ramp(4).
+    static constexpr std::size_t kInstanceStride = 40;
     // Double-buffer the persistent mapping (CPU writes frame N+1 while the GPU
     // may still read frame N).
     static constexpr std::size_t kRingFrames = Rhi::FoliageBuffers::rings;
@@ -141,7 +141,7 @@ public:
     static_assert(kMaxCandidatesPerChunk == FoliageGroundBuild::kCandidates);
 
     using InstanceRecord = Rhi::FoliageInstance;
-    static_assert(sizeof(InstanceRecord) == kInstanceStride, "foliage instance must be 36 bytes");
+    static_assert(sizeof(InstanceRecord) == kInstanceStride, "foliage instance must be 40 bytes");
 
     using ArchetypeData = CoverCard;
 
@@ -190,7 +190,7 @@ public:
     }
 
     // --- GPU scatter tuning (mirrors the CPU placement constants). ---
-    static constexpr std::size_t kWordsPerBlade = 9; // 36-byte record = 9 u32
+    static constexpr std::size_t kWordsPerBlade = kInstanceStride / sizeof(u32);
     // m_count_ssbo stores one append counter followed by a DrawArraysIndirectCommand.
     static constexpr std::size_t kGrassDrawCommandOffsetBytes = sizeof(u32);
 
