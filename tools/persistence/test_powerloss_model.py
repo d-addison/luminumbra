@@ -12,6 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import powerloss_model as model
 import recovery_qualification_runner as runner
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
 
 def root():
     return {"seq": 1, "event": "root", "dev": 1, "ino": 1}
@@ -109,7 +112,7 @@ class ShimTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory()
         cls.base = Path(cls.temporary.name)
-        cls.library, cls.reason = runner.build_shim(cls.base, 20)
+        cls.library, cls.reason = runner.build_shim(cls.base, HANG_GUARD_SECONDS)
         if cls.library is None and sys.platform.startswith("linux") and shutil.which("cc"):
             raise RuntimeError(cls.reason)
 
@@ -128,7 +131,7 @@ class ShimTests(unittest.TestCase):
             env = dict(os.environ, LD_PRELOAD=str(self.library), LUM_RQ_DIR=str(save),
                        LUM_PL_LOG=str(log), LUM_PL_BLOBS=str(blobs))
             result = runner.child([sys.executable, "-I", "-B", "-c", script], env=env,
-                                  cwd=save, timeout=10, output=base / "child.log")
+                                  cwd=save, timeout=HANG_GUARD_SECONDS, output=base / "child.log")
             self.assertEqual(result["returncode"], -runner.KILL_SIGNAL if killed else 0,
                              (base / "child.log").read_bytes())
             return model.load_events([log], blobs)
@@ -136,7 +139,7 @@ class ShimTests(unittest.TestCase):
     def test_real_fsync_rename_append_and_sigkill(self):
         if self.library is None:
             self.assertTrue("Linux" in self.reason or "missing cc" in self.reason)
-            self.assertIsNone(runner.build_shim(self.base, 20)[0])
+            self.assertIsNone(runner.build_shim(self.base, HANG_GUARD_SECONDS)[0])
             return
         events = self.observe(
             "import os,signal; "
@@ -150,7 +153,7 @@ class ShimTests(unittest.TestCase):
     def test_real_unsynced_namespace(self):
         if self.library is None:
             self.assertTrue("Linux" in self.reason or "missing cc" in self.reason)
-            self.assertIsNone(runner.build_shim(self.base, 20)[0])
+            self.assertIsNone(runner.build_shim(self.base, HANG_GUARD_SECONDS)[0])
             return
         events = self.observe("import os; f=os.open('member',os.O_CREAT|os.O_RDWR,0o600); os.write(f,b'data'); os.fsync(f); os.close(f)")
         self.assertEqual(model.durable_image(events), {})
@@ -178,14 +181,15 @@ class ShimTests(unittest.TestCase):
     def test_silent_when_unset_and_errors_preserved(self):
         if self.library is None:
             self.assertTrue("Linux" in self.reason or "missing cc" in self.reason)
-            self.assertIsNone(runner.build_shim(self.base, 20)[0])
+            self.assertIsNone(runner.build_shim(self.base, HANG_GUARD_SECONDS)[0])
             return
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "child.log"
             result = runner.child([sys.executable, "-I", "-B", "-c",
                                    "import os;\ntry: os.fsync(999999)\nexcept OSError as e: assert e.errno == 9\nelse: raise AssertionError('accepted invalid fd')"],
                                   env={key: value for key, value in dict(os.environ, LD_PRELOAD=str(self.library)).items()
-                                       if not key.startswith("LUM_PL_")}, cwd=temporary, timeout=10, output=output)
+                                       if not key.startswith("LUM_PL_")},
+                                  cwd=temporary, timeout=HANG_GUARD_SECONDS, output=output)
             self.assertEqual(result["returncode"], 0, output.read_bytes())
 
     def test_real_openat_mkdirat_and_fdatasync(self):
