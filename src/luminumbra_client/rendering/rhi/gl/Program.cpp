@@ -274,11 +274,17 @@ Program Gl::adopt_ui_program(AttributedGl::Program program) {
 }
 
 Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnostic) {
-    const auto& [vertexCode, fragmentCode, feedback_varyings, label, debug_name] = desc;
+    const auto& [vertexCode, fragmentCode, feedback_varyings, label, debug_name, geometryCode] =
+        desc;
     auto entry = std::make_unique<LinkedProgram>();
     entry->graphics = true;
-    const auto cache = Gl::PrepareBinaryCache(
-        Gl::BinaryCache::StageDomain::Graphics, vertexCode, fragmentCode, feedback_varyings);
+    const bool has_geometry = !geometryCode.empty();
+    const auto cache = has_geometry
+                           ? std::nullopt
+                           : Gl::PrepareBinaryCache(Gl::BinaryCache::StageDomain::Graphics,
+                                                    vertexCode,
+                                                    fragmentCode,
+                                                    feedback_varyings);
     if (cache) {
         const auto cached_program = LoadProgramBinary(*cache);
         if (cached_program != 0) {
@@ -304,10 +310,32 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
     }
     const bool vertex_ok = checkCompileErrors(vertex, "VERTEX", debug_name, diagnostic);
 
+    // Compile optional Geometry Shader
+    GLuint geometry = 0;
+    bool geometry_ok = true;
+    if (has_geometry) {
+        geometry = glCreateShader(GL_GEOMETRY_SHADER);
+        if (!geometry) {
+            glDeleteShader(vertex);
+            diagnostic = "Could not create geometry shader";
+            return {};
+        }
+        const char* gShaderCode = geometryCode.data();
+        const auto gShaderLength = static_cast<GLint>(geometryCode.size());
+        glShaderSource(geometry, 1, &gShaderCode, &gShaderLength);
+        {
+            LUMIN_PROFILE_ZONE_N("Shader compile");
+            glCompileShader(geometry);
+        }
+        geometry_ok = checkCompileErrors(geometry, "GEOMETRY", debug_name, diagnostic);
+    }
+
     // Compile Fragment Shader
     GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
     if (!fragment) {
         glDeleteShader(vertex);
+        if (geometry)
+            glDeleteShader(geometry);
         diagnostic = "Could not create fragment shader";
         return {};
     }
@@ -318,8 +346,10 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
     }
     const bool fragment_ok = checkCompileErrors(fragment, "FRAGMENT", debug_name, diagnostic);
 
-    if (!vertex_ok || !fragment_ok) {
+    if (!vertex_ok || !geometry_ok || !fragment_ok) {
         glDeleteShader(vertex);
+        if (geometry)
+            glDeleteShader(geometry);
         glDeleteShader(fragment);
         return {};
     }
@@ -329,11 +359,15 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
     program = AttributedGl::CreateProgram(glCreateProgram);
     if (!program) {
         glDeleteShader(vertex);
+        if (geometry)
+            glDeleteShader(geometry);
         glDeleteShader(fragment);
         diagnostic = "Could not create graphics program";
         return {};
     }
     glAttachShader(program, vertex);
+    if (geometry)
+        glAttachShader(program, geometry);
     glAttachShader(program, fragment);
     if (!feedback_varyings.empty()) {
         std::vector<const char*> names;
@@ -353,6 +387,8 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
 
     // Delete the shaders as they're linked into our program now and no longer necessary
     glDeleteShader(vertex);
+    if (geometry)
+        glDeleteShader(geometry);
     glDeleteShader(fragment);
 
     if (!program_ok) {

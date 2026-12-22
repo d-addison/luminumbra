@@ -223,6 +223,7 @@ struct RenderContext {
     const glm::vec4* frustum_planes = nullptr;   // <- frustum_planes[6] built in render_frame
     glm::vec2 taau_jitter_ndc = glm::vec2(0.0f); // <- taau_jitter_ndc()
     glm::mat4 prev_view_proj = glm::mat4(1.0f);  // <- prev_view_proj()
+    bool prev_view_proj_valid = false;           // true after first frame and outside resets
     float prev_time = 0.0f;                      // <- prev_time()
     const Client::ScenarioHarness::IsolationConfig* isolation = nullptr; // <- &m_isolation_config
 
