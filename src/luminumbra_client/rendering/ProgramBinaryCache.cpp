@@ -302,7 +302,8 @@ public:
         // FILE_INFO_BY_HANDLE_CLASS FileRenameInfoEx (22).
         // Concurrent writers replacing the same NTFS directory entry can observe
         // transient sharing/lock contention; bound retries without retrying access errors.
-        constexpr int kMaxSharingRetries = 16;
+        constexpr int kMaxSharingRetries = 64;
+        constexpr int kYieldOnlyRetries = 4;
         bool published = false;
         DWORD error = ERROR_SUCCESS;
         for (int attempt = 0; attempt <= kMaxSharingRetries; ++attempt) {
@@ -318,7 +319,11 @@ public:
                 attempt == kMaxSharingRetries) {
                 break;
             }
-            std::this_thread::yield();
+            if (attempt < kYieldOnlyRetries) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         if (!published) {
             if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
@@ -345,7 +350,11 @@ public:
                         attempt == kMaxSharingRetries) {
                         break;
                     }
-                    std::this_thread::yield();
+                    if (attempt < kYieldOnlyRetries) {
+                        std::this_thread::yield();
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
                 }
             }
         }
