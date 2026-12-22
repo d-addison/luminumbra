@@ -1559,7 +1559,7 @@ the same ground, spawn clearance and landmark checks.
 
 ### Local climate and sound
 
-Each row in the [biome table](schemas/biome-table.v1.schema.json) can include
+Each row in the biome table (`docs/schemas/biome-table.v1.schema.json`) can include
 an optional `environment` object alongside `climate` and `surface`. The climate
 ranges select the row. The environment changes how the camera and listener
 experience the current weather. This example gives a sheltered basin a cooler

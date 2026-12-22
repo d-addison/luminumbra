@@ -29,7 +29,7 @@ prevents a snapshot refresh from masking a break.
   beyond the published size, with a leading `uint32_t struct_size` and runtime
   size negotiation. Unrecognized field syntax requires extractor support.
   Native tests check the compiler's entry-point types and x64 layout.
-- The [mod manifest schema](schemas/mod-manifest.v1.schema.json) follows
+- The mod manifest schema (`docs/schemas/mod-manifest.v1.schema.json`) follows
   `ModManifest::Parse`. Add optional properties with safe defaults. Renaming a
   field, changing its type or default, requiring a new field, narrowing an enum
   or tightening a bound breaks compatibility. The native reader also validates
