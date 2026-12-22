@@ -56,7 +56,7 @@ public:
     explicit operator bool() const {
         return colors_ != nullptr;
     }
-    [[nodiscard]] bool read_normal_rgb(std::span<u8> pixels) const;
+    [[nodiscard]] bool read_normal_rgb(std::span<u8> pixels, bool include_alpha = false) const;
     void release_to(ImpostorAtlasTextures& result);
 
 private:

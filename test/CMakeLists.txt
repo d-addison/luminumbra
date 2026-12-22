@@ -715,7 +715,8 @@ add_custom_command(
     DEPENDS "${kit_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
             "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
     VERBATIM)
-set(canopy_files "${kit_fixture_dir}/canopy/views.alpha")
+set(canopy_files "${kit_fixture_dir}/canopy/views.alpha"
+    "${kit_fixture_dir}/canopy/views-8.alpha" "${kit_fixture_dir}/canopy/views-12.alpha")
 foreach(role stem wood crown)
     foreach(level RANGE 0 2)
         list(APPEND canopy_files "${kit_fixture_dir}/canopy/${role}_${level}.lmesh")
@@ -782,6 +783,7 @@ target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf
 target_link_libraries(world_content_kit_test PRIVATE gtest luminumbra_client)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
+set_tests_properties(WorldContentKit PROPERTIES TIMEOUT 30)
 
 add_executable(surface_weather_test common/SurfaceWeather_test.cpp)
 target_include_directories(surface_weather_test PRIVATE ../src)
@@ -3856,7 +3858,8 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             PROPERTIES RUN_SERIAL TRUE)
     elseif(_lum_gtest_target STREQUAL render_history_ownership_test OR
            _lum_gtest_target STREQUAL biome_environment_test OR
-           _lum_gtest_target STREQUAL storm_lighting_test)
+           _lum_gtest_target STREQUAL storm_lighting_test OR
+           _lum_gtest_target STREQUAL octa_impostor_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES TIMEOUT 30)
@@ -3881,6 +3884,12 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES LABELS "audio" TIMEOUT 30)
+    elseif(_lum_gtest_target STREQUAL canopy_render_test OR _lum_gtest_target STREQUAL ui_smoke_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            ${_lum_discovery_filter}
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES TIMEOUT 30 RESOURCE_LOCK luminumbra_gl_context
+                       ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0")
     elseif(_lum_gtest_target IN_LIST LUMINUMBRA_GL_GTEST_TARGETS)
         # GL tests read attached shader sources and inject link failures, which a
         # program binary cache hit skips, and must not write the user's cache

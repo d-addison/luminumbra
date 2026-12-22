@@ -848,7 +848,31 @@ lane with software GL and Vulkan device bring-up and calibration-cube parity;
 they do not provide a shipping second renderer. The G-buffer already supplies
 camera reprojection and instanced foliage wind-sway motion to TAAU. Previous
 rigid-object transforms and previous skinned bone poses remain missing.
-Far-tree impostors are enabled at startup by default when atlas baking succeeds.
+
+Far-tree impostors are enabled by default. At load, the renderer selects an
+atlas tier from detected VRAM capacity. Changing the texture pool adjusts
+resident mips within that tier. A species can set a shorter
+[draw distance](@ref parts-canopy).
+
+| Hardware tier | Views | Image side | Bytes per BC7 image with mips | Maximum range | Atlas share of texture pool |
+| --- | --- | --- | --- | --- | --- |
+| GTX 1060 (up to 6 GiB) | 8 × 8 at 128 px | 1024 px | 1,398,128 | 1500 m | 1/8 |
+| RTX 4070 (above 6 GiB) | 12 × 12 at 170 px | 2048 px | 5,592,432 | 3000 m | 1/4 |
+
+If the driver omits capacity, a recognized Low GPU model selects the smaller
+tier. Other models use the larger tier subject to the pool cap.
+
+Each mesh variant gets its own albedo and surface image pair. Enable **Share
+tree impostors per species** (`shared_tree_impostors`) in graphics settings
+to keep only the first variant's pair per species. Nearby trees retain their
+mesh variants. Temporal antialiasing dithers the handover in both directions.
+
+The pool meter counts both images and every resident mip. The renderer also
+limits atlas memory to the space below 90% of the pool after material arrays
+and the lookup table. Under pressure it drops the largest mip across the
+species until the set fits. If even 256 px images exceed the cap, it releases
+the set and uses the mesh fallback. Mesh LOD policy stays independent.
+Packed chains in CPU memory allow detail to return when the pool grows.
 
 Scene depth uses `GL_DEPTH_COMPONENT32F` with reversed-Z and
 `glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE)`: the 0.1 m near plane maps to 1,

@@ -218,6 +218,13 @@
                                         </select>
                                     </div>
                                     <div class="form-group settings-row">
+                                        <label for="graphics_shared_tree_impostors">Share tree impostors per species<span id="graphics_shared_tree_impostors_session"></span></label>
+                                        <select id="graphics_shared_tree_impostors" data-key="shared_tree_impostors" class="form-control graphics-control">
+                                            <option value="on">On</option>
+                                            <option value="off">Off</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
                                         <label for="graphics_texture_overlay">Texture VRAM overlay<span id="graphics_texture_overlay_session"></span></label>
                                         <select id="graphics_texture_overlay" data-key="texture_overlay" class="form-control graphics-control">
                                             <option value="on">On</option>

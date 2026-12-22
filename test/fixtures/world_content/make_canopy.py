@@ -54,15 +54,14 @@ def export(path, boxes, splits):
         raise ValueError(report["findings"])
 
 
-def reference():
-    # Four octahedral cells per axis. A 5 m orthographic square centred
+def reference(grid=4, tile=128):
+    # A 5 m orthographic square centred
     # two metres above the root, origin lower left, one byte per pixel.
-    tile = 128
-    side = tile * 4
+    side = tile * grid
     alpha = bytearray(side * side)
-    for j in range(4):
-        for i in range(4):
-            x, z = (i - 1.5) / 2, (j - 1.5) / 2
+    for j in range(grid):
+        for i in range(grid):
+            x, z = (2*i + 1 - grid) / grid, (2*j + 1 - grid) / grid
             y = 1 - abs(x) - abs(z)
             if y < 0:
                 x, z = math.copysign(1 - abs(z), x), math.copysign(1 - abs(x), z)
@@ -100,6 +99,8 @@ def main(directory, processor):
             export(source, boxes, splits)
             subprocess.run([processor, source, source.with_suffix(".lmesh")], check=True)
     (directory / "views.alpha").write_bytes(reference())
+    for grid, tile in ((8, 128), (12, 170)):
+        (directory / f"views-{grid}.alpha").write_bytes(reference(grid, tile))
 
 
 if __name__ == "__main__":

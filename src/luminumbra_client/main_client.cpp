@@ -153,6 +153,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/ScentFieldRenderMirror.h" // one-way scent snapshot for the ground decal
 #include "rendering/Shader.h"
 #include "rendering/SnowCoverModel.h" // Render-only snow cover.
+#include "rendering/TreeAtlas.h"
 #include "rendering/TreeImpostorPolicy.h"
 #include "rendering/UploadBudget.h"
 #include "rendering/WeatherRenderBridge.h" // Live weather bridge.
@@ -2849,8 +2850,11 @@ int main(int argc, char* argv[]) {
     render_pipeline_owner = std::make_unique<Luminumbra::Rendering::RenderPipeline>();
     auto& renderPipeline = *render_pipeline_owner;
     renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);
-    renderPipeline.set_texture_memory(inputs.dedicatedVideoMemoryBytes.value_or(0),
-                                      g_app.hardwareInfo.value().nvxMemoryInfoAdvertised);
+    const auto& gpu = g_app.hardwareInfo->recommendation;
+    renderPipeline.set_texture_memory(
+        inputs.dedicatedVideoMemoryBytes.value_or(0),
+        g_app.hardwareInfo->nvxMemoryInfoAdvertised,
+        !gpu.matchedModel.empty() && gpu.reason.gpuCeiling == luminumbra::core::GraphicsPreset::Low);
     // Arm before any world render can advance the far renderer, including loading.
     std::unique_ptr<Measurement::FarBudgetMeasurement> budget_measurement;
     if (!g_app.capture.render_benchmark_path.empty())
@@ -3290,6 +3294,7 @@ int main(int argc, char* argv[]) {
         if (Luminumbra::Rendering::TreeImpostorsRequested(
                 Luminumbra::Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS")) &&
             !renderPipeline.tree_impostor_enabled() &&
+            !renderPipeline.tree_impostor_evicted() &&
             !renderPipeline.tree_impostor_coverage().refused())
             return "Required tree impostor baking failed. Check the client log for the renderer "
                    "error.";
@@ -5825,9 +5830,8 @@ int main(int argc, char* argv[]) {
         // branch.
         if (!g_app.capture.bake_impostor_path.empty() && !g_app.capture.bake_impostor_done) {
             g_app.capture.bake_impostor_done = true;
-            Luminumbra::Rendering::OctaImpostorGrid bakeGrid;
-            bakeGrid.gridResolution = 12;
-            bakeGrid.tileResolution = 384;
+            const auto bakeGrid =
+                Luminumbra::Rendering::TreeAtlasFor(renderPipeline.texture_pool_meter().config).grid;
             const Luminumbra::Rendering::ImpostorBakeResult br =
                 Luminumbra::Rendering::BakeTreeImpostorAtlas(
                     g_app.capture.bake_impostor_path, root_dir.string(), renderPipeline, bakeGrid);
