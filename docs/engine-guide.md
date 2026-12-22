@@ -1329,6 +1329,7 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
 - [Architecture](architecture.md) for dependency boundaries.
 - [Development and testing](development.md) for builds and CI tiers.
 - [Performance measurement](performance.md) for relative regression gates.
+- [1.0 soak bar](v1-soak-bar.md) for multi-hour populated stability thresholds and owner playtest sign-off.
 - [Visual regression](visual-regression.md) for capture evidence.
 - [SHIELD SDF contract](shield/sdf-contract.md) for terrain invariants.
 - [Support and crash reporting](support-and-crash-reporting.md) for the crash report flow, local diagnostic log bundle layout, privacy guarantees, and `1.x` support/EOL policy.
@@ -1754,3 +1755,11 @@ CI never updates these pins.
 ```sh
 python3 -B tools/worldgen_goldens.py build/wg/report.json
 ```
+
+## Release-candidate and 1.0 milestone gate
+
+The 1.0 milestone gate, owner-exception waiver schema, release-candidate cadence
+and blocker rules, deterministic release-notes generator, and patch-release
+dry-run procedure are documented in
+[1.0 release-candidate process and milestone gate](v1-release-candidate-process.md)
+and enforced by `tools/release/v1_milestone_gate.py`.

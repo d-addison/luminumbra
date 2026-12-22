@@ -366,6 +366,10 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py")
     set_tests_properties(SoakDriftCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
     add_test(
+        NAME V1SoakBarContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_v1_soak_bar.py")
+    set_tests_properties(V1SoakBarContract PROPERTIES LABELS "perf;tools" TIMEOUT 30)
+    add_test(
         NAME QualificationPlanPython
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_plan_qualification.py")
@@ -444,6 +448,11 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/security/test_audit_sbom.py")
     set_tests_properties(SecuritySbomAuditContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+        NAME AudioHygieneContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_check_audio_hygiene.py")
+    set_tests_properties(AudioHygieneContract
+        PROPERTIES LABELS "audio;hygiene;tools" TIMEOUT 30)
     add_test(
         NAME RepeatQualificationContract
         COMMAND "${Python3_EXECUTABLE}"
@@ -2477,6 +2486,12 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" ProtectionTests)
     set_tests_properties(ReleaseGatesProtectionContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME V1MilestoneGateContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_v1_milestone_gate.py")
+    set_tests_properties(V1MilestoneGateContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 30)
     add_test(
         NAME CTestHeadroomContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_headroom.py")

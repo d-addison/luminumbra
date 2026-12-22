@@ -962,6 +962,14 @@ target_include_directories(rendering_defaults_test PRIVATE ../src)
 target_link_libraries(rendering_defaults_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
+# GL-free tiered raster reflection and probe fallback model.
+add_executable(raster_reflections_test
+    rendering/raster_reflections_test.cpp
+    ../src/luminumbra_client/rendering/RasterReflections.cpp)
+target_include_directories(raster_reflections_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(raster_reflections_test PRIVATE gtest_main glm::glm)
+luminumbra_configure_first_party_target(raster_reflections_test)
+
 # Render-owned history and reconstruction contracts need no client or graphics device.
 add_executable(motion_history_test
     support/AllocationScope.cpp
@@ -1221,6 +1229,14 @@ add_executable(audio_device_recovery_test
 target_include_directories(audio_device_recovery_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(audio_device_recovery_test PRIVATE gtest_main nlohmann_json)
 luminumbra_configure_first_party_target(audio_device_recovery_test)
+# Deterministic offline/real-time HRTF binaural spatializer (CPU-only, GL-free, no audio device).
+add_executable(hrtf_spatializer_test
+    audio/hrtf_spatializer_test.cpp
+    ../src/luminumbra_client/audio/HrtfSpatializer.cpp
+)
+target_include_directories(hrtf_spatializer_test PRIVATE ../include ../src)
+target_link_libraries(hrtf_spatializer_test PRIVATE gtest_main glm::glm)
+luminumbra_configure_first_party_target(hrtf_spatializer_test)
 
 # world-dressing placement determinism. Compiles the
 # extracted client-side WorldDressing.cpp directly (it depends only on
@@ -1317,6 +1333,15 @@ target_compile_definitions(shadow_cascade_schedule_test PRIVATE
 target_include_directories(shadow_cascade_schedule_test PRIVATE ../src ../src/luminumbra_client ../include)
 target_link_libraries(shadow_cascade_schedule_test PRIVATE gtest_main luminumbra_common glm::glm)
 luminumbra_configure_first_party_target(shadow_cascade_schedule_test)
+
+# GL-free: budgeted local-light shadow atlas allocator and stable selector.
+add_executable(shadow_atlas_budget_test
+    rendering/shadow_atlas_budget_test.cpp
+    ../src/luminumbra_client/rendering/ShadowAtlasBudget.cpp
+)
+target_include_directories(shadow_atlas_budget_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(shadow_atlas_budget_test PRIVATE gtest_main glm::glm)
+luminumbra_configure_first_party_target(shadow_atlas_budget_test)
 
 add_executable(foliage_ground_work_test rendering/foliage_ground_work_test.cpp)
 target_include_directories(foliage_ground_work_test PRIVATE ../src)
@@ -3066,6 +3091,32 @@ target_link_libraries(audio_disabled_test PRIVATE
     glm
 )
 
+# Steady-state callback allocation/lock probe and audio-agnostic simulation digest parity.
+# Runs device-free against ma_backend_null with synthetic temporary fixtures.
+add_executable(audio_determinism_hygiene_test
+    audio/audio_determinism_hygiene_test.cpp
+    support/AllocationScope.cpp
+)
+target_compile_definitions(audio_determinism_hygiene_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(audio_determinism_hygiene_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include
+)
+target_link_libraries(audio_determinism_hygiene_test PRIVATE
+    gtest_main
+    audio_manager_test_support
+    luminumbra_common
+    miniaudio
+    nlohmann_json
+    glm
+)
+luminumbra_configure_first_party_target(audio_determinism_hygiene_test)
+luminumbra_pin_fp_determinism(audio_determinism_hygiene_test)
+
 # Exercise the smoke's manifest reader without linking a renderer or creating a window.
 add_executable(far_horizon_stations_test client/FarHorizonStations_test.cpp
     ../src/luminumbra_client/core/scenarios/FarHorizonStations.cpp)
@@ -3562,6 +3613,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     tree_lod_test
     rendering_defaults_test
     lighting_capabilities_test
+    raster_reflections_test
     motion_history_test
     sky_deck_metrics_test
     sky_band_metrics_test
@@ -3591,6 +3643,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     effect_budgets_quotas_test
     acoustic_material_table_test
     audio_device_recovery_test
+    hrtf_spatializer_test
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).
@@ -3600,6 +3653,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     foliage_surface_slots_test
     foliage_ground_work_test
     shadow_cascade_schedule_test
+    shadow_atlas_budget_test
     foliage_visual_contract_test
     render_view_test
     render_smoke_test
@@ -3660,6 +3714,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     developer_settings_test
     audio_volume_readback_test
     audio_disabled_test
+    audio_determinism_hygiene_test
     capture_scale_test
     capture_size_policy_test
     far_horizon_stations_test
