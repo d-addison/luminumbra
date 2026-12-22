@@ -878,7 +878,8 @@ public:
         pipeline_.m_gpu_timers_suppressed = suppressed_;
     }
 
-    bool draw(const Camera& camera, const Rhi::ParityTargets& targets, Rhi::TargetHandle target) {
+    bool
+    render_to(const Camera& camera, const Rhi::ParityTargets& targets, Rhi::TargetHandle target) {
         const auto fbo = targets.framebuffer(target);
         if (!fbo)
             return false;
@@ -942,7 +943,7 @@ bool RenderPipeline::capture_frame_parity(const Camera& camera,
         if (!b)
             return false;
         ParityDispatch dispatch(*this);
-        if (!dispatch.draw(camera, targets, a) || !dispatch.draw(camera, targets, b) ||
+        if (!dispatch.render_to(camera, targets, a) || !dispatch.render_to(camera, targets, b) ||
             !targets.read_rgba(a, output, pxA) || !targets.read_rgba(b, output, pxB))
             return false;
     }
@@ -1068,11 +1069,11 @@ bool RenderPipeline::capture_upscale_seam_parity(const Camera& camera,
         const bool native = scale(1.0f);
         native_internal_w = m_internal_width;
         native_internal_h = m_internal_height;
-        const bool reduced = native && dispatch.draw(camera, targets, reference) &&
-                             dispatch.draw(camera, targets, scale1) && scale(kReducedScale);
+        const bool reduced = native && dispatch.render_to(camera, targets, reference) &&
+                             dispatch.render_to(camera, targets, scale1) && scale(kReducedScale);
         reduced_internal_w = m_internal_width;
         reduced_internal_h = m_internal_height;
-        const bool captured = reduced && dispatch.draw(camera, targets, scale067) &&
+        const bool captured = reduced && dispatch.render_to(camera, targets, scale067) &&
                               targets.read_rgba(reference, output, px_reference) &&
                               targets.read_rgba(scale1, output, px_scale1) &&
                               targets.read_rgba(scale067, output, px_scale067);
