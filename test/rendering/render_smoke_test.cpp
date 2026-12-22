@@ -14110,8 +14110,17 @@ TEST(RenderSmokeTest, ColdAndWarmCacheFailuresCannotReplaceLiveProgram) {
         ASSERT_TRUE(shader.ValidateLayout(expected));
         EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
         const GLuint live_id = shader.Id();
-        ASSERT_TRUE(WriteLayoutShader(fragment, "not valid glsl"));
+        ASSERT_TRUE(WriteLayoutShader(fragment, LayoutFragment("u_probe", true)));
         EXPECT_FALSE(shader.Reload());
+        EXPECT_NE(shader.Diagnostic().find("TYPE mismatch"), std::string::npos);
+        EXPECT_TRUE(shader.IsValid());
+        EXPECT_EQ(shader.Id(), live_id);
+        ASSERT_TRUE(
+            WriteLayoutShader(fragment, "#version 450 core\nvoid main() { undeclared = 1; }\n"));
+        {
+            const ComputeProgramCacheTest::ScopedExpectedShaderErrors errors;
+            EXPECT_FALSE(shader.Reload());
+        }
         EXPECT_TRUE(shader.IsValid());
         EXPECT_EQ(shader.Id(), live_id);
         ASSERT_TRUE(WriteLayoutShader(fragment, good));
