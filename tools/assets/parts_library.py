@@ -334,6 +334,13 @@ def validate_parts(kit, directory, processor, library=None):
     return profiles
 
 
+def compile_static_lods(kit, directory, manifest, processor, work):
+    """Read back every authored and generated mesh against the reviewed canonical pin."""
+    subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
+                    ROOT / "data/common/physical_materials.json"], check=True)
+    return kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
+
+
 def admit(kit, directory, checker, processor, library_args=None, *, strict=False,
           renderer=None, lod_reports=None):
     manifest = parse_json((directory / MANIFEST).read_bytes())
@@ -374,9 +381,7 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         # level and go through individual compilation and readback below.
         if all(not part["prop"].get("morph", False) for part in manifest["parts"]):
             with tempfile.TemporaryDirectory(dir=directory.parent) as work:
-                subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
-                                ROOT / "data/common/physical_materials.json"], check=True)
-                compiled = kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
+                compiled = compile_static_lods(kit, directory, manifest, processor, work)
                 if renderer is not None:
                     from kit_turntable import compare_lods
                     reports = lod_reports if lod_reports is not None else directory.parent / "lod-reports"

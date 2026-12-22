@@ -1,5 +1,7 @@
 #pragma once
 
+#include "luminumbra_common/fields/SimulatedTraceField.h"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -7,6 +9,8 @@
 #include <cstdint>
 #include <deque>
 #include <glm/glm.hpp>
+#include <limits>
+#include <map>
 #include <set>
 #include <span>
 #include <unordered_map>
@@ -46,10 +50,50 @@ public:
         stamp(at, spill, 0);
     }
 
+    // Bind a server-authoritative or replicated SimulatedTraceField. While non-null,
+    // publish(tick) mirrors its cells under the same dirty_budget instead of local stamps.
+    // Pass nullptr to restore render-only fallback.
+    void bind_simulated(const world::SimulatedTraceField* field) {
+        if (simulated_ == field) {
+            return;
+        }
+        const bool was_simulated = simulated_ != nullptr;
+        simulated_ = field;
+        simulated_dirty_ = field != nullptr;
+        synced_generation_ = 0;
+        next_simulated_expiry_ = std::numeric_limits<std::uint64_t>::max();
+        if (simulated_ != nullptr) {
+            expirations_.clear();
+        } else if (was_simulated) {
+            std::vector<int> stale_indices;
+            for (const auto& [index, cell] : cells_) {
+                if (cell.flags != 0) {
+                    stale_indices.push_back(index);
+                }
+            }
+            std::sort(stale_indices.begin(), stale_indices.end());
+            for (const int index : stale_indices) {
+                auto& cell = cells_.at(index);
+                cell.flags = 0;
+                cell.expires = 0;
+                if (!cell.queued) {
+                    pending_.push_back(index);
+                    cell.queued = true;
+                }
+            }
+        }
+    }
+    [[nodiscard]] const world::SimulatedTraceField* simulated_source() const noexcept {
+        return simulated_;
+    }
+
     // Publish once per frame. Repeated stamps coalesce before admission.
     // The CPU fallback sees only the same cells as the two GPU consumers.
     void publish(std::uint64_t tick) {
         updates_.clear();
+        if (simulated_ != nullptr) {
+            sync_simulated(tick);
+        }
         std::size_t remaining = dirty_budget;
         while (!expirations_.empty() && expirations_.begin()->first <= tick && remaining) {
             --remaining;
@@ -175,11 +219,102 @@ private:
             cells_.erase(index);
     }
 
+    struct DesiredCell {
+        glm::vec2 tag{0};
+        float height = 0.0f;
+        unsigned flags = 0;
+        std::uint64_t stamp_tick = 0;
+        world::TraceCellKey key{};
+    };
+
+    void sync_simulated(std::uint64_t tick) {
+        if (!simulated_) {
+            return;
+        }
+        const std::uint64_t current_gen = simulated_->generation();
+        if (!simulated_dirty_ && current_gen == synced_generation_ &&
+            tick < next_simulated_expiry_) {
+            return;
+        }
+        next_simulated_expiry_ = std::numeric_limits<std::uint64_t>::max();
+        std::map<int, DesiredCell> desired;
+        for (const auto& [key, sim_cell] : simulated_->cells()) {
+            unsigned active_flags = sim_cell.flags;
+            if ((active_flags & scorch) != 0) {
+                if (sim_cell.burn_expiry_tick <= tick) {
+                    active_flags &= ~scorch;
+                } else {
+                    next_simulated_expiry_ =
+                        std::min(next_simulated_expiry_, sim_cell.burn_expiry_tick);
+                }
+            }
+            if (active_flags == 0) {
+                continue;
+            }
+            const glm::vec3 pos(static_cast<float>(key.x) + 0.5f,
+                                static_cast<float>(sim_cell.height_mm) * 0.001f,
+                                static_cast<float>(key.z) + 0.5f);
+            if (!valid(pos)) {
+                continue;
+            }
+            const int index = address(pos);
+            DesiredCell candidate{
+                .tag = tile(pos),
+                .height = pos.y,
+                .flags = active_flags,
+                .stamp_tick = sim_cell.last_stamp_tick,
+                .key = key,
+            };
+            const auto existing = desired.find(index);
+            if (existing == desired.end() || candidate.stamp_tick > existing->second.stamp_tick ||
+                (candidate.stamp_tick == existing->second.stamp_tick &&
+                 existing->second.key < candidate.key)) {
+                desired[index] = candidate;
+            }
+        }
+
+        std::vector<int> stale_indices;
+        for (const auto& [index, cell] : cells_) {
+            if (!desired.contains(index) && cell.flags != 0) {
+                stale_indices.push_back(index);
+            }
+        }
+        std::sort(stale_indices.begin(), stale_indices.end());
+        for (const int index : stale_indices) {
+            auto& cell = cells_.at(index);
+            cell.flags = 0;
+            cell.expires = 0;
+            if (!cell.queued) {
+                pending_.push_back(index);
+                cell.queued = true;
+            }
+        }
+        for (const auto& [index, want] : desired) {
+            auto& cell = cells_[index];
+            if (cell.tag != want.tag || cell.height != want.height || cell.flags != want.flags) {
+                cell.tag = want.tag;
+                cell.height = want.height;
+                cell.flags = want.flags;
+                cell.expires = 0;
+                if (!cell.queued) {
+                    pending_.push_back(index);
+                    cell.queued = true;
+                }
+            }
+        }
+        synced_generation_ = current_gen;
+        simulated_dirty_ = false;
+    }
+
     std::unordered_map<int, Cell> cells_;
     std::deque<int> pending_;
     std::set<std::pair<std::uint64_t, int>> expirations_;
     std::vector<Update> updates_;
     std::size_t active_cells_ = 0;
+    const world::SimulatedTraceField* simulated_ = nullptr;
+    std::uint64_t synced_generation_ = 0;
+    std::uint64_t next_simulated_expiry_ = std::numeric_limits<std::uint64_t>::max();
+    bool simulated_dirty_ = false;
 };
 
 } // namespace Luminumbra::Rendering

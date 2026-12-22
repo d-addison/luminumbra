@@ -74,6 +74,7 @@ PYTHON_TESTS = (
     "test/rendering/test_upload_budget_wiring.py",
     "test/rendering/test_cave_flourish_world_reset_contract.py",
     "test/rendering/test_gl_name_scan_wiring.py",
+    "test/rendering/test_lighting_adr.py",
     "tools/ci/test_ci_paths.py",
     "tools/ci/test_ratchet.py",
     "tools/ci/test_check_literal_arrays.py",
@@ -114,6 +115,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_acceptance_matrix.py",
     "tools/ci/test_check_v03_receipt.py",
     "tools/ci/test_check_docs.py",
+    "tools/ci/test_support_flow_contract.py",
     "tools/ci/test_check_client_hidden_window.py",
     "tools/ci/test_check_workflow_trusted_checkout.py",
     "tools/ci/test_changed_tus.py",
@@ -165,6 +167,7 @@ PYTHON_TESTS = (
     "tools/perf/test_run_shader_cache_identity.py",
     "tools/perf/test_check_residency.py",
     "tools/perf/test_check_soak_drift.py",
+    "tools/perf/test_v1_soak_bar.py",
     "tools/perf/test_fixture_hash.py",
     "tools/perf/test_foliage_evidence.py",
     "tools/perf/test_far_world_report.py",
@@ -172,6 +175,7 @@ PYTHON_TESTS = (
     "tools/perf/test_perf.py",
     "tools/perf/test_plan_qualification.py",
     "tools/perf/test_prepare_server_comparison.py",
+    "tools/perf/test_reference_workloads.py",
     "tools/perf/test_regional_admission_report.py",
     "tools/perf/test_render_budget.py",
     "tools/perf/test_render_contract.py",
@@ -198,15 +202,23 @@ PYTHON_TESTS = (
     "tools/release/test_native_smoke.py",
     "tools/release/test_check_binary_identity.py",
     "tools/release/test_validate_release_gates.py",
+    "tools/security/test_audit_sbom.py",
+    "tools/release/test_v1_milestone_gate.py",
     "tools/assets/test_acquire.py",
     "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
+    "tools/audio/test_loudness_spectral_reference.py",
+    "tools/audio/test_validate_acoustic_materials.py",
+    "tools/audio/test_check_audio_hygiene.py",
+    "tools/audio/test_validate_audio_pack.py",
+    "tools/ui/test_l10n_a11y.py",
     "tools/persistence/test_save_receipt.py",
     "tools/persistence/test_recovery_durability_evidence.py",
     "tools/persistence/test_powerloss_model.py",
     "tools/persistence/test_recovery_cell_validator.py",
     "tools/persistence/test_recovery_qualification_runner.py",
     "tools/rendering/acceptance/test_scene_matrix.py",
+    "tools/rendering/acceptance/test_lighting_baseline.py",
     "tools/ci/test_vendor_hermetic.py",
     "test/static_preview/test_runtime_closure.py",
     "test/static_preview/test_shader_install_closure.py",
@@ -257,6 +269,7 @@ PYTHON_MODULES = {
     "tools/perf/check_residency.py", "tools/perf/check_sim_budgets.py",
     "tools/perf/check_gpu_pass_timing.py",
     "tools/perf/check_soak_drift.py",
+    "tools/perf/v1_soak_bar.py",
     "tools/perf/check_shader_cache_evidence.py",
     "tools/perf/check_shader_cache_identity.py",
     "tools/perf/compare_runtime_boot.py",
@@ -271,6 +284,7 @@ PYTHON_MODULES = {
     "tools/perf/far_budget.py", "tools/perf/run_far_budget.py",
     "tools/perf/fixture_paths.py",
     "tools/perf/capture_identity.py",
+    "tools/perf/reference_workloads.py",
     "tools/perf/regional_admission_report.py",
     "tools/perf/far_world_report.py",
     "tools/gates/far_ladder_oracle.py",
@@ -283,14 +297,22 @@ PYTHON_MODULES = {
     "tools/release/native_smoke.py",
     "tools/release/check_binary_identity.py",
     "tools/release/resolve_release_target.py",
+    "tools/security/audit_sbom.py",
+    "tools/release/v1_milestone_gate.py",
     "tools/assets/acquire.py",
     "tools/assets/validate_prop_container.py",
-    "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
+    "tools/audio/bank_validate.py", "tools/audio/validate_acoustic_materials.py",
+    "tools/audio/loudness_spectral_reference.py",
+    "tools/audio/check_audio_hygiene.py",
+    "tools/audio/validate_audio_pack.py",
+    "tools/ui/check_l10n_a11y.py",
+    "tools/persistence/save_receipt.py",
     "tools/persistence/recovery_durability_evidence.py",
     "tools/persistence/powerloss_model.py",
     "tools/persistence/recovery_cell_validator.py",
     "tools/persistence/recovery_qualification_runner.py",
     "tools/rendering/acceptance/scene_matrix.py",
+    "tools/rendering/acceptance/lighting_baseline.py",
 }
 # blender-authoring.yml covers these explicit files on Linux and Windows.
 # The service implementation, package/launch scripts and prefab fixture stay on
@@ -398,6 +420,7 @@ CI_ENTRYPOINTS = (
         "tools/gates/check-temporal-capture.py",
         "tools/gates/check-diagnostic-capture.py",
         "tools/assets/acquire.py", "tools/blender/authoring/probes/run.py",
+        "tools/ui/check_l10n_a11y.py",
         "tools/assets/test_kit_lod_visual.py",
         "tools/gates/shader-scenes.py",
         "tools/check_runtime_data_manifest.py", "tools/check_sdf_contract_doc.py",
@@ -418,6 +441,7 @@ CI_ENTRYPOINTS = (
         "tools/release/native_smoke.py",
         "tools/release/check_binary_identity.py",
         "tools/release/resolve_release_target.py",
+        "tools/release/v1_milestone_gate.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
        if "/tests/" in path or "/extension_tests/" in path or "/test_" in path}
@@ -489,6 +513,7 @@ NATIVE_PYTHON_INPUTS = frozenset({
     "tools/assets/acquire.py", "tools/check_runtime_data_manifest.py", "tools/blender/validate_glb.py",
     "test/fixtures/fracture/make_fracture_fixture.py", "test/tools/check_audio_shutdown_contract.py",
     "tools/assets/matlib.py", "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
+    "tools/ui/check_l10n_a11y.py",
 })
 SERVER_PERF_PYTHON_PREFIXES = ("tools/perf/", "tools/persistence/")
 
@@ -525,7 +550,7 @@ def needs_python(path: str) -> bool:
                                                          ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".cmake"}
                            or PurePosixPath(path).name == "CMakeLists.txt"))
     return (source_ratchet or path.endswith(".py") or path.startswith(CI_PREFIXES) or path in RMLUI_CALLER_INPUTS
-            or path in {"vendor/CMakeLists.txt",
+            or path in {"vendor/CMakeLists.txt", "docs/lighting-adr.md",
                         "res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
                         "res/shaders/water.frag",
                         "src/luminumbra_common/world/MarchingCubes.cpp",
@@ -537,8 +562,11 @@ def needs_python(path: str) -> bool:
                         "src/luminumbra_client/rendering/passes/WaterPass.h"}
             or path == "tools/gates/baselines/diagnostic-rois.json"
             or path == "tools/perf/fixtures/regional-admission-workloads.json"
+            or path == "tools/perf/qualification/reference-workloads.v1.json"
+            or path == "docs/schemas/reference-workloads.v1.schema.json"
             or path == "test/fixtures/world_content/placements.json"
             or path == "tools/rendering/acceptance/world_content_routes.v1.json"
+            or path == "tools/rendering/acceptance/lighting_baseline_scenes.json"
             or path == "vendor/rmlui/rmlui-6.1-source.json"
             or path == "cmake/rmlui_source.cmake" or path.startswith("cmake/patches/rmlui-"))
 

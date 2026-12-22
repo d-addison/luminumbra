@@ -1,0 +1,6 @@
+{
+  "schema": "luminumbra.mod.manifest.v1",
+  "id": "luminumbra.synthetic_audio_pack",
+  "version": "1.0.0",
+  "tier": "client_cosmetic"
+}

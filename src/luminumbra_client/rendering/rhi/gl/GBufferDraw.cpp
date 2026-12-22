@@ -3,6 +3,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../GBuffer.h"
 #include "../../ImpostorBake.h"
+#include "../../InstanceCulling.h"
 #include "../../Mesh.h"
 #include "../../PassShaderLayouts.h"
 #include "../../RenderContext.h"
@@ -11,6 +12,8 @@
 #include "../../passes/StaticDrawPass.h"
 #include "../DrawResources.h"
 #include "../Program.h"
+#include "../SceneDraw.h"
+#include "Compute.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
 #include "core/Log.h"
@@ -18,6 +21,8 @@
 #include <algorithm>
 #include <array>
 #include <glad/glad.h>
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -559,7 +564,85 @@ struct BatchLocations {
     bool valid_surface;
 };
 
+// The GL loader targets core 4.5. Resolve the optional count entry point
+// once per instance stream, never across context recreation.
+using DrawCount = void(GLAPIENTRY*)(GLenum, GLenum, const void*, GLintptr, GLsizei, GLsizei);
+
+DrawCount resolve_draw_count() {
+    if (!glfwGetCurrentContext())
+        return nullptr;
+    if (glfwExtensionSupported("GL_ARB_indirect_parameters") == GLFW_TRUE) {
+        if (auto proc = glfwGetProcAddress("glMultiDrawElementsIndirectCountARB"))
+            return reinterpret_cast<DrawCount>(proc);
+    }
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    if (major > 4 || (major == 4 && minor >= 6))
+        return reinterpret_cast<DrawCount>(glfwGetProcAddress("glMultiDrawElementsIndirectCount"));
+    return nullptr;
+}
+
+struct IndirectStreams {
+    GLuint items = 0, commands = 0, counts = 0;
+
+    bool resolve(const InstanceIndirect& args) {
+        if (!args.instances || args.instances > kStaticInstanceCapacity || !args.capacity ||
+            args.capacity > args.instances || args.first + args.capacity < args.first ||
+            args.first + args.capacity > kStaticPropLodCount * args.instances ||
+            args.bin >= kStaticPropLodCount * args.instances)
+            return false;
+        items = Gl::transitioned_buffer(args.items,
+                                        BufferUsage::Vertex,
+                                        NextUse::Vertex,
+                                        args.instances * sizeof(CullInstance));
+        commands = Gl::transitioned_buffer(args.commands,
+                                           BufferUsage::Indirect,
+                                           NextUse::Indirect,
+                                           (args.first + args.capacity) * sizeof(IndexedRange));
+        counts = Gl::transitioned_buffer(args.counts,
+                                         BufferUsage::Indirect,
+                                         NextUse::Indirect,
+                                         sizeof(CullCounters) + (args.bin + 1) * sizeof(u32));
+        return items && commands && counts;
+    }
+
+    void submit(const InstanceIndirect& args, DrawCount counted) const {
+        constexpr GLenum parameter = 0x80EE;
+        constexpr GLenum parameter_binding = 0x80EF;
+        const auto* offset = reinterpret_cast<const void*>(args.first * sizeof(IndexedRange));
+        const auto limit = static_cast<GLsizei>(args.capacity);
+        GLint saved = 0;
+        glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &saved);
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, commands);
+        if (counted) {
+            GLint old = 0;
+            glGetIntegerv(parameter_binding, &old);
+            glBindBuffer(parameter, counts);
+            const auto counter =
+                static_cast<GLintptr>(sizeof(CullCounters) + args.bin * sizeof(u32));
+            AttributedGl::Submit(counted,
+                                 GLenum{GL_TRIANGLES},
+                                 GLenum{GL_UNSIGNED_INT},
+                                 offset,
+                                 counter,
+                                 limit,
+                                 GLsizei{0});
+            glBindBuffer(parameter, static_cast<GLuint>(old));
+        } else {
+            AttributedGl::Submit(glMultiDrawElementsIndirect,
+                                 GLenum{GL_TRIANGLES},
+                                 GLenum{GL_UNSIGNED_INT},
+                                 offset,
+                                 limit,
+                                 GLsizei{0});
+        }
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, static_cast<GLuint>(saved));
+    }
+};
+
 struct InstanceStorage {
+    DrawCount counted = resolve_draw_count();
     GLuint matrices = 0, surfaces = 0, quads = 0, vao = 0;
     mutable PassParameterCache<ProgramHandle, BatchLocations> locations;
     mutable ResourceTable caster_images;
@@ -745,10 +828,15 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     const auto* storage = instance_streams().find(batch.streams);
     const auto mesh = Resources::mesh_names(batch.geometry);
     const auto* texture = draw.texture;
+    IndirectStreams indirect;
+    if (draw.indirect &&
+        (draw.split_ids || !batch.matrices.empty() || !indirect.resolve(*draw.indirect)))
+        return false;
     if (!storage || pipeline.producer != GBufferProducer::Static || !bound_target(pipeline.stage) ||
         !active_program(pipeline.program) || !valid_layout(pipeline) ||
-        !valid_instances(batch, mesh) || batch.matrices.size() != draw.surfaces.size() ||
-        (draw.split_ids && !pipeline.diagnostic))
+        !(draw.indirect ? Gl::valid_static_mesh(mesh, batch.indices)
+                        : valid_instances(batch, mesh)) ||
+        batch.matrices.size() != draw.surfaces.size() || (draw.split_ids && !pipeline.diagnostic))
         return false;
     const auto& samples = pipeline.stage.samples;
     const auto& models = pipeline.models;
@@ -831,40 +919,41 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         }
     }
     set_cull(draw.cull);
-    for (std::size_t offset = 0; offset < batch.matrices.size();
-         offset += kStaticInstanceCapacity) {
-        const auto count = std::min(kStaticInstanceCapacity, batch.matrices.size() - offset);
+    const std::size_t total = draw.indirect ? draw.indirect->instances : batch.matrices.size();
+    for (std::size_t offset = 0; offset < total; offset += kStaticInstanceCapacity) {
+        const auto count = std::min(kStaticInstanceCapacity, total - offset);
         glBindVertexArray(mesh.vao);
         PreserveReplayObject(ReplayObjectKind::VertexArray, mesh.vao);
-        upload(storage->matrices, batch.matrices.subspan(offset, count));
-        columns(3, 4, sizeof(Mat4));
-        upload(storage->surfaces, draw.surfaces.subspan(offset, count));
-        glEnableVertexAttribArray(7);
-        glVertexAttribPointer(7, 3, GL_FLOAT, GL_FALSE, sizeof(StaticInstanceSurface), nullptr);
-        glVertexAttribDivisor(7, 1);
-        glEnableVertexAttribArray(9);
-        glVertexAttribPointer(
-            9,
-            3,
-            GL_FLOAT,
-            GL_FALSE,
-            sizeof(StaticInstanceSurface),
-            reinterpret_cast<const void*>(offsetof(StaticInstanceSurface, variation)));
-        glVertexAttribDivisor(9, 1);
-        const auto story_attribute = [](GLuint attr_location, std::size_t field_offset) {
-            glEnableVertexAttribArray(attr_location);
-            glVertexAttribPointer(attr_location,
+        GLsizei stride = sizeof(StaticInstanceSurface);
+        std::size_t base = 0;
+        if (draw.indirect) {
+            glBindBuffer(GL_ARRAY_BUFFER, indirect.items);
+            stride = sizeof(CullInstance);
+            columns(3, 4, stride);
+            base = offsetof(CullInstance, surface);
+        } else {
+            upload(storage->matrices, batch.matrices.subspan(offset, count));
+            columns(3, 4, sizeof(Mat4));
+            upload(storage->surfaces, draw.surfaces.subspan(offset, count));
+        }
+        const auto attribute = [&](GLuint location, GLenum type, std::size_t field) {
+            glEnableVertexAttribArray(location);
+            glVertexAttribPointer(location,
                                   3,
-                                  GL_UNSIGNED_BYTE,
-                                  GL_TRUE,
-                                  sizeof(StaticInstanceSurface),
-                                  reinterpret_cast<const void*>(field_offset));
-            glVertexAttribDivisor(attr_location, 1);
+                                  type,
+                                  type == GL_FLOAT ? GL_FALSE : GL_TRUE,
+                                  stride,
+                                  reinterpret_cast<const void*>(base + field));
+            glVertexAttribDivisor(location, 1);
         };
+        attribute(7, GL_FLOAT, 0);
+        attribute(9, GL_FLOAT, offsetof(StaticInstanceSurface, variation));
         constexpr auto story = offsetof(StaticInstanceSurface, story);
-        story_attribute(10, story);
-        story_attribute(11, story + offsetof(Props::StoryState, flood_line));
-        if (draw.split_ids) {
+        attribute(10, GL_UNSIGNED_BYTE, story);
+        attribute(11, GL_UNSIGNED_BYTE, story + offsetof(Props::StoryState, flood_line));
+        if (draw.indirect) {
+            indirect.submit(*draw.indirect, storage->counted);
+        } else if (draw.split_ids) {
             for (GLuint instance = 0; instance < count; ++instance) {
                 draw.identity(pipeline.program);
                 AttributedGl::Submit(glDrawElementsInstancedBaseInstance,

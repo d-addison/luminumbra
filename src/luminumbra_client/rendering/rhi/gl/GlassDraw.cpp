@@ -199,6 +199,7 @@ void draw_runtime_glass(std::span<const RuntimeGlassBatch> batches, ProgramHandl
     for (const auto& batch : batches) {
         const auto& material = batch.material;
         const auto& optics = batch.optics;
+        set_uniform(program, "u_lodFade", batch.fade);
         set_uniform(program, "u_baseFactor", glm::make_vec4(material.base_color.data()));
         set_uniform(program,
                     "u_emissiveFactor",
@@ -446,6 +447,7 @@ bool Gl::draw_glass(const GlassAccum& draw) {
     bind_program(program);
     set_uniform(program, "u_mesh", false);
     set_uniform(program, "u_runtimeMesh", false);
+    set_uniform(program, "u_lodFade", 0);
     set_uniform(program, "u_view", draw.view);
     set_uniform(program, "u_projection", draw.projection);
     glActiveTexture(GL_TEXTURE0);

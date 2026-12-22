@@ -387,6 +387,27 @@ void RenderResourceRegistry::destroy_all_owned() {
 }
 
 namespace Rhi::Gl {
+u32 available_video_memory_kib() {
+    // GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, queried once at startup.
+    GLint kib = 0;
+    glGetIntegerv(0x9049, &kib);
+    return glGetError() == GL_NO_ERROR && kib > 0 ? static_cast<u32>(kib) : 0;
+}
+
+void clear_array_level(int level, u32 format) {
+    // Redefining a mutable base does not retire levels above the new 1x1 tail.
+    glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                 level,
+                 static_cast<GLint>(format),
+                 0,
+                 0,
+                 0,
+                 0,
+                 GL_RGBA,
+                 GL_UNSIGNED_BYTE,
+                 nullptr);
+}
+
 float query_max_texture_anisotropy(float cap) {
     GLfloat anisotropy = 1.0f;
     glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &anisotropy);

@@ -29,7 +29,7 @@ enum class EcotopePass : std::uint8_t {
 struct EcotopeSample {
     std::uint8_t biome = kNoBiome;
     std::array<std::uint8_t, 8> weights{};
-    std::string culture;
+    std::string culture; // External filter only when the biome table has no culture bindings.
 };
 
 // Sample the frozen biome, culture and ecotope weights at the centre of a 2 m square.

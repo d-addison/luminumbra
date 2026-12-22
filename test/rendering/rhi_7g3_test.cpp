@@ -1,3 +1,4 @@
+#include "../support/UniqueTempPath.h"
 #include "canopy_fixture.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "rendering/FarLodSystem.h"
@@ -8,8 +9,12 @@
 #include "rendering/rhi/gl/Resources.h"
 #include "rhi_7g_fixture.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <nlohmann/json.hpp>
 
 namespace {
 using namespace Luminumbra;
@@ -28,6 +33,8 @@ struct BatchProbe {
     unsigned draws = 0, instances = 0, quads = 0;
     float canopy_wind;
     bool shadow;
+    GLsizei onlyIndices = 0;
+    float untexturedWind = .85f;
 
     void
     stream(GLuint attribute, unsigned base, unsigned count, unsigned stride, const char* name) {
@@ -58,7 +65,7 @@ struct BatchProbe {
         const auto sampler = shadow ? "u_albedoLayer" : "u_skinnedAlbedoLayer";
         glGetUniformiv(program, glGetUniformLocation(program, sampler), &layer);
         glGetUniformfv(program, glGetUniformLocation(program, "u_windStrength"), &wind);
-        EXPECT_EQ(wind, layer == -1 ? .85f : canopy_wind);
+        EXPECT_EQ(wind, layer == -1 ? untexturedWind : canopy_wind);
         const auto n = static_cast<unsigned>(count);
         stream(3, base, n, sizeof(glm::mat4), "mat4");
         if (!shadow) {
@@ -81,7 +88,8 @@ struct BatchProbe {
     }
     static void APIENTRY batch(GLenum m, GLsizei n, GLenum t, const void* offset, GLsizei count) {
         active->mesh(count, 0);
-        active->indexed(m, n, t, offset, count);
+        if (!active->onlyIndices || n == active->onlyIndices)
+            active->indexed(m, n, t, offset, count);
     }
     static void APIENTRY
     item(GLenum m, GLsizei n, GLenum t, const void* offset, GLsizei count, GLuint base) {
@@ -305,6 +313,7 @@ struct Forest : DeferredScene {
             shadow.execute(ctx, in, ShadowPass::CallerState::QueryExternal());
         EXPECT_EQ(callbacks, 2u);
         EXPECT_EQ(probe.draws, 8u);
+        EXPECT_EQ(probe.instances, 16u);
         draws += probe.draws;
         std::vector<float> values(side * side * ShadowMap::CASCADE_COUNT);
         glGetTextureImage(shadow.shadow_map().depth_texture_array,
@@ -328,6 +337,156 @@ struct Forest : DeferredScene {
         return values;
     }
 };
+
+// A quad and an oversized triangle both cover the whole viewport. Isolate
+// each real draw in turn so depth rejection cannot conceal overlapping masks.
+void CheckPropFade(bool hero) {
+    luminumbra_shieldrt::HiddenGlContext context("lod-fade");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture capture(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                          luminumbra_shieldrt::GlString(GL_VERSION));
+    TestSupport::ScopedTempFile file("lod-fade-", ".lmesh");
+    DeferredScene scene(capture);
+    scene.pass.init_skinned_mesh(scene.input.root_path);
+    scene.resize(1);
+    scene.input.root_path = file.Path().parent_path();
+    scene.camera.Position = {0, 0, 2};
+    scene.select(FarWorldMode::Legacy);
+    const auto id = scene.entities.create();
+    scene.entities.emplace<Components::TransformComponent>(id);
+    auto& mesh = scene.entities.emplace<Components::StaticMeshComponent>(id);
+    mesh.meshPath = "panel.lmesh";
+    mesh.materialId = 17;
+    nlohmann::json doc{{"schema", "luminumbra.kit_lods.v1"}};
+    auto& rows = doc["parts"]["panel"];
+    for (int level = 0; level < kStaticPropLodCount; ++level) {
+        const auto name = LodMeshPath(mesh.meshPath, level);
+        rows.push_back({{"level", level}, {"mesh", name}});
+        if (level > 1)
+            continue;
+        const auto vertices = std::to_array<Vertex>({{{-16, -8, 0}, {0, 0, 1}, {0, 0}},
+                                                     {{16, -8, 0}, {0, 0, 1}, {1, 0}},
+                                                     {{0, 16, 0}, {0, 0, 1}, {.5f, 1}},
+                                                     {{-16, 16, 0}, {0, 0, 1}, {0, 1}}});
+        const auto indices = std::to_array<std::uint32_t>({0, 1, 2, 0, 2, 3});
+        const auto header = std::to_array<std::uint32_t>({0x48534d4c, 4, level ? 3u : 6u});
+        const auto sphere = std::to_array<float>({0, 0, 0, 24});
+        std::ofstream output(scene.input.root_path / name, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
+        output.write(reinterpret_cast<const char*>(sphere.data()), sizeof(sphere));
+        output.write(reinterpret_cast<const char*>(vertices.data()), sizeof(vertices));
+        output.write(reinterpret_cast<const char*>(indices.data()),
+                     static_cast<std::streamsize>(header.back() * sizeof(indices.front())));
+        output.close();
+        ASSERT_TRUE(output.good());
+    }
+    rows.front()["detail_tier"] = hero ? "hero" : "default";
+    rows.at(1)["max_deviation_m"] = .25f;
+    std::ofstream(scene.input.root_path / "kit.lods.json") << doc;
+    for (int i = 0; i < kStaticPropLodCount; ++i) {
+        if (!scene.pass
+                 .prepare_meshes(scene.entities, scene.input.root_path, UploadPresentation::Settled)
+                 .pending)
+            break;
+    }
+    ASSERT_TRUE(scene.pass.cached_mesh(mesh.meshPath));
+    ASSERT_TRUE(scene.pass.cached_mesh(LodMeshPath(mesh.meshPath, 1)));
+    unsigned serial = 0;
+    const auto render = [&](float focal, GLsizei indices, unsigned expected, bool frozen) {
+        const auto label = "level_" + std::to_string(++serial);
+        scene.ctx.lod_view.focalPixels = focal;
+        scene.ctx.frozen_replay = frozen;
+        BatchProbe probe(capture, label, 0.f);
+        probe.untexturedWind = 0.f;
+        probe.onlyIndices = indices;
+        const auto stats = scene.pass.execute_external(scene.ctx, scene.entities, scene.input);
+        EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+        EXPECT_EQ(probe.instances, expected);
+        EXPECT_EQ(probe.draws, expected);
+        EXPECT_EQ(stats.static_prop_draws, expected);
+        EXPECT_EQ(stats.static_prop_triangles, expected == 2 ? 3u : indices == 6 ? 2u : 1u);
+        return scene.record(label).depth;
+    };
+    const auto covered = [](float z) {
+        return z > 0;
+    };
+    scene.ctx.temporal_resolve = true;
+    EXPECT_TRUE(std::ranges::all_of(render(32, 6, 1, false), covered));
+    if (!hero) {
+        EXPECT_TRUE(std::ranges::all_of(render(1, 3, 1, false), covered));
+        EXPECT_TRUE(std::ranges::all_of(render(32, 6, 1, false), covered));
+        scene.ctx.lod_crossfade_all = true;
+    }
+    for (int step = 1; step < LodFade::steps; ++step) {
+        SCOPED_TRACE(step);
+        const auto fine = render(1, 6, 2, false);
+        const auto coarse = render(1, 3, 2, true);
+        ASSERT_EQ(fine.size(), coarse.size());
+        ASSERT_FALSE(fine.empty());
+        std::size_t incoming = 0;
+        for (std::size_t i = 0; i < fine.size(); ++i) {
+            ASSERT_NE(covered(fine[i]), covered(coarse[i])) << i;
+            incoming += covered(coarse[i]);
+        }
+        EXPECT_EQ(incoming * LodFade::steps, fine.size() * static_cast<std::size_t>(step));
+    }
+    EXPECT_TRUE(std::ranges::all_of(render(1, 3, 1, false), covered));
+    scene.ctx.temporal_resolve = false;
+    EXPECT_TRUE(std::ranges::all_of(render(32, 6, 1, false), covered));
+    EXPECT_TRUE(std::ranges::all_of(render(1, 3, 1, false), covered));
+}
+
+TEST(LodCrossfade, HeroPartitionsEveryPixelOnlyWithTemporalResolve) {
+    CheckPropFade(true);
+}
+
+TEST(LodCrossfade, OrdinaryPropRequiresOptInAndTemporalResolve) {
+    CheckPropFade(false);
+}
+
+TEST(LodCrossfade, AtlasHandoverKeepsOneShadowLevelPerPart) {
+    luminumbra_shieldrt::HiddenGlContext context("atlas-fade");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture capture(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                          luminumbra_shieldrt::GlString(GL_VERSION));
+    Forest scene(capture);
+    ASSERT_TRUE(scene.atlas.drawable()) << scene.atlas.error;
+    scene.resize(1);
+    scene.ctx.temporal_resolve = true;
+    scene.frame("near", 7, false);
+    // Reduce projected error while keeping both trees inside the caster radius.
+    scene.ctx.lod_view.focalPixels = 100;
+    {
+        BatchProbe probe(capture, "handover", scene.tree->windStrength);
+        const auto stats = scene.pass.execute_external(scene.ctx, scene.entities, scene.input);
+        EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+        EXPECT_EQ(probe.instances, 8u);
+        EXPECT_EQ(probe.quads, 2u);
+        EXPECT_EQ(stats.static_prop_draws, probe.draws);
+        // Each tree contributes its near mesh, the atlas and a separate leaf card.
+        const auto& triangles = scene.tree->triangles;
+        EXPECT_EQ(stats.static_prop_triangles, 2 * (triangles.front() + triangles.back() + 2));
+    }
+    // The real depth pass checks eight instances per cascade and nonempty depth.
+    scene.casters("handover_shadow", false);
+    scene.ctx.lod_view.focalPixels = 0;
+    {
+        BatchProbe probe(capture, "return", scene.tree->windStrength);
+        const auto stats = scene.pass.execute_external(scene.ctx, scene.entities, scene.input);
+        EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+        EXPECT_EQ(probe.instances, 8u);
+        EXPECT_EQ(probe.quads, 2u);
+    }
+    scene.frame("settled", 7, false);
+    scene.ctx.temporal_resolve = false;
+    scene.ctx.lod_view.focalPixels = 100;
+    BatchProbe probe(capture, "hard_switch", scene.tree->windStrength);
+    const auto stats = scene.pass.execute_external(scene.ctx, scene.entities, scene.input);
+    EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+    EXPECT_EQ(probe.instances, 2u);
+    EXPECT_EQ(probe.quads, 2u);
+    EXPECT_EQ(stats.static_prop_triangles, 8u);
+}
 
 TEST(RhiMigration, InstanceTintLodAndCaster) {
     luminumbra_shieldrt::HiddenGlContext context("static-casters");

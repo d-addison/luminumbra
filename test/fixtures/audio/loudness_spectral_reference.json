@@ -1,0 +1,164 @@
+{
+  "schema": "luminumbra.audio.loudness_spectral_reference.v1",
+  "review_reason": "initial committed baseline",
+  "sample_rate_hz": 48000,
+  "channels": 2,
+  "duration_seconds": 2.4,
+  "fixed_seed": "0x4C554D415544494F",
+  "methodology": {
+    "loudness": "ITU-R BS.1770-4 K-weighting at 48 kHz with 400 ms / 100 ms sliding blocks, -70 LUFS absolute gate, -10 LU relative gate.",
+    "lra": "P95 - P10 of gated 400 ms block loudness (-70 LUFS absolute gate, -20 LU relative gate).",
+    "spectral_bands": "2nd-order Butterworth crossover: low (<250 Hz), mid (250-4000 Hz), high (>4000 Hz) mean-square dBFS.",
+    "peak": "Sample peak max(|s|) in dBFS across stereo output."
+  },
+  "tolerances": {
+    "integrated_lufs": 0.25,
+    "short_term_lra_lu": 0.25,
+    "band_low_db": 0.25,
+    "band_mid_db": 0.25,
+    "band_high_db": 0.25,
+    "sample_peak_dbfs": 0.25
+  },
+  "negative_control_deltas": {
+    "reverb_wet": {
+      "scenario": "cave",
+      "delta": 0.25
+    },
+    "bus_gain": {
+      "scenario": "open",
+      "delta": -0.25
+    },
+    "filter_cutoff_hz": {
+      "scenario": "indoor",
+      "delta": 2700.0
+    }
+  },
+  "scenarios": {
+    "cave": {
+      "reverb_wet": 0.6,
+      "reverb_dry": 0.4,
+      "reverb_decay_s": 2.5,
+      "filter_cutoff_hz": 1400.0,
+      "ambient_bus_gain": 1.0,
+      "sfx_bus_gain": 1.0,
+      "metrics": {
+        "integrated_lufs": -24.5004,
+        "short_term_lra_lu": 0.5456,
+        "band_low_db": -25.6016,
+        "band_mid_db": -30.9046,
+        "band_high_db": -51.5452,
+        "sample_peak_dbfs": -12.9253
+      }
+    },
+    "forest": {
+      "reverb_wet": 0.2,
+      "reverb_dry": 0.8,
+      "reverb_decay_s": 0.8,
+      "filter_cutoff_hz": 3200.0,
+      "ambient_bus_gain": 1.0,
+      "sfx_bus_gain": 1.0,
+      "metrics": {
+        "integrated_lufs": -23.9948,
+        "short_term_lra_lu": 2.4379,
+        "band_low_db": -29.1634,
+        "band_mid_db": -27.8379,
+        "band_high_db": -43.6075,
+        "sample_peak_dbfs": -12.4871
+      }
+    },
+    "open": {
+      "reverb_wet": 0.1,
+      "reverb_dry": 0.9,
+      "reverb_decay_s": 0.3,
+      "filter_cutoff_hz": 6500.0,
+      "ambient_bus_gain": 1.0,
+      "sfx_bus_gain": 1.0,
+      "metrics": {
+        "integrated_lufs": -22.9439,
+        "short_term_lra_lu": 0.2576,
+        "band_low_db": -27.6425,
+        "band_mid_db": -29.2507,
+        "band_high_db": -36.1109,
+        "sample_peak_dbfs": -12.3344
+      }
+    },
+    "indoor": {
+      "reverb_wet": 0.3,
+      "reverb_dry": 0.7,
+      "reverb_decay_s": 1.0,
+      "filter_cutoff_hz": 900.0,
+      "ambient_bus_gain": 1.0,
+      "sfx_bus_gain": 1.0,
+      "metrics": {
+        "integrated_lufs": -28.074,
+        "short_term_lra_lu": 0.3652,
+        "band_low_db": -28.3502,
+        "band_mid_db": -35.4054,
+        "band_high_db": -60.9047,
+        "sample_peak_dbfs": -16.0509
+      }
+    },
+    "rain_to_storm": {
+      "reverb_wet": 0.1,
+      "reverb_dry": 0.9,
+      "reverb_decay_s": 0.3,
+      "filter_cutoff_hz": 5200.0,
+      "ambient_bus_gain": 1.0,
+      "sfx_bus_gain": 1.0,
+      "metrics": {
+        "integrated_lufs": -22.6925,
+        "short_term_lra_lu": 11.5805,
+        "band_low_db": -36.7215,
+        "band_mid_db": -29.8949,
+        "band_high_db": -33.2171,
+        "sample_peak_dbfs": -11.6487
+      }
+    },
+    "thunder_three_distances": {
+      "distances": {
+        "near": {
+          "distance_m": 50.0,
+          "filter_cutoff_hz": 4800.0,
+          "cue_gain": 0.923077,
+          "flash_to_bang_s": 0.145773,
+          "metrics": {
+            "integrated_lufs": -19.9752,
+            "short_term_lra_lu": 14.537,
+            "band_low_db": -19.8968,
+            "band_mid_db": -35.4664,
+            "band_high_db": -40.8175,
+            "sample_peak_dbfs": -4.7179
+          }
+        },
+        "mid": {
+          "distance_m": 600.0,
+          "filter_cutoff_hz": 1800.0,
+          "cue_gain": 0.5,
+          "flash_to_bang_s": 1.749271,
+          "metrics": {
+            "integrated_lufs": -25.2988,
+            "short_term_lra_lu": 12.8029,
+            "band_low_db": -25.1103,
+            "band_mid_db": -38.9864,
+            "band_high_db": -54.1956,
+            "sample_peak_dbfs": -10.0677
+          }
+        },
+        "far": {
+          "distance_m": 1800.0,
+          "filter_cutoff_hz": 700.0,
+          "cue_gain": 0.25,
+          "flash_to_bang_s": 5.247813,
+          "metrics": {
+            "integrated_lufs": -30.8144,
+            "short_term_lra_lu": 9.8646,
+            "band_low_db": -30.5736,
+            "band_mid_db": -42.4882,
+            "band_high_db": -68.9765,
+            "sample_peak_dbfs": -15.8549
+          }
+        }
+      }
+    }
+  }
+}

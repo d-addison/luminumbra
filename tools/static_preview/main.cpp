@@ -219,6 +219,7 @@ int main(int argc, char** argv) {
                                  "lighting_pass.frag",
                                  "glass_oit.vert",
                                  "glass_oit.frag",
+                                 "lod_fade.glsl",
                                  "volumetric_lighting.vert",
                                  "glass_oit_resolve.frag",
                                  "prop_variation.glsl",

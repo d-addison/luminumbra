@@ -1,0 +1,23 @@
+{
+  "schema": "luminumbra.culture_table.v1",
+  "cultures": [
+    {
+      "key": "quarry",
+      "structures": {"ruin": ["ruin_base"]},
+      "kit": "common/atlas_kit.json",
+      "props": ["fern"],
+      "items": ["farming-seed"]
+    },
+    {
+      "key": "spire",
+      "structures": {"ruin": ["ruin_pillar"]},
+      "kit": "common/atlas_kit.json",
+      "props": ["moss"],
+      "items": []
+    }
+  ],
+  "bindings": [
+    {"biome": "lowland", "culture": "spire"},
+    {"biome": "highland", "culture": "quarry"}
+  ]
+}

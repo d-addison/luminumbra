@@ -43,8 +43,11 @@ enum class ReplMessageType : std::uint8_t {
     // containers/ContainerReplication). They never change the Snapshot or Ack encodings above.
     ContainerDelta = 0x04, // server -> client: container records changed since the client's acks
     ContainerAck = 0x05,   // client -> server: container revisions the client now holds
-
-    Destruction = 0x06, // reliable, ordered stage deltas and rubble snapshots
+    Destruction = 0x06,    // reliable, ordered stage deltas and rubble snapshots
+    // Simulated ground trace field summaries (TDF1 delta and TDA1 ack codecs in
+    // fields/TraceFieldReplication). They never change Snapshot or Ack encodings.
+    TraceDelta = 0x07, // server -> client: trace cells changed/removed since the client's acks
+    TraceAck = 0x08,   // client -> server: trace cell revisions the client now holds
 
     // Body protocol tags. They are fresh: none shares a byte with a lockstep message
     // (0x01..0x04) or a replication message (0x01..0x06), so the legacy
@@ -177,6 +180,12 @@ std::vector<std::uint8_t> EncodeAck(const AckMsg& m);
 inline constexpr std::size_t kMaxContainerFramePayloadBytes = 1u << 20;
 std::vector<std::uint8_t> EncodeContainerFrame(ReplMessageType type,
                                                const std::vector<std::uint8_t>& payload);
+// Wraps an opaque trace field payload in the replication envelope [u8 type][u32 len][payload].
+// `type` must be TraceDelta or TraceAck; returns an empty frame for any other type, an empty
+// payload or one over kMaxTraceFramePayloadBytes.
+inline constexpr std::size_t kMaxTraceFramePayloadBytes = 1u << 20;
+std::vector<std::uint8_t> EncodeTraceFrame(ReplMessageType type,
+                                           const std::vector<std::uint8_t>& payload);
 
 // A large rubble record can span several reliable frames. The last byte of the
 // header distinguishes a complete packet from an ordered series of slices.
@@ -199,6 +208,11 @@ bool DecodeAck(const std::vector<std::uint8_t>& frame, AckMsg& out);
 bool DecodeContainerFrame(const std::vector<std::uint8_t>& frame,
                           ReplMessageType expected,
                           std::vector<std::uint8_t>& payload);
+// Validates the envelope and that its type is `expected` (TraceDelta or TraceAck);
+// `payload` changes only on success.
+bool DecodeTraceFrame(const std::vector<std::uint8_t>& frame,
+                      ReplMessageType expected,
+                      std::vector<std::uint8_t>& payload);
 
 // ---------------------------------------------------------------------------
 // Body protocol handshake (version 1 of the body wire). The identity below is

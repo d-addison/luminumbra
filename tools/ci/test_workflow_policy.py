@@ -1772,7 +1772,13 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 condition = value(job, "if", 4)
                 self.assertIn("(" + WINDOWS_GUARD + ")", condition, job_id)
                 if workflow == reusable:
-                    self.assertEqual(value(job, "runs-on", 4), "${{ fromJSON(inputs.runner) }}")
+                    if job_id == "windows-msvc-python-contracts":
+                        self.assertEqual(
+                            value(job, "runs-on", 4),
+                            "${{ fromJSON(inputs.python_runner != '' && inputs.python_runner || inputs.runner) }}",
+                        )
+                    else:
+                        self.assertEqual(value(job, "runs-on", 4), "${{ fromJSON(inputs.runner) }}")
                 for event in ("pull_request", "schedule", "workflow_dispatch"):
                     for head_repo in ("owner/repo", "fork/repo", ""):
                         for labels, action, label in (([], "synchronize", ""), (["windows-proof"], "synchronize", ""),
@@ -1936,8 +1942,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertNotIn("Stage software OpenGL", job)
             else:
                 self.assertIn("$env:LOCALAPPDATA", job)
-                self.assertEqual(value(job, "CCACHE_MAXSIZE", 6),
-                                 "4G" if job_id == "windows-msvc" else "1200M")
+                self.assertEqual(value(job, "CCACHE_MAXSIZE", 6), "4G")
                 self.assertLess(job.index(preflight), job.index("      - name: Stage software OpenGL"))
                 self.assertIn("try { Remove-Item -Recurse -Force $mesaRoot -ErrorAction Stop }", job)
         ucrt = jobs(reusable)["windows-ucrt64"]
@@ -2832,7 +2837,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "1c3f16ca83af19751ae8361feefabf8d1dd33650744f4d16e70c7cbade291a29",
             # Runs in the pinned image and follows the base-loaded native route (8 shards).
-            "tidy-shard": "ef14c688c0904e0a2a93f931d3e65f96604d747097fe75d6bc5973fe4faebbe4",
+            "tidy-shard": "4dbf70180ef874b87e926c77be50da9ab08e91e18d07dfdd0432b6bc4cfa2d16",
             "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
             # Includes the literal array check against the integration base and merge_group base.
             "public-tree": "4535d1beeb097b148cf81bc438183bbd7741e9a74ae3f28045457f6a62242173",
@@ -2852,8 +2857,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             # The ccache report runs its setup-python call as its own single-command step, and the
             # standalone Python contracts always run in the required companion job.
             "windows-msvc": "b38b0c610b0d2d59c2e6e888fe5398dc7c8b9386961d7b3494ca2405ebfa0fd3",
-            "windows-msvc-python-contracts": "36df8c03f1873d26400cb6d3ad90e96c90c12f2ee1745311319cb2e3af9fd9f5",
-            "windows-ucrt64": "4220dc2a69ea79049d9c23103373bd19ab62c51fc96f33d3fb2f2553221e73a4",
+            "windows-msvc-python-contracts": "e4efb33eae204a9d047a9067107fbe27a0a43f9a19c70de2d4acdfe97b38ffde",
+            "windows-ucrt64": "235166f7e2f51dffa5d360804c764447752d916a8d83b98fc5c8e417bd2be5ef",
             "windows-msvc-result": "fd6e257b35ce7f37dd847e43230e35bc3d5cd886260e414508c618ffb87b1a3f",
             "windows-ucrt64-result": "32c46a2ac2c306ea76d9e94208b48fe24ca0df41f1ccd8e29987aac6102bc87e",
         }
@@ -4948,7 +4953,14 @@ class WorkflowUcrtClassifierPolicyTests(WorkflowPolicyFixture, unittest.TestCase
         companion = windows["windows-msvc-python-contracts"]
         self.assertIn("inputs.qualification_capture && 'Windows / MSVC Python contracts qualification'", value(companion, "name", 4))
         self.assertEqual(value(companion, "needs", 4), "changes")
-        self.assertEqual(value(companion, "runs-on", 4), value(native, "runs-on", 4))
+        self.assertEqual(
+            value(companion, "runs-on", 4),
+            "${{ fromJSON(inputs.python_runner != '' && inputs.python_runner || inputs.runner) }}",
+        )
+        ci = jobs(self.workflows["ci.yml"])
+        self.assertEqual(value(ci["strict-shard"], "max-parallel", 6), "6")
+        self.assertEqual(value(ci["tidy-shard"], "max-parallel", 6), "4")
+        self.assertEqual(value(jobs(self.workflows["asan.yml"])["asan-shard"], "max-parallel", 6), "4")
         for job in (native, companion):
             self.assertEqual(value(job, "timeout-minutes", 4), "90")
             self.assertIsNone(value(job, "continue-on-error", 4))

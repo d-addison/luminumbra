@@ -2115,7 +2115,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 74u);
+    EXPECT_EQ(linked, 75u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
@@ -15930,6 +15930,49 @@ TEST(RenderSmokeTest, AllocationLedgerPipelineReconcilesTexturesAtEachRenderScal
     pipeline.shutdown();
     EXPECT_EQ(pipeline.get_runtime_render_stats().estimated_vram_bytes, 0u);
     EXPECT_TRUE(pipeline.allocation_ledger().empty());
+}
+
+TEST(RenderSmokeTest, TexturePoolResizeReconcilesLiveMipStorageAndReturnsToBaseline) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    luminumbra::core::ResolvedGraphics graphics;
+    ASSERT_TRUE(pipeline.apply_graphics(graphics));
+    ASSERT_TRUE(pipeline.startup(32, 24, SourceRoot()));
+    const auto baseline = pipeline.texture_pool_meter();
+    const auto count = pipeline.get_resource_registry_stats().textures;
+    for (int size : {64, 512, 64, 512}) {
+        graphics.values.texture_pool_mib = size;
+        ASSERT_TRUE(pipeline.apply_graphics(graphics));
+        const auto meter = pipeline.texture_pool_meter();
+        const auto ledger = pipeline.allocation_ledger();
+        std::size_t bytes = 0;
+        for (const auto name : {"terrain_albedo",
+                                "terrain_normal",
+                                "terrain_roughness",
+                                "skinned_array",
+                                "material_lut"}) {
+            const auto entry = std::find_if(
+                ledger.begin(), ledger.end(), [&](const auto& row) { return row.name == name; });
+            ASSERT_NE(entry, ledger.end());
+            EXPECT_EQ(entry->bytes, GlTextureAllocationBytes(entry->gl_id));
+            bytes += entry->bytes;
+        }
+        EXPECT_EQ(meter.used(), bytes);
+        EXPECT_EQ(meter.config.budget, static_cast<std::uint64_t>(size) * kTextureMiB);
+        EXPECT_EQ(meter.text(), pipeline.get_runtime_render_stats().texture_pool.text());
+        EXPECT_EQ(pipeline.get_resource_registry_stats().textures, count);
+        if (size == 64) {
+            EXPECT_LT(bytes, std::uint64_t{64} * kTextureMiB);
+            EXPECT_EQ(meter.resident.dropped, 1u);
+        } else {
+            EXPECT_EQ(bytes, baseline.used());
+            EXPECT_EQ(meter.resident.dropped, 0u);
+        }
+    }
+    pipeline.shutdown();
+    EXPECT_EQ(pipeline.texture_pool_meter().used(), 0u);
 }
 
 TEST(RenderSmokeTest, SettledPreparationHasNoScratchAllocationsAndPreservesSubmissionBytes) {

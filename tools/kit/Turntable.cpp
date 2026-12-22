@@ -1,6 +1,7 @@
 // Offline inspection only. The same StaticDrawPass and LightingPass used by
 // authored statics supply both the review image and the diagnostic attachments.
 #include "LodVisual.h"
+#include "luminumbra_common/animation/MorphMesh.h"
 #include "rendering/ExposureModel.h"
 #include "rendering/SkyAtmosphereLut.h"
 #include "rendering/SunLightModel.h"
@@ -23,9 +24,11 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 using namespace Luminumbra::Rendering;
@@ -37,8 +40,7 @@ std::array<float, 3> Channels(glm::vec3 value) {
 }
 
 StaticInspection Dawn() {
-    // Equinox shortly after sunrise. The day factor is fully on at this
-    // elevation, so the neutral-season mix reduces to the scaled LUT integral.
+    // Equinox shortly after sunrise, with no lunar key.
     const auto sun = ComputeSunGeometry(.78f, 0);
     SkyAtmosphereLut sky;
     if (!sky.initialize(-sun.direction) || sun.sunIntensity != 1)
@@ -46,11 +48,15 @@ StaticInspection Dawn() {
     const auto light =
         SunBaseHue() *
         SunIrradiance(sky.sun_transmittance(sun.upFactor), sky.sun_transmittance(1), sun.upFactor);
-    const auto ambient = glm::max(sky.sky_ambient() * 8.49f, TwilightAmbientFloor(sun.upFactor));
+    const auto ambient = ComputeSkyAmbient(sky.sky_ambient(),
+                                           NightAmbientColor(0, 0),
+                                           SeasonPaletteTint(0),
+                                           sun.sunIntensity,
+                                           sun.upFactor);
     StaticInspection rig;
     rig.light_direction = Channels(sun.direction);
     rig.light_color = Channels(light);
-    rig.sky_ambient = Channels(ambient);
+    rig.sky_ambient = Channels(SurfaceSkyAmbient(ambient, sun.elevationRad));
     return rig;
 }
 
@@ -154,8 +160,8 @@ Json Measure(const StaticFrame& frame,
             const auto magenta = [p](const auto& v) {
                 return v[p] >= 240 && v[p + 1] <= 12 && v[p + 2] >= 240;
             };
-            // Opaque lighting floors surface channels to 4/255; absorbing glass may be black.
-            if ((opaque && (hi <= 4 || magenta(base))) || magenta(color))
+            // The opaque lighting floor is 4/255. Glass can fall below it.
+            if (hi == 0 || (opaque && (hi <= 4 || magenta(base))) || magenta(color))
                 throw std::runtime_error(std::string(hi <= 4 ? "black" : "magenta") + " pixel at " +
                                          std::to_string(x) + "," + std::to_string(kPixels - 1 - y));
             const auto linear = [](double channel) {
@@ -260,18 +266,109 @@ Json Finish(StaticRenderer& renderer, const StaticDraw& draw) {
         constexpr auto center = static_cast<std::size_t>(kPixels / 2 * (kPixels + 1));
         if (!frame.coverage8[center])
             throw std::runtime_error("missing material sample");
-        return Specular(rig, 4 * center);
+        return std::pair{Specular(rig, 4 * center), rig.albedo_roughness.at(4 * center + 3)};
     };
-    return {{"specular_peak", response(0)}, {"specular_off_axis", response(glm::radians(60.f))}};
+    const auto [peak, roughness] = response(0);
+    return {{"specular_peak", peak},
+            {"specular_off_axis", response(glm::radians(60.f)).first},
+            {"sample_roughness", roughness / 255.0}};
+}
+
+// Report the actual draw bindings independently of the producer's class label.
+std::string_view DrawFinish(const StaticMaterial& material) {
+    if (material.alpha_mode == StaticAlphaMode::Blend) {
+        return "glass";
+    }
+    switch (material.finish.kind) {
+        case StaticFinishKind::Legacy:
+            return "legacy";
+        case StaticFinishKind::Glossy:
+            return "glossy_dielectric";
+        case StaticFinishKind::Coat:
+            return "clearcoat";
+        case StaticFinishKind::Pearl:
+            return "pearlescent";
+        case StaticFinishKind::Sheen:
+            return "sheen";
+        case StaticFinishKind::Thin:
+            return "thin_translucent";
+        case StaticFinishKind::Polished:
+            return "polished_metal";
+        case StaticFinishKind::Brushed:
+            return "brushed_metal";
+        case StaticFinishKind::Subsurface:
+            return "subsurface";
+    }
+    throw std::runtime_error("unknown static finish");
+}
+
+Json InspectMaterial(StaticRenderer& renderer, const StaticDraw& draw) {
+    constexpr auto roles = std::to_array<std::string_view>({"baseColorTexture",
+                                                            "metallicRoughnessTexture",
+                                                            "normalTexture",
+                                                            "occlusionTexture",
+                                                            "emissiveTexture",
+                                                            "thicknessTexture",
+                                                            "transmissionTexture"});
+    static_assert(roles.size() == kStaticTextureCount);
+    auto result = Finish(renderer, draw);
+    result["draw_finish"] = std::string(DrawFinish(*draw.material));
+    result["texture_roles"] = Json::array();
+    for (std::size_t i = 0; i < roles.size(); ++i) {
+        if (draw.material->textures[i].texture) {
+            result["texture_roles"].push_back(std::string(roles[i]));
+        }
+    }
+    return result;
+}
+
+// The prefab owns the material and maps. LMOR owns the posed geometry, including
+// the source transform. Normalize mirrored winding before the mesh-space check.
+std::shared_ptr<const StaticDrawSnapshot> DefaultPose(const StaticDrawSnapshot& source,
+                                                      const std::filesystem::path& path) {
+    using namespace luminumbra::animation;
+    std::shared_ptr<const MorphMeshAsset> asset;
+    MorphFrame pose;
+    std::string error;
+    if (source.draws.size() != 1 || !LoadMorphMeshAsset(path, asset, &error) ||
+        !EvaluateMorphMesh(asset, asset->Data().default_weights, kMorphIdentity, pose, &error)) {
+        throw std::runtime_error("invalid turntable morph pose: " + error);
+    }
+    auto scene = std::make_shared<StaticDrawSnapshot>(source);
+    auto& draw = scene->draws.front();
+    auto mesh = std::make_shared<StaticMesh>();
+    mesh->identity = draw.mesh->identity + "/default-pose";
+    mesh->indices = asset->Data().indices;
+    if (pose.reverse_front_face) {
+        for (std::size_t i = 0; i < mesh->indices.size(); i += 3) {
+            std::swap(mesh->indices.at(i + 1), mesh->indices.at(i + 2));
+        }
+    }
+    mesh->vertices.reserve(pose.vertices.size());
+    for (const auto& v : pose.vertices) {
+        mesh->vertices.push_back({v.position, v.normal, v.uv});
+    }
+    std::ranges::copy(pose.bounds_min, mesh->bounds.minimum.begin());
+    std::ranges::copy(pose.bounds_max, mesh->bounds.maximum.begin());
+    draw.mesh = mesh;
+    draw.world_bounds = mesh->bounds;
+    draw.model = kStaticIdentity;
+    draw.normal = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    draw.reverse_front_face = false;
+    return scene;
 }
 
 void Capture(const std::string& root,
              const std::string& project,
              const std::string& generation,
-             const std::string& hash) {
+             const std::string& hash,
+             bool morph) {
     StaticScene scene;
     scene.Replace("part", StaticPrefab::Load(project, generation, hash), kStaticIdentity, 0);
-    const auto snapshot = scene.Snapshot();
+    auto snapshot = scene.Snapshot();
+    if (morph) {
+        snapshot = DefaultPose(*snapshot, std::filesystem::path(project) / "part.lmorph");
+    }
     if (snapshot->draws.empty())
         throw std::runtime_error("empty turntable");
     Bounds bounds;
@@ -316,7 +413,7 @@ void Capture(const std::string& root,
             for (int azimuth = 0; azimuth < 360; azimuth += 45) {
                 const auto frame =
                     renderer.Render(bounds.Camera(azimuth, elevation), snapshot, rig);
-                if (frame.index_count != indices)
+                if (frame.draw_count != snapshot->draws.size() || frame.index_count != indices)
                     throw std::runtime_error("incomplete static draw");
                 report["renderer"] = frame.renderer;
                 report["version"] = frame.version;
@@ -331,7 +428,7 @@ void Capture(const std::string& root,
     images.close();
     for (const auto& draw : snapshot->draws)
         if (!report["responses"].contains(draw.material_id))
-            report["responses"][draw.material_id] = Finish(renderer, draw);
+            report["responses"][draw.material_id] = InspectMaterial(renderer, draw);
     std::ofstream output;
     output.exceptions(std::ios::badbit | std::ios::failbit);
     output.open(std::filesystem::path(project) / "capture.json");
@@ -345,11 +442,13 @@ int main(int argc, char** argv) {
             Luminumbra::Kit::CompareLods(argv[2], argv[3]);
             return 0;
         }
-        if (argc != 5) {
+        const bool morph = argc == 6 && std::string_view(argv[5]) == "--morph";
+        if (argc != 5 && !morph) {
             throw std::invalid_argument(
-                "expected RESOURCE_ROOT PROJECT GENERATION MANIFEST_SHA256 or --lod ROOT WORK");
+                "expected RESOURCE_ROOT PROJECT GENERATION MANIFEST_SHA256 [--morph] "
+                "or --lod ROOT WORK");
         }
-        Capture(argv[1], argv[2], argv[3], argv[4]);
+        Capture(argv[1], argv[2], argv[3], argv[4], morph);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Kit turntable refused: " << error.what() << '\n';

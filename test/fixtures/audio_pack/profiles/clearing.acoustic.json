@@ -1,0 +1,23 @@
+{
+  "schema": "luminumbra.acoustic_profile.v1",
+  "id": "clearing",
+  "tier": "client_cosmetic",
+  "description": "Synthetic open clearing profile with a reserved mono impulse response slot.",
+  "reverb": {
+    "wet": 0.15,
+    "dry": 0.85,
+    "decay_seconds": 0.6,
+    "pre_delay_ms": 12.0,
+    "damping": 0.45,
+    "diffusion": 0.7
+  },
+  "impulse_response": {
+    "path": "samples/ir_clearing.wav",
+    "sample_rate": 48000,
+    "channels": 1,
+    "gain_db": -6.0,
+    "blend_mode": "combine"
+  },
+  "lowpass_hz": 18000.0,
+  "occlusion_gain": 0.35
+}

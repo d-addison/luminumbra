@@ -1,11 +1,26 @@
 #include "rendering/FoliageSurface.h"
 
+#include "core/FoliageDirectory.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 
 #include <algorithm>
 #include <cmath>
 
 namespace Luminumbra::Rendering {
+
+bool LoadWorldFoliage(FoliagePass& pass,
+                      const std::filesystem::path& data_root,
+                      const Systems::SHIELD_WorldSystem& world,
+                      std::optional<glm::vec2> spawn) {
+    const auto directory = Client::ResolveFoliageDirectory(data_root.parent_path());
+    return pass.load_scatter_set(directory / "scatter_set.json",
+                                 world.biomes_enabled() ? &world.biome_table() : nullptr,
+                                 world.get_seed(),
+                                 spawn,
+                                 nullptr,
+                                 nullptr,
+                                 data_root / "common/atlas_content.json");
+}
 
 std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_WorldSystem& world,
                                                         const glm::ivec3& coords) {
@@ -23,7 +38,10 @@ std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_Wo
     if (height < bottom || height >= bottom + CHUNK_SIZE_Y)
         return std::nullopt;
     column.biome_id = world.BiomeIdAt(center_x, center_z);
-    if (world.biomes_enabled()) {
+    if (world.biomes_enabled() && world.biome_table().blend_width_m() > 0) {
+        column.sample_climate(world.biome_table(),
+                              [&](float x, float z) { return world.BiomeClimateAt(x, z); });
+    } else if (world.biomes_enabled()) {
         column.sample_density([&](float x, float z) {
             return world.biome_table().vegetation_for(world.BiomeIdAt(x, z)).density;
         });

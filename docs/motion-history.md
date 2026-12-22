@@ -17,7 +17,10 @@ Rigid surfaces use the previous model and camera transforms. Skinned meshes
 also need the previous palette, and wind-driven instances need the previous
 deformation. Water tracks surface motion and flow. Particles track their
 previous positions. Sky uses camera rotation. Transparent layers, including
-glass, retain the underlying vector and use reactive and composition masks.
+glass, retain the underlying vector and use reactive and composition masks; see
+[transparency and glass motion](@ref transparency-motion) for the decision record,
+depth-discontinuity rules, reject-history fallback and transparent inventory
+mapping.
 The `other` path preserves scene motion for operations such as postprocessing,
 diagnostics and UI. A tag describes responsibility for motion. Only a completed
 write published by `RenderHistory` makes a history plane readable.
@@ -186,6 +189,8 @@ replays the changes and checks the effective values, so an earlier explanation
 cannot authorize a later increase.
 
 Build `motion_history_test` and run CTest with the filters `^HistoryStorage[.]`
-and `^(RenderHistory|MotionVectors|MotionFixtures|GhostingMetrics|MotionThresholdRatchet)`.
+and `^(RenderHistory|MotionVectors|MotionFixtures|GhostingMetrics|MotionThresholdRatchet|TransparencyMotionPlan)`.
 Build `pass_context_test` and select `^HistoryStorageGl[.]` under software GL.
-The ratchet also runs with `python3 -B test/rendering/test_motion_thresholds.py`.
+The ratchet also runs with `python3 -B test/rendering/test_motion_thresholds.py`,
+and the transparency detector runs with
+`python3 -B test/rendering/test_transparency_motion_plan.py`.

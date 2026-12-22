@@ -4,6 +4,8 @@
 #include "FoliageSurfaceSlots.h"
 #include "GroundCover.h"
 #include "LandmarkVolumes.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
+#include "luminumbra_common/world/BiomeTable.h"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +22,37 @@
 
 namespace Luminumbra::Rendering {
 
+// Interpolate continuous climate inputs before applying first-match ranges.
+// Four-metre knots include both edges, shared exactly by adjacent footprints.
+struct FoliageClimateGrid {
+    static constexpr std::size_t cells = 4;
+    static constexpr std::size_t side = cells + 1;
+    std::array<World::BiomeClimateSample, side * side> knots{};
+    std::uint64_t signature = Core::kFnv1a64HistoricalBasis;
+
+    World::BiomeClimateSample at(float u, float v) const {
+        const float x = std::clamp(u, 0.0f, 1.0f) * cells;
+        const float z = std::clamp(v, 0.0f, 1.0f) * cells;
+        const auto ix = std::min(static_cast<std::size_t>(x), cells - 1);
+        const auto iz = std::min(static_cast<std::size_t>(z), cells - 1);
+        const auto start = iz * side + ix;
+        const float dx = x - static_cast<float>(ix);
+        const float dz = z - static_cast<float>(iz);
+        const auto interpolate = [&](auto member, std::size_t i) {
+            const auto line = [&](std::size_t offset) {
+                return std::lerp((knots[offset].*member)[i], (knots[offset + 1].*member)[i], dx);
+            };
+            return std::lerp(line(start), line(start + side), dz);
+        };
+        World::BiomeClimateSample sample;
+        for (std::size_t i = 0; i < sample.values.size(); ++i) {
+            sample.values[i] = interpolate(&World::BiomeClimateSample::values, i);
+            sample.rates[i] = interpolate(&World::BiomeClimateSample::rates, i);
+        }
+        return sample;
+    }
+};
+
 struct FoliageScatterInput {
     glm::ivec2 chunk_xz{0, 0};
     glm::vec3 origin{0.0f};
@@ -30,9 +63,33 @@ struct FoliageScatterInput {
     // travel with the worker request, without any world access on the worker.
     float density = 0.0f;
     std::optional<glm::vec4> density_corners{};
+    std::shared_ptr<const FoliageClimateGrid> climate{};
+
+    template<class Sample>
+    void sample_climate(const World::BiomeTable& table, Sample sample) {
+        auto grid = std::make_shared<FoliageClimateGrid>();
+        const float step = extent_m / FoliageClimateGrid::cells;
+        for (std::size_t i = 0; i < grid->knots.size(); ++i) {
+            auto& knot = grid->knots[i];
+            knot = sample(origin.x + step * static_cast<float>(i % FoliageClimateGrid::side),
+                          origin.z + step * static_cast<float>(i / FoliageClimateGrid::side));
+            for (const auto* field : {&knot.values, &knot.rates}) {
+                grid->signature = Core::Fnv1a64(field->data(), sizeof(*field), grid->signature);
+            }
+        }
+        climate = std::move(grid);
+        density_corners.reset();
+        // A narrow biome can lie entirely between knots. Bound the enumeration
+        // by the table maximum and apply the actual cutoff at the candidate.
+        density = 0;
+        for (const auto& biome : table.biomes()) {
+            density = std::max(density, biome.vegetation.density);
+        }
+    }
 
     template<class Sample>
     void sample_density(Sample sample) {
+        climate.reset();
         const float x = origin.x + extent_m;
         const float z = origin.z + extent_m;
         const glm::vec4 corners{
@@ -127,8 +184,10 @@ struct FoliagePlacement {
                      const GroundCover* table,
                      float scale,
                      const LandmarkVolumes* volumes = nullptr)
-        : basis(foliage_column_hash(
-              chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, table ? table->seed : 0))
+        : basis(foliage_column_hash(chunk.chunk_xz.x,
+                                    chunk.chunk_xz.y,
+                                    chunk.climate ? World::kNoBiome : chunk.biome_id,
+                                    table ? table->seed : 0))
         , count(static_cast<std::uint32_t>(
               std::lround(std::clamp(chunk.density * scale, 0.0f, 1.0f) * kCandidates)))
         , density_scale(scale)
@@ -168,9 +227,13 @@ struct FoliagePlacement {
     }
 
     std::size_t select(std::uint64_t hash) const {
-        float pick = foliage_hash_unit(hash) * row->total;
-        const CoverKey* chosen = &row->keys.back();
-        for (const auto& key : row->keys) {
+        return select(hash, *row);
+    }
+
+    std::size_t select(std::uint64_t hash, const CoverRow& choices) const {
+        float pick = foliage_hash_unit(hash) * choices.total;
+        const CoverKey* chosen = &choices.keys.back();
+        for (const auto& key : choices.keys) {
             if (pick < key.weight) {
                 chosen = &key;
                 break;
@@ -203,22 +266,34 @@ struct FoliagePlacement {
                                 : chunk.origin.x + foliage_hash_unit(h0) * chunk.extent_m;
         const float z = anchors ? anchors->at(candidate).z
                                 : chunk.origin.z + foliage_hash_unit(h1) * chunk.extent_m;
-        const auto hit = query(x, z);
-        // Columns on a shared biome edge blend between their corner densities.
-        // `count` is bounded by the column maximum. The slot cutoff and the
-        // acceptance probability use the density at this anchor, so both
-        // columns agree along their common edge.
-        const float local = chunk.density_at(x, z);
-        // Standalone support queries return raw terrain data without a palette.
-        if (!cover)
+        if (!cover) {
+            // Standalone support queries return raw terrain data without a palette.
+            const auto hit = query(x, z);
             return {hit.height, hit.moisture, hit.slope, hit.valid ? 1.0f : 0.0f};
-        if (candidate >= count ||
-            (!anchors &&
-             static_cast<float>(candidate) + 0.5f >
-                 std::clamp(local * density_scale, 0.0f, 1.0f) * static_cast<float>(kCandidates)) ||
-            !hit.valid || !std::isfinite(hit.height) || hit.height <= 0.4f ||
-            !(hit.slope >= 0 && hit.slope < 0.70f) || !(hit.moisture >= 0 && hit.moisture <= 1) ||
-            (!anchors && row->keys.empty())) {
+        }
+        const CoverRow* choices = row;
+        float local = chunk.density_at(x, z);
+        if (!anchors && chunk.climate && cover->blend_table) {
+            const auto climate = chunk.climate->at((x - chunk.origin.x) / chunk.extent_m,
+                                                   (z - chunk.origin.z) / chunk.extent_m);
+            const auto mix = cover->blend_table->blend(climate);
+            local = mix.density;
+            // Independent of position, thinning, species and variant draws.
+            const auto draw = foliage_hash_unit(foliage_splitmix64(h1 ^ 0x42494F4D454D4958ull));
+            choices = &cover->row(mix.choose(draw));
+        }
+        // Reject against local density before an expensive ground probe. Legacy
+        // support queries still visit every slot in the standalone palette.
+        const float cutoff = std::clamp(local * density_scale, 0.0f, 1.0f) * kCandidates;
+        const bool rejected =
+            !anchors && (choices->keys.empty() || static_cast<float>(candidate) + 0.5f > cutoff);
+        if (chunk.climate && rejected) {
+            return {};
+        }
+        const auto hit = query(x, z);
+        if (candidate >= count || rejected || !hit.valid || !std::isfinite(hit.height) ||
+            hit.height <= 0.4f || !(hit.slope >= 0 && hit.slope < 0.70f) ||
+            !(hit.moisture >= 0 && hit.moisture <= 1)) {
             return {};
         }
         const auto h2 = foliage_splitmix64(h1 ^ 0x9E3779B97F4A7C15ull);
@@ -230,7 +305,7 @@ struct FoliagePlacement {
             return {};
         }
         const auto h3 = foliage_splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull);
-        const auto index = anchors ? anchors->at(candidate).card : select(h3);
+        const auto index = anchors ? anchors->at(candidate).card : select(h3, *choices);
         const auto& card = cover->cards[index];
         if (cover->spawn) {
             // Clear a 5 m square and a capsule-width exit along the default

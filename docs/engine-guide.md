@@ -901,6 +901,8 @@ Audio coverage includes synthetic silent-WAV bank fixtures for manifest paths,
 event references and species calls, mixer/environment math, volume readback math,
 and physics-backed occlusion tests. These tests do not establish the fidelity of
 external recordings, device playback or a complete reverb implementation.
+Environmental audio authoring packs use the `client_cosmetic` JSON schemas and
+validator documented in [audio-authoring-schemas.md](audio-authoring-schemas.md).
 
 ## Headless server
 
@@ -1326,11 +1328,20 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
 
 ## Where to read next
 
+- [v1-compatibility-charter.md](v1-compatibility-charter.md) for the 1.0
+  compatibility charter covering saves, modding surfaces, native ABI, network
+  protocol, release platforms, stability tiers, deprecations, and CLI/config
+  contracts.
 - [Architecture](architecture.md) for dependency boundaries.
 - [Development and testing](development.md) for builds and CI tiers.
 - [Performance measurement](performance.md) for relative regression gates.
+- [1.0 soak bar](v1-soak-bar.md) for multi-hour populated stability thresholds and owner playtest sign-off.
 - [Visual regression](visual-regression.md) for capture evidence.
 - [SHIELD SDF contract](shield/sdf-contract.md) for terrain invariants.
+- [Support and crash reporting](support-and-crash-reporting.md) for the crash report flow, local diagnostic log bundle layout, privacy guarantees, and `1.x` support/EOL policy.
+- [Security threat model](security-threat-model.md) for trust boundaries,
+  untrusted input mitigations, fuzzing coverage, third-party SBOM policy, and
+  crash-capture rules.
 
 ## Shipping defaults
 
@@ -1407,7 +1418,10 @@ User overlays contain only `user.*` plus `settings_schema_version` (currently 2,
 independent of world, save and protocol formats). Schema 1 keeps its graphics,
 controls, audio and developer settings. Older profiles start with hybrid theme C
 and reduced motion off. The next save records `user.video.theme_id` and
-`user.video.reduced_motion`. Saved false vsync and saved
+`user.video.reduced_motion`. Accessibility policies, UI scaling bounds,
+colour-blind-safe palettes, subtitles/captions, localization catalogs, and
+pseudo-locale verification are documented in
+[accessibility-and-localization.md](accessibility-and-localization.md). Saved false vsync and saved
 volumes win over defaults. `user.graphics` owns presentation settings: a
 `base_preset`, its `preset_revision`, explicit `overrides` and optional detection
 metadata. A file without a schema version migrates to Ultra plus its explicit
@@ -1478,6 +1492,31 @@ presets explicitly use `common/atlas_biomes.json`. Empty string disables biomes.
 An absent table file warns and selects legacy classification. A malformed file
 fails admission. Revision 6 and unversioned presets retain their historical
 defaults. Explicit switches take precedence.
+
+### Biome borders
+
+Set `"blend_width_m": 16` alongside `biomes` in a biome table for an eight-metre
+transition on each side of a border. The value must be finite and nonnegative.
+Omitting it or setting it to zero preserves the original table hash, surface
+classification and scatter placement. The shipped tables retain this default.
+A positive width changes the terrain cache key.
+
+The first matching row still determines the biome ID, wildlife and reverb.
+For blended surfaces and vegetation, the sampler estimates distance in metres
+by dividing the climate margin by the local rate of change, measured with
+one-metre X and Z probes. It considers entry into higher-priority rows and
+exit from the winning row. The nearest different match gains weight linearly
+from zero at the edge of the band to half at the border. Unmatched columns
+keep their legacy material. A seeded draw per signed metre column selects
+one palette for all depths and mesh resolutions.
+
+Ground cover interpolates the climate and its rates from shared four-metre
+samples at each candidate position. The same weights interpolate vegetation
+density and determine which row supplies the ordered scatter keys. Each key
+maps through `data/common/atlas_content.json` to a scatter part, which selects
+the cover profile by part ID. Keep the ordered part lists in the scatter set
+consistent with these bindings. Both rows share one candidate budget and
+the same ground, spawn clearance and landmark checks.
 
 ### Compatibility
 
@@ -1598,6 +1637,7 @@ Non-finite samples fail.
 | `terrain.hydro.sediment_capacity` | Real | 0…1 | Height | Distribution |
 | `terrain.hydro.max_offset` | Real | 0…32 | Erosion | Up |
 | `biomes.table` | Table | empty / data path | Climate | Distribution |
+| `biomes.culture_table` | Table | empty / data path | Culture | Up |
 | `biomes.temperature_frequency` | Real | 0.0001…0.02 | Climate | Distribution |
 | `biomes.humidity_frequency` | Real | 0.0001…0.02 | Climate | Distribution |
 | `biomes.relief_enabled` | Flag | false / true | Height | Distribution |
@@ -1721,3 +1761,11 @@ CI never updates these pins.
 ```sh
 python3 -B tools/worldgen_goldens.py build/wg/report.json
 ```
+
+## Release-candidate and 1.0 milestone gate
+
+The 1.0 milestone gate, owner-exception waiver schema, release-candidate cadence
+and blocker rules, deterministic release-notes generator, and patch-release
+dry-run procedure are documented in
+[1.0 release-candidate process and milestone gate](v1-release-candidate-process.md)
+and enforced by `tools/release/v1_milestone_gate.py`.

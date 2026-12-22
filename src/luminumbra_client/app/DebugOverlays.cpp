@@ -855,6 +855,10 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
                 gp.terrain_visible_chunks,
                 gp.terrain_indices_drawn / 3);
     ImGui::Text("far-LOD: %5zu draws  %7zu tris", gp.far_region_draws, gp.far_indices_drawn / 3);
+    ImGui::Text("skinned  %5zu draws  %7zu tris", gp.skinned_draws, gp.skinned_indices_drawn / 3);
+    ImGui::Text("props    %5zu draws  %7llu tris",
+                gp.static_prop_draws,
+                static_cast<unsigned long long>(gp.static_prop_triangles));
     const auto& fw = renderPipeline.far_world_diagnostic();
     using namespace Luminumbra::Rendering;
     const auto selection = renderPipeline.far_world_reporting_state().selection;

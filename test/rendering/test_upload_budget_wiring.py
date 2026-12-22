@@ -404,10 +404,14 @@ class UploadBudgetWiring(unittest.TestCase):
         mesh_append = body(collect, "if (batch.selection.Select(propIndex))")
         self.assertIn("batch.mats.push_back(cp.model);", mesh_append)
         self.assertIn("batch.surfaces.push_back(cp.surface);", mesh_append)
-        self.assertIn("auto& atlas = m_impostorBatches[cp.variant];", collect)
+        self.assertIn(
+            "cp.variant*static_cast<std::size_t>(LodFade::steps)+static_cast<std::size_t>(mask)",
+            re.sub(r"\s+", "", collect))
+        self.assertIn("auto& atlas = m_impostorBatches[slot];", collect)
         self.assertIn("auto& impostorInstances = atlas.instances;", collect)
         atlas_append = body(collect, "if (atlas.selection.Select(propIndex))")
-        self.assertIn("impostorInstances.push_back({cp.model, glm::vec4(cp.surface.tint, 1.0f)});", atlas_append)
+        self.assertIn("impostorInstances.push_back({cp.model,glm::vec4(cp.surface.tint,1.0f)});",
+                      re.sub(r"\s+", "", atlas_append))
         self.assertIn("kv.second.selection.Begin();", draw)
         self.assertIn("kv.second.selection.Finish()", draw)
         self.assertIn("atlas.selection.Begin();", draw)
@@ -1278,7 +1282,9 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("lod = 2;", fallback)
         self.assertNotIn("continue;", fallback)
         self.assertNotIn("return", fallback)
-        tree = body(collect, "if (submission == StaticPropSubmission::Impostor)")
+        self.assertIn("const bool atlasAvailable = submission == StaticPropSubmission::Impostor;",
+                      collect)
+        tree = body(collect, "if (atlasAvailable && lod == 3)")
         self.assertIn("impostorInstances.push_back", tree)
         self.assertTrue(compact(tree).endswith("continue; // all LOD3 tree parts are folded into the billboard"))
         self.assertLess(collect.index(decision.split("(")[0]), collect.index(guard))
@@ -1336,7 +1342,7 @@ class UploadBudgetWiring(unittest.TestCase):
         warm = body(collect, "if (impostor_candidate && !ctx.frozen_replay)")
         self.assertIn("resolve_static_prop_lod(ctx, input, cp, 2)", warm)
         self.assertLess(collect.index("if (impostor_candidate && !ctx.frozen_replay)"),
-                        collect.index("if (submission == StaticPropSubmission::Impostor)"))
+                        collect.index("if (atlasAvailable && lod == 3)"))
         resolver = body(source, "GBufferPass::resolve_static_prop_lod(")
         self.assertIn("m_resolveMemo.find(rkey)", resolver)
         self.assertIn("m_resolveMemo", body(resolver, "if (rit == m_resolveMemo.end())"))

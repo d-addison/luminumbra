@@ -1,8 +1,11 @@
 #pragma once
 
+#include "../rendering/InstanceSubmissionStats.h"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -153,6 +157,8 @@ struct FrameSample {
     std::array<const char*, kPassCount> pass_unavailable{};
     FarFrameSample far_world;
     FarRenderSample far_render;
+    Rendering::InstanceSubmissionStats instances{};
+    double prop_submit_ms = 0;
 };
 
 // One bounded measured window. Refuse overflow instead of dropping a measured frame.
@@ -291,18 +297,32 @@ inline std::optional<double> gpu_timestamp_backend_pass_ms(std::uint64_t begin,
     return std::nullopt;
 }
 
+// Backends that can flush queued work before polling in-flight timestamps.
+template<class Backend>
+inline constexpr bool kGpuBackendSupportsFlush = requires(Backend& backend) { backend.flush(); };
+
 // Separate opt-in queries leave the legacy timer ring and v2 reporting untouched.
 // Poll before reuse. A late slot keeps its frame and issued flags but has no
-// duration. The same rule applies to final drain and reload checkpoints.
+// duration. Reload checkpoints defer in-flight segments in a bounded query pool
+// and flush/wait within a bounded budget before retiring slots at reuse or drain.
 template<class Backend>
 class GpuQueryRing {
 public:
-    explicit GpuQueryRing(SampleRing& samples, Backend backend = {})
+    explicit GpuQueryRing(
+        SampleRing& samples,
+        Backend backend = {},
+        std::chrono::milliseconds drain_wait_budget = std::chrono::milliseconds(2000))
         : samples_(samples)
-        , backend_(std::move(backend)) {}
+        , backend_(std::move(backend))
+        , drain_wait_budget_(drain_wait_budget) {}
     void initialize() {
         supported_ = backend_.supported();
         counter_bits_ = 0;
+        checkpoint_banks_created_ = false;
+        checkpoint_sequence_ = 0;
+        for (auto& bank : checkpoint_banks_) {
+            bank = {};
+        }
         if (supported_) {
             counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);
             for (auto& slot : slots_)
@@ -313,6 +333,7 @@ public:
         auto& slot = slots_[frame % slots_.size()];
         for (auto& pending : slots_)
             resolve(pending, &pending == &slot);
+        discard_checkpoints(&slot);
         slot.frame = frame;
         slot.pending = false;
         slot.begun = {};
@@ -345,11 +366,51 @@ public:
         }
     }
     // A reload action can render multiple complete passes inside one measured
-    // frame. Resolve each segment before reusing its fixed query ids; retain
-    // every segment's duration and any failure in O(kPassCount) storage.
+    // frame. Resolve completed segments immediately, or defer still-in-flight
+    // segments in a bounded checkpoint bank so subsequent renders use fresh
+    // query handles rather than poisoning late passes as unresolved.
     void checkpoint_passes() {
-        if (active_)
+        if (!active_)
+            return;
+        poll_checkpoints(active_, false);
+        if (!has_segment_activity(*active_))
+            return;
+        if (!supported_ ||
+            segment_ready(
+                active_->queries.data() + 2, active_->begun, active_->ended, active_->repeated)) {
             accumulate_passes(*active_);
+            return;
+        }
+        if constexpr (kGpuBackendSupportsFlush<Backend>) {
+            backend_.flush();
+            if (segment_ready(active_->queries.data() + 2,
+                              active_->begun,
+                              active_->ended,
+                              active_->repeated)) {
+                accumulate_passes(*active_);
+                return;
+            }
+        }
+        ensure_checkpoint_banks();
+        CheckpointSegment* bank = acquire_checkpoint_bank();
+        if (!bank) {
+            bank = oldest_pending_checkpoint();
+            if (bank) {
+                wait_until_ready([&] {
+                    return segment_ready(
+                        bank->queries.data(), bank->begun, bank->ended, bank->repeated);
+                });
+                retire_checkpoint(*bank);
+            }
+        }
+        if (!bank) {
+            accumulate_passes(*active_);
+            return;
+        }
+        swap_segment_storage(*active_, *bank);
+        bank->owner = active_;
+        bank->pending = true;
+        bank->sequence = ++checkpoint_sequence_;
     }
     void end_frame() {
         if (!active_)
@@ -367,14 +428,25 @@ public:
     }
     void shutdown() {
         drain();
-        if (supported_)
+        if (supported_) {
             for (auto& slot : slots_)
                 backend_.destroy(slot.queries.data(), slot.queries.size());
+            if (checkpoint_banks_created_) {
+                for (auto& bank : checkpoint_banks_)
+                    backend_.destroy(bank.queries.data(), bank.queries.size());
+            }
+        }
         supported_ = false;
         counter_bits_ = 0;
+        checkpoint_banks_created_ = false;
+        checkpoint_sequence_ = 0;
+        for (auto& bank : checkpoint_banks_) {
+            bank = {};
+        }
     }
 
 private:
+    static constexpr std::size_t kCheckpointBankCount = 4;
     struct Slot {
         std::array<typename Backend::Query, 2 + 2 * kPassCount> queries{};
         std::array<bool, kPassCount> begun{};
@@ -387,13 +459,152 @@ private:
         std::uint64_t frame = 0;
         bool pending = false;
     };
+    struct CheckpointSegment {
+        std::array<typename Backend::Query, 2 * kPassCount> queries{};
+        std::array<bool, kPassCount> begun{};
+        std::array<bool, kPassCount> ended{};
+        std::array<bool, kPassCount> repeated{};
+        Slot* owner = nullptr;
+        std::uint64_t sequence = 0;
+        bool pending = false;
+    };
+    static bool has_segment_activity(const Slot& slot) {
+        for (std::size_t pass = 0; pass < kPassCount; ++pass) {
+            if (slot.begun[pass] || slot.ended[pass])
+                return true;
+        }
+        return false;
+    }
+    static void swap_segment_storage(Slot& slot, CheckpointSegment& bank) {
+        for (std::size_t i = 0; i < bank.queries.size(); ++i)
+            std::swap(slot.queries[2 + i], bank.queries[i]);
+        std::swap(slot.begun, bank.begun);
+        std::swap(slot.ended, bank.ended);
+        std::swap(slot.repeated, bank.repeated);
+    }
+    void ensure_checkpoint_banks() {
+        if (checkpoint_banks_created_ || !supported_)
+            return;
+        for (auto& bank : checkpoint_banks_)
+            backend_.create(bank.queries.data(), bank.queries.size());
+        checkpoint_banks_created_ = true;
+    }
+    CheckpointSegment* acquire_checkpoint_bank() {
+        for (auto& bank : checkpoint_banks_) {
+            if (!bank.pending)
+                return &bank;
+        }
+        return nullptr;
+    }
+    CheckpointSegment* oldest_pending_checkpoint() {
+        CheckpointSegment* oldest = nullptr;
+        for (auto& bank : checkpoint_banks_) {
+            if (bank.pending && (!oldest || bank.sequence < oldest->sequence))
+                oldest = &bank;
+        }
+        return oldest;
+    }
+    bool segment_ready(const typename Backend::Query* pass_queries,
+                       const std::array<bool, kPassCount>& begun,
+                       const std::array<bool, kPassCount>& ended,
+                       const std::array<bool, kPassCount>& repeated) {
+        if (!supported_)
+            return true;
+        for (std::size_t pass = 0; pass < kPassCount; ++pass) {
+            if (begun[pass] && ended[pass] && !repeated[pass]) {
+                if (!backend_.available(pass_queries[pass * 2]) ||
+                    !backend_.available(pass_queries[pass * 2 + 1]))
+                    return false;
+            }
+        }
+        return true;
+    }
+    bool slot_passes_ready(const Slot& slot) {
+        for (const auto& bank : checkpoint_banks_) {
+            if (bank.pending && bank.owner == &slot &&
+                !segment_ready(bank.queries.data(), bank.begun, bank.ended, bank.repeated))
+                return false;
+        }
+        return segment_ready(slot.queries.data() + 2, slot.begun, slot.ended, slot.repeated);
+    }
+    bool slot_all_ready(const Slot& slot) {
+        if (!supported_)
+            return true;
+        return backend_.available(slot.queries[1]) && backend_.available(slot.queries[0]) &&
+               slot_passes_ready(slot);
+    }
+    template<class ReadyFn>
+    bool wait_until_ready(ReadyFn&& ready) {
+        if (ready())
+            return true;
+        if constexpr (!kGpuBackendSupportsFlush<Backend>) {
+            return false;
+        } else {
+            backend_.flush();
+            if (ready())
+                return true;
+            if (drain_wait_budget_.count() <= 0)
+                return false;
+            const auto deadline = std::chrono::steady_clock::now() + drain_wait_budget_;
+            while (std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+                if (ready())
+                    return true;
+            }
+            return ready();
+        }
+    }
+    void retire_checkpoint(CheckpointSegment& bank) {
+        if (!bank.pending || !bank.owner)
+            return;
+        Slot& owner = *bank.owner;
+        swap_segment_storage(owner, bank);
+        accumulate_passes(owner);
+        swap_segment_storage(owner, bank);
+        bank.owner = nullptr;
+        bank.sequence = 0;
+        bank.pending = false;
+    }
+    void poll_checkpoints(Slot* owner, bool force) {
+        for (;;) {
+            CheckpointSegment* next = nullptr;
+            for (auto& bank : checkpoint_banks_) {
+                if (!bank.pending || bank.owner != owner)
+                    continue;
+                if (!force &&
+                    !segment_ready(bank.queries.data(), bank.begun, bank.ended, bank.repeated))
+                    continue;
+                if (!next || bank.sequence < next->sequence)
+                    next = &bank;
+            }
+            if (!next)
+                break;
+            retire_checkpoint(*next);
+        }
+    }
+    void discard_checkpoints(Slot* owner) {
+        for (auto& bank : checkpoint_banks_) {
+            if (bank.owner == owner) {
+                bank.begun = {};
+                bank.ended = {};
+                bank.repeated = {};
+                bank.owner = nullptr;
+                bank.sequence = 0;
+                bank.pending = false;
+            }
+        }
+    }
     void resolve(Slot& slot, bool final_poll) {
         if (!slot.pending)
             return;
+        if (final_poll && supported_)
+            wait_until_ready([&] { return slot_all_ready(slot); });
         const bool ready = supported_ && backend_.available(slot.queries[1]) &&
                            backend_.available(slot.queries[0]);
-        if (!ready && !final_poll)
+        if (!final_poll && (!ready || !slot_passes_ready(slot))) {
+            poll_checkpoints(&slot, false);
             return;
+        }
         auto& sample = samples_.at(slot.frame);
         if (ready) {
             const auto frame_begin = backend_.result(slot.queries[0]);
@@ -404,6 +615,7 @@ private:
                                                 : gpu_timestamp_unavailable_reason<Backend>(
                                                       frame_begin, frame_end, counter_bits_);
         }
+        poll_checkpoints(&slot, true);
         accumulate_passes(slot);
         double sum = 0.0;
         bool complete = sample.gpu.has_value();
@@ -460,10 +672,14 @@ private:
     }
     SampleRing& samples_;
     Backend backend_;
+    std::chrono::milliseconds drain_wait_budget_{2000};
     unsigned counter_bits_ = 0;
     std::array<Slot, 8> slots_{};
+    std::array<CheckpointSegment, kCheckpointBankCount> checkpoint_banks_{};
+    std::uint64_t checkpoint_sequence_ = 0;
     Slot* active_ = nullptr;
     bool supported_ = false;
+    bool checkpoint_banks_created_ = false;
 };
 
 struct CameraSample {

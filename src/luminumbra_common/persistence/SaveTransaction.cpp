@@ -3143,6 +3143,7 @@ bool member_path_allowed(std::string_view relative_path) {
         relative_path == "chunks/region/plant-identities.json" ||
         relative_path == "chunks/region/creature-entities.json" ||
         relative_path == "chunks/region/container-state.ctn" ||
+        relative_path == "chunks/region/trace-field.trc" ||
         relative_path == SimulationPendingState::kMember ||
         relative_path == "chunks/region/ground-objects.json" ||
         relative_path == "chunks/region/field-pages.fpg" ||
@@ -4798,6 +4799,8 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
                 "chunks/region/plant-entities.json",
                 "chunks/region/plant-identities.json",
                 "chunks/region/creature-entities.json",
+                "chunks/region/container-state.ctn",
+                "chunks/region/trace-field.trc",
                 "chunks/region/ground-objects.json",
                 "chunks/region/field-pages.fpg",
                 "chunks/region/active-regions.arl",
