@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import importlib.util
+import json
 import re
 import sys
 import tempfile
@@ -86,6 +87,7 @@ REQUIRED_CHARTER_HEADINGS = (
     "## Native ABI",
     "## Network protocol",
     "## Supported release platforms",
+    "## Cross-platform determinism",
     "## Deprecation windows",
     "## Configuration and CLI stability",
 )
@@ -131,6 +133,23 @@ class V1CompatibilityCharterTests(unittest.TestCase):
         self.assertTrue(charter_path.is_file(), "docs/v1-compatibility-charter.md must exist")
         charter, guide = self._read_inputs()
         self.assertEqual(validate_v1_charter(charter, guide), [])
+
+    def test_charter_names_the_frozen_revisions_and_compiler_policies(self):
+        charter, _ = self._read_inputs()
+        contract = self.root / "tools/release/v1_determinism.json"
+        pins = json.loads(contract.read_text(encoding="utf-8"))
+        section = charter.split("## Cross-platform determinism\n", 1)[1].split("\n## ", 1)[0]
+        for term in (
+            contract.name,
+            f"kAuthorityRulesRevision = {pins['shipping']['authority_rules_revision']}",
+            f"kNonRegionalAuthorityRulesRevision = {pins['historical']['authority_rules_revision']}",
+            f"World hash revision | `{pins['hash_revision']}`",
+            pins["world_hash_schema"], pins["world_hash_algorithm"],
+            "FastNoise2", "AVX2", "-ffp-contract=off", "/fp:precise",
+            "(v1-release-candidate-process.md)",
+        ):
+            with self.subTest(term=term):
+                self.assertIn(term, section)
 
     def test_rejects_missing_engine_guide_link(self):
         charter, guide = self._read_inputs()
