@@ -205,6 +205,7 @@ PYTHON_TESTS = (
     "tools/release/test_validate_release_gates.py",
     "tools/security/test_audit_sbom.py",
     "tools/release/test_v1_milestone_gate.py",
+    "tools/release/test_cross_platform_determinism.py",
     "tools/assets/test_acquire.py",
     "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
@@ -301,6 +302,7 @@ PYTHON_MODULES = {
     "tools/release/resolve_release_target.py",
     "tools/security/audit_sbom.py",
     "tools/release/v1_milestone_gate.py",
+    "tools/release/cross_platform_determinism.py",
     "tools/assets/acquire.py",
     "tools/assets/validate_prop_container.py",
     "tools/audio/bank_validate.py", "tools/audio/validate_acoustic_materials.py",
@@ -445,6 +447,7 @@ CI_ENTRYPOINTS = (
         "tools/release/check_binary_identity.py",
         "tools/release/resolve_release_target.py",
         "tools/release/v1_milestone_gate.py",
+        "tools/release/cross_platform_determinism.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
        if "/tests/" in path or "/extension_tests/" in path or "/test_" in path}
@@ -564,6 +567,8 @@ def needs_python(path: str) -> bool:
                         "src/luminumbra_client/rendering/passes/WaterPass.cpp",
                         "src/luminumbra_client/rendering/passes/WaterPass.h"}
             or path == "tools/gates/baselines/diagnostic-rois.json"
+            or path == "tools/release/v1_determinism.json"
+            or path == "tools/gates/validate-determinism-matrix.ps1"
             or path == "tools/perf/fixtures/regional-admission-workloads.json"
             or path == "tools/perf/qualification/reference-workloads.v1.json"
             or path == "docs/schemas/reference-workloads.v1.schema.json"

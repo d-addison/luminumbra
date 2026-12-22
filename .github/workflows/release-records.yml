@@ -115,6 +115,67 @@ jobs:
     uses: ./.github/workflows/windows-build.yml
     with:
       runner: '["self-hosted","windows","x64","lum-windows"]'
+      determinism_capture: ${{ startsWith(needs.plan.outputs.version, '1.') }}
+
+  linux-determinism:
+    needs: plan
+    if: ${{ github.ref == 'refs/heads/main' && needs.plan.outputs.proceed == 'true' && startsWith(needs.plan.outputs.version, '1.') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: linux-gcc
+            cc: gcc
+            cxx: g++
+          - lane: linux-clang
+            cc: clang-18
+            cxx: clang++-18
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+    steps:
+      - name: Check out qualified server
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
+      - name: Install GCC and Clang dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/fast.txt
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+      - name: Build and capture Release server
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+          COMPILER: ${{ matrix.lane }}
+        run: |
+          python3 -I -B tools/ci/rmlui_source.py init --root build/release
+          cmake -S . -B build/release -G Ninja -C scratch/offline-init.cmake \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+            "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')"
+          cmake --build build/release --target luminumbra_server_app --parallel 4
+          python3 -I -B tools/release/cross_platform_determinism.py capture \
+            --toolchain "$COMPILER" --commit "$GITHUB_SHA" --server build/release/bin/luminumbra_server_app \
+            --output "build/release/$COMPILER.json"
+      - name: Upload Linux determinism
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: determinism-${{ matrix.lane }}
+          path: build/release/${{ matrix.lane }}.json
+          if-no-files-found: error
+          overwrite: true
 
   native-smoke:
     needs: plan
@@ -232,7 +293,7 @@ jobs:
           overwrite: true
 
   assemble:
-    needs: [plan, windows-build, native-smoke, capture, request-evidence]
+    needs: [plan, windows-build, linux-determinism, native-smoke, capture, request-evidence]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.plan.result == 'success' && needs.plan.outputs.proceed == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -263,6 +324,12 @@ jobs:
         with:
           name: windows-smoke-record
           path: ${{ runner.temp }}/smoke-record
+      - name: Download server determinism bundles
+        if: startsWith(needs.plan.outputs.version, '1.')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: determinism-*
+          path: ${{ runner.temp }}/determinism
       - name: Gather gate sources and assemble
         shell: bash
         env:
@@ -272,11 +339,19 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
           CAPTURE_RESULT: ${{ needs.capture.result }}
           WINDOWS_RESULT: ${{ needs.windows-build.result }}
+          LINUX_RESULT: ${{ needs.linux-determinism.result }}
           SMOKE_RESULT: ${{ needs.native-smoke.result }}
           SMOKE_OUTPUT: ${{ needs.native-smoke.outputs.result }}
         run: |
           set -euo pipefail
           evidence=()
+          if [[ "$VERSION" == 1.* ]]; then
+            test "$WINDOWS_RESULT" = success
+            test "$LINUX_RESULT" = success
+            python3 -I -B tools/release/cross_platform_determinism.py compare \
+              --commit "$QUALIFIED_COMMIT" "$RUNNER_TEMP"/determinism/*/*.json > "$RUNNER_TEMP/equality.json"
+            evidence+=(--determinism "$RUNNER_TEMP/equality.json")
+          fi
           url="https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
           lookup_push() {
             gh run list --workflow "$1" --commit "$QUALIFIED_COMMIT" --event push --branch main --status success --json databaseId,url,headSha \
