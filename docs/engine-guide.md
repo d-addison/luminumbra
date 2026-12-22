@@ -383,17 +383,31 @@ persistence hooks, `luminumbra::core::SimulationClock`, and
 `luminumbra::simulation::OrderedEventBus`.
 
 `Luminumbra::world::GameSession::TickSimulation(frame_dt)` converts elapsed time
-into canonical 30 Hz ticks with a bounded catch-up policy. Each produced tick
-executes these high-level stages in order:
+into canonical 30 Hz ticks with a bounded catch-up policy. The session compiles
+its `PhaseScheduler` once and registers the same task dependencies with
+`ModuleRegistry`. The session owns each system. Visitors borrow tick data only
+for the duration of dispatch.
+
+Collision preparation must succeed before the session spends a tick. The outer
+host retains rigid physics unless session host integration is enabled. Exactly
+one owner steps the solver before regional activation.
 
 | Stage | Work |
 |---|---|
+| Activation and admission | Schedule regions, advance ground objects, capture creature windows and stage field pages |
 | Pose | Animation sampling |
-| Creature simulation | Planning, perception, scent, locomotion, survival, reproduction, and physics-backed movement |
+| Creature simulation | Plan using prior weather and energy, update perception and scent, blend movement, step bodies and resolve mating |
 | Environment | Wind, weather, re-derivable aether, and optional stateful energy |
-| Ecology fields | Soil nutrients and irrigation |
-| Plants and living world | Growth, pollination, disease, fire, grazing, and lifespan |
-| Publication | Ordered events for the completed tick |
+| Ecology fields | Prepare foliage, irrigation and soil nutrients before sampling growth conditions |
+| Plants and living world | Growth, pollination, disease, crop lifecycle, fire, grazing, lifespan, alarm and decay |
+| Behaviour | Circadian activity, territory, pack coordination and migration for the next tick |
+| Publication | Drain events against the live registry, after committing staged foliage when present |
+| Completion | Regional water, carcass cleanup, completed work, field publication, creature synchronization, traces and terrain destruction |
+
+`GetSimulationScheduleTraceHash()` accumulates dispatched phase and task IDs
+for the session lifetime, including visits with no participants. The diagnostic
+stays outside save and replay identities. The populated compatibility fixtures
+check it alongside stage completions and canonical world hashes.
 
 Stable entity traversal, explicit random-stream seeds, fixed-point boundaries,
 and canonical serialization make run/replay and host/peer comparisons meaningful.

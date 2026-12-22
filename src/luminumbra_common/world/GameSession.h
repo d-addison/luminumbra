@@ -112,6 +112,8 @@ struct WeatherEventState; //  (): the epoch-schedule POD (WeatherEventSystem.h)
 
 namespace Luminumbra::world {
 
+class RegionConsumerGate;
+
 struct OwnerContinuationOptions {
     bool owner_continuation = false;
     // Explicit isolated biped selection. A null plan keeps the legacy driver.
@@ -786,7 +788,9 @@ public:
     [[nodiscard]] const Vec3& GetAmbientFieldAnchor() const {
         return m_ambientFieldAnchor;
     }
-    // Session-lifetime executed ecology schedule trace; excluded from identity and saves.
+    // Session-lifetime dispatch traces, excluded from identity and saves. The ecology
+    // projection retains the original pollination and disease diagnostic.
+    [[nodiscard]] std::uint64_t GetSimulationScheduleTraceHash() const;
     [[nodiscard]] std::uint64_t GetEcologyScheduleTraceHash() const;
     // Observational foliage preparation/publication counts; excluded from identity and saves.
     [[nodiscard]] std::uint64_t GetFoliageSelectionVisits() const;
@@ -1065,9 +1069,9 @@ private:
     // The single real constructor; the default and the test-only constructors delegate here.
     GameSession(const AuthorityProfileOptions& authority_profile, AuthorityProfileTag);
 
-    struct EcologySchedule;
+    struct SimulationSchedule;
     const AuthorityProfileOptions m_authorityProfile;
-    std::unique_ptr<EcologySchedule> m_ecologySchedule;
+    std::unique_ptr<SimulationSchedule> m_simulationSchedule;
     OwnerContinuationOptions m_continuationOptions;
     const std::vector<World::PlayerAvatar>* m_ownerAvatarSources = nullptr;
     std::optional<std::uint32_t> m_ownerRosterCount;
@@ -1268,6 +1272,40 @@ private:
     // Stage existing field authority; publish only after the tick's consumers and work succeed.
     [[nodiscard]] std::optional<FieldPageState> PrepareScheduledFieldPages(std::uint64_t tick);
     struct RegionalEnergyStep;
+    void RunAgentStages(std::uint64_t current_tick,
+                        luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                        const luminumbra::ai::CreatureTickAdmission* creature_admission,
+                        FieldPageState* field_candidate);
+    void RunCreatureStages(std::uint64_t current_tick,
+                           luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                           luminumbra::ai::CreatureTickAdmission* creature_admission,
+                           bool persistent_creatures,
+                           std::span<const entt::entity> controllers,
+                           SimulationTickTiming* timing);
+    RegionalEnergyStep*
+    RunFieldStages(std::uint64_t current_tick,
+                   luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                   FieldPageState* field_candidate);
+    void RunGrowthStages(std::uint64_t current_tick,
+                         luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                         entt::registry& foliage_registry,
+                         const RegionConsumerGate& foliage_gate,
+                         bool elapsed_consumers);
+    void RunEcologyStages(std::uint64_t current_tick,
+                          luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                          entt::registry& foliage_registry,
+                          const RegionConsumerGate& foliage_gate,
+                          bool elapsed_consumers,
+                          FoliageStep* foliage_step,
+                          const Vec2& windXZ);
+    void RunWildlifeStages(std::uint64_t current_tick,
+                           luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                           entt::registry& foliage_registry,
+                           const RegionConsumerGate& foliage_gate,
+                           bool elapsed_consumers,
+                           FoliageStep* foliage_step,
+                           const Vec2& windXZ,
+                           const luminumbra::ai::CreatureTickAdmission* creature_admission);
     std::unique_ptr<RegionalEnergyStep> m_regionalEnergyStep;
     [[nodiscard]] RegionalEnergyStep* AdvanceEnergy(std::uint64_t tick);
     void PublishRegionConsumers(FieldPageState* fields,
