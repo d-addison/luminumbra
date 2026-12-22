@@ -1048,8 +1048,10 @@ target_compile_definitions(capture_verdict_test PRIVATE LUMINUMBRA_SOURCE_ROOT="
 target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support frame_health_test_support)
 luminumbra_configure_first_party_target(capture_verdict_test)
 
-# RGB8 defect analysis and verdict propagation require no GL context.
-add_executable(frame_health_test rendering/frame_health_test.cpp)
+# Frame diagnostics and render graph planning require no GL context.
+add_executable(frame_health_test
+    rendering/frame_health_test.cpp
+    rendering/render_graph_frame_test.cpp)
 target_include_directories(frame_health_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(frame_health_test PRIVATE gtest_main frame_health_test_support)
 luminumbra_configure_first_party_target(frame_health_test)
