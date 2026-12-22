@@ -520,6 +520,7 @@ public:
     // resize_generation so callers (the WindowModeStress gate) can assert
     // targets were actually rebuilt.
     void on_resize(u32 new_width, u32 new_height);
+    void on_window_mode_change();
 
     // set the internal render scale (SystemConfig user.render_scale).
     // Clamped to [0.5, 1.0]; 1.0 is byte-identical (internal==output). Call BEFORE startup
@@ -636,6 +637,7 @@ public:
     HistoryStorage history_storage() const {
         return m_render_registry.history_storage();
     }
+    HistoryState history_state(HistoryResource resource) const;
     bool taau_history_valid() const; // render.taau (client wires from SystemConfig)
     //  route sky-view LUT (init + refresh) through GPU compute. render.sky_lut_gpu, enabled by
     //  SystemConfig.
@@ -1672,6 +1674,12 @@ private:
     //  (Group K): one glfwGetTime snapshot per frame (set at render_frame
     // top), fed to RenderContext.time_seconds for every converted pass.
     float m_wall_clock_time = 0.0f;
+    struct HistoryCamera {
+        glm::vec3 position;
+        glm::vec3 forward;
+    };
+    std::optional<HistoryCamera> m_history_camera;
+    void reset_view_history(HistoryReset reason);
     // Publish the unjittered camera with the completed poses. A zero matrix
     // gives w = 0 and suppresses motion before the first valid frame.
     glm::mat4 m_prev_view_proj = glm::mat4(0.0f);
@@ -1950,7 +1958,6 @@ private:
     // switch and damped exposure servo consumed by lighting.
     bool m_auto_exposure_metered = false;
     float m_metered_exposure = 1.0f;
-    bool m_metered_valid = false;
 
     // Froxel quality remains pipeline orchestration state; the pass owns both
     // compute programs and volumes and reads this value through RenderContext.

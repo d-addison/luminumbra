@@ -6,12 +6,15 @@
 // history accumulation turns into anti-aliasing. Flag-gated (render.taau); OFF -> this pass never
 // runs and the lighting color blits straight through (byte-identical default).
 in vec2 TexCoords;
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
+layout(location = 1) out float HistoryDepth;
 
 uniform sampler2D u_current;    // this frame's lit HDR color (RGBA16F)
 uniform sampler2D u_history;    // previous resolved color (RGBA16F)
 uniform sampler2D u_motion;     // RG16F previous minus current, right/down render pixels
 uniform sampler2D u_sceneDepth; // reversed-Z: cleared depth has no geometry motion
+uniform sampler2D u_historyDepth;
+uniform mat4 u_previousClip = mat4(1.0);
 uniform vec2 u_texel;           // 1 / screen size
 uniform float u_blend;          // history weight when stable (e.g. 0.9); first frame forced to 0
 uniform float u_sharpness;      // post-resolve unsharp strength (recovers temporal-blur softness)
@@ -54,7 +57,12 @@ void main() {
     // zero-motion history smears moving clouds/camera turns; sharpening that
     // stale color independently per channel creates cyan cloud fringes.
     // Keep temporal edge coverage when jitter puts a silhouette pixel on sky.
-    float skyDepth = texture(u_sceneDepth, TexCoords).r;
+    // Store the actual surface on every path, including sky and reset frames.
+    // Only the sky coverage decision uses the neighbourhood maximum.
+    ivec2 size = textureSize(u_sceneDepth, 0);
+    ivec2 surface = ivec2(TexCoords * vec2(size));
+    HistoryDepth = texelFetch(u_sceneDepth, surface, 0).r;
+    float skyDepth = HistoryDepth;
     if (skyDepth <= 0.0) {
         // Clamp the fixed 3x3 scan at image borders instead of wrapping.
         for (int dy = -1; dy <= 1; ++dy) {
@@ -76,7 +84,26 @@ void main() {
     vec2 histUV = TexCoords + deltaUV;
 
     // Disoccluded / off-screen history: no reliable sample -> keep the current pixel (no ghosting).
-    if (histUV.x < 0.0 || histUV.x >= 1.0 || histUV.y <= 0.0 || histUV.y > 1.0) {
+    if (!(histUV.x >= 0.0 && histUV.x < 1.0 && histUV.y > 0.0 && histUV.y <= 1.0)) {
+        FragColor = vec4(curr, domeMask);
+        return;
+    }
+
+    // Motion gives the previous XY, including object motion. Transform the
+    // current depth into the prior camera's reversed-Z space for comparison.
+    vec2 ndc = (vec2(surface) + 0.5) * (2.0 / vec2(size)) - 1.0;
+    vec4 prior = u_previousClip * vec4(ndc, HistoryDepth, 1.0);
+    float expected = 0.0;
+    if (HistoryDepth > 0.0)
+        expected = prior.w > 0.0 ? prior.z / prior.w : -1.0;
+    ivec2 extent = textureSize(u_historyDepth, 0);
+    // The top-left convention includes y=1 and excludes y=0 in GL.
+    ivec2 previous = ivec2(histUV.x * float(extent.x), ceil(histUV.y * float(extent.y)) - 1.0);
+    float stored = texelFetch(u_historyDepth, previous, 0).r;
+    // Relative tolerance keeps clear distinct from even very distant geometry.
+    float tolerance = max(expected, stored) / 1024.0;
+    if ((HistoryDepth > 0.0 && expected <= 0.0) ||
+        !(expected >= 0.0 && expected <= 1.0 && abs(stored - expected) <= tolerance)) {
         FragColor = vec4(curr, domeMask);
         return;
     }

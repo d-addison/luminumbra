@@ -1613,6 +1613,7 @@ endif()
 # execute(RenderContext&) active paths against a real hidden GL context (both are
 # default-OFF, so a headless flip is vacuous — this is the non-vacuous proof).
 add_executable(pass_context_test
+    ../src/luminumbra_client/rendering/MotionFixtures.cpp
     rendering/pass_context_test.cpp
     rendering/draw_history_test.cpp
     rendering/rhi_fullscreen_test.cpp

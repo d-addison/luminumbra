@@ -163,12 +163,12 @@
     "res/shaders/static_asset.vert": "88d32579951c890713c54e13c56aa09d9be0f3964f75bbef9ec01d6052b58ab4",
     "res/shaders/static_wear.glsl": "e5fe2a3864f857a6d06f2e1146622e526d7e84e1ca6669ff338e46680fbe3db4",
     "res/shaders/surface_weather.glsl": "940b7a3b4db48085e85cedee4cc69fbf5bc400d38db838bc0451d7157c873b78",
-    "res/shaders/taau_resolve.frag": "7ec9c4744baba9242a949f9c1725a4241df213700880c98ed219d27baa74ab34",
+    "res/shaders/taau_resolve.frag": "ccea27c739191d3a8dd8584f4722041801b1780c4bf6d2433a52cfb2e4b8d780",
     "res/shaders/tree_impostor.frag": "a6a4920e4a10b3ea579bbc0f58427a2e9f2c4fd22dfa083e3ac1e4160052aaf3",
     "res/shaders/tree_impostor.vert": "f012df31c9d2a8483453eee8dbb1f932cb72253a712ce00f5e64a2fffa793e04",
     "src/luminumbra_client/rendering/Camera.h": "344243b893587f9dbf5a471d21ddb9c7e8cbf78cd32b633b35dcfca423837403",
     "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "e8a00f5e3de65968c47d271612c2d049c19a47d8dc8e6df2869f81489acb0ef9",
-    "test/rendering/shader_scene_render_test.cpp": "c13e9b18e5a1449698a47b61dbdb5a89a77f37d1d287eb648b7b22bf7d5e5f30"
+    "test/rendering/shader_scene_render_test.cpp": "7e7f3652bd963d9414cecb713fbff98751f46cb5280d7a208af3381cc2960be4"
   },
   "reference_capture": {
     "material": {

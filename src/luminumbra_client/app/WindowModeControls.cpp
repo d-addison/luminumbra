@@ -105,6 +105,7 @@ void ApplyWindowMode(GLFWwindow* window, WindowState& state, WindowMode mode) {
             break;
     }
     state.mode = mode;
+    state.mode_changed = true;
     LUMINUMBRA_CORE_INFO("Window mode -> {}",
                          Luminumbra::Client::ScenarioHarness::WindowModeName(mode));
 }

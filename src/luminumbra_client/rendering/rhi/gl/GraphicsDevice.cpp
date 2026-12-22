@@ -238,8 +238,14 @@ bool resolve(const Draw& draw, ResolvedDraw& r) {
         r.copy_to = Resources::name(registry, state->copy_to);
         if (!r.output || !r.copy_to || r.copy_to == r.target || !valid_extent(state->copy_extent))
             return false;
+        if (state->depth_history) {
+            r.second_color =
+                Resources::sampled_name(registry, state->depth_history, ViewDimension::Image2D);
+            if (!r.second_color || r.second_color == r.output)
+                return false;
+        }
         for (const auto& b : r.textures)
-            if (r.output == b.image)
+            if (r.output == b.image || (r.second_color && r.second_color == b.image))
                 return false;
     }
     if (const auto* state = std::get_if<Deferred>(&draw.state)) {
@@ -371,7 +377,15 @@ void encode(const Draw& draw, const ResolvedDraw& r, Resolve state) {
     glBindFramebuffer(GL_FRAMEBUFFER, r.target);
     PreserveReplayObject(ReplayObjectKind::Framebuffer, r.target);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.output, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    if (r.second_color) {
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, r.second_color, 0);
+        constexpr auto outputs =
+            std::to_array<GLenum>({GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1});
+        glDrawBuffers(static_cast<GLsizei>(outputs.size()), outputs.data());
+    } else {
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    }
     viewport({draw.width, draw.height});
     const auto depth = glIsEnabled(GL_DEPTH_TEST);
     const auto blend = glIsEnabled(GL_BLEND);

@@ -284,6 +284,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                              {"u_history", SamplerType::Sampler2D, -1},
                              {"u_motion", SamplerType::Sampler2D, -1},
                              {"u_sceneDepth", SamplerType::Sampler2D, -1},
+                             {"u_historyDepth", SamplerType::Sampler2D, -1},
                          };
                          return expected;
                      }()});

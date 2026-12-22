@@ -37,16 +37,31 @@ its clock. A repeated simulation snapshot can produce multiple rendered frames,
 and several simulation ticks can pass with no rendered frame.
 
 1. Apply any reset before sampling. First visibility, id reuse, a mesh or
-   skeleton change and teleport reset the affected set. Camera cut, resize,
-   render-scale change, window-mode change and device reset invalidate all
-   affected sets in the view or device.
+   skeleton change reset the affected set. A camera cut, teleport, world swap
+   or device reset invalidates every plane in the affected view. The renderer
+   uses the shadow scheduler's jump and snap thresholds for camera discontinuities.
+   Resize, render-scale and window-mode changes reset color, depth, motion,
+   ambient occlusion and volumetrics. Scalar exposure survives those three
+   events. A resolve toggle resets only color and depth.
 2. Acquire the previous key with `read` for each required plane. Color, depth,
-   motion, ambient occlusion, volumetrics and exposure have independent validity
-   bits. A missing key forbids sampling. Discard retained keys on reset.
+   motion, ambient occlusion, volumetrics and exposure have independent
+   publication keys. A missing key forbids sampling. Discard cached keys on reset.
 3. Use `next_write` for the pending frame. On completion, `publish` its key
    and exactly the planes written. Omitted planes expire. A reset advances the
-   generation and clears all planes without advancing the frame number. A stale
-   completion cannot publish into a new generation.
+   generation without advancing the frame number. Each unaffected plane retains
+   its publication key and last reset reason. A stale completion cannot publish
+   into a new generation. Meter readbacks carry the exposure generation so a
+   late result from an earlier view cannot change adaptation.
+
+The temporal resolve requires color and depth from the same completed frame.
+It binds current inputs in both history slots if either key is absent. Each
+normal resolve writes raw reversed depth and resolved color together. Replay
+uses the original inputs and writes only scratch color. Motion locates the
+previous pixel. The shader transforms current depth into the previous camera
+and samples the nearest previous depth before fetching color. It allows
+a relative difference of 1/1024 of the larger depth. This distinguishes
+clear from distant geometry and resolves to exact equality for the fixture's
+byte levels. The CPU resolve checks depth independently of the fixture mask.
 
 ## History storage bound
 
@@ -58,24 +73,25 @@ configured cap on retained skinned instances.
 ```text
 R = round(W × s) × round(H × s)    render pixels
 O = W × H                          output pixels
-B = 4 × R + 16 × O + 32,768 × C   bytes
+B = 4 × R + 24 × O + 32,768 × C   bytes
 ```
 
 | Storage | Size | Maximum bytes |
 | --- | --- | ---: |
 | One RG16F G-buffer velocity image | 2 half floats per render pixel | 4 × R |
 | Two RGBA16F TAAU images | 4 half floats per output pixel in each image | 16 × O |
+| Two R32F depth images | 1 float per output pixel in each image | 8 × O |
 | Two banks per skinned instance | 2 × 256 joints × 16 floats × 4 bytes | 32,768 × C |
 
-The image cost per render pixel is `4 + 16 × O / R` bytes. That is 20 bytes at
-native resolution and 68 bytes at half scale with even output dimensions.
-For example, 1920 × 1080 at half scale with 64 slots uses at most 37,348,352
-bytes. Both color images remain allocated when TAAU is disabled.
+The image cost per render pixel is `4 + 24 × O / R` bytes. That is 28 bytes at
+native resolution and 100 bytes at half scale with even output dimensions.
+For example, 1920 × 1080 at half scale with 64 slots uses at most 53,937,152
+bytes. Both color and depth pairs remain allocated when TAAU is disabled.
 
 `HistoryStorageBound` computes the logical payload in checked 64-bit arithmetic.
 It excludes driver padding, retired storage still referenced by queued commands,
 CPU metadata, current-pose upload scratch and ordinary scene attachments.
-Validity bits alone allocate no images. A frozen diagnostic replay temporarily
+Publication keys alone allocate no images. A frozen diagnostic replay temporarily
 needs another `8 × O` bytes for its separate output. It cannot update history
 and releases that scratch on exit.
 
@@ -100,9 +116,9 @@ Standalone hosts publish on successful G-buffer completion. Frozen replays
 reuse the prior inputs without publishing. A skipped submission expires when
 another frame completes. Simulation ticks never advance the banks.
 
-Resize and scale changes invalidate history and keep the three texture names.
+Resize and scale changes invalidate history and keep the five texture names.
 Only changes in an image's actual dimensions redefine its storage. Scale changes
-leave both output images untouched. The registry counts every successful history
+leave all four output images untouched. The registry counts every successful history
 storage allocation or redefinition, including allocations freed before frame end.
 `history_storage()` reports that cumulative count, live target count and separate
 image and palette bytes without constructing an allocation ledger. Normal frames
@@ -206,7 +222,10 @@ cannot authorize a later increase.
 Build `motion_history_test` and run CTest with the filters `^HistoryStorage[.]`
 and `^(RenderHistory|MotionVectors|MotionFixtures|GhostingMetrics|MotionThresholdRatchet|TransparencyMotionPlan)`.
 Build `pass_context_test` and select `^(HistoryStorageGl|MotionHistoryGl)[.]` under
-software GL. The draw fixtures read back RG16F and reversed depth. They cover
+software GL. The same binary includes
+`RhiDraw.MovingOccluderMatchesReferenceMaskAndInvalidatedPlanesStayUnbound`
+and `RhiCompute.LuminanceGeometricMean` for depth rejection, invalid bindings
+and late exposure readbacks. The draw fixtures read back RG16F and reversed depth. They cover
 half-scale rigid translation, camera motion, stationary jitter, entity reuse,
 reordered two-bone draws and frozen replay. Substituting the current pose for
 the previous one loses the right actor's expected two-pixel displacement.

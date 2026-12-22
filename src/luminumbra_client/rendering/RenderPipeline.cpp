@@ -21,6 +21,7 @@
 #include "RenderSystem.h"
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
+#include "ShadowCascadeSchedule.h"
 #include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
 #include "TerrainLayers.h"
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
@@ -367,6 +368,30 @@ void RenderPipeline::set_taau_enabled(bool enabled) {
 
 bool RenderPipeline::taau_history_valid() const {
     return m_taau_pass->history_valid();
+}
+
+HistoryState RenderPipeline::history_state(HistoryResource resource) const {
+    if (resource == HistoryResource::Exposure)
+        return m_luminance_meter_pass->history_state();
+    if (resource == HistoryResource::Motion)
+        return m_render_registry.motion_history().state();
+    // AO and froxels have no temporal writer yet and remain unreadable.
+    return m_taau_pass->history().state(resource);
+}
+
+void RenderPipeline::on_window_mode_change() {
+    reset_view_history(HistoryReset::WindowModeChange);
+}
+
+void RenderPipeline::reset_view_history(HistoryReset reason) {
+    m_taau_pass->invalidate_history(reason);
+    m_prev_view_proj = glm::mat4(0.0f);
+    m_render_registry.clear_palette_history(reason);
+    if (InvalidatesHistory(HistoryResource::Exposure, reason)) {
+        m_history_camera.reset();
+        m_luminance_meter_pass->invalidate_history(reason);
+        m_metered_exposure = 1.0f;
+    }
 }
 
 void RenderPipeline::set_canopy(Canopy tree) {
@@ -1414,8 +1439,9 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     // the -1 sentinel (photo mode inactive) selects it.: with
     // metering ON and a first readback consumed, the ring-fed damped servo IS the
     // auto source; otherwise the analytic TOD curve (/) remains.
-    const float auto_exposure =
-        (m_auto_exposure_metered && m_metered_valid) ? m_metered_exposure : m_scene_exposure;
+    const float auto_exposure = (m_auto_exposure_metered && m_luminance_meter_pass->history_valid())
+                                    ? m_metered_exposure
+                                    : m_scene_exposure;
     ctx.exposure = SelectRenderExposure(
         m_exposureOverride,
         MoonScaledAutoExposure(
@@ -1905,9 +1931,7 @@ void RenderPipeline::attach_farlod_job_system(JobSystem* job_system) {
 
 void RenderPipeline::set_far_world_mode(FarWorldMode requested) {
     m_far_world->SetRequested(requested);
-    m_taau_pass->invalidate_history();
-    m_prev_view_proj = glm::mat4(0.0f);
-    m_render_registry.clear_palette_history(HistoryReset::CameraCut);
+    reset_view_history(HistoryReset::CameraCut);
 }
 
 FarWorldCavePolicy
@@ -1953,9 +1977,7 @@ void RenderPipeline::prepare_world_swap() {
     m_particle_pass->clear_waterfall_spray();
     ++m_far_world_epoch;
     m_frame_prepared.valid = false;
-    m_taau_pass->invalidate_history();
-    m_prev_view_proj = glm::mat4(0.0f);
-    m_render_registry.clear_palette_history(HistoryReset::CameraCut);
+    reset_view_history(HistoryReset::WorldSwap);
     if (m_farlod) {
         m_farlod->prepare_world_swap();
     }
@@ -3164,6 +3186,16 @@ void RenderPipeline::render_frame(entt::registry& registry,
             ApplyLegacyFarWorldEnable(m_far_world->Selection(purpose), m_legacy_far_enabled),
             m_far_world_submission),
         camera);
+    // Compare against the last submitted view, ignoring held upload frames.
+    if (m_history_camera) {
+        if (glm::distance(camera.Position, m_history_camera->position) >
+            ShadowCascadeSchedule::kJumpDistanceM) {
+            reset_view_history(HistoryReset::Teleport);
+        } else if (glm::dot(camera.Front, m_history_camera->forward) <
+                   ShadowCascadeSchedule::kSnapTurnCosine) {
+            reset_view_history(HistoryReset::CameraCut);
+        }
+    }
     m_far_world_advanced = false;
     ++m_far_world_frame;
     prepare_frame(
@@ -3247,6 +3279,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
 
     //  TAAU: remember this frame's UNJITTERED view-proj so next frame's G-buffer can write
     // screen-space motion vectors (reproject each surface point's world position to where it was).
+    m_history_camera = HistoryCamera{camera.Position, camera.Front};
     if (m_render_registry.publish_motion())
         m_prev_view_proj = m_frame_prepared.projection * m_frame_prepared.view;
     else
@@ -3406,9 +3439,7 @@ void RenderPipeline::select_frame_far_world(FarWorldSelection selection, const C
         m_gbuffer_pass->SelectFarWorldRenderer(m_far_ladder_binding.Resolve(selection));
     const auto plane = FarWorldPlane(m_frame_far_selection.effective);
     if (camera.GetFarPlane() != plane) {
-        m_taau_pass->invalidate_history();
-        m_prev_view_proj = glm::mat4(0.0f);
-        m_render_registry.clear_palette_history(HistoryReset::CameraCut);
+        reset_view_history(HistoryReset::CameraCut);
     }
     camera.SelectFarWorldPlane(m_frame_far_selection.effective);
 }
@@ -3452,7 +3483,6 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
             avg = std::clamp(avg, 1e-4f, 64.0f);
             const float target = std::clamp(kMeterKey / avg, kMeterMinExposure, kMeterMaxExposure);
             m_metered_exposure += (target - m_metered_exposure) * kMeterAdaptRate;
-            m_metered_valid = true;
         }
     }
     const auto strike_lights = gather_lights(registry, camera.Position);
@@ -5062,9 +5092,7 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_debug_view_pass && DebugViewPass::controls().enabled) {
                 m_debug_view_pass->invalidate();
             }
-            m_render_registry.clear_palette_history(HistoryReset::RenderScaleChange);
-            m_prev_view_proj = glm::mat4(0.0f);
-            m_taau_pass->invalidate_history();
+            reset_view_history(HistoryReset::RenderScaleChange);
             ++m_resize_generation;
             LUMINUMBRA_CORE_INFO("RenderPipeline render_scale -> {} (internal {}x{})",
                                  m_render_scale,
@@ -5561,12 +5589,15 @@ void RenderPipeline::init_screen_quad() {
 
 // ---  TAAU resolve (render.taau, default OFF) ---
 
-// the TAAU resolve pass contract — the lit-scene color source +
-// its FBO (blit target) and the gbuffer motion vectors. The TAAU shader, ping-pong
-// history textures (registry-owned per ), FBO, and write-index/valid flags
-// stay members (pass-owned resolve state, like a pass owns its shader). Render-only.
+// Current color, motion and depth come from the prepared view. TaauPass
+// owns publication of the paired output histories, including frozen replay.
 RenderContext RenderPipeline::make_taau_context() {
     RenderContext ctx;
+    ctx.view = m_frame_prepared.view;
+    ctx.prev_view_proj = m_prev_view_proj;
+    ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
+                                   m_frame_prepared.projection,
+                                   m_taau_jitter_ndc);
     ctx.frozen_replay = m_far_world_paired;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
@@ -5657,7 +5688,8 @@ void RenderPipeline::cleanup_gpu_resources() {
         m_glass_quad_vbo = 0;
     }
     m_luminance_meter_pass->destroy();
-    m_metered_valid = false;
+    m_metered_exposure = 1.0f;
+    m_history_camera.reset();
     // Release the remaining pass-owned volumes and geometry.
     m_froxel_pass->destroy();
     m_waterfall_pass->destroy_geometry();

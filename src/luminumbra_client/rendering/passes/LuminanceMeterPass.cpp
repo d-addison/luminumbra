@@ -86,12 +86,32 @@ bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem
         return false;
     if (m_readback.ensure(sizeof(float), 3) && m_readback.begin()) {
         m_readback.copy_region(m_reduce_ssbo.handle(), 0, 0, sizeof(float));
-        m_readback.submit();
+        m_readback.submit(m_history.next_write().generation);
     }
     return true;
 }
 
+bool LuminanceMeterPass::consume(const void** out_ptr, std::size_t* out_bytes) {
+    // A submission from the old view may finish after the cut. Check its
+    // generation before exposing the mapped value to the adaptation servo.
+    std::uint64_t generation = 0;
+    const void* value = nullptr;
+    std::size_t bytes = 0;
+    const auto pending = m_history.next_write();
+    if (!out_ptr || !out_bytes || !m_readback.consume(&value, &bytes, &generation) ||
+        generation != pending.generation || bytes < sizeof(float))
+        return false;
+    HistoryWrites writes;
+    writes.set(static_cast<std::size_t>(HistoryResource::Exposure));
+    if (!m_history.publish(pending, writes))
+        return false;
+    *out_ptr = value;
+    *out_bytes = bytes;
+    return true;
+}
+
 void LuminanceMeterPass::destroy() {
+    invalidate_history(HistoryReset::DeviceReset);
     m_reduce_program.reset();
     m_reduce_ssbo.reset();
     m_readback.shutdown();

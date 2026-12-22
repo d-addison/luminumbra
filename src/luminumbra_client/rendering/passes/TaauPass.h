@@ -3,8 +3,10 @@
 #include "../FarWorldReplay.h"
 #include "../RenderContext.h"
 
+#include <array>
 #include <filesystem>
 #include <memory>
+#include <optional>
 
 namespace Luminumbra::Rendering {
 
@@ -12,7 +14,7 @@ class RenderResourceRegistry;
 class Shader;
 
 // TAAU resolve pass extracted from RenderPipeline. Owns the resolve shader and
-// transient FBO; the two history textures remain registry-owned.
+// transient FBO; the color and depth pairs remain registry-owned.
 class TaauPass {
 public:
     TaauPass();
@@ -27,13 +29,21 @@ public:
     void release_replay(RenderResourceRegistry& registry);
     void destroy(RenderResourceRegistry& registry);
     void reset_shader();
-    void invalidate_history();
+    void invalidate_history(HistoryReset reason = HistoryReset::ResolveChange);
+    void invalidate_history(HistoryResource resource, HistoryReset reason);
     bool history_valid() const {
-        return m_history_valid;
+        return history_state().valid();
+    }
+    const RenderHistory& history() const {
+        return m_history;
     }
     void execute(const RenderContext& ctx, const TaauHistoryState* frozen = nullptr);
     TaauHistoryState history_state() const noexcept {
-        return {{m_history[0], m_history[1]}, m_history_write, m_history_valid};
+        return {m_names,
+                m_history_write,
+                m_history.read(HistoryResource::Color),
+                m_history.read(HistoryResource::Depth),
+                m_history.next_write()};
     }
     bool replay_available() const noexcept {
         return m_replay_output != 0 && static_cast<bool>(m_replay_fbo);
@@ -43,12 +53,13 @@ private:
     std::unique_ptr<Shader> m_shader;
     RenderResourceRegistry* m_registry = nullptr;
     Rhi::TargetHandle m_fbo{}, m_replay_fbo{};
-    Rhi::TextureHandle m_images[2]{}, m_scratch{};
-    // Replay still snapshots legacy names. They only identify the original pair.
-    u32 m_replay_output = 0;     // Scratch resolve; never aliases either history texture.
-    u32 m_history[2] = {0u, 0u}; // RGBA16F resolved-color history (ping-pong)
+    std::array<Rhi::TextureHandle, 2> m_images{}, m_depths{};
+    Rhi::TextureHandle m_scratch{};
+    u32 m_replay_output = 0;
+    std::array<u32, 2> m_names{};
     int m_history_write = 0;
-    bool m_history_valid = false;
+    RenderHistory m_history{1};
+    std::optional<TaauHistoryState> m_replay_input;
 };
 
 } // namespace Luminumbra::Rendering

@@ -400,6 +400,7 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
         if (authored_static && include_authored)
             v.push_back("gbuffer.authored_surface");
         v.push_back("gbuffer.depth");
+        v.push_back("gbuffer.motion_vectors");
         return v;
     };
 
@@ -407,7 +408,7 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     // + ( , ) the tinted-transmission cascade the glass
     // occluder sub-pass fills (white = identity when no glass exists).
     g.add({"shadow", {}, {"shadow.depth_array", "shadow.tint_array"}, {}, false});
-    // 2. G-buffer: the deferred geometry pass writes all four attachments + depth.
+    // The deferred geometry pass writes material, motion and depth attachments.
     g.add({"gbuffer", {}, gbuf_all(), {}, false});
     // 2a/2b: procedural plants + experimental far-field raymarch draw into the SAME G-buffer,
     // depth-tested against gbuffer.depth (they read depth, over-write color + depth).
@@ -484,7 +485,11 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
            {},
            true});
     // TAAU resolve of the opaque lit color before the transparent particle/lightning composite.
-    g.add({"taau_resolve", {"lighting.color"}, {"lighting.color"}, {}, true});
+    g.add({"taau_resolve",
+           {"lighting.color", "gbuffer.depth", "gbuffer.motion_vectors"},
+           {"lighting.color"},
+           {},
+           true});
     // mean-log-luminance meter of the resolved lit scene ->
     // the AsyncReadbackRing (consumed next prepare_frame). The first BORN-graph-
     // native stage: it exists as a node + executor entry, never in a hand script.

@@ -5854,6 +5854,12 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
+        // The framebuffer extent may be unchanged across a mode switch.
+        if (g_windowState.mode_changed) {
+            renderPipeline.on_window_mode_change();
+            g_windowState.mode_changed = false;
+        }
+
         // Debounced framebuffer resize: coalesce a burst
         // of drag events into one RenderPipeline::on_resize once the size has
         // settled. RmlUi (Update/Render) and ImGui (GLFW backend NewFrame)

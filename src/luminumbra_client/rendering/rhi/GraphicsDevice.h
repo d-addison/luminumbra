@@ -69,6 +69,7 @@ struct Resolve {
     TextureHandle output;
     TargetHandle copy_to;
     Extent copy_extent;
+    TextureHandle depth_history{}; // Replay writes only scratch color.
 };
 struct Deferred {
     static constexpr HistoryClass history_class = HistoryClass::Other;

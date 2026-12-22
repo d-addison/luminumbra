@@ -34,7 +34,7 @@ void TaauPass::init(RenderResourceRegistry& registry, u32 width, u32 height) {
     m_registry = &registry;
     m_fbo = Rhi::create_dynamic_target(registry, "taau.fbo");
     m_replay_fbo = Rhi::create_dynamic_target(registry, "taau.replay_fbo");
-    for (int i = 0; i < 2; ++i) {
+    for (std::size_t i = 0; i < m_images.size(); ++i) {
         m_images[i] = Rhi::create_color(registry,
                                         i == 0 ? "taau_history_0" : "taau_history_1",
                                         {width, height},
@@ -42,25 +42,36 @@ void TaauPass::init(RenderResourceRegistry& registry, u32 width, u32 height) {
                                         Rhi::Sampling::LinearClamp,
                                         "taau.history",
                                         Rhi::ColorUse::History);
-        Rhi::publish_texture(registry, m_images[i], m_history[i]);
+        Rhi::publish_texture(registry, m_images[i], m_names[i]);
+        m_depths[i] = Rhi::create_color(registry,
+                                        i == 0 ? "taau_depth_0" : "taau_depth_1",
+                                        {width, height},
+                                        Rhi::ColorFormat::R32,
+                                        Rhi::Sampling::Nearest,
+                                        "taau.depth",
+                                        Rhi::ColorUse::History);
     }
     m_history_write = 0;
-    m_history_valid = false; // no usable history until the first resolve fills it
+    invalidate_history(HistoryReset::FirstVisibility);
 }
 
 void TaauPass::resize(RenderResourceRegistry& registry, u32 width, u32 height) {
     release_replay(registry);
-    invalidate_history();
+    invalidate_history(HistoryReset::Resize);
     m_history_write = 0;
-    for (int i = 0; i < 2; ++i) {
+    for (std::size_t i = 0; i < m_images.size(); ++i) {
         const auto* key = i == 0 ? "taau_history_0" : "taau_history_1";
-        if (!registry.resize_texture(key, width, height)) {
+        const auto* depth = i == 0 ? "taau_depth_0" : "taau_depth_1";
+        if (!registry.resize_texture(key, width, height) ||
+            !registry.resize_texture(depth, width, height)) {
             // Never sample a partially resized pair.
             destroy(registry);
             init(registry, width, height);
+            invalidate_history(HistoryReset::Resize);
             return;
         }
         m_images[i] = registry.texture(key);
+        m_depths[i] = registry.texture(depth);
     }
 }
 
@@ -68,8 +79,8 @@ bool TaauPass::prepare_replay(RenderResourceRegistry& registry) {
     if (replay_available())
         return true;
     const auto* history = registry.owned_texture_desc("taau_history_0");
-    if (!m_replay_fbo || !m_history[0] || !m_history[1] || !history || history->width == 0 ||
-        history->height == 0 ||
+    if (!m_replay_fbo || !m_names[0] || !m_names[1] || !m_depths[0] || !m_depths[1] || !history ||
+        history->width == 0 || history->height == 0 ||
         history->width > static_cast<u32>(std::numeric_limits<int>::max()) ||
         history->height > static_cast<u32>(std::numeric_limits<int>::max()) ||
         static_cast<std::size_t>(history->width) >
@@ -98,59 +109,76 @@ void TaauPass::destroy(RenderResourceRegistry& registry) {
     Rhi::destroy_dynamic_target(registry, m_fbo);
     Rhi::destroy_dynamic_target(registry, m_replay_fbo);
     m_registry = nullptr;
-    m_images[0] = m_images[1] = {};
+    m_images = {};
+    m_depths = {};
     // The history textures are registry-owned.
     registry.destroy_owned("taau_history_0");
     registry.destroy_owned("taau_history_1");
-    m_history[0] = 0;
-    m_history[1] = 0;
-    m_history_valid = false;
+    registry.destroy_owned("taau_depth_0");
+    registry.destroy_owned("taau_depth_1");
+    m_names = {};
+    invalidate_history(HistoryReset::DeviceReset);
 }
 
 void TaauPass::reset_shader() {
     m_shader.reset();
 }
 
-void TaauPass::invalidate_history() {
-    m_history_valid = false;
+void TaauPass::invalidate_history(HistoryReset reason) {
+    m_history.reset(reason);
+    m_replay_input.reset();
+}
+
+void TaauPass::invalidate_history(HistoryResource resource, HistoryReset reason) {
+    m_history.reset(resource, reason);
+    m_replay_input.reset();
 }
 
 void TaauPass::execute(const RenderContext& ctx, const TaauHistoryState* frozen) {
     LUMIN_PROFILE_ZONE_N("GL TaauPass.execute");
-    ReplayRollback rollback([this,
-                             replay = frozen != nullptr,
-                             write = m_history_write,
-                             valid = m_history_valid]() noexcept {
-        if (replay) {
-            m_history_write = write;
-            m_history_valid = valid;
-        }
-    });
-    if (!m_registry || !m_shader || !m_shader->IsValid())
+    // Standalone hosts can preview the current state. Paired replay instead
+    // uses the last draw's input, which is still in the untouched bank.
+    const auto current = history_state();
+    if (frozen && (!replay_available() || (*frozen != current && m_replay_input != *frozen)))
         return;
-    const auto input = frozen ? *frozen : history_state();
-    if ((input.write_index != 0 && input.write_index != 1) || input.textures[0] != m_history[0] ||
-        input.textures[1] != m_history[1])
+    if (!m_registry || !m_shader || !m_shader->IsValid()) {
+        if (!frozen)
+            invalidate_history();
         return;
+    }
+    const auto& input = frozen ? *frozen : current;
     const auto plan = PlanTaauResolve(input, m_replay_output, frozen != nullptr);
     const auto inputs = Rhi::draw_inputs(ctx, *m_registry);
     const auto& [scene, depth, quad] = inputs.shared;
-    const Rhi::SampledTexture textures[] = {{"u_current", scene.color},
-                                            {"u_history", m_images[1 - input.write_index]},
-                                            {"u_motion", inputs.motion},
-                                            {"u_sceneDepth", depth}};
+    const auto read = static_cast<std::size_t>(1 - input.write_index);
+    const auto write = static_cast<std::size_t>(input.write_index);
+    // Bind current inputs on a cold start. Even speculative fetches cannot
+    // touch a retired plane or a bank that has never been written.
+    const Rhi::SampledTexture textures[] = {
+        {"u_current", scene.color},
+        {"u_history", plan.history_valid ? m_images[read] : scene.color},
+        {"u_motion", inputs.motion},
+        {"u_sceneDepth", depth},
+        {"u_historyDepth", plan.history_valid ? m_depths[read] : depth}};
+    const auto previous_clip =
+        ctx.prev_view_proj == glm::mat4(0.0f)
+            ? glm::mat4(1.0f)
+            : ctx.prev_view_proj * glm::inverse(ctx.view) * ctx.gbuffer_inverse_projection;
     const Rhi::Parameter parameters[] = {{"u_texel",
                                           Vec2(1.0f / static_cast<float>(ctx.internal_w()),
                                                1.0f / static_cast<float>(ctx.internal_h()))},
+                                         {"u_previousClip", previous_clip},
                                          {"u_blend", 0.9f},
                                          {"u_sharpness", 0.4f},
                                          {"u_history_valid", plan.history_valid ? 1 : 0}};
     // Validate the write attachment and feedback copy together. A rejected
     // resolve must not advance history or publish a partial replay.
-    const Rhi::Resolve resolve{frozen ? m_scratch : m_images[input.write_index],
+    const Rhi::Resolve resolve{frozen ? m_scratch : m_images[write],
                                scene.target,
-                               {ctx.internal_w(), ctx.internal_h()}};
-    if (!Rhi::current_device().graphics().draw_fullscreen({.program = m_shader->handle(),
+                               {ctx.internal_w(), ctx.internal_h()},
+                               frozen ? Rhi::TextureHandle{} : m_depths[write]};
+    if ((!frozen && !m_depths[write]) ||
+        !Rhi::current_device().graphics().draw_fullscreen({.program = m_shader->handle(),
                                                            .resources = *m_registry,
                                                            .target = frozen ? m_replay_fbo : m_fbo,
                                                            .width = ctx.screen_width,
@@ -159,11 +187,14 @@ void TaauPass::execute(const RenderContext& ctx, const TaauHistoryState* frozen)
                                                            .state = resolve,
                                                            .binding_exit = Rhi::BindingExit::Keep,
                                                            .textures = textures,
-                                                           .parameters = parameters}))
+                                                           .parameters = parameters})) {
+        if (!frozen)
+            invalidate_history();
         return;
-    if (plan.commit_history) {
+    }
+    if (plan.commit_history && m_history.publish(input.pending, ResolveWrites())) {
+        m_replay_input = input;
         m_history_write = 1 - input.write_index;
-        m_history_valid = true;
     }
 }
 

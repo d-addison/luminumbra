@@ -47,6 +47,7 @@ void attach_forward(std::optional<GBufferDiagnosticAttachment>&,
 
 enum class ColorFormat {
     R16,
+    R32,
     RG16,
     RGB16,
     RGBA16

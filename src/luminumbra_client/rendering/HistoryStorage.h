@@ -44,9 +44,11 @@ inline std::optional<HistoryBudget> HistoryStorageBound(std::uint32_t width,
         std::uint64_t{HistoryRenderExtent(width, scale)} * HistoryRenderExtent(height, scale);
     const auto palettes = 2 * kHistoryPaletteBytes * instance_cap;
     const auto available = std::numeric_limits<std::uint64_t>::max() - palettes;
-    if (output > available / 16 || render > (available - 16 * output) / 4)
+    // Two output banks, each with RGBA16F color and R32F reversed depth.
+    constexpr std::uint64_t output_bytes = 2 * (8 + 4);
+    if (output > available / output_bytes || render > (available - output_bytes * output) / 4)
         return std::nullopt;
-    return HistoryBudget{4 * render + 16 * output, palettes};
+    return HistoryBudget{4 * render + output_bytes * output, palettes};
 }
 
 // Live storage and lifetime allocation events are independent. Releasing a temporary
@@ -66,7 +68,7 @@ struct HistoryStorage {
     }
 
     bool within(const HistoryBudget& budget) const {
-        return targets <= 3 && texture_bytes <= budget.texture_bytes &&
+        return targets <= 5 && texture_bytes <= budget.texture_bytes &&
                palette_bytes <= budget.palette_bytes;
     }
 };
@@ -125,6 +127,10 @@ public:
             return false;
         write_ ^= 1u;
         return true;
+    }
+
+    HistoryState state() const {
+        return clock_.state(HistoryResource::Motion);
     }
 
     HistoryKey next_write() const {
