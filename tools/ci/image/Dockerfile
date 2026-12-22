@@ -31,9 +31,11 @@ RUN set -eu; \
     done
 
 # One snapshot covers core, GNS/Tracy and Diligent. Keep the Git metadata
-# required by offline_deps.verify and the separately verified RmlUi pack.
+# required by offline_deps.verify and the separately verified source packs.
 COPY tools/ci/offline_deps.py tools/ci/path_safety.py tools/ci/jolt_startup.py tools/ci/dependency_outage.py tools/ci/
+COPY tools/ci/dependency_source.py tools/ci/
 COPY vendor/CMakeLists.txt vendor/
+COPY vendor/basisu/basisu-v1_60-source.json vendor/basisu/
 COPY vendor/rmlui/rmlui-6.1-source.json vendor/rmlui/
 COPY cmake/diligent.cmake cmake/tracy.cmake cmake/jolt_startup.cmake cmake/
 COPY cmake/patches/jolt-startup.* cmake/patches/

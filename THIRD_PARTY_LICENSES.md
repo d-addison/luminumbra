@@ -7,7 +7,7 @@ Each entry identifies how the build obtains the dependency:
 
 - **external** — supplied by the developer outside the repository
 - **vendored** — source is committed in this repository, usually under `vendor/`
-- **fetched** — downloaded at configure time by CMake `FetchContent`
+- **fetched** — provisioned at configure time from upstream or a local cache
 - **staged offline** — build-only host tools built from hash-pinned source archives
   supplied in a local directory (see [Host shader tools](#host-shader-tools-build-only))
 
@@ -18,13 +18,9 @@ Each entry identifies how the build obtains the dependency:
 | Project | Use | License |
 | --- | --- | --- |
 | [FastNoise2](https://github.com/Auburn/FastNoise2) | Coherent noise for terrain generation | MIT |
-| [Basis Universal v1_60](https://github.com/BinomialLLC/basis_universal/tree/v1_60) | Kit KTX2 encoder and transcoder | Apache-2.0. See `vendor/basisu/LICENSE` and bundled component notices in `vendor/basisu/LICENSES/` and the sources. |
-| [Zstandard](https://github.com/facebook/zstd) | UASTC supercompression in Basis Universal | BSD-3-Clause, reproduced in `vendor/basisu/zstd/LICENSE` |
 | [cgltf](https://github.com/jkuhlmann/cgltf) | Single-header glTF 2.0 / GLB parser | MIT |
 | [RenderDoc](https://github.com/baldurk/renderdoc) (`renderdoc_app.h` only) | In-application graphics capture API | MIT |
 | fdlibm | Binary64 script trigonometric kernels and constants | Sun permissive notice (below) |
-
-The Basis Universal source archive and SHA-256 are recorded in `vendor/basisu/CMakeLists.txt`. The local BC5 correction forwards the requested normal channels to the UASTC transcoder. Two debug assertions specify uint64_t to resolve overloaded shifts on LP64.
 
 The FastNoise2 copy in `vendor/fastnoise` includes a local correction to AVX
 reciprocal and reciprocal-square-root evaluation. A separate translation unit
@@ -61,6 +57,8 @@ is preserved.
 | [Jolt Physics](https://github.com/jrouwe/JoltPhysics) | Rigid-body physics and collision | MIT |
 | [FreeType](https://github.com/freetype/freetype) | Font rasterization for RmlUi | FreeType License or GPL-2.0-or-later |
 | [RmlUi](https://github.com/mikke89/RmlUi) | Runtime user interface | MIT |
+| [Basis Universal v1_60](https://github.com/BinomialLLC/basis_universal/tree/v1_60) | Kit KTX2 encoder and transcoder | Apache-2.0. See `vendor/basisu/LICENSE` and bundled component notices in `vendor/basisu/LICENSES/` and the sources. |
+| [Zstandard](https://github.com/facebook/zstd) | UASTC supercompression in Basis Universal | BSD-3-Clause, reproduced in `vendor/basisu/LICENSES/Zstandard.txt` |
 | [SOIL2](https://github.com/SpartanJ/SOIL2) | Image loading and OpenGL textures | Public domain |
 | [miniaudio](https://github.com/mackron/miniaudio) | Audio playback and mixing | MIT or public domain |
 | [meshoptimizer](https://github.com/zeux/meshoptimizer) | Mesh optimization | MIT |
@@ -73,6 +71,10 @@ is preserved.
 | [LZ4](https://github.com/lz4/lz4) | Fast compression | BSD-2-Clause |
 | [Tracy](https://github.com/wolfpld/tracy) | On-demand profiling (optional, `LUMINUMBRA_ENABLE_TRACY`) | BSD-3-Clause |
 | [DiligentCore](https://github.com/DiligentGraphics/DiligentCore) | Optional RHI device bring-up pilot (`LUMINUMBRA_ENABLE_DILIGENT`, test-only) | Apache-2.0 |
+
+The [Basis Universal manifest](vendor/basisu/basisu-v1_60-source.json) records
+the Git pin and file hashes. The [local patch](cmake/patches/basisu-v1_60.patch)
+forwards BC5 channel selectors and uses `uint64_t` for two LP64 debug assertions.
 
 The stb resize header receives a local coefficient-copy correction in a private
 generated build header. `cmake/stb_resize.cmake` checks the pinned upstream header

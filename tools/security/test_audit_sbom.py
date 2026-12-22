@@ -29,8 +29,8 @@ COPIED_FILES = (
     "vendor/CMakeLists.txt",
     "vendor/basisu/CMakeLists.txt",
     "vendor/basisu/LICENSE",
-    "vendor/basisu/zstd/LICENSE",
-    "vendor/basisu/zstd/zstd.h",
+    "vendor/basisu/LICENSES/Zstandard.txt",
+    "vendor/basisu/basisu-v1_60-source.json",
     "vendor/cgltf/cgltf.h",
     "vendor/fastnoise/LICENSE",
     "vendor/fastnoise/CMakeLists.txt",
@@ -255,11 +255,13 @@ class AuditSbomTests(unittest.TestCase):
                 audit_sbom.audit_repository(repo)
             shader_lock.write_text(orig_shader, encoding="utf-8")
 
-            # 4) Missing SHA-256 record in vendor/basisu/CMakeLists.txt.
-            basisu = repo / "vendor/basisu/CMakeLists.txt"
+            # 4) Tampered Basis Universal source_identity mismatch.
+            basisu = repo / "vendor/basisu/basisu-v1_60-source.json"
             orig_basisu = basisu.read_text(encoding="utf-8")
-            basisu.write_text(re.sub(r"SHA256\s+[0-9a-f]{64}", "SHA256 missing", orig_basisu), encoding="utf-8")
-            with self.assertRaisesRegex(audit_sbom.AuditError, "SHA256"):
+            basisu_data = json.loads(orig_basisu)
+            basisu_data["source_identity"] = "0" * 64
+            basisu.write_text(json.dumps(basisu_data), encoding="utf-8")
+            with self.assertRaisesRegex(audit_sbom.AuditError, "_basisu_identity"):
                 audit_sbom.audit_repository(repo)
             basisu.write_text(orig_basisu, encoding="utf-8")
 

@@ -292,7 +292,7 @@ class PythonFixtureTests(unittest.TestCase):
         self.output = io.BytesIO()
         self.kwargs = dict(scripts={self.script}, cwd=self.root,
                            env=dict(os.environ, FIXTURE_VALUE='child', FAKE_CLIENT_MODE='ok'),
-                           stdout=self.output, stderr=subprocess.STDOUT, timeout=10,
+                           stdout=self.output, stderr=subprocess.STDOUT, timeout=HANG_GUARD_SECONDS,
                            check=False, input=b'input\r\n\xff')
         self.state = (Path.cwd(), dict(os.environ), sys.argv, sys.stdin, sys.stdout, sys.stderr)
 

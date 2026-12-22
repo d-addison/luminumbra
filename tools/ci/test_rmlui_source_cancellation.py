@@ -37,7 +37,7 @@ import time
 import unittest
 from pathlib import Path
 
-MODULE_PATH = Path(__file__).with_name("rmlui_source.py")
+MODULE_PATH = Path(__file__).with_name("dependency_source.py")
 HANG_GUARD = 60
 # Fixture processes end themselves after this long, bounding the leak of a
 # reverted implementation far above any loaded-host scheduling delay.
