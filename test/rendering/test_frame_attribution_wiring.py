@@ -4298,9 +4298,10 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("m_far_world_paired ? &m_far_world_pair_taau : nullptr", stage)
         execute = compact(block(read(CLIENT / "rendering/passes/TaauPass.cpp"), "void TaauPass::execute("))
         self.assertIn("const auto& [scene, depth, quad] = inputs.shared", execute)
-        bindings = block(execute, "const Rhi::SampledTexture textures[]")
+        bindings = block(execute, "std::to_array<Rhi::SampledTexture>")
         self.assertEqual(re.findall(r'\{"(\w+)"', bindings),
-                         ["u_current", "u_history", "u_motion", "u_sceneDepth"])
+                         ["u_current", "u_history", "u_motion", "u_sceneDepth",
+                          "u_reactive", "u_composition", "u_disocclusion"])
         self.assertIn('{"u_sceneDepth", depth}', bindings)
         self.assertIn(".textures = textures", execute)
 
@@ -4350,7 +4351,8 @@ class CloudRenderingWiring(unittest.TestCase):
         accumulation = main[main.index(early) + len(early) + 1:]
         offscreen = re.search(r"if \((histUV.x < .*?)\)\s*\{", accumulation).group(1)
         self.assertFalse(cpp_expression(offscreen, **{"histUV.x": 0.5, "histUV.y": 0.5}))
-        for x, y in ((-0.01, 0.5), (1.01, 0.5), (0.5, -0.01), (0.5, 1.01)):
+        for x, y in ((-0.01, 0.5), (1.0, 0.5), (1.01, 0.5),
+                     (0.5, -0.01), (0.5, 1.0), (0.5, 1.01)):
             self.assertTrue(cpp_expression(offscreen, **{"histUV.x": x, "histUV.y": y}))
         offscreen_body = block(accumulation, "if (" + offscreen + ")")
         self.assertEqual(accumulation.count("return;"), offscreen_body.count("return;"))
@@ -5715,7 +5717,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
             shader = shader[:start] + shader[end:]
         self.assertNotIn("discard;", shader)
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "6eafc493e8dd5c644def485b7ba9893277f5cbd066b79105cc687002ae709492")
+                         "c037420b41a99fca706131615ac84b8b17026f3fc9d97429a75d9679975fa5e4")
         draw = self.draw()
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
         setup = draw.index("Shader* draw_shader = m_weather_shader.get();")
@@ -5729,7 +5731,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_weather_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "3bb69638de5d081e3284b8bb22415cfc80ac72c4e428ea58e575db65a08aacdb")
+                         "bb2dc6c44e19422155eb2f4f12b406785a0b425e4e9228ab183140d405231974")
 
     def test_inactive_weather_and_missing_resources_skip_before_capture_setup(self):
         source = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
@@ -8355,7 +8357,8 @@ class GlassRevealTargetWiring(unittest.TestCase):
 class GlassUniformLocationWiring(unittest.TestCase):
     def test_glass_resolves_the_selected_generation_once_before_the_pane_loop(self):
         adapter = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
-        draw = compact(block(adapter, "bool Gl::draw_glass("))
+        raw_draw = block(adapter, "bool Gl::draw_glass(")
+        draw = compact(re.sub(r"//[^\n]*", "", raw_draw))
         loop = "for (const GlassPaneItem& pane : draw.panes)"
         self.assertLess(draw.index("capture->variant(draw.diagnostic_source, false)->handle()"),
                         draw.index("bind_program(program);"))
@@ -8366,7 +8369,7 @@ class GlassUniformLocationWiring(unittest.TestCase):
                       "diagnostic_pane_locations, program)", draw)
         self.assertEqual(draw.count("pane_locations("), 1)
         self.assertLess(draw.index("pane_locations("), draw.index(loop))
-        self.assertIn('"u_model", "u_tint", "u_thickness"', adapter)
+        self.assertIn('"u_model", "u_tint", "u_thickness", "u_opacity"', adapter)
         cache = block(adapter, "const auto& pane_locations(")
         refresh = block(cache, "if (cache.program != program)")
         self.assertIn("Gl::program_name(program)", refresh)
@@ -8377,7 +8380,8 @@ class GlassUniformLocationWiring(unittest.TestCase):
         self.assertNotIn("glGetUniformLocation", panes)
         for call in ("glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);",
                      "glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);",
-                     "glUniform1f(pane_loc[kPaneThickness], pane.thickness);"):
+                     "glUniform1f(pane_loc[kPaneThickness], pane.thickness);",
+                     "glUniform1f(pane_loc[kPaneOpacity], pane.opacity);"):
             self.assertIn(call, panes)
         source = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
         self.assertIn(".bindings = m_pane_locations", block(source, "void GlassOitPass::execute_accum("))

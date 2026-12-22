@@ -1838,6 +1838,7 @@ private:
     std::unique_ptr<AerialPass> m_aerial_pass;
     std::unique_ptr<GodRaysPass> m_god_rays_pass;
     std::unique_ptr<TaauPass> m_taau_pass;
+    Rhi::TransparencyMasks m_transparency{};
     std::unique_ptr<GlassOitPass> m_glass_oit_pass;
     std::unique_ptr<FroxelPass> m_froxel_pass;
     std::unique_ptr<WaterfallPass> m_waterfall_pass;

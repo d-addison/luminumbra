@@ -115,6 +115,8 @@ private:
     std::string m_resolve_rejection;
     bool m_shaders_built = false; // a build was attempted; cleared only by destroy()
     bool m_accumulated = false;
+    std::vector<glm::mat4> m_previous_models;
+    bool m_transforms_changed = false;
     Rhi::GlassTargets m_targets;
     RenderResourceRegistry m_external; // Direct hosts without a pipeline registry.
 };

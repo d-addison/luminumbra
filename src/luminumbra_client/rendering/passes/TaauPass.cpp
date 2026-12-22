@@ -8,6 +8,7 @@
 
 #include "rendering/Shader.h"
 
+#include <array>
 #include <limits>
 
 namespace Luminumbra::Rendering {
@@ -45,12 +46,12 @@ void TaauPass::init(RenderResourceRegistry& registry, u32 width, u32 height) {
         Rhi::publish_texture(registry, m_images[i], m_history[i]);
     }
     m_history_write = 0;
-    m_history_valid = false; // no usable history until the first resolve fills it
+    invalidate_history(HistoryReset::FirstVisibility);
 }
 
 void TaauPass::resize(RenderResourceRegistry& registry, u32 width, u32 height) {
     release_replay(registry);
-    invalidate_history();
+    invalidate_history(HistoryReset::Resize);
     m_history_write = 0;
     for (int i = 0; i < 2; ++i) {
         const auto* key = i == 0 ? "taau_history_0" : "taau_history_1";
@@ -100,34 +101,38 @@ void TaauPass::destroy(RenderResourceRegistry& registry) {
     m_registry = nullptr;
     m_images[0] = m_images[1] = {};
     // The history textures are registry-owned.
+    registry.destroy_owned("reactive");
+    registry.destroy_owned("transparency_composition");
+    registry.destroy_owned("disocclusion");
     registry.destroy_owned("taau_history_0");
     registry.destroy_owned("taau_history_1");
     m_history[0] = 0;
     m_history[1] = 0;
-    m_history_valid = false;
+    invalidate_history(HistoryReset::DeviceReset);
 }
 
 void TaauPass::reset_shader() {
     m_shader.reset();
 }
 
-void TaauPass::invalidate_history() {
-    m_history_valid = false;
+void TaauPass::invalidate_history(HistoryReset reason) {
+    m_planes.reset(reason);
 }
 
 void TaauPass::execute(const RenderContext& ctx, const TaauHistoryState* frozen) {
     LUMIN_PROFILE_ZONE_N("GL TaauPass.execute");
-    ReplayRollback rollback([this,
-                             replay = frozen != nullptr,
-                             write = m_history_write,
-                             valid = m_history_valid]() noexcept {
-        if (replay) {
-            m_history_write = write;
-            m_history_valid = valid;
-        }
-    });
-    if (!m_registry || !m_shader || !m_shader->IsValid())
+    ReplayRollback rollback(
+        [this, replay = frozen != nullptr, write = m_history_write, planes = m_planes]() noexcept {
+            if (replay) {
+                m_history_write = write;
+                m_planes = planes;
+            }
+        });
+    if (!m_registry || !m_shader || !m_shader->IsValid()) {
+        if (ctx.temporal_resolve && !frozen)
+            invalidate_history();
         return;
+    }
     const auto input = frozen ? *frozen : history_state();
     if ((input.write_index != 0 && input.write_index != 1) || input.textures[0] != m_history[0] ||
         input.textures[1] != m_history[1])
@@ -135,21 +140,34 @@ void TaauPass::execute(const RenderContext& ctx, const TaauHistoryState* frozen)
     const auto plan = PlanTaauResolve(input, m_replay_output, frozen != nullptr);
     const auto inputs = Rhi::draw_inputs(ctx, *m_registry);
     const auto& [scene, depth, quad] = inputs.shared;
-    const Rhi::SampledTexture textures[] = {{"u_current", scene.color},
-                                            {"u_history", m_images[1 - input.write_index]},
-                                            {"u_motion", inputs.motion},
-                                            {"u_sceneDepth", depth}};
-    const Rhi::Parameter parameters[] = {{"u_texel",
-                                          Vec2(1.0f / static_cast<float>(ctx.internal_w()),
-                                               1.0f / static_cast<float>(ctx.internal_h()))},
-                                         {"u_blend", 0.9f},
-                                         {"u_sharpness", 0.4f},
-                                         {"u_history_valid", plan.history_valid ? 1 : 0}};
+    const auto masks = ctx.transparency;
+    const bool masked = static_cast<bool>(masks);
+    const auto textures = std::to_array<Rhi::SampledTexture>({
+        {"u_current", scene.color},
+        {"u_history", m_images[1 - input.write_index]},
+        {"u_motion", inputs.motion},
+        {"u_sceneDepth", depth},
+        {"u_reactive", masks.reactive, Rhi::ViewDimension::Image2D, !masked},
+        {"u_composition", masks.composition, Rhi::ViewDimension::Image2D, !masked},
+        {"u_disocclusion", masks.disocclusion, Rhi::ViewDimension::Image2D, !masked},
+    });
+    // A missing mask allocation must never fall back to unguarded temporal blending.
+    const bool valid = plan.history_valid && (masked || !ctx.temporal_resolve);
+    const auto parameters = std::to_array<Rhi::Parameter>({
+        {"u_texel",
+         Vec2(1.0f / static_cast<float>(ctx.internal_w()),
+              1.0f / static_cast<float>(ctx.internal_h()))},
+        {"u_blend", 0.9f},
+        {"u_sharpness", 0.4f},
+        {"u_history_valid", valid ? 1 : 0},
+        {"u_masked", masked ? 1 : 0},
+    });
     // Validate the write attachment and feedback copy together. A rejected
     // resolve must not advance history or publish a partial replay.
     const Rhi::Resolve resolve{frozen ? m_scratch : m_images[input.write_index],
                                scene.target,
-                               {ctx.internal_w(), ctx.internal_h()}};
+                               {ctx.internal_w(), ctx.internal_h()},
+                               masks.disocclusion};
     if (!Rhi::current_device().graphics().draw_fullscreen({.program = m_shader->handle(),
                                                            .resources = *m_registry,
                                                            .target = frozen ? m_replay_fbo : m_fbo,
@@ -159,11 +177,19 @@ void TaauPass::execute(const RenderContext& ctx, const TaauHistoryState* frozen)
                                                            .state = resolve,
                                                            .binding_exit = Rhi::BindingExit::Keep,
                                                            .textures = textures,
-                                                           .parameters = parameters}))
+                                                           .parameters = parameters})) {
+        if (ctx.temporal_resolve && !frozen)
+            invalidate_history();
         return;
+    }
     if (plan.commit_history) {
-        m_history_write = 1 - input.write_index;
-        m_history_valid = true;
+        HistoryWrites writes;
+        writes.set(static_cast<std::size_t>(HistoryResource::Color));
+        writes.set(static_cast<std::size_t>(HistoryResource::Depth),
+                   masked || !ctx.temporal_resolve);
+        writes.set(static_cast<std::size_t>(HistoryResource::Motion));
+        if (m_planes.publish(m_planes.next_write(), writes))
+            m_history_write = 1 - input.write_index;
     }
 }
 

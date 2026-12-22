@@ -49,6 +49,7 @@ struct RenderContext {
     const Camera* camera = nullptr;
     LodView lod_view{};
     bool temporal_resolve = false;
+    Rhi::TransparencyMasks transparency{};
     bool lod_crossfade_all = false;
     // Validated neutral view used verbatim by the static geometry/lighting path.
     const RenderView* render_view = nullptr;

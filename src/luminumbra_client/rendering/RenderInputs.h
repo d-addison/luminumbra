@@ -172,6 +172,7 @@ struct GlassPaneItem {
     glm::mat4 model{1.0f};
     glm::vec3 tint{1.0f};
     float thickness = 1.0f;
+    float opacity = 0.85f;
 };
 
 struct ShadowPassInput {

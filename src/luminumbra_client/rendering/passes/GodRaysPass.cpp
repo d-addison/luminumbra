@@ -52,6 +52,7 @@ void GodRaysPass::execute(const RenderContext& ctx) {
         .binding_exit = Rhi::BindingExit::Unbind,
         .textures = inputs,
         .parameters = parameters,
+        .transparency = ctx.transparency,
     });
 }
 

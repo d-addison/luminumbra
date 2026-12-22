@@ -3,10 +3,13 @@
 // accumulated premultiplied glass colors, composited over the lit scene with
 // coverage = 1 - reveal (OitModel.h). A zero-accumulation pixel (no glass)
 // resolves to coverage 0: untouched.
-out vec4 FragColor;
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out float outReactive;
+layout (location = 2) out float outComposition;
 
 in vec2 TexCoords;
 
+uniform sampler2D u_divergence;
 uniform sampler2D u_accum;  // rgb = sum(w*a*c), a = sum(w*a)
 uniform sampler2D u_reveal; // r = product(1 - a_i)
 
@@ -19,4 +22,6 @@ void main() {
     }
     vec3 avg = accum.rgb / max(accum.a, 1e-5);
     FragColor = vec4(avg, coverage);
+    outComposition = max(coverage, 1.0 / 255.0);
+    outReactive = texture(u_divergence, TexCoords).r > 0.75 ? 1.0 : outComposition;
 }
