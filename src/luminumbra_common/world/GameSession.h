@@ -68,6 +68,7 @@ struct OwnerContinuation;
 enum class AuthorityCaptureParts;
 enum class AuthoritySubHashMask : std::uint16_t;
 struct AuthorityHashWork;
+struct AuthorityRuntimeHashes;
 } // namespace Luminumbra::Persistence
 
 namespace luminumbra::fields {
@@ -1122,6 +1123,12 @@ private:
                                 std::string& bytes,
                                 const std::string* owner_bytes = nullptr) const;
     friend class GameSessionGroundMetadataTest;
+    friend class RuntimeCheckpoint;
+    Persistence::AuthorityRuntimeHashes
+    CaptureRuntimeHashes(bool composite,
+                         bool sub,
+                         Persistence::AuthoritySubHashMask requested,
+                         Persistence::AuthorityHashWork* work);
     bool ReconcileWorldStateMetadataTo(const std::filesystem::path& save_dir,
                                        const std::string* owner_bytes = nullptr);
     struct LoadedWorldState;

@@ -840,6 +840,8 @@ public:
     // Calling-thread cumulative work. Take differences within one save worker boundary;
     // parallel encoders contribute their plain per-record counts after joining.
     [[nodiscard]] static SaveWorkCounts work_counts();
+    // Process-local fence for deferred cold reads across a continuing session.
+    [[nodiscard]] static std::uint64_t publication_revision() noexcept;
     // Number of region lod-0 fingerprints hashed (not reused from identical bytes) since
     // process start.
     static std::uint64_t region_fingerprint_count_for_testing();
