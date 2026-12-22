@@ -81,13 +81,13 @@ struct AcousticEnvironmentEstimate {
 };
 
 struct AcousticReverbParameters {
-    float wet = 0.10f;   // [0, 1] diffuse reverb send/mix.
-    float dry = 0.90f;   // [0, 1] direct dry path gain.
-    float decay = 0.30f; // Broadband RT60 in seconds.
+    float wet = 0.10f;                                     // [0, 1] diffuse reverb send/mix.
+    float dry = 0.90f;                                     // [0, 1] direct dry path gain.
+    float decay = 0.30f;                                   // Broadband RT60 in seconds.
     Materials::BandValues rt60_bands{0.30f, 0.30f, 0.30f}; // [low, mid, high] RT60 (s).
-    float pre_delay_ms = 5.0f; // Early-reflection onset delay (ms).
-    float hf_damping = 0.30f;  // [0, 1] high-frequency tail damping.
-    float diffusion = 0.25f;   // [0, 1] diffuse tail density.
+    float pre_delay_ms = 5.0f;                             // Early-reflection onset delay (ms).
+    float hf_damping = 0.30f;                              // [0, 1] high-frequency tail damping.
+    float diffusion = 0.25f;                               // [0, 1] diffuse tail density.
     bool from_override = false;
     std::string override_label;
 };
@@ -150,9 +150,8 @@ MakePhysicsProbe(const Systems::PhysicsSystem& physics_system,
 
 class AcousticEnvironmentEstimator {
 public:
-    explicit AcousticEnvironmentEstimator(EstimatorConfig config = {},
-                                          const Materials::PhysicalMaterialRegistry* registry =
-                                              nullptr);
+    explicit AcousticEnvironmentEstimator(
+        EstimatorConfig config = {}, const Materials::PhysicalMaterialRegistry* registry = nullptr);
 
     void SetMaterialRegistry(const Materials::PhysicalMaterialRegistry* registry) {
         m_registry = registry;
@@ -166,9 +165,8 @@ public:
     // Advance the probe ring by at most config().rays_per_frame rays, apply
     // smoothing and hysteresis, and return the active reverb parameters (with
     // zone/biome overrides taking precedence over the estimate).
-    AcousticReverbParameters Update(const glm::vec3& listener_position,
-                                    float dt_seconds,
-                                    const AcousticProbeFn& probe);
+    AcousticReverbParameters
+    Update(const glm::vec3& listener_position, float dt_seconds, const AcousticProbeFn& probe);
 
     // Resolve active parameters without casting additional rays.
     [[nodiscard]] AcousticReverbParameters

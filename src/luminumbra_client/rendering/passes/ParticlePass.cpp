@@ -203,10 +203,10 @@ void ParticlePass::init_shader(const std::filesystem::path& root_path) {
 }
 
 void ParticlePass::init_geometry_shader(const std::filesystem::path& root_path) {
-    m_geometry_shader = Shader::WithGeometry(
-        (root_path / "res/shaders/magical_particles.vert").string().c_str(),
-        (root_path / "res/shaders/magical_particles.geom").string().c_str(),
-        (root_path / "res/shaders/magical_particles.frag").string().c_str());
+    m_geometry_shader =
+        Shader::WithGeometry((root_path / "res/shaders/magical_particles.vert").string().c_str(),
+                             (root_path / "res/shaders/magical_particles.geom").string().c_str(),
+                             (root_path / "res/shaders/magical_particles.frag").string().c_str());
     if (m_geometry_shader && m_geometry_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("magical_particles");
             layout && !m_geometry_shader->ValidateLayout(*layout)) {
@@ -937,8 +937,8 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     Shader* active_shader = geometry_expanded ? m_geometry_shader.get() : m_shader.get();
     // No-op (zero draw work) when nothing to render: keeps existing visual gates
     // byte-stable.
-    if (!active_shader || !active_shader->IsValid() ||
-        m_frame_instance_count == 0 || !m_buffers.handle()) {
+    if (!active_shader || !active_shader->IsValid() || m_frame_instance_count == 0 ||
+        !m_buffers.handle()) {
         return 0;
     }
 
@@ -967,12 +967,11 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
                                ctx.light_space_matrices->size() >= matrix_names.size();
     const bool motion_valid = static_cast<bool>(inputs.motion) && ctx.prev_view_proj_valid;
     const auto write = [&](Rhi::ProgramHandle program) {
-        const glm::mat4 unjittered_projection =
-            ReversedZPerspective(glm::radians(camera.Zoom),
-                                 static_cast<float>(ctx.screen_width) /
-                                     static_cast<float>(ctx.screen_height),
-                                 camera.GetNearPlane(),
-                                 camera.GetFarPlane());
+        const glm::mat4 unjittered_projection = ReversedZPerspective(
+            glm::radians(camera.Zoom),
+            static_cast<float>(ctx.screen_width) / static_cast<float>(ctx.screen_height),
+            camera.GetNearPlane(),
+            camera.GetFarPlane());
         glm::mat4 projection = unjittered_projection;
         if (ctx.taau_jitter_ndc != glm::vec2(0.0f)) {
             projection[2][0] += ctx.taau_jitter_ndc.x;

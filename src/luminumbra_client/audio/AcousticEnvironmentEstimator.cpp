@@ -127,8 +127,7 @@ AcousticReverbParameters ReverbParametersFromEstimate(const AcousticEnvironmentE
     const float openness = std::clamp(estimate.openness, 0.0f, 1.0f);
     const float enclosure = 1.0f - openness;
     const float room_size_m = std::max(0.0f, estimate.room_size_m);
-    const float room_size01 =
-        std::clamp(room_size_m / config.reference_large_room_m, 0.0f, 1.0f);
+    const float room_size01 = std::clamp(room_size_m / config.reference_large_room_m, 0.0f, 1.0f);
 
     Materials::BandValues effective_absorption{};
     float effective_absorption_sum = 0.0f;
@@ -151,15 +150,14 @@ AcousticReverbParameters ReverbParametersFromEstimate(const AcousticEnvironmentE
             std::clamp(rt60, config.min_rt60_seconds, config.max_rt60_seconds);
     }
 
-    params.decay = 0.25f * params.rt60_bands[0] + 0.50f * params.rt60_bands[1] +
-                   0.25f * params.rt60_bands[2];
+    params.decay =
+        0.25f * params.rt60_bands[0] + 0.50f * params.rt60_bands[1] + 0.25f * params.rt60_bands[2];
 
     const float avg_effective_absorption =
         effective_absorption_sum / static_cast<float>(Materials::kAcousticBandCount);
     const float reflectivity = 1.0f - avg_effective_absorption;
     const float size_wet_term = 0.35f + 0.65f * room_size01;
-    params.wet =
-        std::clamp(0.05f + 0.65f * enclosure * reflectivity * size_wet_term, 0.05f, 0.75f);
+    params.wet = std::clamp(0.05f + 0.65f * enclosure * reflectivity * size_wet_term, 0.05f, 0.75f);
     params.dry = std::clamp(1.0f - params.wet, 0.25f, 0.95f);
     params.pre_delay_ms = std::clamp((room_size_m / kSpeedOfSoundMs) * 1000.0f, 2.0f, 80.0f);
 
@@ -291,10 +289,10 @@ void AcousticEnvironmentEstimator::RegisterOverrideZone(const AcousticOverrideZo
 }
 
 void AcousticEnvironmentEstimator::UnregisterOverrideZone(const std::string& zone_id) {
-    const auto it = std::remove_if(
-        m_override_zones.begin(),
-        m_override_zones.end(),
-        [&zone_id](const AcousticOverrideZone& zone) { return zone.id == zone_id; });
+    const auto it =
+        std::remove_if(m_override_zones.begin(),
+                       m_override_zones.end(),
+                       [&zone_id](const AcousticOverrideZone& zone) { return zone.id == zone_id; });
     m_override_zones.erase(it, m_override_zones.end());
 }
 
@@ -352,10 +350,9 @@ AcousticEnvironmentEstimate AcousticEnvironmentEstimator::ComputeRawEstimate() c
     estimate.hit_samples = hit_count;
     if (valid_count == 0u) {
         estimate.band_absorption = m_config.fallback_absorption;
-        estimate.avg_absorption =
-            (estimate.band_absorption[0] + estimate.band_absorption[1] +
-             estimate.band_absorption[2]) /
-            static_cast<float>(Materials::kAcousticBandCount);
+        estimate.avg_absorption = (estimate.band_absorption[0] + estimate.band_absorption[1] +
+                                   estimate.band_absorption[2]) /
+                                  static_cast<float>(Materials::kAcousticBandCount);
         return estimate;
     }
 
@@ -476,18 +473,21 @@ AcousticReverbParameters AcousticEnvironmentEstimator::Update(const glm::vec3& l
     } else {
         float alpha = 1.0f;
         if (m_config.smoothing_tau_seconds > 0.0f && dt_seconds >= 0.0f) {
-            alpha = dt_seconds > 0.0f ? (1.0f - std::exp(-dt_seconds / m_config.smoothing_tau_seconds))
-                                      : 0.0f;
+            alpha = dt_seconds > 0.0f
+                        ? (1.0f - std::exp(-dt_seconds / m_config.smoothing_tau_seconds))
+                        : 0.0f;
         }
         m_smoothed_estimate.room_size_m =
             Lerp(m_smoothed_estimate.room_size_m, m_raw_estimate.room_size_m, alpha);
-        m_smoothed_estimate.room_size01 =
-            std::clamp(m_smoothed_estimate.room_size_m / m_config.reference_large_room_m, 0.0f, 1.0f);
-        m_smoothed_estimate.openness =
-            std::clamp(Lerp(m_smoothed_estimate.openness, m_raw_estimate.openness, alpha), 0.0f, 1.0f);
+        m_smoothed_estimate.room_size01 = std::clamp(
+            m_smoothed_estimate.room_size_m / m_config.reference_large_room_m, 0.0f, 1.0f);
+        m_smoothed_estimate.openness = std::clamp(
+            Lerp(m_smoothed_estimate.openness, m_raw_estimate.openness, alpha), 0.0f, 1.0f);
         for (std::size_t band = 0; band < Materials::kAcousticBandCount; ++band) {
-            m_smoothed_estimate.band_absorption[band] = ClampAbsorption(Lerp(
-                m_smoothed_estimate.band_absorption[band], m_raw_estimate.band_absorption[band], alpha));
+            m_smoothed_estimate.band_absorption[band] =
+                ClampAbsorption(Lerp(m_smoothed_estimate.band_absorption[band],
+                                     m_raw_estimate.band_absorption[band],
+                                     alpha));
         }
         m_smoothed_estimate.avg_absorption =
             (m_smoothed_estimate.band_absorption[0] + m_smoothed_estimate.band_absorption[1] +

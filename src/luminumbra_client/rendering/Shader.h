@@ -124,8 +124,9 @@ private:
     std::vector<std::string> m_feedback_varyings;
     std::vector<std::string> m_defines;
     std::uint64_t m_program_generation = 0;
-    Rhi::Program
-    buildProgram(const char* vertexPath, const char* fragmentPath, const char* geometryPath = nullptr);
+    Rhi::Program buildProgram(const char* vertexPath,
+                              const char* fragmentPath,
+                              const char* geometryPath = nullptr);
 
     Rhi::Program m_program{};
     // A pass can declare its contract even when the initial compile failed.

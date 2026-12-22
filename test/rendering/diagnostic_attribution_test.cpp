@@ -364,7 +364,8 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Includes the per-instance variation and story inputs and their G-buffer application.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
               0xb4b752d5c911c44cull);
-    // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway motion vectors.
+    // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway motion
+    // vectors.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x0dddd272c1e09019ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x10eb1292a31dbee1ull);

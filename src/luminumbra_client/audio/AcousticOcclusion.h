@@ -52,8 +52,8 @@ public:
 
     [[nodiscard]] const AcousticMaterial* Find(std::string_view id) const;
     [[nodiscard]] const AcousticMaterial& ResolveOrDefault(std::string_view id) const;
-    [[nodiscard]] const AcousticMaterial&
-    ResolvePhysicsHit(int material_type, float material_absorption) const;
+    [[nodiscard]] const AcousticMaterial& ResolvePhysicsHit(int material_type,
+                                                            float material_absorption) const;
 
     [[nodiscard]] std::size_t Size() const {
         return m_materials.size();
@@ -78,13 +78,11 @@ struct AcousticRayHit {
     std::uint64_t surface_id = 0;
 };
 
-using AcousticRaycastFn =
-    std::function<AcousticRayHit(const glm::vec3& from, const glm::vec3& to)>;
+using AcousticRaycastFn = std::function<AcousticRayHit(const glm::vec3& from, const glm::vec3& to)>;
 
 // Adapts PhysicsSystem::audio_raycast + AcousticMaterialTable into the bounded query seam.
-[[nodiscard]] AcousticRaycastFn
-MakePhysicsAcousticRaycast(const Systems::PhysicsSystem& physics,
-                           const AcousticMaterialTable& materials);
+[[nodiscard]] AcousticRaycastFn MakePhysicsAcousticRaycast(const Systems::PhysicsSystem& physics,
+                                                           const AcousticMaterialTable& materials);
 
 struct AcousticTransmissionResponse {
     float occlusion = 0.0f;

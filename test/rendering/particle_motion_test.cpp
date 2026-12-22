@@ -149,11 +149,11 @@ struct ParticleMotionRig {
     }
 
     glm::mat4 UnjitteredViewProj() const {
-        const glm::mat4 proj = ReversedZPerspective(glm::radians(camera.Zoom),
-                                                    static_cast<float>(width) /
-                                                        static_cast<float>(height),
-                                                    camera.GetNearPlane(),
-                                                    camera.GetFarPlane());
+        const glm::mat4 proj =
+            ReversedZPerspective(glm::radians(camera.Zoom),
+                                 static_cast<float>(width) / static_cast<float>(height),
+                                 camera.GetNearPlane(),
+                                 camera.GetFarPlane());
         return proj * camera.GetViewMatrix();
     }
 
@@ -191,9 +191,9 @@ struct ParticleMotionRig {
 
 // Mirrors TAAU's 3x3 neighborhood AABB clamp with history reprojection driven by
 // the GPU-emitted motion plane and frame disocclusion mask.
-Motion::LumaSequence ResolveWithGpuMotion(
-    const Motion::Reference& truth,
-    const std::array<std::vector<glm::vec2>, Motion::kFrameCount>& gpu_motion) {
+Motion::LumaSequence
+ResolveWithGpuMotion(const Motion::Reference& truth,
+                     const std::array<std::vector<glm::vec2>, Motion::kFrameCount>& gpu_motion) {
     Motion::LumaSequence resolved;
     for (std::size_t i = 0; i < truth.size(); ++i) {
         const auto& frame = truth[i];
@@ -233,10 +233,9 @@ Motion::LumaSequence ResolveWithGpuMotion(
     return resolved;
 }
 
-float MaxBurstVectorError(
-    const Motion::Reference& truth,
-    const std::array<std::vector<glm::vec2>, Motion::kFrameCount>& gpu_motion,
-    bool assert_exact_stationary) {
+float MaxBurstVectorError(const Motion::Reference& truth,
+                          const std::array<std::vector<glm::vec2>, Motion::kFrameCount>& gpu_motion,
+                          bool assert_exact_stationary) {
     float max_error = 0.0f;
     for (std::size_t i = 0; i < truth.size(); ++i) {
         const auto& frame = truth[i];
@@ -307,7 +306,8 @@ TEST(ParticleMotionGl, ParticleBurstVectorsAndTrailMatchReferenceOnBothPipelines
     ASSERT_TRUE(rig.pass.shader() && rig.pass.shader()->IsValid());
     ASSERT_TRUE(rig.pass.geometry_shader() && rig.pass.geometry_shader()->IsValid());
 
-    const auto truth = Motion::Rasterize(Motion::MakeScript({"particles", Motion::Scene::Particles}));
+    const auto truth =
+        Motion::Rasterize(Motion::MakeScript({"particles", Motion::Scene::Particles}));
     const auto limits = ParticleLimits();
 
     for (const bool geometry_expanded : {false, true}) {
@@ -333,7 +333,8 @@ TEST(ParticleMotionGl, ParticleBurstVectorsAndTrailMatchReferenceOnBothPipelines
                 gpu_truth[frame].pixels[idx].motion = gpu_motion[frame][idx];
             }
         }
-        const auto cpu_resolved_metrics = Motion::MeasureGhosting(truth, Motion::Resolve(gpu_truth));
+        const auto cpu_resolved_metrics =
+            Motion::MeasureGhosting(truth, Motion::Resolve(gpu_truth));
         ASSERT_TRUE(cpu_resolved_metrics.has_value());
         if (!cpu_resolved_metrics) {
             return;
@@ -444,8 +445,7 @@ TEST(ParticleMotionGl, ParticleHistoryAllocationCounterAndHeapStayFlatAcrossFram
                   sizeof(ParticlePass::HistoryRecord));
 
     const Luminumbra::TestSupport::ScopedTempFile emitter_file("budget-particle-", ".json");
-    WriteBurstEmitterJson(
-        emitter_file.Path(), glm::vec3(1.0f / kBurstDt, 0.0f, 0.0f), 1.0f);
+    WriteBurstEmitterJson(emitter_file.Path(), glm::vec3(1.0f / kBurstDt, 0.0f, 0.0f), 1.0f);
     ASSERT_NE(rig.pass.add_emitter(emitter_file.Path(), glm::vec3(0.0f, 0.0f, kBurstPlaneZ)),
               ParticlePass::kInvalidEmitter);
     rig.pass.rebuild_emitter_descriptors(2454u, 3u);

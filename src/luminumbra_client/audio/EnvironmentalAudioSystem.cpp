@@ -393,7 +393,8 @@ EnvironmentalAudioSystem::ActiveMaterialRegistry() const {
     return nullptr;
 }
 
-void EnvironmentalAudioSystem::ApplyReverbParameters(const Audio::AcousticReverbParameters& params) {
+void EnvironmentalAudioSystem::ApplyReverbParameters(
+    const Audio::AcousticReverbParameters& params) {
     const std::string preset = (params.from_override && !params.override_label.empty())
                                    ? params.override_label
                                    : std::string("estimated_acoustics");
@@ -421,10 +422,8 @@ void EnvironmentalAudioSystem::ApplyReverbParameters(const Audio::AcousticReverb
         Audio::AcousticReverbParameters effective = params;
         if (m_atmosphere.applied) {
             const float shift = m_atmosphere.reverb_weather_shift;
-            effective.wet =
-                std::clamp(params.wet + shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
-            effective.dry =
-                std::clamp(params.dry - shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
+            effective.wet = std::clamp(params.wet + shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
+            effective.dry = std::clamp(params.dry - shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
             effective.decay = std::max(0.0f, params.decay + shift * kAtmosphereReverbDecayBoost);
         }
         m_audioManager->SetGlobalReverb(effective);

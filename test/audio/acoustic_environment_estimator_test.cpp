@@ -274,8 +274,7 @@ TEST(AcousticEnvironmentEstimatorTest, SyntheticRoomsProduceExpectedReverbOrderi
     EXPECT_TRUE(RoomOrderingHolds(open_reverb, cave_mouth_reverb, small_reverb, large_reverb))
         << "open(wet=" << open_reverb.wet << ",decay=" << open_reverb.decay << ") "
         << "cave_mouth(wet=" << cave_mouth_reverb.wet << ",decay=" << cave_mouth_reverb.decay
-        << ") "
-        << "small(wet=" << small_reverb.wet << ",decay=" << small_reverb.decay << ") "
+        << ") " << "small(wet=" << small_reverb.wet << ",decay=" << small_reverb.decay << ") "
         << "large(wet=" << large_reverb.wet << ",decay=" << large_reverb.decay << ")";
 
     // Single-variable control: closing the cave mouth raises enclosure, decay, and wet.
@@ -334,10 +333,10 @@ TEST(AcousticEnvironmentEstimatorTest, OldFixedBiomePathCannotDistinguishRooms) 
         RunToSteadyState(small_est,
                          glm::vec3(0.0f, 1.5f, 0.0f),
                          MakeClosedBoxProbe({-2.0f, 0.0f, -2.0f}, {2.0f, 3.0f, 2.0f}, "stone"));
-    const auto est_large =
-        RunToSteadyState(large_est,
-                         listener,
-                         MakeClosedBoxProbe({-15.0f, 0.0f, -15.0f}, {15.0f, 16.0f, 15.0f}, "stone"));
+    const auto est_large = RunToSteadyState(
+        large_est,
+        listener,
+        MakeClosedBoxProbe({-15.0f, 0.0f, -15.0f}, {15.0f, 16.0f, 15.0f}, "stone"));
 
     EXPECT_TRUE(RoomOrderingHolds(est_open, est_cave, est_small, est_large));
 }
@@ -378,7 +377,8 @@ TEST(AcousticEnvironmentEstimatorTest, MaterialTableAbsorptionDrivesReverbDecayA
 
     // Unknown material ID falls back safely to caller-supplied band absorption.
     const Materials::BandValues fallback{0.33f, 0.44f, 0.55f};
-    const auto resolved_unknown = Audio::ResolveMaterialAbsorption("nonexistent", &registry, fallback);
+    const auto resolved_unknown =
+        Audio::ResolveMaterialAbsorption("nonexistent", &registry, fallback);
     EXPECT_FLOAT_EQ(resolved_unknown[0], 0.33f);
     EXPECT_FLOAT_EQ(resolved_unknown[1], 0.44f);
     EXPECT_FLOAT_EQ(resolved_unknown[2], 0.55f);

@@ -188,7 +188,8 @@ struct MiniaudioManager::SpatialVoice {
 
             const float cutoff = delay.low_pass_hz.load(std::memory_order_relaxed);
             if (std::isfinite(cutoff) && cutoff < Audio::kLowPassBypassHz) {
-                const float clamped = std::clamp(cutoff, Audio::kMinLowPassHz, Audio::kLowPassBypassHz);
+                const float clamped =
+                    std::clamp(cutoff, Audio::kMinLowPassHz, Audio::kLowPassBypassHz);
                 constexpr float kTwoPiOverRate =
                     2.0f * 3.14159265358979323846f / static_cast<float>(kSampleRate);
                 constexpr float kTwoStageScale = 1.553773974f; // 1 / sqrt(sqrt(2) - 1)
@@ -197,7 +198,8 @@ struct MiniaudioManager::SpatialVoice {
                 for (ma_uint32 i = 0; i < *frames; ++i, lpf_samples += 2) {
                     for (std::size_t ch = 0; ch < 2; ++ch) {
                         delay.lpf_stage1[ch] += alpha * (lpf_samples[ch] - delay.lpf_stage1[ch]);
-                        delay.lpf_stage2[ch] += alpha * (delay.lpf_stage1[ch] - delay.lpf_stage2[ch]);
+                        delay.lpf_stage2[ch] +=
+                            alpha * (delay.lpf_stage1[ch] - delay.lpf_stage2[ch]);
                         lpf_samples[ch] = delay.lpf_stage2[ch];
                     }
                 }

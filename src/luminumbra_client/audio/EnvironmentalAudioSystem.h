@@ -13,7 +13,7 @@
 namespace Luminumbra::Systems {
 class PhysicsSystem;
 class SHIELD_WorldSystem;
-}
+} // namespace Luminumbra::Systems
 
 namespace Luminumbra::Client {
 

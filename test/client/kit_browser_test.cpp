@@ -847,18 +847,16 @@ TEST(KitBrowserCapture, PlacedGroundPropsRenderDistinctSeedSwatchesAndRepeatByte
         if (!first.coverage8[i]) {
             continue;
         }
-        max_roughness_delta = std::max(
-            max_roughness_delta,
-            std::abs(second.material.roughness[i] - first.material.roughness[i]));
+        max_roughness_delta =
+            std::max(max_roughness_delta,
+                     std::abs(second.material.roughness[i] - first.material.roughness[i]));
         for (std::size_t c = 0; c < 3; ++c) {
-            max_albedo_delta = std::max(
-                max_albedo_delta,
-                std::abs(second.material.albedo_rgb[3 * i + c] -
-                         first.material.albedo_rgb[3 * i + c]));
-            max_display_delta =
-                std::max(max_display_delta,
-                         std::abs(static_cast<int>(second.rgba8[4 * i + c]) -
-                                  static_cast<int>(first.rgba8[4 * i + c])));
+            max_albedo_delta = std::max(max_albedo_delta,
+                                        std::abs(second.material.albedo_rgb[3 * i + c] -
+                                                 first.material.albedo_rgb[3 * i + c]));
+            max_display_delta = std::max(max_display_delta,
+                                         std::abs(static_cast<int>(second.rgba8[4 * i + c]) -
+                                                  static_cast<int>(first.rgba8[4 * i + c])));
         }
     }
     EXPECT_GT(max_albedo_delta, 0.02f);

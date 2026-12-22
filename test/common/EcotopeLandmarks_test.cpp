@@ -60,11 +60,8 @@ double DistanceToSpline(std::span<const std::array<double, 2>> spline, double px
     return std::sqrt(bestSq);
 }
 
-bool InsideProtectCone(std::array<double, 2> eye,
-                       std::array<double, 2> target,
-                       double slope,
-                       double px,
-                       double pz) {
+bool InsideProtectCone(
+    std::array<double, 2> eye, std::array<double, 2> target, double slope, double px, double pz) {
     const double ax = target[0] - eye[0];
     const double az = target[1] - eye[1];
     const double lenSq = ax * ax + az * az;
@@ -297,8 +294,7 @@ TEST_F(EcotopeLandmarksTest, ProtectConeAndRadiusExcludeTallScatterAndRestoreOnR
 
     std::size_t baselineReedsInCone = 0;
     for (const auto& site : baselineCover.cosmetic) {
-        if (site.part == "tall_reed" &&
-            InsideProtectCone(eye, landmark, slope, site.x, site.z)) {
+        if (site.part == "tall_reed" && InsideProtectCone(eye, landmark, slope, site.x, site.z)) {
             ++baselineReedsInCone;
         }
     }
@@ -371,8 +367,7 @@ TEST_F(EcotopeLandmarksTest, ProtectConeAndRadiusExcludeTallScatterAndRestoreOnR
         if (entry.placement.pass == EcotopePass::Authored) {
             continue;
         }
-        EXPECT_FALSE(InsideProtectCone(
-            eye, landmark, slope, entry.placement.x, entry.placement.z));
+        EXPECT_FALSE(InsideProtectCone(eye, landmark, slope, entry.placement.x, entry.placement.z));
     }
 }
 
@@ -451,10 +446,10 @@ TEST_F(EcotopeLandmarksTest, FrameVolumeProducesMonotonicDensityGradientTowardVi
     const auto framedBands = bandCounts(framedResult);
 
     // Authored lighthouse right on the vista centreline (z = 1) still takes precedence.
-    const bool hasLighthouse = std::any_of(
-        framedResult.authority.begin(),
-        framedResult.authority.end(),
-        [](const auto& entry) { return entry.placement.part == "lighthouse"; });
+    const bool hasLighthouse =
+        std::any_of(framedResult.authority.begin(),
+                    framedResult.authority.end(),
+                    [](const auto& entry) { return entry.placement.part == "lighthouse"; });
     EXPECT_TRUE(hasLighthouse);
 
     // Strictly monotonic density gradient: count falls monotonically toward the vista (band 0).
@@ -474,7 +469,8 @@ TEST_F(EcotopeLandmarksTest, FrameVolumeProducesMonotonicDensityGradientTowardVi
     EXPECT_GT(unframedBands.front(), 150u);
 }
 
-TEST_F(EcotopeLandmarksTest, AttractBreadcrumbsFollowSplineDeterministicallyWithinDeclaredDistance) {
+TEST_F(EcotopeLandmarksTest,
+       AttractBreadcrumbsFollowSplineDeterministicallyWithinDeclaredDistance) {
     const std::array<std::array<double, 2>, 3> spline{{{1.0, 1.0}, {65.0, 25.0}, {129.0, 1.0}}};
     const Json simRules = {
         {"schema", "luminumbra.ecotope.v1"},
@@ -486,7 +482,10 @@ TEST_F(EcotopeLandmarksTest, AttractBreadcrumbsFollowSplineDeterministicallyWith
              {{"id", "lighthouse"},
               {"protect",
                Json::array({
-                   {{"eye", {1, 1}}, {"landmark", {129, 1}}, {"slope", 0.25}, {"max_height_m", 1.5}},
+                   {{"eye", {1, 1}},
+                    {"landmark", {129, 1}},
+                    {"slope", 0.25},
+                    {"max_height_m", 1.5}},
                })},
               {"frame",
                Json::array({
@@ -584,16 +583,16 @@ TEST_F(EcotopeLandmarksTest, AttractBreadcrumbsFollowSplineDeterministicallyWith
         const auto& site = entry.placement;
         const double dist = DistanceToSpline(spline, site.x, site.z);
         if (site.part == "dropped_pack") {
-            EXPECT_LE(dist, 6.0 + 1e-9) << "pack outside 6 m corridor at " << site.x << ", "
-                                        << site.z;
+            EXPECT_LE(dist, 6.0 + 1e-9)
+                << "pack outside 6 m corridor at " << site.x << ", " << site.z;
             if (site.x < 65) {
                 ++packLeg1;
             } else {
                 ++packLeg2;
             }
         } else if (site.part == "debris") {
-            EXPECT_LE(dist, 3.0 + 1e-9) << "debris outside 3 m corridor at " << site.x << ", "
-                                        << site.z;
+            EXPECT_LE(dist, 3.0 + 1e-9)
+                << "debris outside 3 m corridor at " << site.x << ", " << site.z;
             ++debrisCount;
         }
     }
@@ -623,7 +622,8 @@ TEST_F(EcotopeLandmarksTest, AttractBreadcrumbsFollowSplineDeterministicallyWith
         {"attempts", 48},
         {"density", 1},
         {"requires",
-         Json::array({{{"field", "attract:landmark"}, {"radius_m", 6}, {"landmark", "lighthouse"}}})},
+         Json::array(
+             {{{"field", "attract:landmark"}, {"radius_m", 6}, {"landmark", "lighthouse"}}})},
         {"excludes", Json::array()},
         {"falloff", Json::array()},
         {"writes", Json::array()},
@@ -636,11 +636,10 @@ TEST_F(EcotopeLandmarksTest, AttractBreadcrumbsFollowSplineDeterministicallyWith
 }
 
 TEST_F(EcotopeLandmarksTest, AuthorityPropsUsePropKitV2FootprintExclusionsAndStageIntoDelta) {
-    // Asymmetric prop-kit v2 footprint around contact_centroid (3, 0): radius = 2*sqrt(2) ~= 2.828 m.
-    const std::array<std::array<double, 2>, 4> footprint{{{1.0, -2.0},
-                                                          {5.0, -2.0},
-                                                          {5.0, 2.0},
-                                                          {1.0, 2.0}}};
+    // Asymmetric prop-kit v2 footprint around contact_centroid (3, 0): radius = 2*sqrt(2) ~= 2.828
+    // m.
+    const std::array<std::array<double, 2>, 4> footprint{
+        {{1.0, -2.0}, {5.0, -2.0}, {5.0, 2.0}, {1.0, 2.0}}};
     const auto propBounds = EcotopePartBounds::FromPropFootprint(footprint, {3.0, 0.0}, 2.0);
     EXPECT_DOUBLE_EQ(propBounds.heightM, 2.0);
     EXPECT_NEAR(propBounds.footprintRadiusM, std::sqrt(8.0), 1e-12);
@@ -681,14 +680,13 @@ TEST_F(EcotopeLandmarksTest, AuthorityPropsUsePropKitV2FootprintExclusionsAndSta
          }})},
     };
 
-    const auto withFootprint = Compile(
-        {doc.dump()}, [&](const std::string&) { return propBounds; });
-    const auto pointOnly = Compile(
-        {doc.dump()}, [](const std::string&) { return EcotopePartBounds{2.0, 0.0}; });
-    const auto belowCeiling = Compile(
-        {doc.dump()}, [&](const std::string&) {
-            return EcotopePartBounds::FromPropFootprint(footprint, {3.0, 0.0}, 1.0);
-        });
+    const auto withFootprint =
+        Compile({doc.dump()}, [&](const std::string&) { return propBounds; });
+    const auto pointOnly =
+        Compile({doc.dump()}, [](const std::string&) { return EcotopePartBounds{2.0, 0.0}; });
+    const auto belowCeiling = Compile({doc.dump()}, [&](const std::string&) {
+        return EcotopePartBounds::FromPropFootprint(footprint, {3.0, 0.0}, 1.0);
+    });
 
     EXPECT_NE(withFootprint.authorityIdentity(), pointOnly.authorityIdentity());
 
@@ -718,21 +716,19 @@ TEST_F(EcotopeLandmarksTest, AuthorityPropsUsePropKitV2FootprintExclusionsAndSta
         return perpDist > 0.0 && perpDist <= propBounds.footprintRadiusM;
     };
 
-    // With prop-kit v2 footprint exclusion, zero authority props intrude into either protect volume.
+    // With prop-kit v2 footprint exclusion, zero authority props intrude into either protect
+    // volume.
     for (const auto& entry : fpResult.authority) {
         const double dx = static_cast<double>(entry.placement.x) - 1.0;
         const double dz = static_cast<double>(entry.placement.z) - 1.0;
         EXPECT_GT(std::sqrt(dx * dx + dz * dz), 10.0 + propBounds.footprintRadiusM - 1e-9);
-        EXPECT_FALSE(inConeIntrusion(entry))
-            << "footprint intruded into protect cone at " << entry.placement.x << ", "
-            << entry.placement.z;
+        EXPECT_FALSE(inConeIntrusion(entry)) << "footprint intruded into protect cone at "
+                                             << entry.placement.x << ", " << entry.placement.z;
     }
 
     // Negative control: point-only (no footprint exclusion) places props in both intrusion bands.
-    const bool pointInDiscBand = std::any_of(
-        ptResult.authority.begin(),
-        ptResult.authority.end(),
-        [&](const auto& entry) {
+    const bool pointInDiscBand =
+        std::any_of(ptResult.authority.begin(), ptResult.authority.end(), [&](const auto& entry) {
             return inDiscBand(entry, 10.0, 10.0 + propBounds.footprintRadiusM);
         });
     const bool pointInConeBand =
@@ -953,7 +949,8 @@ TEST_F(EcotopeLandmarksTest, LuauParityTierIsolationPreviewAndRefusals) {
     bad = jsonDoc;
     bad.at("ecotopes").front().at("rules").front()["requires"] = Json::array(
         {{{"field", "attract:landmark"}, {"radius_m", 4}, {"landmark", "client_only_beacon"}}});
-    ExpectRefusal({bad.dump(), crossTierClient.dump()}, "cannot reference client_cosmetic landmark");
+    ExpectRefusal({bad.dump(), crossTierClient.dump()},
+                  "cannot reference client_cosmetic landmark");
 
     // Duplicate landmark ID across files is refused.
     Json dup = clientLandmark;
@@ -967,9 +964,8 @@ TEST_F(EcotopeLandmarksTest, LuauParityTierIsolationPreviewAndRefusals) {
     const std::array<std::array<double, 2>, 3> validTri{{{0.0, 0.0}, {1.0, 0.0}, {0.0, 1.0}}};
     EXPECT_THROW((void)EcotopePartBounds::FromPropFootprint(validTri, {0.0, 0.0}, -0.1),
                  std::invalid_argument);
-    EXPECT_THROW(
-        (void)EcotopePartBounds::FromPropFootprint(
-            validTri, {std::numeric_limits<double>::quiet_NaN(), 0.0}, 1.0),
-        std::invalid_argument);
+    EXPECT_THROW((void)EcotopePartBounds::FromPropFootprint(
+                     validTri, {std::numeric_limits<double>::quiet_NaN(), 0.0}, 1.0),
+                 std::invalid_argument);
 }
 } // namespace

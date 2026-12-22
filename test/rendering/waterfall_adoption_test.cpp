@@ -893,8 +893,8 @@ private:
         EXPECT_EQ(offset, 0);
         constexpr auto kInstanceBytes = static_cast<GLsizeiptr>(
             ParticlePass::kMaxInstances * sizeof(ParticlePass::InstanceRecord));
-        constexpr auto kHistoryBytes = static_cast<GLsizeiptr>(
-            ParticlePass::kMaxInstances * sizeof(ParticlePass::HistoryRecord));
+        constexpr auto kHistoryBytes = static_cast<GLsizeiptr>(ParticlePass::kMaxInstances *
+                                                               sizeof(ParticlePass::HistoryRecord));
         if (offset == 0 && bytes == kInstanceBytes) {
             Active()->m_instances.resize(ParticlePass::kMaxInstances);
             return Active()->m_instances.data();

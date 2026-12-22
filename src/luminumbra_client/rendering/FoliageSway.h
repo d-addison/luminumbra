@@ -114,8 +114,7 @@ inline glm::vec2 NdcMotionToContractPixels(glm::vec2 ndc_curr_minus_prev, glm::i
     const glm::dvec2 prev_minus_curr(-static_cast<double>(ndc_curr_minus_prev.x),
                                      -static_cast<double>(ndc_curr_minus_prev.y));
     const glm::dvec2 px = Motion::NdcDeltaToPixels(
-        prev_minus_curr,
-        {static_cast<double>(render_size.x), static_cast<double>(render_size.y)});
+        prev_minus_curr, {static_cast<double>(render_size.x), static_cast<double>(render_size.y)});
     return glm::unpackHalf2x16(glm::packHalf2x16(glm::vec2(px)));
 }
 

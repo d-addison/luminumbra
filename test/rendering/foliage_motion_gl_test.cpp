@@ -91,10 +91,8 @@ std::array<ProjectedTriangle, 4> BuildBladeTriangles(const Rhi::FoliageInstance&
                 const glm::vec3 local =
                     card_right * (q.x * blade.size[0]) + card_up * (q.y * blade.size[1]);
                 const glm::vec3 undisplaced = anchor + local;
-                const glm::vec3 curr_pos =
-                    EvaluateFoliageSway(undisplaced, q.y, params, curr_time);
-                const glm::vec3 prev_pos =
-                    EvaluateFoliageSway(undisplaced, q.y, params, prev_time);
+                const glm::vec3 curr_pos = EvaluateFoliageSway(undisplaced, q.y, params, curr_time);
+                const glm::vec3 prev_pos = EvaluateFoliageSway(undisplaced, q.y, params, prev_time);
                 const glm::vec4 clip = jittered_proj * (view * glm::vec4(curr_pos, 1.0f));
                 const glm::vec3 ndc = glm::vec3(clip) / clip.w;
                 out.screen_px[static_cast<std::size_t>(k)] = {
@@ -174,7 +172,7 @@ std::optional<glm::vec2> ReferenceMotionAtPixel(const std::array<ProjectedTriang
 
 struct FoliageFrameReadback {
     glm::ivec2 extent{0, 0};
-    std::vector<float> depth_bl;     // bottom-left row order
+    std::vector<float> depth_bl;      // bottom-left row order
     std::vector<glm::vec2> motion_px; // top-down row order, v1 contract pixels (RG16F)
 };
 
@@ -289,8 +287,8 @@ struct FoliageMotionRig {
             static_cast<std::size_t>(render_size.x) * static_cast<std::size_t>(render_size.y);
         out.depth_bl.resize(pixel_count);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, lit_fbo);
-        glReadPixels(0, 0, render_size.x, render_size.y, GL_DEPTH_COMPONENT, GL_FLOAT,
-                     out.depth_bl.data());
+        glReadPixels(
+            0, 0, render_size.x, render_size.y, GL_DEPTH_COMPONENT, GL_FLOAT, out.depth_bl.data());
 
         std::vector<std::uint16_t> raw_motion(pixel_count * 2);
         glGetTextureImage(gbuffer.gbuffer().motion_vector_texture,
@@ -319,10 +317,8 @@ struct FoliageMotionRig {
     }
 };
 
-Rhi::FoliageInstance MakeGrassBlade(glm::vec3 anchor,
-                                    glm::vec2 size,
-                                    glm::vec2 wind,
-                                    std::uint8_t sway_byte = 255) {
+Rhi::FoliageInstance
+MakeGrassBlade(glm::vec3 anchor, glm::vec2 size, glm::vec2 wind, std::uint8_t sway_byte = 255) {
     Rhi::FoliageInstance blade{};
     blade.pos[0] = anchor.x;
     blade.pos[1] = anchor.y;
@@ -434,8 +430,9 @@ TEST(FoliageMotionGl, SwayVectorsMatchCpuReferenceWithinSixteenthPixelAndFailWhe
                 const float err_x = std::abs(gpu_on.x - ref->x);
                 const float err_y = std::abs(gpu_on.y - ref->y);
                 max_error_enabled = std::max({max_error_enabled, err_x, err_y});
-                max_error_disabled = std::max(
-                    {max_error_disabled, std::abs(gpu_off.x - ref->x), std::abs(gpu_off.y - ref->y)});
+                max_error_disabled = std::max({max_error_disabled,
+                                               std::abs(gpu_off.x - ref->x),
+                                               std::abs(gpu_off.y - ref->y)});
                 max_sway_px = std::max(max_sway_px, std::abs(ref->x));
                 EXPECT_LE(err_x, kMaxVectorErrorPx)
                     << "frame=" << frame << " px=(" << x << "," << y_td << ")";
@@ -636,25 +633,30 @@ TEST(FoliageMotionGl, StationaryBladesAndClutterEmitZeroMotionAcrossHaltonCycle)
         for (std::uint64_t frame = 0; frame < kJitterPeriod; ++frame) {
             const glm::vec2 jitter_ndc = HaltonJitterNdc(frame, rig.render_size);
             const glm::mat4 jittered_proj = ApplyJitterToPerspective(unjit_proj, jitter_ndc);
-            const auto rb = rig.draw_blade(
-                instance, camera, jittered_proj, unjit_vp, jitter_ndc, 2.5f, 1.0f, 0.35f, 1.8f,
-                true);
+            const auto rb = rig.draw_blade(instance,
+                                           camera,
+                                           jittered_proj,
+                                           unjit_vp,
+                                           jitter_ndc,
+                                           2.5f,
+                                           1.0f,
+                                           0.35f,
+                                           1.8f,
+                                           true);
             std::size_t covered = 0;
             for (int y_td = 0; y_td < rig.render_size.y; ++y_td) {
                 const int y_bl = rig.render_size.y - 1 - y_td;
                 for (int x = 0; x < rig.render_size.x; ++x) {
-                    const std::size_t bl_idx =
-                        static_cast<std::size_t>(y_bl) *
-                            static_cast<std::size_t>(rig.render_size.x) +
-                        static_cast<std::size_t>(x);
+                    const std::size_t bl_idx = static_cast<std::size_t>(y_bl) *
+                                                   static_cast<std::size_t>(rig.render_size.x) +
+                                               static_cast<std::size_t>(x);
                     if (rb.depth_bl[bl_idx] <= 0.0f) {
                         continue;
                     }
                     ++covered;
-                    const std::size_t td_idx =
-                        static_cast<std::size_t>(y_td) *
-                            static_cast<std::size_t>(rig.render_size.x) +
-                        static_cast<std::size_t>(x);
+                    const std::size_t td_idx = static_cast<std::size_t>(y_td) *
+                                                   static_cast<std::size_t>(rig.render_size.x) +
+                                               static_cast<std::size_t>(x);
                     EXPECT_EQ(rb.motion_px[td_idx], glm::vec2(0.0f));
                 }
             }
@@ -684,14 +686,34 @@ TEST(FoliageMotionGl, MovingCameraWithWindSwayAndHalfRenderScaleMatchesReference
     const glm::mat4 jittered_proj = ApplyJitterToPerspective(unjit_proj, jitter_ndc);
 
     const auto blade = MakeGrassBlade({0.0f, -1.5f, 0.0f}, {1.2f, 3.0f}, {3.0f, 0.0f});
-    const auto enabled_rb = rig.draw_blade(
-        blade, curr_camera, jittered_proj, prev_unjit_vp, jitter_ndc, 0.8f, 0.4f, 0.35f, 1.8f,
-        true);
-    const auto disabled_rb = rig.draw_blade(
-        blade, curr_camera, jittered_proj, prev_unjit_vp, jitter_ndc, 0.8f, 0.4f, 0.35f, 1.8f,
-        false);
-    const auto triangles = BuildBladeTriangles(
-        blade, 0.35f, 1.8f, 0.8f, 0.4f, curr_camera.GetViewMatrix(), jittered_proj, rig.render_size);
+    const auto enabled_rb = rig.draw_blade(blade,
+                                           curr_camera,
+                                           jittered_proj,
+                                           prev_unjit_vp,
+                                           jitter_ndc,
+                                           0.8f,
+                                           0.4f,
+                                           0.35f,
+                                           1.8f,
+                                           true);
+    const auto disabled_rb = rig.draw_blade(blade,
+                                            curr_camera,
+                                            jittered_proj,
+                                            prev_unjit_vp,
+                                            jitter_ndc,
+                                            0.8f,
+                                            0.4f,
+                                            0.35f,
+                                            1.8f,
+                                            false);
+    const auto triangles = BuildBladeTriangles(blade,
+                                               0.35f,
+                                               1.8f,
+                                               0.8f,
+                                               0.4f,
+                                               curr_camera.GetViewMatrix(),
+                                               jittered_proj,
+                                               rig.render_size);
 
     std::size_t covered = 0;
     float max_disabled_err = 0.0f;
@@ -881,8 +903,8 @@ TEST(FoliageMotionGl, InstancedTreeSwayMatchesReferenceUnderJitterAndHalfScale) 
     GLuint lut = 0;
     glCreateTextures(GL_TEXTURE_2D, 1, &lut);
     glTextureStorage2D(lut, 1, GL_RGBA8, 1, 4);
-    constexpr std::array<std::uint8_t, 16> lut_bytes{
-        64, 128, 64, 0, 64, 128, 64, 0, 64, 128, 64, 0, 64, 128, 64, 0};
+    constexpr auto lut_bytes = std::to_array<std::uint8_t>(
+        {64, 128, 64, 0, 64, 128, 64, 0, 64, 128, 64, 0, 64, 128, 64, 0});
     glTextureSubImage2D(lut, 0, 0, 0, 1, 4, GL_RGBA, GL_UNSIGNED_BYTE, lut_bytes.data());
     glTextureParameteri(lut, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTextureParameteri(lut, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -890,7 +912,8 @@ TEST(FoliageMotionGl, InstancedTreeSwayMatchesReferenceUnderJitterAndHalfScale) 
     glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &array_tex);
     glTextureStorage3D(array_tex, 1, GL_RGBA8, 1, 1, 1);
     constexpr std::array<std::uint8_t, 4> tex_bytes{128, 180, 96, 255};
-    glTextureSubImage3D(array_tex, 0, 0, 0, 0, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, tex_bytes.data());
+    glTextureSubImage3D(
+        array_tex, 0, 0, 0, 0, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, tex_bytes.data());
     glTextureParameteri(array_tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTextureParameteri(array_tex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
@@ -923,8 +946,12 @@ TEST(FoliageMotionGl, InstancedTreeSwayMatchesReferenceUnderJitterAndHalfScale) 
     input.resident_live_terrain = &support;
     input.far_selection =
         SelectFarWorld(FarWorldMode::Ladder, FarWorldPurpose::World, FarWorldRefusal::None);
-    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) { return TerrainSubmitStats{}; };
-    input.submit_ladder = [](const FarWorldPrepareDraw&) { return FarWorldSubmitStats{}; };
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    input.submit_ladder = [](const FarWorldPrepareDraw&) {
+        return FarWorldSubmitStats{};
+    };
 
     const auto render_center_motion = [&](float curr_t, float prev_t) {
         ctx.time_seconds = curr_t;

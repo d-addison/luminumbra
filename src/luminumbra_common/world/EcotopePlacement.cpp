@@ -78,9 +78,8 @@ int LowerDistance(int code) {
     return centre - 4;
 }
 
-double DistanceSquaredToSpline(const std::vector<std::array<double, 2>>& points,
-                               double px,
-                               double pz) {
+double
+DistanceSquaredToSpline(const std::vector<std::array<double, 2>>& points, double px, double pz) {
     double best = std::numeric_limits<double>::infinity();
     for (std::size_t i = 1; i < points.size(); ++i) {
         const double ax = points[i - 1][0];
@@ -289,8 +288,7 @@ struct EcotopePlacement::State {
             const double halfWidth = along * cone.slope;
             const double side = std::abs(ox * cone.normal[0] + oz * cone.normal[1]);
             if (side <= halfWidth) {
-                const double local =
-                    halfWidth > 0.0 ? std::clamp(side / halfWidth, 0.0, 1.0) : 0.0;
+                const double local = halfWidth > 0.0 ? std::clamp(side / halfWidth, 0.0, 1.0) : 0.0;
                 factor = std::min(factor, local);
             }
         }
@@ -351,8 +349,7 @@ struct EcotopePlacement::State {
             if (distSq <= effective * effective) {
                 matched = true;
                 if (test.mode == Program::Mode::Falloff) {
-                    const double weight =
-                        std::clamp(1.0 - std::sqrt(distSq) / effective, 0.0, 1.0);
+                    const double weight = std::clamp(1.0 - std::sqrt(distSq) / effective, 0.0, 1.0);
                     if (weight > bestWeight) {
                         bestWeight = weight;
                     }
@@ -452,10 +449,9 @@ struct EcotopePlacement::State {
         }
         const auto variant = rng.next_u64();
         const auto selectedIndex = rule.variations->selectIndex(variant);
-        if (rule.pass != EcotopePass::Authored &&
-            isProtected(static_cast<double>(wx),
-                        static_cast<double>(wz),
-                        rule.partBounds[selectedIndex])) {
+        if (rule.pass != EcotopePass::Authored && isProtected(static_cast<double>(wx),
+                                                              static_cast<double>(wz),
+                                                              rule.partBounds[selectedIndex])) {
             return;
         }
         stamp(rule, x, z);

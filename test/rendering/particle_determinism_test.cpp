@@ -90,10 +90,8 @@ protected:
     }
     static void* GLAPIENTRY MapInstances(GLenum, GLintptr offset, GLsizeiptr bytes, GLbitfield) {
         EXPECT_EQ(offset, 0);
-        constexpr auto kInstanceBytes =
-            static_cast<GLsizeiptr>(sizeof(MappedStorage::records));
-        constexpr auto kHistoryBytes =
-            static_cast<GLsizeiptr>(sizeof(MappedStorage::history));
+        constexpr auto kInstanceBytes = static_cast<GLsizeiptr>(sizeof(MappedStorage::records));
+        constexpr auto kHistoryBytes = static_cast<GLsizeiptr>(sizeof(MappedStorage::history));
         if (bytes == kInstanceBytes) {
             return Mapping().records.data();
         }

@@ -178,22 +178,19 @@ EcotopePreview EcotopePreview::Open(const std::filesystem::path& scene,
                 const auto& centroid = entry.at("contact_centroid");
                 Require(centroid.is_array() && centroid.size() == 2,
                         "invalid preview contact_centroid");
-                measured.emplace(
-                    part,
-                    EcotopePartBounds::FromPropFootprint(
-                        poly,
-                        {Number(centroid[0], -1000.0, 1000.0, "contact_centroid"),
-                         Number(centroid[1], -1000.0, 1000.0, "contact_centroid")},
-                        h));
+                measured.emplace(part,
+                                 EcotopePartBounds::FromPropFootprint(
+                                     poly,
+                                     {Number(centroid[0], -1000.0, 1000.0, "contact_centroid"),
+                                      Number(centroid[1], -1000.0, 1000.0, "contact_centroid")},
+                                     h));
             } else {
                 FieldsOptional(entry, {"height_m"}, {"footprint_radius_m"});
                 const double h = Number(entry.at("height_m"), 0.0, 1000.0, "height_m");
-                const double r = entry.contains("footprint_radius_m")
-                                     ? Number(entry.at("footprint_radius_m"),
-                                              0.0,
-                                              1000.0,
-                                              "footprint_radius_m")
-                                     : 0.0;
+                const double r =
+                    entry.contains("footprint_radius_m")
+                        ? Number(entry.at("footprint_radius_m"), 0.0, 1000.0, "footprint_radius_m")
+                        : 0.0;
                 measured.emplace(part, EcotopePartBounds{h, r});
             }
         }

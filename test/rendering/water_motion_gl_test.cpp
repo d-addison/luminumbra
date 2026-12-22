@@ -56,12 +56,8 @@ GhostingMetrics CommittedWaterLimits() {
 
 std::vector<glm::vec2> ReadMotionTopDown(GLuint texture, int width, int height) {
     std::vector<float> raw(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 2u);
-    glGetTextureImage(texture,
-                      0,
-                      GL_RG,
-                      GL_FLOAT,
-                      static_cast<GLsizei>(raw.size() * sizeof(float)),
-                      raw.data());
+    glGetTextureImage(
+        texture, 0, GL_RG, GL_FLOAT, static_cast<GLsizei>(raw.size() * sizeof(float)), raw.data());
     std::vector<glm::vec2> top_down(static_cast<std::size_t>(width) *
                                     static_cast<std::size_t>(height));
     for (int y = 0; y < height; ++y) {
@@ -71,9 +67,8 @@ std::vector<glm::vec2> ReadMotionTopDown(GLuint texture, int width, int height) 
                 (static_cast<std::size_t>(gl_y) * static_cast<std::size_t>(width) +
                  static_cast<std::size_t>(x)) *
                 2u;
-            const std::size_t dst =
-                static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
-                static_cast<std::size_t>(x);
+            const std::size_t dst = static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+                                    static_cast<std::size_t>(x);
             top_down[dst] = {raw[src], raw[src + 1u]};
         }
     }
@@ -98,9 +93,8 @@ std::vector<std::uint8_t> ReadLumaTopDown(GLuint texture, int width, int height)
                 (static_cast<std::size_t>(gl_y) * static_cast<std::size_t>(width) +
                  static_cast<std::size_t>(x)) *
                 4u;
-            const std::size_t dst =
-                static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
-                static_cast<std::size_t>(x);
+            const std::size_t dst = static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+                                    static_cast<std::size_t>(x);
             const float value = std::clamp(rgba[src] * 255.0f, 0.0f, 255.0f);
             top_down[dst] = static_cast<std::uint8_t>(std::lround(value));
         }
@@ -155,9 +149,9 @@ struct WaterMotionFixtureHost {
         taau.init_shader(LUMINUMBRA_SOURCE_ROOT);
         taau.init(resources, static_cast<u32>(w), static_cast<u32>(h));
 
-        constexpr std::array<float, 20> screen_quad{
-            -1.0f, 1.0f,  0.0f, 0.0f, 1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 0.0f,
-            1.0f,  1.0f,  0.0f, 1.0f, 1.0f, 1.0f,  -1.0f, 0.0f, 1.0f, 0.0f};
+        constexpr auto screen_quad =
+            std::to_array<float>({-1.0f, 1.0f, 0.0f, 0.0f, 1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 0.0f,
+                                  1.0f,  1.0f, 0.0f, 1.0f, 1.0f, 1.0f,  -1.0f, 0.0f, 1.0f, 0.0f});
         glCreateBuffers(static_cast<GLsizei>(buffers.size()), buffers.data());
         glNamedBufferStorage(buffers[0], sizeof(screen_quad), screen_quad.data(), 0);
         glGenVertexArrays(1, &quad_vao);
@@ -363,9 +357,8 @@ ScrollingRunResult RunScrollingWaterFixture(WaterMotionFixtureHost& host,
         for (int y = kWaterTopRow + 1; y < kFixtureH - 1; ++y) {
             for (int x = 0; x < kFixtureW; ++x) {
                 const std::size_t idx = truth[t].index({x, y});
-                const int err =
-                    std::abs(static_cast<int>(result.gpu_taau_luma[t][idx]) -
-                             truth[t].pixels[idx].luma);
+                const int err = std::abs(static_cast<int>(result.gpu_taau_luma[t][idx]) -
+                                         truth[t].pixels[idx].luma);
                 result.max_interior_taau_error = std::max(result.max_interior_taau_error, err);
             }
         }
@@ -394,8 +387,8 @@ TEST(WaterMotionGl, ScrollingWaterFixtureMatchesCpuReferenceAndGhostingThreshold
     if (!included_metrics) {
         return;
     }
-    EXPECT_TRUE(included_metrics->within(limits))
-        << "trail_px=" << included_metrics->trail_px << " max_error=" << included_metrics->max_error;
+    EXPECT_TRUE(included_metrics->within(limits)) << "trail_px=" << included_metrics->trail_px
+                                                  << " max_error=" << included_metrics->max_error;
     EXPECT_EQ(included.max_interior_taau_error, 0);
 
     // Negative control (red): excluding water from the vector pass fails both vector tolerance
@@ -455,11 +448,10 @@ TEST(WaterMotionGl, FlowMapTextureDrivesGpuVectorsMatchingCpuReference) {
 
     const auto gpu_ndc =
         ReadMotionTopDown(host.gbuffer.gbuffer().motion_vector_texture, kFixtureW, kFixtureH);
-    const glm::vec2 decoded =
-        DecodeWaterFlowMapSample({flow_texel[0] / 255.0f,
-                                  flow_texel[1] / 255.0f,
-                                  flow_texel[2] / 255.0f,
-                                  flow_texel[3] / 255.0f});
+    const glm::vec2 decoded = DecodeWaterFlowMapSample({flow_texel[0] / 255.0f,
+                                                        flow_texel[1] / 255.0f,
+                                                        flow_texel[2] / 255.0f,
+                                                        flow_texel[3] / 255.0f});
     const WaterMotionParameters ref_params{
         .unjittered_view_proj = vp,
         .prev_view_proj = vp,
@@ -471,12 +463,10 @@ TEST(WaterMotionGl, FlowMapTextureDrivesGpuVectorsMatchingCpuReference) {
         .history_valid = true,
         .surface_servable = true,
     };
-    const glm::vec2 expected_px =
-        WaterMotionNdcToPixels(ComputeWaterMotionNdc({20.5f, 0.0f, 16.5f}, decoded, ref_params),
-                               {kFixtureW, kFixtureH});
-    const glm::vec2 actual_px =
-        WaterMotionNdcToPixels(gpu_ndc[16u * static_cast<std::size_t>(kFixtureW) + 20u],
-                               {kFixtureW, kFixtureH});
+    const glm::vec2 expected_px = WaterMotionNdcToPixels(
+        ComputeWaterMotionNdc({20.5f, 0.0f, 16.5f}, decoded, ref_params), {kFixtureW, kFixtureH});
+    const glm::vec2 actual_px = WaterMotionNdcToPixels(
+        gpu_ndc[16u * static_cast<std::size_t>(kFixtureW) + 20u], {kFixtureW, kFixtureH});
     EXPECT_NEAR(actual_px.x, expected_px.x, 1.0f / 16.0f);
     EXPECT_NEAR(actual_px.y, expected_px.y, 1.0f / 16.0f);
 
@@ -538,11 +528,10 @@ TEST(WaterMotionGl, GerstnerWaveDisplacementAndCameraMotionMatchCpuReference) {
     const Camera curr_camera({0.15f, 1.8f, 3.0f}, {0.0f, 1.0f, 0.0f}, -90.0f, -31.0f);
     const glm::mat4 prev_view = prev_camera.GetViewMatrix();
     const glm::mat4 curr_view = curr_camera.GetViewMatrix();
-    const glm::mat4 proj_unjit =
-        ReversedZPerspective(glm::radians(curr_camera.Zoom),
-                             static_cast<float>(w) / static_cast<float>(h),
-                             curr_camera.GetNearPlane(),
-                             curr_camera.GetFarPlane());
+    const glm::mat4 proj_unjit = ReversedZPerspective(glm::radians(curr_camera.Zoom),
+                                                      static_cast<float>(w) / static_cast<float>(h),
+                                                      curr_camera.GetNearPlane(),
+                                                      curr_camera.GetFarPlane());
     const glm::dvec2 jitter_px = JitterPixels(3);
     glm::mat4 proj_jit = proj_unjit;
     proj_jit[2][0] += static_cast<float>(jitter_px.x * 2.0 / w);
@@ -590,9 +579,8 @@ TEST(WaterMotionGl, GerstnerWaveDisplacementAndCameraMotionMatchCpuReference) {
         .history_valid = true,
         .surface_servable = true,
     };
-    const glm::vec2 expected_px =
-        WaterMotionNdcToPixels(ComputeWaterMotionNdc(base_vertex, {0.0f, 0.0f}, ref_params),
-                               {w, h});
+    const glm::vec2 expected_px = WaterMotionNdcToPixels(
+        ComputeWaterMotionNdc(base_vertex, {0.0f, 0.0f}, ref_params), {w, h});
     const glm::vec2 actual_px =
         WaterMotionNdcToPixels(gpu_ndc[static_cast<std::size_t>(py) * static_cast<std::size_t>(w) +
                                        static_cast<std::size_t>(px)],
@@ -640,19 +628,14 @@ TEST(WaterMotionGl, UnservableSurfacesAndInvalidStatesEmitRejectHistorySentinel)
         {"invalid_history", false, 2.0f, 1.0f, true, WaterMotionPolicy::RejectInvalidHistory},
         {"backward_clock", true, 1.0f, 2.0f, true, WaterMotionPolicy::RejectInvalidTimeStep},
         {"excessive_dt", true, 5.0f, 1.0f, true, WaterMotionPolicy::RejectInvalidTimeStep},
-        {"unservable_surface",
-         true,
-         2.0f,
-         1.0f,
-         false,
-         WaterMotionPolicy::RejectUnservableSurface},
+        {"unservable_surface", true, 2.0f, 1.0f, false, WaterMotionPolicy::RejectUnservableSurface},
     }};
     for (const auto& c : cases) {
         SCOPED_TRACE(c.label);
         const glm::vec2 bed_motion{0.05f, -0.025f};
         host.ClearTargets(0.4f, bed_motion);
-        RenderContext ctx =
-            host.BaseContext(camera, view, ortho, ortho, vp, c.time_seconds, c.prev_time, c.history_valid);
+        RenderContext ctx = host.BaseContext(
+            camera, view, ortho, ortho, vp, c.time_seconds, c.prev_time, c.history_valid);
         WaterPassInput input = host.BaseInput();
         input.wave_scale = 0.0f;
         input.surface_servable = c.surface_servable;
@@ -794,8 +777,8 @@ TEST(WaterMotionGl, RenderPipelineEmitsWaterMotionAndHonorsHistoryResetAndBudget
     for (int gz = 0; gz < 8; ++gz) {
         for (int gx = 0; gx < 8; ++gx) {
             const u32 i0 = static_cast<u32>(gz * 9 + gx);
-            chunk->water_mesh_indices.insert(
-                chunk->water_mesh_indices.end(), {i0, i0 + 9u, i0 + 1u, i0 + 1u, i0 + 9u, i0 + 10u});
+            chunk->water_mesh_indices.insert(chunk->water_mesh_indices.end(),
+                                             {i0, i0 + 9u, i0 + 1u, i0 + 1u, i0 + 9u, i0 + 10u});
         }
     }
     chunk->water_mesh_version.store(1);
@@ -808,8 +791,7 @@ TEST(WaterMotionGl, RenderPipelineEmitsWaterMotionAndHonorsHistoryResetAndBudget
     Client::presentation_clock().set_capture_tick(30, 30);
     pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
     ASSERT_EQ(pipeline.get_last_render_pass_stats().water_draws, 1u);
-    const auto frame0_motion =
-        ReadMotionTopDown(pipeline.gbuffer().motion_vector_texture, 64, 48);
+    const auto frame0_motion = ReadMotionTopDown(pipeline.gbuffer().motion_vector_texture, 64, 48);
     EXPECT_EQ(frame0_motion[24u * 64u + 32u], kWaterRejectHistoryNdc);
 
     // Frame 1: history valid + advancing presentation clock -> non-zero wave motion emitted
@@ -819,8 +801,7 @@ TEST(WaterMotionGl, RenderPipelineEmitsWaterMotionAndHonorsHistoryResetAndBudget
     Client::presentation_clock().set_capture_tick(45, 30);
     pipeline.render_frame(registry, world, camera, 0.5f);
     ASSERT_EQ(pipeline.get_last_render_pass_stats().water_draws, 1u);
-    const auto frame1_motion =
-        ReadMotionTopDown(pipeline.gbuffer().motion_vector_texture, 64, 48);
+    const auto frame1_motion = ReadMotionTopDown(pipeline.gbuffer().motion_vector_texture, 64, 48);
     const glm::vec2 center_motion = frame1_motion[24u * 64u + 32u];
     EXPECT_FALSE(IsWaterRejectHistoryNdc(center_motion));
     EXPECT_GT(glm::length(center_motion), 1e-4f);
@@ -836,8 +817,7 @@ TEST(WaterMotionGl, RenderPipelineEmitsWaterMotionAndHonorsHistoryResetAndBudget
 
     Client::presentation_clock().set_capture_tick(75, 30);
     pipeline.render_frame(registry, world, camera, 0.5f);
-    const auto resumed_motion =
-        ReadMotionTopDown(pipeline.gbuffer().motion_vector_texture, 80, 60);
+    const auto resumed_motion = ReadMotionTopDown(pipeline.gbuffer().motion_vector_texture, 80, 60);
     EXPECT_FALSE(IsWaterRejectHistoryNdc(resumed_motion[30u * 80u + 40u]));
     EXPECT_GT(glm::length(resumed_motion[30u * 80u + 40u]), 1e-4f);
 

@@ -84,9 +84,8 @@ void LogShaderCacheSummary() {
     }
 }
 
-Rhi::Program Shader::buildProgram(const char* vertexPath,
-                                  const char* fragmentPath,
-                                  const char* geometryPath) {
+Rhi::Program
+Shader::buildProgram(const char* vertexPath, const char* fragmentPath, const char* geometryPath) {
     const Luminumbra::Client::Attribution::PhaseScope phase_scope(
         Luminumbra::Client::Attribution::Phase::ShaderLoad);
     std::string vertexCode, geometryCode, fragmentCode;
@@ -205,8 +204,7 @@ bool Shader::Reload() {
     auto candidate =
         m_geometry_path.empty()
             ? buildProgram(m_vertex_path.c_str(), m_fragment_path.c_str())
-            : buildProgram(
-                  m_vertex_path.c_str(), m_fragment_path.c_str(), m_geometry_path.c_str());
+            : buildProgram(m_vertex_path.c_str(), m_fragment_path.c_str(), m_geometry_path.c_str());
     if (!candidate) {
         LUMINUMBRA_CORE_ERROR("[shader-reload] {} recompile FAILED; keeping previous program. {}",
                               m_debug_name,

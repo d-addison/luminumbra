@@ -151,7 +151,7 @@
     "res/shaders/instanced_mesh.vert": "f09ff707b57a6de92308a38d87d79a60a1058c69724a2826e631e267d45b0c6b",
     "res/shaders/lighting_pass.frag": "10073f2170c25daea7d1a139f52bac0574cf80fbeb5bd95b31bed214460dfd27",
     "res/shaders/lod_fade.glsl": "06d5aaf3ef79bfc28b854ea42e6953fc4b63ca3abec6d7d1ec21ad20538cef59",
-    "res/shaders/magical_particles.frag": "512f0b9879ef3ded2d3b082bebfe72571bd190c5264960f5d336f5fa9241f5a0",
+    "res/shaders/magical_particles.frag": "61f548c6383520ddbdc8de4c8ba7191291f57251aa94b105aa2ebeb8515292b2",
     "res/shaders/plant_procgen.frag": "211c6f972430d4276696dd666627d5eaca97c42ce75f70a073c347294c0831da",
     "res/shaders/plant_procgen.vert": "72a98c154fa09f4877af475da847bd255dd4ee187a81f14af4573ea21d7dd559",
     "res/shaders/prop_variation.glsl": "8a0e5457612bf0fe5d7d735be4eefc40f3ba50288ce0ba6e9a5ec954f572c9a4",

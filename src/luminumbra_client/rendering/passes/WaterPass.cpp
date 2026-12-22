@@ -92,8 +92,7 @@ WaterPassMatrices ResolveWaterMatrices(const RenderContext& ctx, const Camera& c
                                    camera.GetNearPlane(),
                                    camera.GetFarPlane());
     glm::mat4 projection = ctx.far_world_ladder ? ctx.gbuffer_projection : unjittered_projection;
-    if (!ctx.far_world_ladder &&
-        (ctx.taau_jitter_ndc.x != 0.0f || ctx.taau_jitter_ndc.y != 0.0f)) {
+    if (!ctx.far_world_ladder && (ctx.taau_jitter_ndc.x != 0.0f || ctx.taau_jitter_ndc.y != 0.0f)) {
         projection[2][0] += ctx.taau_jitter_ndc.x;
         projection[2][1] += ctx.taau_jitter_ndc.y;
     }

@@ -396,8 +396,7 @@ GLuint prepare_motion_fbo(GLuint& motion_fbo, const MotionTarget& mt) {
     if (mt.color_kind == GL_TEXTURE) {
         glNamedFramebufferTexture(motion_fbo, GL_COLOR_ATTACHMENT0, mt.color, 0);
     } else {
-        glNamedFramebufferRenderbuffer(
-            motion_fbo, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, mt.color);
+        glNamedFramebufferRenderbuffer(motion_fbo, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, mt.color);
     }
     glNamedFramebufferTexture(motion_fbo, GL_COLOR_ATTACHMENT1, mt.motion, 0);
     if (mt.depth_kind == GL_TEXTURE && mt.depth) {

@@ -27,11 +27,11 @@ inline constexpr float kMaxWaterMotionDeltaSeconds = 1.0f;
 // Explicit classification for why a water surface can or cannot emit correspondence vectors.
 // Unservable surfaces fall back to kWaterRejectHistoryNdc, never a silent zero vector.
 enum class WaterMotionPolicy : std::uint8_t {
-    EmitVectors,             // Valid wave displacement + flow + camera correspondence.
-    RejectInvalidHistory,    // First frame, reset, or missing/invalid previous view-projection.
-    RejectInvalidTimeStep,   // Non-finite time, negative dt, or dt > kMaxWaterMotionDeltaSeconds.
-    RejectInvalidTransform,  // Non-finite current transform, wave scale, or flow parameters.
-    RejectUnservableSurface  // Surface explicitly unservable (e.g. turbulent veil / missing shader).
+    EmitVectors,            // Valid wave displacement + flow + camera correspondence.
+    RejectInvalidHistory,   // First frame, reset, or missing/invalid previous view-projection.
+    RejectInvalidTimeStep,  // Non-finite time, negative dt, or dt > kMaxWaterMotionDeltaSeconds.
+    RejectInvalidTransform, // Non-finite current transform, wave scale, or flow parameters.
+    RejectUnservableSurface // Surface explicitly unservable (e.g. turbulent veil / missing shader).
 };
 
 struct WaterMotionParameters {
@@ -100,9 +100,8 @@ inline WaterMotionPolicy EvaluateWaterMotionPolicy(const WaterMotionParameters& 
     return WaterMotionPolicy::EmitVectors;
 }
 
-inline glm::vec3 EvaluateWaterWaveDisplacement(glm::vec2 base_xz,
-                                               float time_seconds,
-                                               float wave_scale = 1.0f) {
+inline glm::vec3
+EvaluateWaterWaveDisplacement(glm::vec2 base_xz, float time_seconds, float wave_scale = 1.0f) {
     if (wave_scale == 0.0f) {
         return glm::vec3(0.0f);
     }
@@ -124,9 +123,8 @@ inline glm::vec2 DecodeWaterFlowMapSample(glm::vec4 rgba) {
     return (glm::vec2(rgba.x, rgba.y) * 2.0f - glm::vec2(1.0f)) * rgba.w;
 }
 
-inline glm::vec2 WaterSurfaceVelocityXz(glm::vec2 flow_map_vector,
-                                        float flow_scale,
-                                        glm::vec2 explicit_velocity) {
+inline glm::vec2
+WaterSurfaceVelocityXz(glm::vec2 flow_map_vector, float flow_scale, glm::vec2 explicit_velocity) {
     // water.frag advances ripple sampling via p += flow * t * 0.35, so a constant
     // surface feature translates at -flow * flow_scale in world XZ.
     return explicit_velocity - flow_map_vector * flow_scale;

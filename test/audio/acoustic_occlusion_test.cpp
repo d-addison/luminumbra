@@ -200,21 +200,18 @@ bool SatisfiesMonotoneAndMaterialOrder(const AcousticOcclusionSolver& solver) {
     if (!open || !cloth || !wood1 || !wood2 || !stone1 || !stone2) {
         return false;
     }
-    const bool level_ordered = open->level_gain > cloth->level_gain &&
-                               cloth->level_gain > wood1->level_gain &&
-                               wood1->level_gain > stone1->level_gain &&
-                               stone1->level_gain > stone2->level_gain &&
-                               wood1->level_gain > wood2->level_gain && stone2->level_gain > 0.0f;
-    const bool lpf_ordered = open->low_pass_hz > cloth->low_pass_hz &&
-                             cloth->low_pass_hz > wood1->low_pass_hz &&
-                             wood1->low_pass_hz > stone1->low_pass_hz &&
-                             stone1->low_pass_hz > stone2->low_pass_hz &&
-                             wood1->low_pass_hz > wood2->low_pass_hz;
-    const bool occ_ordered = open->occlusion < cloth->occlusion &&
-                             cloth->occlusion < wood1->occlusion &&
-                             wood1->occlusion < stone1->occlusion &&
-                             stone1->occlusion < stone2->occlusion &&
-                             wood1->occlusion < wood2->occlusion;
+    const bool level_ordered =
+        open->level_gain > cloth->level_gain && cloth->level_gain > wood1->level_gain &&
+        wood1->level_gain > stone1->level_gain && stone1->level_gain > stone2->level_gain &&
+        wood1->level_gain > wood2->level_gain && stone2->level_gain > 0.0f;
+    const bool lpf_ordered =
+        open->low_pass_hz > cloth->low_pass_hz && cloth->low_pass_hz > wood1->low_pass_hz &&
+        wood1->low_pass_hz > stone1->low_pass_hz && stone1->low_pass_hz > stone2->low_pass_hz &&
+        wood1->low_pass_hz > wood2->low_pass_hz;
+    const bool occ_ordered =
+        open->occlusion < cloth->occlusion && cloth->occlusion < wood1->occlusion &&
+        wood1->occlusion < stone1->occlusion && stone1->occlusion < stone2->occlusion &&
+        wood1->occlusion < wood2->occlusion;
     return level_ordered && lpf_ordered && occ_ordered;
 }
 
@@ -354,8 +351,7 @@ TEST(AcousticOcclusion, DisabledOcclusionIsRedAndEnabledIsGreen) {
     EXPECT_EQ(disabled_rays, 0u);
     EXPECT_EQ(solver.TotalRayCount(), 0u);
     EXPECT_FALSE(SatisfiesMonotoneAndMaterialOrder(solver));
-    for (AudioEventHandle handle = ComparisonHandles::kOpen;
-         handle <= ComparisonHandles::kTwoStone;
+    for (AudioEventHandle handle = ComparisonHandles::kOpen; handle <= ComparisonHandles::kTwoStone;
          ++handle) {
         const auto state = solver.GetSourceState(handle);
         if (!state) {
@@ -450,8 +446,9 @@ TEST(AcousticOcclusion, RayBudgetNeverExceededAndAmortisedAcrossFrames) {
         AcousticOcclusionSolver solver(config);
         for (AudioEventHandle i = 1; i <= 12; ++i) {
             const bool behind_stone = (i % 2 == 0);
-            const glm::vec3 pos = behind_stone ? glm::vec3(6.0f, 1.5f, static_cast<float>(i) * 0.2f)
-                                               : glm::vec3(0.0f, 1.5f, -5.0f - static_cast<float>(i));
+            const glm::vec3 pos = behind_stone
+                                      ? glm::vec3(6.0f, 1.5f, static_cast<float>(i) * 0.2f)
+                                      : glm::vec3(0.0f, 1.5f, -5.0f - static_cast<float>(i));
             solver.UpsertSource(i, pos);
         }
 
@@ -768,15 +765,14 @@ protected:
         // Write a deterministic dual-tone WAV (300 Hz bass + 6000 Hz treble) so both
         // level attenuation and low-pass high-frequency roll-off are directly measurable.
         const auto wav_path = (bank.Path().parent_path() / "dualtone.wav").string();
-        auto format =
-            ma_encoder_config_init(ma_encoding_format_wav, ma_format_s16, 1, kSampleRate);
+        auto format = ma_encoder_config_init(ma_encoding_format_wav, ma_format_s16, 1, kSampleRate);
         ma_encoder encoder{};
         ASSERT_EQ(ma_encoder_init_file(wav_path.c_str(), &format, &encoder), MA_SUCCESS);
         std::vector<ma_int16> pcm(kSampleRate, 0);
         for (std::size_t i = 0; i < pcm.size(); ++i) {
             const float t = static_cast<float>(i) / static_cast<float>(kSampleRate);
-            const float signal =
-                0.35f * std::sin(2.0f * kPi * 300.0f * t) + 0.35f * std::sin(2.0f * kPi * 6000.0f * t);
+            const float signal = 0.35f * std::sin(2.0f * kPi * 300.0f * t) +
+                                 0.35f * std::sin(2.0f * kPi * 6000.0f * t);
             pcm[i] = static_cast<ma_int16>(std::lround(signal * 32000.0f));
         }
         const auto wrote = ma_encoder_write_pcm_frames(&encoder, pcm.data(), pcm.size(), nullptr);
@@ -822,9 +818,8 @@ protected:
         config.seed = 0x9999ULL;
         config.smoothing_tau_seconds = 0.02f;
         manager.SetAcousticOcclusionConfig(config);
-        manager.SetAcousticRaycastOverride([&](const glm::vec3& from, const glm::vec3& to) {
-            return scene.Cast(from, to);
-        });
+        manager.SetAcousticRaycastOverride(
+            [&](const glm::vec3& from, const glm::vec3& to) { return scene.Cast(from, to); });
 
         AudioEventHandle handle = 0;
         EXPECT_TRUE(manager.PlayEvent("tone3d", handle));

@@ -329,12 +329,12 @@ bool Gl::draw_particles(const ParticleDraw& draw, std::span<const TextureBinding
                                 .generated_mesh = "particles/instanced-billboards"});
     }
     const bool geometry_points = draw.topology == ParticleTopology::GeometryPoints;
-    Luminumbra::Rendering::AttributedGl::Submit(
-        glDrawArraysInstanced,
-        geometry_points ? GLenum{GL_POINTS} : GLenum{GL_TRIANGLE_STRIP},
-        0,
-        geometry_points ? 1 : 4,
-        static_cast<GLsizei>(draw.count));
+    Luminumbra::Rendering::AttributedGl::Submit(glDrawArraysInstanced,
+                                                geometry_points ? GLenum{GL_POINTS}
+                                                                : GLenum{GL_TRIANGLE_STRIP},
+                                                0,
+                                                geometry_points ? 1 : 4,
+                                                static_cast<GLsizei>(draw.count));
     glBindVertexArray(0);
 
     glBindTextures(0, dust_lighting ? 4 : 1, nullptr);

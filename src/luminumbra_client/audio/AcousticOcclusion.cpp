@@ -24,7 +24,7 @@ constexpr float kSmoothingHzSnap = 0.5f;
 constexpr std::array<float, kAcousticBandCount> kDiffractionDetourWeight = {0.30f, 0.65f, 1.35f};
 constexpr std::array<float, kAcousticBandCount> kDiffractionAngleWeight = {0.25f, 0.50f, 0.90f};
 
-constexpr std::array<std::pair<float, float>, 9> kProbeBaseOffsets = {{
+constexpr auto kProbeBaseOffsets = std::to_array<std::pair<float, float>>({
     {1.2f, 0.0f},
     {-1.2f, 0.0f},
     {2.4f, 0.0f},
@@ -34,7 +34,7 @@ constexpr std::array<std::pair<float, float>, 9> kProbeBaseOffsets = {{
     {0.0f, 1.8f},
     {1.8f, 1.4f},
     {-1.8f, 1.4f},
-}};
+});
 
 float SanitizeUnit(float value) {
     if (!std::isfinite(value)) {
@@ -190,18 +190,18 @@ AcousticTransmissionResponse EvaluateTransmissionResponse(const AcousticBands& t
     }
 
     const float t_broad = std::clamp(0.50f * t_low + 0.35f * t_mid + 0.15f * t_high, 0.0f, 1.0f);
-    const float level_gain = std::clamp(
-        kMinAudibleGain + (1.0f - kMinAudibleGain) * std::pow(t_broad, 0.35f),
-        kMinAudibleGain,
-        1.0f);
+    const float level_gain =
+        std::clamp(kMinAudibleGain + (1.0f - kMinAudibleGain) * std::pow(t_broad, 0.35f),
+                   kMinAudibleGain,
+                   1.0f);
     const float occlusion = std::clamp(1.0f - level_gain, 0.0f, 1.0f);
 
     const float hf_pass = std::clamp(0.35f * t_mid + 0.65f * t_high, 0.0f, 1.0f);
     const float freq_factor = std::pow(hf_pass, 0.25f);
-    const float low_pass_hz = std::clamp(
-        kMinLowPassHz * std::pow(kMaxLowPassHz / kMinLowPassHz, freq_factor),
-        kMinLowPassHz,
-        kMaxLowPassHz);
+    const float low_pass_hz =
+        std::clamp(kMinLowPassHz * std::pow(kMaxLowPassHz / kMinLowPassHz, freq_factor),
+                   kMinLowPassHz,
+                   kMaxLowPassHz);
 
     return AcousticTransmissionResponse{
         .occlusion = occlusion,
@@ -303,8 +303,8 @@ void AcousticOcclusionSolver::PrepareDiffractionProbes(Common::AudioEventHandle 
     const glm::vec3 right_axis = glm::normalize(glm::cross(trace.dir, ref_up));
     const glm::vec3 up_axis = glm::normalize(glm::cross(right_axis, trace.dir));
 
-    const std::size_t count = std::min(
-        static_cast<std::size_t>(m_config.max_diffraction_probes), kProbeBaseOffsets.size());
+    const std::size_t count = std::min(static_cast<std::size_t>(m_config.max_diffraction_probes),
+                                       kProbeBaseOffsets.size());
     trace.probe_count = static_cast<std::uint32_t>(count);
     trace.probe_index = 0;
     trace.probe_awaiting_second_leg = false;
@@ -399,7 +399,8 @@ void AcousticOcclusionSolver::SmoothSource(SourceEntry& entry, float delta_time_
         return std::abs(next - target) <= snap ? target : next;
     };
 
-    entry.state.occlusion = approach(entry.state.occlusion, entry.target.occlusion, kSmoothingGainSnap);
+    entry.state.occlusion =
+        approach(entry.state.occlusion, entry.target.occlusion, kSmoothingGainSnap);
     entry.state.level_gain =
         approach(entry.state.level_gain, entry.target.level_gain, kSmoothingGainSnap);
 
@@ -408,8 +409,9 @@ void AcousticOcclusionSolver::SmoothSource(SourceEntry& entry, float delta_time_
     const float tgt_hz = std::clamp(entry.target.low_pass_hz, kMinLowPassHz, kMaxLowPassHz);
     const float log_next = std::log(cur_hz) + (std::log(tgt_hz) - std::log(cur_hz)) * alpha;
     const float next_hz = std::exp(log_next);
-    entry.state.low_pass_hz =
-        std::abs(next_hz - tgt_hz) <= kSmoothingHzSnap ? tgt_hz : std::clamp(next_hz, kMinLowPassHz, kMaxLowPassHz);
+    entry.state.low_pass_hz = std::abs(next_hz - tgt_hz) <= kSmoothingHzSnap
+                                  ? tgt_hz
+                                  : std::clamp(next_hz, kMinLowPassHz, kMaxLowPassHz);
 }
 
 std::optional<Common::AudioEventHandle>
@@ -466,8 +468,8 @@ bool AcousticOcclusionSolver::StepDirectMarch(Common::AudioEventHandle handle,
             trace.first_hit_normal = hit.normal;
         }
         for (std::size_t band = 0; band < kAcousticBandCount; ++band) {
-            const float factor =
-                std::clamp(SanitizeUnit(hit.material.transmission[band]), kMinBandTransmission, 1.0f);
+            const float factor = std::clamp(
+                SanitizeUnit(hit.material.transmission[band]), kMinBandTransmission, 1.0f);
             trace.direct_transmission[band] *= factor;
         }
         ++trace.wall_count;
@@ -508,10 +510,9 @@ bool AcousticOcclusionSolver::StepDiffractionProbe(SourceEntry& entry,
         AcousticBands combined = trace.direct_transmission;
         if (trace.has_diffracted_path) {
             for (std::size_t band = 0; band < kAcousticBandCount; ++band) {
-                combined[band] = std::min(
-                    kCombinedBandCap,
-                    std::hypot(trace.direct_transmission[band],
-                               trace.diffraction_transmission[band]));
+                combined[band] = std::min(kCombinedBandCap,
+                                          std::hypot(trace.direct_transmission[band],
+                                                     trace.diffraction_transmission[band]));
             }
         }
         CommitTraceSample(entry, combined, trace.wall_count, trace.has_diffracted_path);
@@ -554,10 +555,9 @@ bool AcousticOcclusionSolver::StepDiffractionProbe(SourceEntry& entry,
         AcousticBands combined = trace.direct_transmission;
         if (trace.has_diffracted_path) {
             for (std::size_t band = 0; band < kAcousticBandCount; ++band) {
-                combined[band] = std::min(
-                    kCombinedBandCap,
-                    std::hypot(trace.direct_transmission[band],
-                               trace.diffraction_transmission[band]));
+                combined[band] = std::min(kCombinedBandCap,
+                                          std::hypot(trace.direct_transmission[band],
+                                                     trace.diffraction_transmission[band]));
             }
         }
         CommitTraceSample(entry, combined, trace.wall_count, trace.has_diffracted_path);

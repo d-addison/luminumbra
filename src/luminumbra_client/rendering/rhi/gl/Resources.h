@@ -24,9 +24,8 @@ bool validate_stage(const SceneDraw&);
 bool draw_scene(const SceneDraw&, std::span<const TextureBinding>);
 bool draw_waterfalls(const WaterfallDraw&);
 bool draw_particles(const ParticleDraw&, std::span<const TextureBinding>);
-WaterResult draw_water(const WaterDraw&,
-                       std::span<const TextureBinding>,
-                       std::span<const TextureBinding> = {});
+WaterResult
+draw_water(const WaterDraw&, std::span<const TextureBinding>, std::span<const TextureBinding> = {});
 bool color_attachment(u32 fbo, u32 index, Extent& extent, u32& texture);
 enum class AttachmentFormat {
     RGBA8,

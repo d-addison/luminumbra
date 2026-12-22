@@ -279,12 +279,11 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
     auto entry = std::make_unique<LinkedProgram>();
     entry->graphics = true;
     const bool has_geometry = !geometryCode.empty();
-    const auto cache = has_geometry
-                           ? std::nullopt
-                           : Gl::PrepareBinaryCache(Gl::BinaryCache::StageDomain::Graphics,
-                                                    vertexCode,
-                                                    fragmentCode,
-                                                    feedback_varyings);
+    const auto cache = has_geometry ? std::nullopt
+                                    : Gl::PrepareBinaryCache(Gl::BinaryCache::StageDomain::Graphics,
+                                                             vertexCode,
+                                                             fragmentCode,
+                                                             feedback_varyings);
     if (cache) {
         const auto cached_program = LoadProgramBinary(*cache);
         if (cached_program != 0) {
