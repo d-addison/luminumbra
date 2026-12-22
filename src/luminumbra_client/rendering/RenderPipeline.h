@@ -626,7 +626,7 @@ public:
     bool taau_enabled() const {
         return m_taau_enabled;
     }
-    // Opt in before startup. The camera-only skinned shader needs no retained poses.
+    // Configure before startup. Zero keeps only camera reprojection for skinned meshes.
     bool set_palette_history_cap(u32 cap) {
         if (m_started)
             return false;
@@ -1663,7 +1663,7 @@ private:
     // graphics configures the scale; at 1.0 m_internal_* == m_screen_*.
     bool resize_graphics_targets(float scale, u32 shadow_resolution);
     float m_render_scale = 1.0f;
-    u32 m_palette_history_cap = 0;
+    u32 m_palette_history_cap = 64;
     LodPolicy m_lod_policy{};
     bool m_lod_crossfade_all = false;
     luminumbra::core::UiBlurQuality m_ui_blur = luminumbra::core::UiBlurQuality::Full;
@@ -1672,10 +1672,9 @@ private:
     //  (Group K): one glfwGetTime snapshot per frame (set at render_frame
     // top), fed to RenderContext.time_seconds for every converted pass.
     float m_wall_clock_time = 0.0f;
-    //  TAAU: previous-frame UNJITTERED view-projection, used by the G-buffer to write
-    // screen-space motion vectors (current screen pos - reprojected previous screen pos).
-    // Advanced at render_frame end; identity on frame 0 (the shader's w<=0 guard => zero motion).
-    glm::mat4 m_prev_view_proj = glm::mat4(1.0f);
+    // Publish the unjittered camera with the completed poses. A zero matrix
+    // gives w = 0 and suppresses motion before the first valid frame.
+    glm::mat4 m_prev_view_proj = glm::mat4(0.0f);
     float m_prev_time = 0.0f; //  TAAU: prev-frame wind wall-clock (instanced vert prev-pos)
     // Render-target reallocation counter. Bumped once per
     // real on_resize so the resize-stress gate can assert targets were rebuilt.
@@ -1810,7 +1809,7 @@ private:
     bool m_far_world_full_manifest = false;
     bool m_far_world_submission = true, m_far_world_advanced = false, m_far_world_paired = false;
     std::uint64_t m_far_world_epoch = 1;
-    glm::mat4 m_far_world_pair_prev_view_proj{1.0f};
+    glm::mat4 m_far_world_pair_prev_view_proj{0.0f};
     float m_far_world_pair_prev_time = 0;
     std::unique_ptr<GBufferPass> m_gbuffer_pass;
     std::unique_ptr<ShadowPass> m_shadow_pass;

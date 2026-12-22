@@ -13,6 +13,7 @@
 #include "ImpostorBake.h"
 #include "InProcessFlip.h" // Deterministic in-process FLIP image comparison.
 #include "Mesh.h"
+#include "MotionVectors.h"
 #include "PassShaderLayouts.h"
 #include "PixelIo.h"
 #include "RenderContext.h" // per-frame pass contract
@@ -1905,7 +1906,8 @@ void RenderPipeline::attach_farlod_job_system(JobSystem* job_system) {
 void RenderPipeline::set_far_world_mode(FarWorldMode requested) {
     m_far_world->SetRequested(requested);
     m_taau_pass->invalidate_history();
-    m_prev_view_proj = glm::mat4(1.0f);
+    m_prev_view_proj = glm::mat4(0.0f);
+    m_render_registry.clear_palette_history(HistoryReset::CameraCut);
 }
 
 FarWorldCavePolicy
@@ -1952,7 +1954,8 @@ void RenderPipeline::prepare_world_swap() {
     ++m_far_world_epoch;
     m_frame_prepared.valid = false;
     m_taau_pass->invalidate_history();
-    m_prev_view_proj = glm::mat4(1.0f);
+    m_prev_view_proj = glm::mat4(0.0f);
+    m_render_registry.clear_palette_history(HistoryReset::CameraCut);
     if (m_farlod) {
         m_farlod->prepare_world_swap();
     }
@@ -3244,7 +3247,10 @@ void RenderPipeline::render_frame(entt::registry& registry,
 
     //  TAAU: remember this frame's UNJITTERED view-proj so next frame's G-buffer can write
     // screen-space motion vectors (reproject each surface point's world position to where it was).
-    m_prev_view_proj = m_frame_prepared.projection * m_frame_prepared.view;
+    if (m_render_registry.publish_motion())
+        m_prev_view_proj = m_frame_prepared.projection * m_frame_prepared.view;
+    else
+        m_prev_view_proj = glm::mat4(0.0f);
     //  TAAU: also remember this frame's wind wall-clock so next frame's instanced vertex shader
     // can reconstruct where each wind-swayed vertex WAS (camera-only reprojection ghosts
     // tree-tops).
@@ -3400,7 +3406,8 @@ void RenderPipeline::select_frame_far_world(FarWorldSelection selection, const C
     const auto plane = FarWorldPlane(m_frame_far_selection.effective);
     if (camera.GetFarPlane() != plane) {
         m_taau_pass->invalidate_history();
-        m_prev_view_proj = glm::mat4(1.0f);
+        m_prev_view_proj = glm::mat4(0.0f);
+        m_render_registry.clear_palette_history(HistoryReset::CameraCut);
     }
     camera.SelectFarWorldPlane(m_frame_far_selection.effective);
 }
@@ -3564,24 +3571,12 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
 
     prepare_camera_projection(camera);
 
-    //  TAAU: per-frame Halton[2,3] sub-pixel jitter for the G-buffer projection. Computed ONLY
-    // when TAAU is on; (0,0) otherwise so the default render (and frustum culling, which uses the
-    // UNJITTERED projection above) is byte-identical. The shared Ladder depth
-    // contract applies it (GBufferPass retains the compatibility path); the resolve
-    // un-jitters the motion vectors with the same offset.
-    if (m_taau_enabled && m_screen_width > 0 && m_screen_height > 0) {
-        auto halton = [](unsigned i, unsigned base) {
-            float f = 1.0f, r = 0.0f;
-            while (i > 0u) {
-                f /= (float)base;
-                r += f * (float)(i % base);
-                i /= base;
-            }
-            return r;
-        };
-        const unsigned idx = (m_taau_frame % 16u) + 1u;
-        m_taau_jitter_ndc = glm::vec2((halton(idx, 2u) - 0.5f) * 2.0f / (float)m_screen_width,
-                                      (halton(idx, 3u) - 0.5f) * 2.0f / (float)m_screen_height);
+    // Adding to projection[2].xy shifts raster NDC by the negative offset.
+    // Motion::JitterPixels is measured right/down at render resolution.
+    if (m_taau_enabled && m_internal_width && m_internal_height) {
+        const auto jitter = Motion::JitterPixels(m_taau_frame);
+        m_taau_jitter_ndc =
+            glm::vec2(-2.0 * jitter.x / m_internal_width, 2.0 * jitter.y / m_internal_height);
         ++m_taau_frame;
     } else {
         m_taau_jitter_ndc = glm::vec2(0.0f);
@@ -3911,6 +3906,13 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         RenderContext gbuffer_ctx = make_gbuffer_context(camera, frustum_planes);
         gbuffer_ctx.frozen_replay = m_far_world_paired;
         GBufferPassInput gbuffer_input;
+        if (m_gpu_timers_suppressed || m_far_world_paired) {
+            gbuffer_input.motion = GBufferPassInput::MotionPublication::Replay;
+            gbuffer_ctx.prev_view_proj = m_far_world_pair_prev_view_proj;
+            gbuffer_ctx.prev_time = m_far_world_pair_prev_time;
+        } else {
+            gbuffer_input.motion = GBufferPassInput::MotionPublication::FrameEnd;
+        }
         gbuffer_input.texture_pool = texture_pool_meter().config;
         if (m_farlod) {
             auto& live = m_farlod->submitted_live_terrain();
@@ -4888,7 +4890,8 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
         LUMINUMBRA_CORE_ERROR("Could not resize G-buffer");
         return;
     }
-    m_render_registry.clear_palette_history();
+    m_render_registry.clear_palette_history(HistoryReset::Resize);
+    m_prev_view_proj = glm::mat4(0.0f);
     m_screen_width = new_width;
     m_screen_height = new_height;
     m_internal_width = width;
@@ -5021,7 +5024,8 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_debug_view_pass && DebugViewPass::controls().enabled) {
                 m_debug_view_pass->invalidate();
             }
-            m_render_registry.clear_palette_history();
+            m_render_registry.clear_palette_history(HistoryReset::RenderScaleChange);
+            m_prev_view_proj = glm::mat4(0.0f);
             m_taau_pass->invalidate_history();
             ++m_resize_generation;
             LUMINUMBRA_CORE_INFO("RenderPipeline render_scale -> {} (internal {}x{})",
@@ -5689,6 +5693,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_lighting_pass->reset_shader();
     m_lighting_pass->destroy_environment_brdf(m_render_registry);
     m_render_registry.reset();
+    m_prev_view_proj = glm::mat4(0.0f);
     m_skybox_pass->reset_shader();
     if (m_particle_pass) {
         m_particle_pass->reset_shader();

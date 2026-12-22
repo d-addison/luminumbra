@@ -58,18 +58,18 @@ configured cap on retained skinned instances.
 ```text
 R = round(W × s) × round(H × s)    render pixels
 O = W × H                          output pixels
-B = 4 × R + 16 × O + 16,384 × C   bytes
+B = 4 × R + 16 × O + 32,768 × C   bytes
 ```
 
 | Storage | Size | Maximum bytes |
 | --- | --- | ---: |
 | One RG16F G-buffer velocity image | 2 half floats per render pixel | 4 × R |
 | Two RGBA16F TAAU images | 4 half floats per output pixel in each image | 16 × O |
-| One retained palette per skinned instance | 256 joints × 16 floats × 4 bytes | 16,384 × C |
+| Two banks per skinned instance | 2 × 256 joints × 16 floats × 4 bytes | 32,768 × C |
 
 The image cost per render pixel is `4 + 16 × O / R` bytes. That is 20 bytes at
 native resolution and 68 bytes at half scale with even output dimensions.
-For example, 1920 × 1080 at half scale with 64 slots uses at most 36,299,776
+For example, 1920 × 1080 at half scale with 64 slots uses at most 37,348,352
 bytes. Both color images remain allocated when TAAU is disabled.
 
 `HistoryStorageBound` computes the logical payload in checked 64-bit arithmetic.
@@ -80,10 +80,25 @@ needs another `8 × O` bytes for its separate output. It cannot update history
 and releases that scratch on exit.
 
 `RenderPipeline::set_palette_history_cap` selects the reservation before startup.
-The default is zero while the skinned shader uses camera reprojection. A nonzero
-cap reserves one buffer and its CPU slot list at startup. Successful skinned
-draws save the submitted matrices in order. Overflow skips retention and leaves
-drawing enabled. The next normal G-buffer submission reuses the same slots.
+The default cap of 64 reserves 2 MiB in one GPU buffer. Zero disables palette
+retention. Each bank has a preallocated CPU slot list with the versioned EnTT
+entity, geometry handle, skeleton identity, joint count, model and morph weights.
+The pass also reserves 16 KiB of CPU scratch for reduced joint palettes.
+Each successful skinned submission reads the last completed bank and writes
+its pose to the other bank. Overflow leaves drawing enabled. Missing or
+incompatible poses, including a change of joint remap, use camera motion alone.
+
+The rigid cache preserves the last submitted model by versioned entity and mesh
+path across rebuilds. It stores two frame keys and one matrix per prop and
+reserves one scratch matrix per prop at cache rebuild. Batches with moving
+props use the direct path and split the existing matrix upload buffer between
+current and previous models. Stationary GPU candidates need no second upload
+or visibility readback.
+
+The pipeline publishes the motion key with the unjittered camera at frame end.
+Standalone hosts publish on successful G-buffer completion. Frozen replays
+reuse the prior inputs without publishing. A skipped submission expires when
+another frame completes. Simulation ticks never advance the banks.
 
 Resize and scale changes invalidate history and keep the three texture names.
 Only changes in an image's actual dimensions redefine its storage. Scale changes
@@ -190,7 +205,11 @@ cannot authorize a later increase.
 
 Build `motion_history_test` and run CTest with the filters `^HistoryStorage[.]`
 and `^(RenderHistory|MotionVectors|MotionFixtures|GhostingMetrics|MotionThresholdRatchet|TransparencyMotionPlan)`.
-Build `pass_context_test` and select `^HistoryStorageGl[.]` under software GL.
+Build `pass_context_test` and select `^(HistoryStorageGl|MotionHistoryGl)[.]` under
+software GL. The draw fixtures read back RG16F and reversed depth. They cover
+half-scale rigid translation, camera motion, stationary jitter, entity reuse,
+reordered two-bone draws and frozen replay. Substituting the current pose for
+the previous one loses the right actor's expected two-pixel displacement.
 The ratchet also runs with `python3 -B test/rendering/test_motion_thresholds.py`,
 and the transparency detector runs with
 `python3 -B test/rendering/test_transparency_motion_plan.py`.

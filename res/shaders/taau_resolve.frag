@@ -10,7 +10,7 @@ out vec4 FragColor;
 
 uniform sampler2D u_current;    // this frame's lit HDR color (RGBA16F)
 uniform sampler2D u_history;    // previous resolved color (RGBA16F)
-uniform sampler2D u_motion;     // RG16F screen motion vector (NDC delta = curr - prev), G-buffer
+uniform sampler2D u_motion;     // RG16F previous minus current, right/down render pixels
 uniform sampler2D u_sceneDepth; // reversed-Z: cleared depth has no geometry motion
 uniform vec2 u_texel;           // 1 / screen size
 uniform float u_blend;          // history weight when stable (e.g. 0.9); first frame forced to 0
@@ -70,12 +70,13 @@ void main() {
         return;
     }
 
-    // Reproject: previous UV = current UV - motionNDC * 0.5 (uv = ndc*0.5+0.5, so duv = dndc*0.5).
+    // GL texture coordinates increase upward. The vector's Y axis points down.
     vec2 motion = texture(u_motion, currentUv(TexCoords)).rg;
-    vec2 histUV = TexCoords - motion * 0.5;
+    vec2 deltaUV = motion * u_texel * vec2(1.0, -1.0);
+    vec2 histUV = TexCoords + deltaUV;
 
     // Disoccluded / off-screen history: no reliable sample -> keep the current pixel (no ghosting).
-    if (histUV.x < 0.0 || histUV.x > 1.0 || histUV.y < 0.0 || histUV.y > 1.0) {
+    if (histUV.x < 0.0 || histUV.x >= 1.0 || histUV.y <= 0.0 || histUV.y > 1.0) {
         FragColor = vec4(curr, domeMask);
         return;
     }
@@ -102,7 +103,7 @@ void main() {
 
     // Blend more toward history where motion is small (stable -> accumulate AA); fall toward the
     // current frame under fast motion so reprojection error / smearing stays bounded.
-    float speed = length(motion);
+    float speed = 2.0 * length(deltaUV);
     float blend = u_blend * (1.0 - clamp(speed * 8.0, 0.0, 1.0) * 0.6);
     vec3 resolved = mix(curr, hist, blend);
 

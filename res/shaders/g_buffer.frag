@@ -43,7 +43,7 @@ layout (location = 0) out vec3 gPosition;          // RGB16F: full view-space po
 layout (location = 1) out vec4 gNormalMaterial;    // RGBA8: Oct normal, marker emissivity, material ID
 layout (location = 2) out vec4 gAlbedoRoughness;   // RGBA8: RGB albedo + roughness
 layout (location = 3) out vec2 gMetallicAO;        // RG16F: Metallic + AO
-layout (location = 4) out vec2 gMotionVector;      // RG16F: screen motion (NDC delta); /TAAU
+layout (location = 4) out vec2 gMotionVector;      // RG16F, previous minus current in right/down pixels
 
 // Octahedral normal encoding functions
 vec2 octWrap(vec2 v) {
@@ -160,8 +160,8 @@ uniform float u_farClipFarRadius;
 uniform vec2 u_farPreviewCenterXZ;
 uniform float u_farPreviewInnerRadius;
 
-//  (TAAU): previous-frame view-projection + inverse screen size for motion vectors, plus this
-// frame's sub-pixel projection jitter (removed from the current position so motion stays jitter-free).
+// Unjittered matrices for both samples. Raster depth still uses the jittered projection.
+uniform mat4 u_current_view_proj;
 uniform mat4 u_prev_view_proj;
 uniform vec2 u_inv_screen_size;
 uniform vec2 u_jitter_ndc;
@@ -980,24 +980,19 @@ void main()
     if (u_farWorldLadder == 1)
         gMetallicAO.g = -(1.0 + ao);
 #endif
-    //  (TAAU): screen-space motion vector = current screen pos - reprojected previous pos.
-    // Current pos is exact from gl_FragCoord (NDC); previous pos reprojects this surface point's
-    // ABSOLUTE world position through last frame's view-proj. Captures camera/rigid motion
-    // (wind/skinned animation reproject as static -> deferred follow-on). The w<=0 guard (point
-    // behind the previous camera, or an unset identity prev-VP on frame 0) yields zero motion.
-    vec2 currNdc = gl_FragCoord.xy * u_inv_screen_size * 2.0 - 1.0 - u_jitter_ndc; // remove jitter
-    // reproject the PREVIOUS-frame world position (wind sway included) through the previous
-    // view-proj. For static geometry PrevWorldPos == WorldPos, so this is identical to camera-only
-    // reprojection; for wind-swayed foliage it cancels the per-frame sway delta (no tree-top ghosting).
-#ifdef LUMINUMBRA_FAR_WORLD_LADDER
-    // projection[2].xy += jitter shifts raster NDC by MINUS jitter in RH
-    // perspective (w=-z). Correct it for ladder camera-only motion, preserving
-    // the existing non-ladder convention above verbatim.
-    if (u_farWorldLadder == 1)
-        currNdc = gl_FragCoord.xy * u_inv_screen_size * 2.0 - 1.0 + u_jitter_ndc;
-#endif
+    // Use the same interpolation and projection arithmetic on both sides. A
+    // stationary point cancels exactly even between different jitter phases.
+    vec4 currClip = u_current_view_proj * vec4(fs_in.WorldPos, 1.0);
     vec4 prevClip = u_prev_view_proj * vec4(fs_in.PrevWorldPos, 1.0);
-    gMotionVector = (prevClip.w > 1e-5) ? (currNdc - prevClip.xy / prevClip.w): vec2(0.0);
+    gMotionVector = vec2(0.0);
+    if (prevClip.w > 1e-5 && all(greaterThan(u_inv_screen_size, vec2(0.0)))) {
+        // Standalone raster probes can supply just the jittered projection.
+        // In RH perspective adding jitter to projection[2] subtracts it from NDC.
+        vec2 current = currClip.w > 1e-5 ? currClip.xy / currClip.w :
+            gl_FragCoord.xy * u_inv_screen_size * 2.0 - 1.0 + u_jitter_ndc;
+        vec2 delta = prevClip.xy / prevClip.w - current;
+        gMotionVector = delta * vec2(0.5, -0.5) / u_inv_screen_size;
+    }
 #ifdef LUMIN_DIAG_SURFACE
     // Check raw outputs before RGBA8/RG16F storage, decode, tonemap or clamping.
     diagnosticCheck(vec4(gPosition, 0.0));

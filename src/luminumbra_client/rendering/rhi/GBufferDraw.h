@@ -90,6 +90,8 @@ struct InstanceDraw {
     ParameterWriter identity;
     const InstanceIndirect* indirect = nullptr;
     Authoring::LMeshMaterial compiled_material{};
+    // Direct batches only. Empty reuses the current model for stationary props.
+    std::span<const Mat4> previous_models{};
 };
 
 struct CasterDraw {
@@ -159,6 +161,8 @@ struct SkinnedDraw {
     ParameterWriter identity;
     // Empty means the whole mesh. Empty runs are skipped; every run must lie in `indices`.
     std::span<const IndexRange> ranges = {};
+    EntityID entity = entt::null;
+    std::uintptr_t skeleton = 0;
 };
 
 // Depth-only skinned caster. The palette must already fit the storage: this

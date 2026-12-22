@@ -126,7 +126,7 @@ TEST(HistoryStorage, OutputAndRoundedRenderPixelsHaveIndependentCosts) {
         usage.add_target(4ull * c.render_width * c.render_height);
         usage.add_target(8ull * c.width * c.height);
         usage.add_target(8ull * c.width * c.height);
-        usage.palette_bytes = 16384ull * c.cap;
+        usage.palette_bytes = 32768ull * c.cap;
         EXPECT_EQ(bound->bytes(), usage.texture_bytes + usage.palette_bytes);
         EXPECT_TRUE(usage.within(*bound));
         ++usage.palette_bytes;
@@ -159,14 +159,20 @@ TEST(HistoryStorage, SubmittedPalettesAndHistoryPublicationNeverGrowTheHeap) {
             bool valid = true;
             {
                 const Luminumbra::TestSupport::AllocationScope allocations;
-                slots.clear();
+                slots.begin();
                 valid &= !slots.append(0, oversized);
                 valid &= !slots.append(0, std::span(pose).first(15));
                 for (unsigned i = 0; i < cap; ++i) {
                     const auto offset = slots.append(frame + i, pose);
-                    valid &= offset == 16384ull * i;
+                    valid &= offset == 16384ull * ((frame % 2) * cap + i);
+                    if (frame) {
+                        const auto* previous = slots.find(frame - 1 + i, {}, 0, 256, false);
+                        valid &= previous &&
+                                 previous->offset == 16384ull * (((frame + 1) % 2) * cap + i);
+                    }
                 }
                 valid &= !slots.append(cap, pose);
+                valid &= slots.publish();
                 valid &= history.publish(history.next_write(), written);
                 valid &= history.read(HistoryResource::Motion).has_value();
                 calls = allocations.calls();
@@ -180,6 +186,41 @@ TEST(HistoryStorage, SubmittedPalettesAndHistoryPublicationNeverGrowTheHeap) {
             }
         }
     }
+}
+
+TEST(HistoryStorage, OnlyMatchingPublishedPosesCanBeReadOrReplayed) {
+    PaletteHistorySlots slots;
+    slots.reserve(2);
+    const std::array<float, 32> pose{};
+    PalettePose first;
+    first.skeleton = 17;
+    first.model[3].x = 2.f;
+    slots.begin();
+    ASSERT_TRUE(slots.append(5, pose, first));
+    EXPECT_EQ(slots.find(5, {}, 17, 2, false), nullptr);
+    ASSERT_TRUE(slots.publish());
+    EXPECT_FALSE(slots.publish());
+    const auto* published = slots.find(5, {}, 17, 2, false);
+    ASSERT_NE(published, nullptr);
+    EXPECT_EQ(published->pose.model[3].x, 2.f);
+    EXPECT_EQ(slots.find(5, {}, 18, 2, false), nullptr);
+    EXPECT_EQ(slots.find(5, {}, 17, 1, false), nullptr);
+    EXPECT_EQ(slots.find(5, {}, 17, 2, true), nullptr);
+    slots.begin();
+    ASSERT_TRUE(slots.append(6, pose, first));
+    EXPECT_EQ(slots.find(5, {}, 17, 2, false), published);
+    ASSERT_TRUE(slots.publish());
+    EXPECT_EQ(slots.find(5, {}, 17, 2, true), published);
+    EXPECT_EQ(slots.find(5, {}, 17, 2, false), nullptr);
+    EXPECT_NE(slots.find(6, {}, 17, 2, false), nullptr);
+    slots.begin();
+    const auto stale = slots.next_write();
+    slots.clear(HistoryReset::CameraCut);
+    EXPECT_FALSE(slots.publish());
+    EXPECT_NE(slots.next_write().generation, stale.generation);
+    EXPECT_EQ(slots.next_write().rendered_frame, stale.rendered_frame);
+    EXPECT_EQ(slots.find(6, {}, 17, 2, false), nullptr);
+    EXPECT_EQ(slots.find(5, {}, 17, 2, true), nullptr);
 }
 
 TEST(HistoryStorage, AllocationProbeDetectsTemporaryFreedWithinFrame) {

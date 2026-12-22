@@ -6437,7 +6437,7 @@ void VerifyHistoryStorageExtent(Luminumbra::Rendering::RenderPipeline& pipeline,
     if (cap) {
         GLint64 bytes = 0;
         glGetNamedBufferParameteri64v(original[3], GL_BUFFER_SIZE, &bytes);
-        EXPECT_EQ(bytes, static_cast<GLint64>(cap * 16384u));
+        EXPECT_EQ(bytes, static_cast<GLint64>(cap * 32768u));
     }
     for (int frame = 0; frame < 4; ++frame) {
         pipeline.on_resize(size.width, size.height);
@@ -6532,7 +6532,7 @@ TEST(HistoryStorageGl, PaletteWritesStopAtCapAndTransientAllocationsRemainObserv
     ASSERT_EQ(registry.allocated_bytes(), bound->bytes());
     std::array<float, 256 * 16> pose{};
     for (unsigned frame = 1; frame <= 8; ++frame) {
-        registry.clear_palette_history();
+        registry.begin_motion();
         ASSERT_TRUE(registry.reserve_palette_history(2));
         EXPECT_FALSE(registry.reserve_palette_history(3));
         pose.back() = static_cast<float>(frame);
@@ -6540,14 +6540,19 @@ TEST(HistoryStorageGl, PaletteWritesStopAtCapAndTransientAllocationsRemainObserv
         pose.back() += 10;
         ASSERT_TRUE(registry.store_palette(13, pose));
         EXPECT_FALSE(registry.store_palette(14, pose));
+        ASSERT_TRUE(registry.publish_motion());
         ASSERT_EQ(registry.palette_slots().size(), 2u);
         EXPECT_EQ(registry.palette_slots().back().entity, 13u);
         EXPECT_EQ(registry.history_storage(), baseline);
     }
     float last = 0;
     glGetNamedBufferSubData(buffer, 16384 - 4, sizeof(last), &last);
-    EXPECT_EQ(last, 8.0f);
+    EXPECT_EQ(last, 7.0f);
     glGetNamedBufferSubData(buffer, 32768 - 4, sizeof(last), &last);
+    EXPECT_EQ(last, 17.0f);
+    glGetNamedBufferSubData(buffer, 49152 - 4, sizeof(last), &last);
+    EXPECT_EQ(last, 8.0f);
+    glGetNamedBufferSubData(buffer, 65536 - 4, sizeof(last), &last);
     EXPECT_EQ(last, 18.0f);
 
     // Inject a real extra allocation, then free it before the frame-end sample.

@@ -24,6 +24,7 @@
 #include <glad/glad.h>
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#include <glm/gtc/type_ptr.hpp>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -377,7 +378,12 @@ bool Gl::bind_gbuffer(const GBufferProgram& command) {
 }
 
 namespace {
+struct PoseLocations {
+    GLint enabled, model, morph;
+};
+
 struct PaletteStorage {
+    mutable PassParameterCache<ProgramHandle, PoseLocations> locations;
     GLuint name = 0;
     ~PaletteStorage() {
         if (name)
@@ -533,9 +539,35 @@ bool Gl::draw_skinned(const SkinnedDraw& draw) {
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, bytes, draw.matrices.data());
     }
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, storage->name);
+    const auto* previous =
+        draw.entity == entt::null
+            ? nullptr
+            : stage.resources.motion_history().find(static_cast<u32>(draw.entity),
+                                                    draw.geometry,
+                                                    draw.skeleton,
+                                                    draw.joints,
+                                                    draw.frozen);
+    const auto& loc = storage->locations.Get(pipeline.program, [&] {
+        const auto name = program_name(pipeline.program);
+        return PoseLocations{glGetUniformLocation(name, "u_hasPreviousPose"),
+                             glGetUniformLocation(name, "u_previousModel"),
+                             glGetUniformLocation(name, "u_previousMorphWeights")};
+    });
+    glUniform1i(loc.enabled, previous != nullptr);
+    if (previous) {
+        glUniformMatrix4fv(loc.model, 1, GL_FALSE, glm::value_ptr(previous->pose.model));
+        glUniform4fv(loc.morph, 1, glm::value_ptr(previous->pose.morph));
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER,
+                          1,
+                          Resources::palette_history(stage.resources),
+                          static_cast<GLintptr>(previous->offset),
+                          bytes);
+    }
     glBindVertexArray(mesh.vao);
     draw.identity(pipeline.program);
     submit_ranges(draw.ranges, draw.indices);
+    if (previous)
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
     glBindVertexArray(0);
     return true;
 }
@@ -564,7 +596,7 @@ bool valid_surface_layout(GLuint program) {
 
 struct BatchLocations {
     GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind,
-        has_wind, flat, leaf, kit, base_factor, emission, cutoff;
+        has_wind, flat, leaf, kit, base_factor, emission, cutoff, previous_model;
     bool valid_surface;
 };
 
@@ -663,7 +695,7 @@ auto& instance_streams() {
     return pool;
 }
 
-void columns(GLuint first, GLuint count, GLsizei stride) {
+void columns(GLuint first, GLuint count, GLsizei stride, std::size_t offset = 0) {
     for (GLuint i = 0; i < count; ++i) {
         glEnableVertexAttribArray(first + i);
         glVertexAttribPointer(first + i,
@@ -671,7 +703,7 @@ void columns(GLuint first, GLuint count, GLsizei stride) {
                               GL_FLOAT,
                               GL_FALSE,
                               stride,
-                              reinterpret_cast<const void*>(sizeof(Vec4) * i));
+                              reinterpret_cast<const void*>(offset + sizeof(Vec4) * i));
         glVertexAttribDivisor(first + i, 1);
     }
 }
@@ -690,7 +722,7 @@ bool Gl::valid_static_mesh(MeshNames mesh, u32 indices) {
         indices > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
         buffer_size(mesh.ebo) != static_cast<GLint64>(indices) * 4)
         return false;
-    // Static geometry reserves attribute slots 3..11. Never reconfigure an LMS2 palette.
+    // Static geometry reserves attribute slots 3..15. Never reconfigure an LMS2 palette.
     GLint elements = 0, stride = 0, source = 0;
     glGetVertexArrayiv(mesh.vao, GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
     glGetVertexArrayIndexediv(mesh.vao, 0, GL_VERTEX_BINDING_STRIDE, &stride);
@@ -837,6 +869,9 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     const auto mesh = Resources::mesh_names(batch.geometry);
     const auto* texture = draw.texture;
     IndirectStreams indirect;
+    const bool moving = !draw.previous_models.empty();
+    if (moving && (draw.indirect || draw.previous_models.size() != batch.matrices.size()))
+        return false;
     if (draw.indirect &&
         (draw.split_ids || !batch.matrices.empty() || !indirect.resolve(*draw.indirect)))
         return false;
@@ -884,6 +919,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
                               get("u_kitBaseFactor"),
                               get("u_kitEmission"),
                               get("u_kitCutoff"),
+                              get("u_hasPreviousModel"),
                               valid_surface_layout(name)};
     });
     if (!loc.valid_surface)
@@ -928,8 +964,11 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     }
     set_cull(draw.cull);
     const std::size_t total = draw.indirect ? draw.indirect->instances : batch.matrices.size();
-    for (std::size_t offset = 0; offset < total; offset += kStaticInstanceCapacity) {
-        const auto count = std::min(kStaticInstanceCapacity, total - offset);
+    // Split the existing matrix upload in two only when both poses are needed.
+    const auto capacity = StaticInstanceBatchCapacity(moving);
+    glUniform1i(loc.previous_model, moving);
+    for (std::size_t offset = 0; offset < total; offset += capacity) {
+        const auto count = std::min(capacity, total - offset);
         glBindVertexArray(mesh.vao);
         PreserveReplayObject(ReplayObjectKind::VertexArray, mesh.vao);
         GLsizei stride = sizeof(StaticInstanceSurface);
@@ -942,6 +981,15 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         } else {
             upload(storage->matrices, batch.matrices.subspan(offset, count));
             columns(3, 4, sizeof(Mat4));
+            if (moving) {
+                const auto previous = draw.previous_models.subspan(offset, count);
+                const auto baseOffset = capacity * sizeof(Mat4);
+                glBufferSubData(GL_ARRAY_BUFFER,
+                                static_cast<GLintptr>(baseOffset),
+                                static_cast<GLsizeiptr>(previous.size_bytes()),
+                                previous.data());
+                columns(12, 4, sizeof(Mat4), baseOffset);
+            }
             upload(storage->surfaces, draw.surfaces.subspan(offset, count));
         }
         const auto attribute = [&](GLuint location, GLenum type, std::size_t field) {
@@ -974,6 +1022,10 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
             }
         } else {
             draw_indexed(batch.indices, count);
+        }
+        if (moving) {
+            for (GLuint location = 12; location < 16; ++location)
+                glDisableVertexAttribArray(location);
         }
         glBindVertexArray(0);
     }

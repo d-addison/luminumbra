@@ -3814,8 +3814,19 @@ TEST(RenderSmokeTest, TaauSkyKeepsCurrentColorWhileDistantGeometryAccumulates) {
             }
         }
     }
-    // Off-screen reprojection still rejects history for positive-depth geometry.
-    probe.texture(2, {glm::vec4(4.0f, 0.0f, 0.0f, 0.0f)});
+    // Four pixels right takes column 24 to 28 and column 28 out of bounds.
+    glUniform1f(glGetUniformLocation(program, "u_sharpness"), 0.f);
+    std::vector<glm::vec4> history(32, glm::vec4(.25f));
+    history[28] = glm::vec4(.75f);
+    probe.texture(1, history);
+    probe.texture(2, {glm::vec4(4.f, 0.f, 0.f, 0.f)});
+    const auto shifted = probe.draw();
+    EXPECT_GT(shifted[24].r, current[24].r + .1f);
+    EXPECT_FLOAT_EQ(shifted[28].r, current[28].r);
+
+    // One full render width rejects history everywhere.
+    probe.texture(1, {glm::vec4(.5f)});
+    probe.texture(2, {glm::vec4(32.f, 0.f, 0.f, 0.f)});
     const auto offscreen = probe.draw();
     for (std::size_t x = 0; x < offscreen.size(); ++x) {
         EXPECT_FLOAT_EQ(offscreen[x].r, current[x].r);
