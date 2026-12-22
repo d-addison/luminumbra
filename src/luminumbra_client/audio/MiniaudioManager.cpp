@@ -1228,9 +1228,9 @@ void MiniaudioManager::PlayAmbientLoop(const AudioEventID& eventID,
 }
 
 AudioEventHandle MiniaudioManager::UpdateBiomeLoop(const AudioEventID& eventID,
-                                                  AudioEventHandle handle,
-                                                  const glm::vec3& position,
-                                                  float scale) {
+                                                   AudioEventHandle handle,
+                                                   const glm::vec3& position,
+                                                   float scale) {
     const auto* def = GetEventDefinition(eventID);
     if (!def)
         return {};

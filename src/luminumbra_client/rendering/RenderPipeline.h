@@ -37,8 +37,8 @@
 #include "TerrainStreamRing.h"
 #include "TerrainSubmit.h" // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "TexturePool.h"
-#include "TreeAtlas.h"
 #include "TransientTargetPool.h" // transient render-target plan + diagnostic
+#include "TreeAtlas.h"
 #include "UploadBudget.h"
 #include "core/AssetManager.h"
 #include "core/IsolationConfig.h" // isolation/layer render mode (backdrop + spawn-suppression)

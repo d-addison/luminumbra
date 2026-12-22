@@ -136,24 +136,27 @@ void ParseEnvironment(const nlohmann::json& env,
     }
     WarnUnknownKeys(env,
                     scope,
-                    {"wetness_bias", "wind_strength", "gust_scale", "weather_weights",
-                     "day_tint", "night_tint", "ambient_sounds"},
+                    {"wetness_bias",
+                     "wind_strength",
+                     "gust_scale",
+                     "weather_weights",
+                     "day_tint",
+                     "night_tint",
+                     "ambient_sounds"},
                     path,
                     warnings);
-    const auto number = [&](const nlohmann::json& value,
-                            const std::string& key,
-                            float& target,
-                            bool bias = false) {
-        const double lower = bias ? -1 : 0;
-        const double upper = bias ? 1 : 2;
-        if (!value.is_number() || !(value >= lower && value <= upper)) {
-            errors.push_back(scope + "." + key + " requires a number in " +
-                             (bias ? "[-1,1]" : "[0,2]"));
-            return;
-        }
-        const auto parsed = value.get<float>();
-        target = parsed == 0 ? 0.f : parsed; // Canonicalize signed zero for hashing.
-    };
+    const auto number =
+        [&](const nlohmann::json& value, const std::string& key, float& target, bool bias = false) {
+            const double lower = bias ? -1 : 0;
+            const double upper = bias ? 1 : 2;
+            if (!value.is_number() || !(value >= lower && value <= upper)) {
+                errors.push_back(scope + "." + key + " requires a number in " +
+                                 (bias ? "[-1,1]" : "[0,2]"));
+                return;
+            }
+            const auto parsed = value.get<float>();
+            target = parsed == 0 ? 0.f : parsed; // Canonicalize signed zero for hashing.
+        };
     auto& a = row.atmosphere;
     if (env.contains("wetness_bias"))
         number(env.at("wetness_bias"), "wetness_bias", a.wetness_bias, true);
@@ -393,8 +396,14 @@ BiomeTable BiomeTable::LoadImpl(const std::filesystem::path& table_path,
         }
         WarnUnknownKeys(entry,
                         "biomes[" + std::to_string(raw_id) + "]",
-                        {"id", "name", "description", "climate", "surface", "vegetation",
-                         "reverb", "environment"},
+                        {"id",
+                         "name",
+                         "description",
+                         "climate",
+                         "surface",
+                         "vegetation",
+                         "reverb",
+                         "environment"},
                         table_path,
                         table.m_warnings);
 

@@ -70,15 +70,26 @@ TEST(BiomeEnvironment, OmissionAndExplicitDefaultsPreserveGlobalOutputAndIdentit
         EXPECT_EQ(state.surface, history);
         EXPECT_EQ(cloud.scroll_offset, BuildCloudRenderState(original, 99).scroll_offset);
         const auto capture = [](const auto& w, const auto& c, glm::vec3 tint) {
-            const std::array channels{w.wetness, w.rain_intensity, w.snow_intensity, w.fog_density,
-                                      w.storm_intensity, w.wind_strength, w.wind_direction.x,
-                                      w.wind_direction.z, c.coverage_amount, c.shadow_strength,
-                                      c.biome_variation, tint.r, tint.g, tint.b};
+            const std::array channels{w.wetness,
+                                      w.rain_intensity,
+                                      w.snow_intensity,
+                                      w.fog_density,
+                                      w.storm_intensity,
+                                      w.wind_strength,
+                                      w.wind_direction.x,
+                                      w.wind_direction.z,
+                                      c.coverage_amount,
+                                      c.shadow_strength,
+                                      c.biome_variation,
+                                      tint.r,
+                                      tint.g,
+                                      tint.b};
             return std::bit_cast<std::array<std::uint8_t, sizeof(channels)>>(channels);
         };
         EXPECT_EQ(capture(state, cloud, a.tint(.35f)),
                   capture(BuildWeatherRenderState(original, &history),
-                          BuildCloudRenderState(original, 99), glm::vec3(1)));
+                          BuildCloudRenderState(original, 99),
+                          glm::vec3(1)));
     }
 }
 
@@ -120,9 +131,8 @@ TEST(BiomeEnvironment, BothSidesFollowSurfaceBandIncludingOverlapAndZeroWidth) {
 }
 
 TEST(BiomeEnvironment, CommonSoundsStayAtUnityDuringTheCrossfade) {
-    const auto table = Table({{"ambient_sounds", {"wind", "owls"}}},
-                             16,
-                             {{"ambient_sounds", {"wind", "frogs"}}});
+    const auto table =
+        Table({{"ambient_sounds", {"wind", "owls"}}}, 16, {{"ambient_sounds", {"wind", "frogs"}}});
     ASSERT_TRUE(table.ok());
     const auto mix = table.ambient_mix(At(table, 4));
     ASSERT_EQ(mix.size(), 3u);

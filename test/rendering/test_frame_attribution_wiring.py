@@ -446,10 +446,13 @@ class GameplayPhotoRelease(unittest.TestCase):
             self.player = False
             return
         owner = compact(block(self.main, "auto release_player_controller ="))
-        # Frame-audio bookkeeping resets first; it owns no photo or renderer state.
+        # Frame-audio and biome-atmosphere resets run first; neither owns photo or exposure state.
         audio_reset = "g_app.audio.Reset(audioManager.get()); "
         self.assertTrue(owner.startswith(audio_reset), owner)
         owner = owner[len(audio_reset):]
+        biome_reset = "renderPipeline.set_biome_atmosphere({}); "
+        if owner.startswith(biome_reset):
+            owner = owner[len(biome_reset):]
         self.assertEqual(owner, "if (g_playerController) { "
                          "ReleasePhotoModeAndHud(g_app, renderPipeline); "
                          "g_playerController.reset(); }")
@@ -6758,7 +6761,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x2203abaac558c6a7)
+                         0x47a605b4c7cb8fe1)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0x0f7921ec948dd851)
 

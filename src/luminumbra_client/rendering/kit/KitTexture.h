@@ -50,9 +50,8 @@ Transcode(std::span<const std::uint8_t> bytes, MapKind kind, TextureSupport supp
 
 // Pad a square of tightly packed linear RGBA8 views to the tier extent
 // and generate a complete deterministic BC7 chain.
-Rendering::StaticTexture EncodeAtlas(std::span<const std::uint8_t> rgba,
-                                     unsigned width,
-                                     unsigned side);
+Rendering::StaticTexture
+EncodeAtlas(std::span<const std::uint8_t> rgba, unsigned width, unsigned side);
 
 // Load the processor sidecars for one authored material. The identity must
 // include the immutable part generation, just like the static mesh identity.

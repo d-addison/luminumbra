@@ -47,10 +47,9 @@ inline Systems::WeatherSample LocalSample(Systems::WeatherSample sample,
     return sample;
 }
 
-inline WeatherRenderState
-BuildWeatherRenderState(const Systems::WeatherSample& s,
-                        const Systems::SurfaceWeather* surface = nullptr,
-                        const World::BiomeAtmosphere& biome = {}) {
+inline WeatherRenderState BuildWeatherRenderState(const Systems::WeatherSample& s,
+                                                  const Systems::SurfaceWeather* surface = nullptr,
+                                                  const World::BiomeAtmosphere& biome = {}) {
     using Systems::WeatherCategory;
     WeatherRenderState w;
     w.driven = true;

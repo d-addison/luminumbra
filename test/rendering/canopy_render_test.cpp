@@ -407,7 +407,9 @@ TEST_F(CanopyRender, BakeChecksEveryLevelAgainstIndependentViews) {
               << stand.atlas.max_switch_pixels << '\n';
     const auto tile = static_cast<std::size_t>(stand.tree->grid.tileResolution);
     const auto width = tile * static_cast<std::size_t>(stand.atlas.grid);
-    const auto pixels = [width](GLuint texture) { return AtlasPixels(texture, width); };
+    const auto pixels = [width](GLuint texture) {
+        return AtlasPixels(texture, width);
+    };
     const auto retained = pixels(stand.atlas.albedoTex);
     const auto normals = pixels(stand.atlas.normalTex);
     EXPECT_NE(normals, retained);

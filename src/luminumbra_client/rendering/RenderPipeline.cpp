@@ -432,8 +432,8 @@ void RenderPipeline::refresh_tree_atlases(TexturePoolConfig pool, bool shared) {
         for (std::size_t i = 0; i < plan.sets; ++i) {
             const auto* tree = m_canopies.empty() ? nullptr : m_canopies[i].get();
             if (!bakes[i]) {
-                bakes[i] = std::make_shared<TreeAtlasBake>(BakeRuntimeTreeAtlas(
-                    m_root_path.string(), TreeMaterials(*this), tier, tree));
+                bakes[i] = std::make_shared<TreeAtlasBake>(
+                    BakeRuntimeTreeAtlas(m_root_path.string(), TreeMaterials(*this), tier, tree));
             }
             auto part = i ? tree->part : std::string{};
             if (m_treeAtlasAlternate)
@@ -5049,8 +5049,8 @@ LodView RenderPipeline::lod_view(const Camera& camera) const {
 void RenderPipeline::set_texture_memory(std::uint64_t capacity, bool nvx, bool low_model) {
     m_texture_capacity = capacity;
     m_texture_available = nvx ? 1024ull * Rhi::Gl::available_video_memory_kib() : 0;
-    m_texture_pool = TexturePoolFor(
-        capacity, m_texture_available, m_texture_pool_mib, m_texture_pool.debug);
+    m_texture_pool =
+        TexturePoolFor(capacity, m_texture_available, m_texture_pool_mib, m_texture_pool.debug);
     // A known low-tier model can lack the capacity query. Preserve the
     // automatic pool fallback without inventing a dedicated memory size.
     if (!capacity && low_model)
@@ -5118,8 +5118,8 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     const unsigned first = full >= pool.budget * 9 / 10 ? 1u : 0u;
     if (m_started && (m_treeImpostorsEnabled || m_treeAtlasPlan.first)) {
         const auto terrain = static_cast<u32>(kTerrainTextureResolution);
-        pool.pinned = full - 3 * array_bytes(terrain, layers) +
-                      3 * array_bytes(terrain >> first, layers);
+        pool.pinned =
+            full - 3 * array_bytes(terrain, layers) + 3 * array_bytes(terrain >> first, layers);
         try {
             refresh_tree_atlases(pool, config.shared_tree_impostors);
         } catch (const std::exception& e) {
@@ -7478,7 +7478,8 @@ void RenderPipeline::update_time_of_day(float deltaTime,
                                           NightAmbientColor(m_moonIllumination, m_moonUpFactor),
                                           m_seasonPaletteTint,
                                           m_sun.intensity,
-                                          sun_up_factor) * tint;
+                                          sun_up_factor) *
+                        tint;
 
     // Deterministic time-of-day exposure fallback. GPU metering and manual
     // photo EV override it when enabled. The shared day anchor keeps toggling

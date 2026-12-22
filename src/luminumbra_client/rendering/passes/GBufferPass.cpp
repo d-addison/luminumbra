@@ -2560,8 +2560,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         const bool leavingAtlas =
             ctx.temporal_resolve && treeAtlas &&
             (cp.fade.target == 3 || (cp.fade.source == 3 && cp.fade.target == lod));
-        bool impostor_candidate =
-            impostorsOn && leavingAtlas && dist <= input.tree_impostor_range;
+        bool impostor_candidate = impostorsOn && leavingAtlas && dist <= input.tree_impostor_range;
         if (impostorsOn && authoredTree && lod == 3 && cp.impostorTree) {
             impostor_candidate = true; // a tree part -> impostor replaces it at LOD3
         }

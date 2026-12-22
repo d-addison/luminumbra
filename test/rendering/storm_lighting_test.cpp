@@ -26,7 +26,9 @@ namespace Render = Rendering;
 using Systems::StrikeEvent;
 
 bool SameRecord(const StrikeEvent& audio, const StrikeEvent& lighting) {
-    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    const auto bits = [](float value) {
+        return std::bit_cast<std::uint32_t>(value);
+    };
     return audio.strike_tick == lighting.strike_tick && audio.storm_salt == lighting.storm_salt &&
            bits(audio.world_x) == bits(lighting.world_x) &&
            bits(audio.world_z) == bits(lighting.world_z) &&
@@ -56,9 +58,9 @@ TEST(StormLighting, ScriptedWeatherDeliversOneIdenticalRecordThroughTheGraceWind
     using Category = Systems::WeatherCategory;
     Systems::WeatherSystem weather(1337);
     const Systems::WeatherSchedule script{.phases = {{0, Category::Clear, 0, 0},
-                                                      {2, Category::Rain, 65535, 65535},
-                                                      {8, Category::Rain, 65535, 65535},
-                                                      {12, Category::Clear, 0, 0}},
+                                                     {2, Category::Rain, 65535, 65535},
+                                                     {8, Category::Rain, 65535, 65535},
+                                                     {12, Category::Clear, 0, 0}},
                                           .strike_tick = 7};
     ASSERT_TRUE(weather.SetSchedule(script));
     const glm::vec3 listener(0.0f, 5.0f, -80.0f);

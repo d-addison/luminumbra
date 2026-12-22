@@ -1142,10 +1142,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 18507,
+      "bytes": 19164,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "df015d24d68cdb7b8d2264677750122bf5528028acbba771b8e5ae5d0ca4a2cb",
+      "sha256": "ead257c8cb051c79bbea6cfa48ca072e866f7491df5abeb0d9e27e0bc6e1497f",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1877,10 +1877,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 4656,
+      "bytes": 4778,
       "license": "MIT",
       "path": "test/fixtures/world_content/make_canopy.py",
-      "sha256": "660f4505b2aeb19e92bc91a7406b40b8432bd38d9f9be2dec5ce584b68d6bcd8",
+      "sha256": "b807ae338443e2fa20c1f02850037536603d2404acbfce42a1cb4759b077e101",
       "source": "Luminumbra test fixtures"
     },
     {

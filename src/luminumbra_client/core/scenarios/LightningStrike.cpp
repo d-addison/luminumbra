@@ -225,12 +225,11 @@ void WriteStrikeVisualAnalysis(
     const bool sim_scheduled = sim_strikes_scheduled > 0; // telemetry (not a pass gate here)
     // A bright overlay alone must not qualify as a lit storm. This fixture has
     // exactly one strike against the pinned rainy comparison atmosphere.
-    const bool storm_passed = render_pass.strike_lights == 1 &&
-                              render_pass.point_lights >= render_pass.strike_lights &&
-                              render_pass.point_lights <= Rendering::kLegacyUniformLightLimit &&
-                              clouds.enabled && clouds.shadow_enabled &&
-                              clouds.coverage_amount > 0.0f && clouds.shadow_strength > 0.0f &&
-                              weather.wetness > 0.0f && weather.storm_intensity > 0.0f;
+    const bool storm_passed =
+        render_pass.strike_lights == 1 && render_pass.point_lights >= render_pass.strike_lights &&
+        render_pass.point_lights <= Rendering::kLegacyUniformLightLimit && clouds.enabled &&
+        clouds.shadow_enabled && clouds.coverage_amount > 0.0f && clouds.shadow_strength > 0.0f &&
+        weather.wetness > 0.0f && weather.storm_intensity > 0.0f;
     const bool passed = render_pass.lighting_draws > 0 && pulse_passed && bolt_passed &&
                         bolt_shape_passed && strike_contrast_passed && storm_passed &&
                         gl_debug.errors == 0;

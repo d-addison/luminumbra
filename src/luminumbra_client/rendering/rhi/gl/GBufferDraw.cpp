@@ -761,8 +761,8 @@ TextureHandle Gl::Resources::adopt_atlas_image(RenderResourceRegistry& registry,
     desc.mag_filter = GL_LINEAR;
     desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_EDGE;
     desc.expected_layout = "sampled";
-    const auto bytes = packed ? TreeAtlasBytes(side)
-                              : RenderResourceRegistry::texture_allocation_bytes(desc);
+    const auto bytes =
+        packed ? TreeAtlasBytes(side) : RenderResourceRegistry::texture_allocation_bytes(desc);
     const auto [it, inserted] = registry.m_owned_textures.try_emplace(key);
     if (!inserted)
         throw std::logic_error("Duplicate impostor atlas image");
@@ -1065,8 +1065,8 @@ bool Gl::draw_impostors(const ImpostorDraw& draw) {
         return false;
     const auto side = atlas_side(albedo);
     if (!side || !ValidTreeAtlasGrid(static_cast<u32>(side), draw.grid) ||
-        side != atlas_side(normal) ||
-        feedback(draw.stage.resources, albedo) || feedback(draw.stage.resources, normal))
+        side != atlas_side(normal) || feedback(draw.stage.resources, albedo) ||
+        feedback(draw.stage.resources, normal))
         return false;
     bind_program(draw.program);
     draw.parameters(draw.program);
@@ -1139,8 +1139,8 @@ ImpostorAtlasTextures::adopt(RenderResourceRegistry& resources, u32 side, const 
     using Rhi::Gl::Resources;
     Rhi::ImpostorImages images;
     try {
-        if (!drawable() || !side || !ValidTreeAtlasGrid(side, grid) ||
-            albedoTex == normalTex || static_cast<u32>(Rhi::atlas_side(albedoTex)) != side ||
+        if (!drawable() || !side || !ValidTreeAtlasGrid(side, grid) || albedoTex == normalTex ||
+            static_cast<u32>(Rhi::atlas_side(albedoTex)) != side ||
             static_cast<u32>(Rhi::atlas_side(normalTex)) != side)
             throw std::invalid_argument("Invalid baked impostor atlas");
         const auto suffix = part.empty() ? std::string{} : "_" + part;

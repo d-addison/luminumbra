@@ -58,9 +58,9 @@ public:
     std::vector<AudioEventHandle> retired;
     std::vector<float> biomeGains;
     AudioEventHandle UpdateBiomeLoop(const AudioEventID& id,
-                                      AudioEventHandle handle,
-                                      const glm::vec3&,
-                                      float gain) override {
+                                     AudioEventHandle handle,
+                                     const glm::vec3&,
+                                     float gain) override {
         biomeGains.push_back(gain);
         const AudioEventHandle expected = id == "ambient_wind" ? 7 : 8;
         EXPECT_EQ(handle, gain == .5f && id == "ambient_wind" ? expected : 0u);

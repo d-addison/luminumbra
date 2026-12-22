@@ -24,8 +24,8 @@ void EncodeBlock(const Block& pixels, std::uint8_t* output) {
     int range = -1;
     int minimum = 0;
     for (std::size_t c = 0; c < 3; ++c) {
-        const auto [lo, hi] = std::minmax_element(
-            pixels.begin(), pixels.end(), [c](const Pixel& a, const Pixel& b) {
+        const auto [lo, hi] =
+            std::minmax_element(pixels.begin(), pixels.end(), [c](const Pixel& a, const Pixel& b) {
                 return a[c] < b[c];
             });
         const int span = (*hi)[c] - (*lo)[c];
@@ -85,9 +85,8 @@ Rendering::StaticMip EncodeLevel(const std::vector<Pixel>& pixels, unsigned side
 }
 } // namespace
 
-Rendering::StaticTexture EncodeAtlas(std::span<const std::uint8_t> rgba,
-                                     unsigned width,
-                                     unsigned side) {
+Rendering::StaticTexture
+EncodeAtlas(std::span<const std::uint8_t> rgba, unsigned width, unsigned side) {
     if (!width || width > side || side > 2048 || !std::has_single_bit(side) ||
         rgba.size() != width * width * 4)
         throw std::invalid_argument("invalid atlas extent");
@@ -108,8 +107,8 @@ Rendering::StaticTexture EncodeAtlas(std::span<const std::uint8_t> rgba,
             for (unsigned x = 0; x < half; ++x) {
                 const auto src = 2 * (y * side + x);
                 for (unsigned c = 0; c < 4; ++c) {
-                    const int sum = pixels[src][c] + pixels[src + 1][c] +
-                                    pixels[src + side][c] + pixels[src + side + 1][c];
+                    const int sum = pixels[src][c] + pixels[src + 1][c] + pixels[src + side][c] +
+                                    pixels[src + side + 1][c];
                     pixels[y * half + x][c] = static_cast<std::uint8_t>((sum + 2) / 4);
                 }
             }
