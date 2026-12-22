@@ -475,6 +475,7 @@ add_executable(common_tests
     common/GameSessionHeadlessWorld_test.cpp
     common/AuthorityHashState_test.cpp
     common/GameSessionPlantPersistence_test.cpp
+    common/PlantPersistence_test.cpp
     common/GameSessionLegacyFieldRoundtrip_test.cpp
     common/PlantTerrainCache_test.cpp
     common/RegionFixtureCapture_test.cpp
