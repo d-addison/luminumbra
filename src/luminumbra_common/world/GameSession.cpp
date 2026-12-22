@@ -19,6 +19,7 @@
 #include "Chunk.h"
 #include "FarWorldAuthorityProducer.h"
 #include "MarchingCubes.h"
+#include "RuntimeCheckpoint.h"
 #include "StormReloadAccess.h"
 #include "SurfaceWorkBudget.h"
 #include "TerrainCollision.h"
@@ -6500,7 +6501,6 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
                                     Persistence::AuthorityHashWork* work) {
     using Persistence::AuthorityCaptureParts;
     using Persistence::AuthorityCaptureStatus;
-    using Persistence::AuthoritySubHashMask;
     if (!Persistence::IsValidSubHashMask(requested)) {
         return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
     }
@@ -6514,9 +6514,6 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
     const bool want_sub = parts == AuthorityCaptureParts::All ||
                           parts == AuthorityCaptureParts::SubHashes ||
                           parts == AuthorityCaptureParts::StreamedAndSubHashes;
-    const auto want_runtime = [&](AuthoritySubHashMask slot) {
-        return want_composite || (want_sub && Persistence::RequestsSubHash(requested, slot));
-    };
     if (!want_chunk && parts != AuthorityCaptureParts::SubHashes &&
         parts != AuthorityCaptureParts::StreamedAndSubHashes) {
         return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
@@ -6588,54 +6585,7 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
                 regions.push_back(input);
             }
         }
-        // A composite uses the same sorted pending deposits in both slots.
-        // Narrow requests still avoid all unrelated authority projections.
-        const auto authority =
-            want_composite ? AuthorityHashState::Capture(*this) : AuthorityHashState{};
-        Persistence::AuthorityRuntimeHashes runtime;
-        const auto record_runtime = [&] {
-            if (work) {
-                ++work->runtime_hashes;
-            }
-        };
-        if (want_runtime(AuthoritySubHashMask::Wind) && m_windFieldSystem) {
-            runtime.wind = m_windFieldSystem->ComputeWindSubHash();
-            record_runtime();
-        }
-        if (want_runtime(AuthoritySubHashMask::Weather) && m_weatherSystem) {
-            runtime.weather = m_weatherSystem->ComputeWeatherSubHash();
-            record_runtime();
-        }
-        if (want_runtime(AuthoritySubHashMask::Aether) ||
-            (want_sub &&
-             Persistence::RequestsSubHash(requested, AuthoritySubHashMask::AetherState))) {
-            runtime.aether_state = want_composite && m_activeRegionsEnabled && m_energyFieldState
-                                       ? AuthorityHashState::EnergyHash(*m_energyFieldState,
-                                                                        authority.pending_deposits)
-                                       : ComputeAetherStateSubHash();
-            record_runtime();
-        }
-        if (want_runtime(AuthoritySubHashMask::Aether)) {
-            std::string aether;
-            if (m_aetherFieldSystem) {
-                aether = m_aetherFieldSystem->ComputeAetherSubHash();
-                record_runtime();
-            }
-            runtime.aether =
-                runtime.aether_state.empty()
-                    ? aether
-                    : Persistence::StableChecksum(aether + "|state:" + runtime.aether_state);
-        }
-        if (want_composite) {
-            runtime.scent = ComputeScentSubHash();
-            runtime.ecology =
-                authority.FoldEcology(luminumbra::ai::ComputeEcologySubHash(m_registry));
-            runtime.plant = ComputePlantSubHash();
-            runtime.containers = Containers::CanonicalContainerState(m_registry);
-            runtime.trace_fields = Persistence::SerializeTraceField(m_traceField);
-            if (!m_registry.view<const Components::DestructibleComponent>().empty())
-                runtime.destruction = std::to_string(m_destruction.state_hash(m_registry, 0));
-        }
+        const auto runtime = CaptureRuntimeHashes(want_composite, want_sub, requested, work);
         return Persistence::CaptureAuthorityHashes(
             state, cursor, projection, entity_snapshot_json, runtime, parts, requested, work);
     } catch (const std::exception& error) {
@@ -6654,6 +6604,64 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
 Persistence::AuthorityCaptureResult
 GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json) {
     return CaptureAuthorityHashes(entity_snapshot_json, Persistence::AuthorityCaptureParts::All);
+}
+
+Persistence::AuthorityRuntimeHashes
+GameSession::CaptureRuntimeHashes(bool want_composite,
+                                  bool want_sub,
+                                  Persistence::AuthoritySubHashMask requested,
+                                  Persistence::AuthorityHashWork* work) {
+    using Persistence::AuthoritySubHashMask;
+    const auto want_runtime = [&](AuthoritySubHashMask slot) {
+        return want_composite || (want_sub && Persistence::RequestsSubHash(requested, slot));
+    };
+    // A composite uses the same sorted pending deposits in both slots.
+    // Narrow requests still avoid all unrelated authority projections.
+    const auto authority =
+        want_composite ? AuthorityHashState::Capture(*this) : AuthorityHashState{};
+    Persistence::AuthorityRuntimeHashes runtime;
+    const auto record_runtime = [&] {
+        if (work) {
+            ++work->runtime_hashes;
+        }
+    };
+    if (want_runtime(AuthoritySubHashMask::Wind) && m_windFieldSystem) {
+        runtime.wind = m_windFieldSystem->ComputeWindSubHash();
+        record_runtime();
+    }
+    if (want_runtime(AuthoritySubHashMask::Weather) && m_weatherSystem) {
+        runtime.weather = m_weatherSystem->ComputeWeatherSubHash();
+        record_runtime();
+    }
+    if (want_runtime(AuthoritySubHashMask::Aether) ||
+        (want_sub && Persistence::RequestsSubHash(requested, AuthoritySubHashMask::AetherState))) {
+        runtime.aether_state =
+            want_composite && m_activeRegionsEnabled && m_energyFieldState
+                ? AuthorityHashState::EnergyHash(*m_energyFieldState, authority.pending_deposits)
+                : ComputeAetherStateSubHash();
+        record_runtime();
+    }
+    if (want_runtime(AuthoritySubHashMask::Aether)) {
+        std::string aether;
+        if (m_aetherFieldSystem) {
+            aether = m_aetherFieldSystem->ComputeAetherSubHash();
+            record_runtime();
+        }
+        runtime.aether =
+            runtime.aether_state.empty()
+                ? aether
+                : Persistence::StableChecksum(aether + "|state:" + runtime.aether_state);
+    }
+    if (want_composite) {
+        runtime.scent = ComputeScentSubHash();
+        runtime.ecology = authority.FoldEcology(luminumbra::ai::ComputeEcologySubHash(m_registry));
+        runtime.plant = ComputePlantSubHash();
+        runtime.containers = Containers::CanonicalContainerState(m_registry);
+        runtime.trace_fields = Persistence::SerializeTraceField(m_traceField);
+        if (!m_registry.view<const Components::DestructibleComponent>().empty())
+            runtime.destruction = std::to_string(m_destruction.state_hash(m_registry, 0));
+    }
+    return runtime;
 }
 
 std::string GameSession::FoldClockIntoEcologyHash(const std::string& ecology_hash) const {
@@ -7161,7 +7169,10 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     };
     nlohmann::json owner_metadata;
     bool owner_metadata_missing = true;
-    if (owner_bytes) {
+    // An empty destination selects detached checkpoint encoding. It has no
+    // previous generation or destination metadata to reconcile.
+    const bool detached = save_dir.empty() && owner_bytes && full_metadata;
+    if (owner_bytes && !detached) {
         // Admit the destination before choosing a metadata writer. A transient
         // calendar also takes the full-writer path, but must retain destination
         // identity and extensions and budget the combined document before writes.
@@ -7201,7 +7212,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
             return false;
         }
     }
-    const bool transient_owners = owner_bytes && m_transientWorld;
+    const bool transient_owners = owner_bytes && m_transientWorld && !detached;
     if ((!full_metadata && !m_activeRegionsEnabled && !m_renderCalendar && !m_weatherSchedule) ||
         transient_owners) {
         nlohmann::json metadata;
@@ -7860,6 +7871,30 @@ bool PublishEntityMembers(const std::filesystem::path& save_dir,
 }
 
 } // namespace
+
+bool RuntimeCheckpoint::Boundary(const GameSession& session) {
+    return session.m_worldUsable && session.m_worldSystem && session.m_waterSystem &&
+           session.m_activeRegionsEnabled && session.RegionalWaterEnabled() &&
+           session.IsSimulationTickBoundary() && !session.m_regionFault &&
+           !session.m_regionalFieldView && !session.m_scentRecenterPending &&
+           session.m_regionCompletedWork.empty() &&
+           session.m_simulationClock.accumulator() == 0.0 &&
+           session.m_simulationClock.tick_count() == session.m_worldClock.tick() &&
+           session.m_worldSystem->pending_publication_chunks() == 0 &&
+           !session.m_worldSystem->durable_read_failed() &&
+           !GameSession::FoliageStep::PersistencePending(session);
+}
+
+std::string RuntimeCheckpoint::CaptureEnergy(const GameSession& session) {
+    PreparedSessionEnergy energy;
+    if (!PrepareSessionEnergy(session.m_energyFieldState.get(),
+                              true,
+                              session.m_activeRegionLedger,
+                              session.GetSimulationTickCount(),
+                              energy))
+        throw std::runtime_error("Checkpoint energy capture refused");
+    return std::move(energy.bytes);
+}
 
 bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                                        WorldStateSaveReport* report,
