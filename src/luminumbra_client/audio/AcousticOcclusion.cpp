@@ -43,10 +43,10 @@ float SanitizeUnit(float value) {
     return std::clamp(value, 0.0f, 1.0f);
 }
 
-AcousticBands ComputeDiffractionBands(float detour_meters, float bend_radians) {
+AcousticOcclusionBands ComputeDiffractionBands(float detour_meters, float bend_radians) {
     const float detour = std::max(0.0f, detour_meters);
     const float angle = std::max(0.0f, bend_radians);
-    AcousticBands bands{};
+    AcousticOcclusionBands bands{};
     for (std::size_t band = 0; band < kAcousticBandCount; ++band) {
         const float denom =
             1.0f + kDiffractionDetourWeight[band] * detour + kDiffractionAngleWeight[band] * angle;
@@ -80,8 +80,8 @@ std::string_view MapPhysicsMaterialId(int material_type, float material_absorpti
     }
 }
 
-AcousticMaterial MakeWaterMaterial() {
-    return AcousticMaterial{
+AcousticOcclusionMaterial MakeWaterMaterial() {
+    return AcousticOcclusionMaterial{
         .id = "water",
         .absorption = {0.50f, 0.70f, 0.85f},
         .scattering = {0.10f, 0.10f, 0.10f},
@@ -91,7 +91,7 @@ AcousticMaterial MakeWaterMaterial() {
 
 } // namespace
 
-AcousticMaterialTable::AcousticMaterialTable() {
+AcousticOcclusionMaterialTable::AcousticOcclusionMaterialTable() {
     // Matches data/common/physical_materials.json for the core acoustic classes.
     Insert({"cloth", {0.15f, 0.45f, 0.60f}, {0.20f, 0.25f, 0.30f}, {0.40f, 0.30f, 0.20f}});
     Insert({"glass", {0.06f, 0.03f, 0.02f}, {0.02f, 0.02f, 0.02f}, {0.06f, 0.044f, 0.011f}});
@@ -107,15 +107,15 @@ AcousticMaterialTable::AcousticMaterialTable() {
     }
 }
 
-AcousticMaterialTable AcousticMaterialTable::WithDefaults() {
-    return AcousticMaterialTable{};
+AcousticOcclusionMaterialTable AcousticOcclusionMaterialTable::WithDefaults() {
+    return AcousticOcclusionMaterialTable{};
 }
 
-AcousticMaterialTable
-AcousticMaterialTable::FromRegistry(const Materials::PhysicalMaterialRegistry& registry) {
-    AcousticMaterialTable table(EmptyTag{});
+AcousticOcclusionMaterialTable
+AcousticOcclusionMaterialTable::FromRegistry(const Materials::PhysicalMaterialRegistry& registry) {
+    AcousticOcclusionMaterialTable table(EmptyTag{});
     for (const auto& entry : registry.Materials()) {
-        table.Insert(AcousticMaterial{
+        table.Insert(AcousticOcclusionMaterial{
             .id = entry.id,
             .absorption = entry.absorption,
             .scattering = entry.scattering,
@@ -131,7 +131,7 @@ AcousticMaterialTable::FromRegistry(const Materials::PhysicalMaterialRegistry& r
     return table;
 }
 
-void AcousticMaterialTable::Insert(AcousticMaterial material) {
+void AcousticOcclusionMaterialTable::Insert(AcousticOcclusionMaterial material) {
     for (std::size_t band = 0; band < kAcousticBandCount; ++band) {
         material.absorption[band] = SanitizeUnit(material.absorption[band]);
         material.scattering[band] = SanitizeUnit(material.scattering[band]);
@@ -141,25 +141,27 @@ void AcousticMaterialTable::Insert(AcousticMaterial material) {
     m_materials.insert_or_assign(std::move(key), std::move(material));
 }
 
-const AcousticMaterial* AcousticMaterialTable::Find(std::string_view id) const {
+const AcousticOcclusionMaterial* AcousticOcclusionMaterialTable::Find(std::string_view id) const {
     const auto it = m_materials.find(id);
     return it != m_materials.end() ? &it->second : nullptr;
 }
 
-const AcousticMaterial& AcousticMaterialTable::ResolveOrDefault(std::string_view id) const {
+const AcousticOcclusionMaterial&
+AcousticOcclusionMaterialTable::ResolveOrDefault(std::string_view id) const {
     if (const auto* found = Find(id)) {
         return *found;
     }
     return m_default_material;
 }
 
-const AcousticMaterial& AcousticMaterialTable::ResolvePhysicsHit(int material_type,
-                                                                 float material_absorption) const {
+const AcousticOcclusionMaterial&
+AcousticOcclusionMaterialTable::ResolvePhysicsHit(int material_type,
+                                                  float material_absorption) const {
     return ResolveOrDefault(MapPhysicsMaterialId(material_type, material_absorption));
 }
 
 AcousticRaycastFn MakePhysicsAcousticRaycast(const Systems::PhysicsSystem& physics,
-                                             const AcousticMaterialTable& materials) {
+                                             const AcousticOcclusionMaterialTable& materials) {
     return [&physics, &materials](const glm::vec3& from, const glm::vec3& to) -> AcousticRayHit {
         const auto raw = physics.audio_raycast(from, to);
         AcousticRayHit result;
@@ -175,7 +177,8 @@ AcousticRaycastFn MakePhysicsAcousticRaycast(const Systems::PhysicsSystem& physi
     };
 }
 
-AcousticTransmissionResponse EvaluateTransmissionResponse(const AcousticBands& transmission) {
+AcousticTransmissionResponse
+EvaluateTransmissionResponse(const AcousticOcclusionBands& transmission) {
     const float t_low = SanitizeUnit(transmission[0]);
     const float t_mid = SanitizeUnit(transmission[1]);
     const float t_high = SanitizeUnit(transmission[2]);
@@ -325,7 +328,7 @@ void AcousticOcclusionSolver::PrepareDiffractionProbes(Common::AudioEventHandle 
 }
 
 void AcousticOcclusionSolver::CommitTraceSample(SourceEntry& entry,
-                                                const AcousticBands& combined_transmission,
+                                                const AcousticOcclusionBands& combined_transmission,
                                                 std::uint32_t wall_count,
                                                 bool diffracted) {
     const auto response = EvaluateTransmissionResponse(combined_transmission);
@@ -507,7 +510,7 @@ bool AcousticOcclusionSolver::StepDiffractionProbe(SourceEntry& entry,
 
     auto& trace = entry.trace;
     if (trace.probe_index >= trace.probe_count) {
-        AcousticBands combined = trace.direct_transmission;
+        AcousticOcclusionBands combined = trace.direct_transmission;
         if (trace.has_diffracted_path) {
             for (std::size_t band = 0; band < kAcousticBandCount; ++band) {
                 combined[band] = std::min(kCombinedBandCap,
@@ -541,7 +544,7 @@ bool AcousticOcclusionSolver::StepDiffractionProbe(SourceEntry& entry,
                 const float detour = std::max(0.0f, (len1 + len2) - trace.direct_distance);
                 const float cos_angle = std::clamp(glm::dot(v1 / len1, v2 / len2), -1.0f, 1.0f);
                 const float bend_angle = std::acos(cos_angle);
-                const AcousticBands diff = ComputeDiffractionBands(detour, bend_angle);
+                const AcousticOcclusionBands diff = ComputeDiffractionBands(detour, bend_angle);
                 if (!trace.has_diffracted_path || diff[0] > trace.diffraction_transmission[0]) {
                     trace.diffraction_transmission = diff;
                     trace.has_diffracted_path = true;
@@ -552,7 +555,7 @@ bool AcousticOcclusionSolver::StepDiffractionProbe(SourceEntry& entry,
     }
 
     if (trace.probe_index >= trace.probe_count) {
-        AcousticBands combined = trace.direct_transmission;
+        AcousticOcclusionBands combined = trace.direct_transmission;
         if (trace.has_diffracted_path) {
             for (std::size_t band = 0; band < kAcousticBandCount; ++band) {
                 combined[band] = std::min(kCombinedBandCap,

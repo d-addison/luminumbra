@@ -380,7 +380,7 @@ MiniaudioManager::MiniaudioManager(const std::string& root_path)
     // so disable unbudgeted cluster occlusion raycasts inside the manager.
     m_spatial_cluster = std::make_unique<AudioSpatialCluster>();
     m_spatial_cluster->SetOcclusionEnabled(false);
-    m_acousticMaterials = std::make_unique<Audio::AcousticMaterialTable>();
+    m_acousticMaterials = std::make_unique<Audio::AcousticOcclusionMaterialTable>();
     m_occlusionSolver = std::make_unique<Audio::AcousticOcclusionSolver>();
 }
 MiniaudioManager::~MiniaudioManager() {
@@ -1354,7 +1354,7 @@ void MiniaudioManager::TryLoadAcousticMaterialsFromDisk() {
             return;
         }
         const auto registry = Materials::PhysicalMaterialRegistry::Parse(bytes);
-        *m_acousticMaterials = Audio::AcousticMaterialTable::FromRegistry(registry);
+        *m_acousticMaterials = Audio::AcousticOcclusionMaterialTable::FromRegistry(registry);
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_WARN("Falling back to default acoustic material table: {}", error.what());
     }
@@ -1417,9 +1417,10 @@ Audio::AcousticOcclusionConfig MiniaudioManager::AcousticOcclusionConfig() const
     return m_occlusionSolver ? m_occlusionSolver->Config() : Audio::AcousticOcclusionConfig{};
 }
 
-void MiniaudioManager::SetAcousticMaterials(Audio::AcousticMaterialTable materials) {
+void MiniaudioManager::SetAcousticMaterials(Audio::AcousticOcclusionMaterialTable materials) {
     if (!m_acousticMaterials) {
-        m_acousticMaterials = std::make_unique<Audio::AcousticMaterialTable>(std::move(materials));
+        m_acousticMaterials =
+            std::make_unique<Audio::AcousticOcclusionMaterialTable>(std::move(materials));
     } else {
         *m_acousticMaterials = std::move(materials);
     }

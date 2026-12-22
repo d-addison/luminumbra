@@ -31,9 +31,9 @@ namespace fs = std::filesystem;
 using Luminumbra::Chunk;
 using Luminumbra::IVec3;
 using Luminumbra::Client::MiniaudioManager;
-using Luminumbra::Client::Audio::AcousticMaterial;
-using Luminumbra::Client::Audio::AcousticMaterialTable;
 using Luminumbra::Client::Audio::AcousticOcclusionConfig;
+using Luminumbra::Client::Audio::AcousticOcclusionMaterial;
+using Luminumbra::Client::Audio::AcousticOcclusionMaterialTable;
 using Luminumbra::Client::Audio::AcousticOcclusionSolver;
 using Luminumbra::Client::Audio::AcousticOcclusionState;
 using Luminumbra::Client::Audio::AcousticRayHit;
@@ -109,7 +109,7 @@ bool IntersectSegmentBox(const glm::vec3& from,
 
 class SyntheticAcousticScene {
 public:
-    explicit SyntheticAcousticScene(AcousticMaterialTable materials)
+    explicit SyntheticAcousticScene(AcousticOcclusionMaterialTable materials)
         : m_materials(std::move(materials)) {}
 
     void AddWall(const glm::vec3& box_lo, const glm::vec3& box_hi, const std::string& material_id) {
@@ -148,18 +148,18 @@ public:
     }
 
 private:
-    AcousticMaterialTable m_materials;
+    AcousticOcclusionMaterialTable m_materials;
     std::vector<SyntheticWall> m_walls;
 };
 
-AcousticMaterialTable LoadShippedMaterialTable() {
+AcousticOcclusionMaterialTable LoadShippedMaterialTable() {
     const fs::path path = fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/physical_materials.json";
     const auto registry = PhysicalMaterialRegistry::LoadFile(path.string());
-    return AcousticMaterialTable::FromRegistry(registry);
+    return AcousticOcclusionMaterialTable::FromRegistry(registry);
 }
 
 // Disjoint four-corridor scene: open air, 1 cloth wall, 1/2 wood walls, 1/2 stone walls.
-SyntheticAcousticScene BuildComparisonScene(const AcousticMaterialTable& materials) {
+SyntheticAcousticScene BuildComparisonScene(const AcousticOcclusionMaterialTable& materials) {
     SyntheticAcousticScene scene(materials);
     // Corridor -X: single cloth wall at x = -4.
     scene.AddWall({-4.1f, -10.0f, -10.0f}, {-3.9f, 10.0f, 10.0f}, "cloth");
@@ -264,7 +264,7 @@ float ComputeRms(const std::vector<float>& mono_samples) {
 
 TEST(AcousticOcclusion, BuiltInDefaultsMatchShippedPhysicalMaterialsJson) {
     const auto shipped = LoadShippedMaterialTable();
-    const auto defaults = AcousticMaterialTable::WithDefaults();
+    const auto defaults = AcousticOcclusionMaterialTable::WithDefaults();
     for (const char* id :
          {"cloth", "glass", "sand", "soil", "steel", "stone", "thatch", "wood_dry"}) {
         SCOPED_TRACE(id);
@@ -561,7 +561,7 @@ TEST(AcousticOcclusion, FixedSeedProducesBitIdenticalResults) {
 
 TEST(AcousticOcclusion, HysteresisPreventsFlickerOnOscillatingBoundary) {
     const auto materials = LoadShippedMaterialTable();
-    const AcousticMaterial stone = materials.ResolveOrDefault("stone");
+    const AcousticOcclusionMaterial stone = materials.ResolveOrDefault("stone");
     const glm::vec3 listener(0.0f, 1.5f, 0.0f);
     const glm::vec3 source(0.0f, 1.5f, 6.0f);
 

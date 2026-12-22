@@ -243,7 +243,7 @@ public:
     [[nodiscard]] bool IsAcousticOcclusionEnabled() const;
     void SetAcousticOcclusionConfig(const Audio::AcousticOcclusionConfig& config);
     [[nodiscard]] Audio::AcousticOcclusionConfig AcousticOcclusionConfig() const;
-    void SetAcousticMaterials(Audio::AcousticMaterialTable materials);
+    void SetAcousticMaterials(Audio::AcousticOcclusionMaterialTable materials);
     void SetAcousticRaycastOverride(Audio::AcousticRaycastFn raycast);
     [[nodiscard]] std::optional<Audio::AcousticOcclusionState>
     GetVoiceOcclusionState(AudioEventHandle handle) const;
@@ -408,7 +408,7 @@ private:
 
     // Spatial audio clustering system
     std::unique_ptr<AudioSpatialCluster> m_spatial_cluster;
-    std::unique_ptr<Audio::AcousticMaterialTable> m_acousticMaterials;
+    std::unique_ptr<Audio::AcousticOcclusionMaterialTable> m_acousticMaterials;
     std::unique_ptr<Audio::AcousticOcclusionSolver> m_occlusionSolver;
     Audio::AcousticRaycastFn m_acousticRaycastOverride;
     bool m_spatial_clustering_enabled = true;

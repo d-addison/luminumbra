@@ -26,34 +26,34 @@ inline constexpr float kLowPassBypassHz = 19500.0f;
 inline constexpr float kMinBandTransmission = 1.0e-4f;
 inline constexpr float kMinAudibleGain = 0.02f;
 
-using AcousticBands = std::array<float, kAcousticBandCount>;
+using AcousticOcclusionBands = std::array<float, kAcousticBandCount>;
 
 // Three-band acoustic material properties matching physical_materials.json
 // (low <800 Hz, mid 800-8000 Hz, high >8000 Hz).
-struct AcousticMaterial {
+struct AcousticOcclusionMaterial {
     std::string id = "stone";
-    AcousticBands absorption = {0.13f, 0.20f, 0.24f};
-    AcousticBands scattering = {0.15f, 0.20f, 0.25f};
-    AcousticBands transmission = {0.015f, 0.002f, 0.001f};
+    AcousticOcclusionBands absorption = {0.13f, 0.20f, 0.24f};
+    AcousticOcclusionBands scattering = {0.15f, 0.20f, 0.25f};
+    AcousticOcclusionBands transmission = {0.015f, 0.002f, 0.001f};
 };
 
 // Engine-side acoustic material lookup table populated from PhysicalMaterialRegistry.
 // Built-in defaults match data/common/physical_materials.json so device-free tests
 // and minimal fixtures remain consistent even before disk loading.
-class AcousticMaterialTable {
+class AcousticOcclusionMaterialTable {
 public:
-    AcousticMaterialTable();
+    AcousticOcclusionMaterialTable();
 
-    [[nodiscard]] static AcousticMaterialTable WithDefaults();
-    [[nodiscard]] static AcousticMaterialTable
+    [[nodiscard]] static AcousticOcclusionMaterialTable WithDefaults();
+    [[nodiscard]] static AcousticOcclusionMaterialTable
     FromRegistry(const Materials::PhysicalMaterialRegistry& registry);
 
-    void Insert(AcousticMaterial material);
+    void Insert(AcousticOcclusionMaterial material);
 
-    [[nodiscard]] const AcousticMaterial* Find(std::string_view id) const;
-    [[nodiscard]] const AcousticMaterial& ResolveOrDefault(std::string_view id) const;
-    [[nodiscard]] const AcousticMaterial& ResolvePhysicsHit(int material_type,
-                                                            float material_absorption) const;
+    [[nodiscard]] const AcousticOcclusionMaterial* Find(std::string_view id) const;
+    [[nodiscard]] const AcousticOcclusionMaterial& ResolveOrDefault(std::string_view id) const;
+    [[nodiscard]] const AcousticOcclusionMaterial&
+    ResolvePhysicsHit(int material_type, float material_absorption) const;
 
     [[nodiscard]] std::size_t Size() const {
         return m_materials.size();
@@ -61,10 +61,10 @@ public:
 
 private:
     struct EmptyTag {};
-    explicit AcousticMaterialTable(EmptyTag) {}
+    explicit AcousticOcclusionMaterialTable(EmptyTag) {}
 
-    std::map<std::string, AcousticMaterial, std::less<>> m_materials;
-    AcousticMaterial m_default_material{};
+    std::map<std::string, AcousticOcclusionMaterial, std::less<>> m_materials;
+    AcousticOcclusionMaterial m_default_material{};
 };
 
 // Bounded geometry + material ray hit supplied by the engine to the occlusion library.
@@ -73,16 +73,17 @@ struct AcousticRayHit {
     float distance = 0.0f;
     glm::vec3 point{0.0f};
     glm::vec3 normal{0.0f, 1.0f, 0.0f};
-    AcousticMaterial material{};
+    AcousticOcclusionMaterial material{};
     // Optional non-zero solid/surface identity so thick solids are never double-counted.
     std::uint64_t surface_id = 0;
 };
 
 using AcousticRaycastFn = std::function<AcousticRayHit(const glm::vec3& from, const glm::vec3& to)>;
 
-// Adapts PhysicsSystem::audio_raycast + AcousticMaterialTable into the bounded query seam.
-[[nodiscard]] AcousticRaycastFn MakePhysicsAcousticRaycast(const Systems::PhysicsSystem& physics,
-                                                           const AcousticMaterialTable& materials);
+// Adapts PhysicsSystem::audio_raycast + AcousticOcclusionMaterialTable into the bounded query seam.
+[[nodiscard]] AcousticRaycastFn
+MakePhysicsAcousticRaycast(const Systems::PhysicsSystem& physics,
+                           const AcousticOcclusionMaterialTable& materials);
 
 struct AcousticTransmissionResponse {
     float occlusion = 0.0f;
@@ -93,7 +94,7 @@ struct AcousticTransmissionResponse {
 // Pure mapping from 3-band transmission [low, mid, high] in [0, 1] to audible
 // occlusion scalar, linear level multiplier, and low-pass filter cutoff (Hz).
 [[nodiscard]] AcousticTransmissionResponse
-EvaluateTransmissionResponse(const AcousticBands& transmission);
+EvaluateTransmissionResponse(const AcousticOcclusionBands& transmission);
 
 struct AcousticOcclusionConfig {
     bool enabled = true;
@@ -112,7 +113,7 @@ struct AcousticOcclusionState {
     float occlusion = 0.0f;
     float level_gain = 1.0f;
     float low_pass_hz = kMaxLowPassHz;
-    AcousticBands transmission = {1.0f, 1.0f, 1.0f};
+    AcousticOcclusionBands transmission = {1.0f, 1.0f, 1.0f};
     std::uint32_t wall_count = 0;
     bool occluded = false;
     bool diffracted = false;
@@ -180,8 +181,8 @@ private:
         glm::vec3 first_hit_point{0.0f};
         glm::vec3 first_hit_normal{0.0f, 1.0f, 0.0f};
         float direct_distance = 0.0f;
-        AcousticBands direct_transmission = {1.0f, 1.0f, 1.0f};
-        AcousticBands diffraction_transmission = {0.0f, 0.0f, 0.0f};
+        AcousticOcclusionBands direct_transmission = {1.0f, 1.0f, 1.0f};
+        AcousticOcclusionBands diffraction_transmission = {0.0f, 0.0f, 0.0f};
         std::uint32_t wall_count = 0;
         std::uint32_t direct_steps = 0;
         std::uint64_t last_surface_id = 0;
@@ -204,7 +205,7 @@ private:
     void ResetToOpen(SourceEntry& entry) const;
     void PrepareDiffractionProbes(Common::AudioEventHandle handle, TraceProgress& trace) const;
     void CommitTraceSample(SourceEntry& entry,
-                           const AcousticBands& combined_transmission,
+                           const AcousticOcclusionBands& combined_transmission,
                            std::uint32_t wall_count,
                            bool diffracted);
     void SmoothSource(SourceEntry& entry, float delta_time_seconds) const;
