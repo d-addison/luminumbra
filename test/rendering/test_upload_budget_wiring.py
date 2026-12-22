@@ -3403,7 +3403,7 @@ class UploadBudgetWiring(unittest.TestCase):
             r'|for\s*\([^;]*;[^;]*glGetError\(\)'
             r'|glGetError\(\)\s*==\s*GL_NO_ERROR\)\s*\{?\s*break;')
         infrastructure = {
-            'src/luminumbra_client/core/HardwareInfo.cpp': 1,
+            'src/luminumbra_client/rendering/rhi/gl/AdapterIdentity.cpp': 1,
             'src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp': 2,
             'src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp': 1,
             'src/luminumbra_client/rendering/rhi/gl/Ui.cpp': 1,
