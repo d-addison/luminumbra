@@ -63,6 +63,7 @@ class LocalSourceRecipe(unittest.TestCase):
         self.assertIn("rmlui_source.py download", owner)
         self.assertIn("rmlui_source.py verify", owner)
         self.assertNotIn("rmlui_source.py download", worker)
+        self.assertNotIn("dependency_source.py download", worker)
         self.assertIn('"tools/ci/test_local_rmlui_recipe.py"',
                       (ROOT / "tools/ci/ci_paths.py").read_text(encoding="utf-8"))
         registration = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
@@ -85,9 +86,7 @@ class LocalSourceRecipe(unittest.TestCase):
         borrowed = source.BorrowedSource(self.workspace.stage, self.spec)
         self.recipe_recovery = (borrowed, directory, identity, first, second)
         try:
-            for name in ("tools/ci/rmlui_source.py", "tools/ci/offline_deps.py",
-                         "tools/ci/path_safety.py", "vendor/rmlui/rmlui-6.1-source.json",
-                         "cmake/patches/rmlui-6.1-shadow.patch"):
+            for name in (*source.SOURCE_INPUTS, "tools/ci/offline_deps.py", "tools/ci/path_safety.py"):
                 path = directory / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes((ROOT / name).read_bytes())
@@ -100,7 +99,7 @@ class LocalSourceRecipe(unittest.TestCase):
                 import subprocess
                 import sys
 
-                loader = importlib.util.spec_from_file_location("source", "tools/ci/rmlui_source.py")
+                loader = importlib.util.spec_from_file_location("source", "tools/ci/dependency_source.py")
                 module = importlib.util.module_from_spec(loader)
                 loader.loader.exec_module(module)
                 spec = module.Specification(Path("vendor/rmlui/rmlui-6.1-source.json"),
@@ -164,6 +163,10 @@ nice() { shift 2; "$@"; }
 python3() {
   if [ "$3" = tools/ci/rmlui_source.py ] && [ "$4" = download ]; then
     "$FIXTURE_PYTHON" -I -B boundary.py "${@:4}"
+  elif [ "$3" = tools/ci/dependency_source.py ]; then
+    # This fixture borrows RmlUi only. Capture the companion CLI arguments
+    # here. The shared pack contract exercises actual offline publication.
+    printf '%s\\n' "${@:4}" >> basisu-args
   else
     "$FIXTURE_PYTHON" "$@"
   fi
@@ -226,6 +229,13 @@ cmake() { "$FIXTURE_PYTHON" -I -B boundary.py configure "$@"; }
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 calls = [json.loads(line) for line in (directory / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertEqual([call[0] for call in calls], ["download", "download"])
+                expected = []
+                for root in ("scratch/local-gcc", "scratch/local-tidy"):
+                    selection = ["--dependency", "basisu", "--root", root]
+                    expected.extend(["download", *selection, "--pack",
+                                     directory.as_posix() + "/basisu.pack", "verify", *selection])
+                self.assertEqual((directory / "basisu-args").read_text(encoding="utf-8").splitlines(),
+                                 expected)
                 return
             # Owner provisioning has its own exhaustive recipe entry. Worker
             # cases need only two ready inputs: publish through the real boundary
@@ -255,6 +265,12 @@ cmake() { "$FIXTURE_PYTHON" -I -B boundary.py configure "$@"; }
             self.assertEqual([call[0] for call in calls], ["download", "download", "configure", "configure"])
             self.assertEqual([call[call.index("-B") + 1] for call in calls[2:]],
                              ["scratch/local-gcc", "scratch/local-tidy"])
+            expected = []
+            for root in ("scratch/local-gcc", "scratch/local-tidy"):
+                expected.extend(["preflight", "--dependency", "basisu", "--root", root,
+                                 "--fully-disconnected"])
+            self.assertEqual((directory / "basisu-args").read_text(encoding="utf-8").splitlines(),
+                             expected)
             helper = directory / "tools/ci/rmlui_source.py"
             helper.write_bytes(helper.read_bytes() + b"\n# changed helper identity\n")
             self.assertNotEqual(run(worker_boundary).returncode, 0)

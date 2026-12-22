@@ -47,6 +47,7 @@ PERMISSIVE_SPDX_ALLOWLIST = frozenset({
 LICENSE_TEXT_TO_SPDX = {
     "Apache-2.0. See `vendor/basisu/LICENSE` and bundled component notices in `vendor/basisu/LICENSES/` and the sources.": "Apache-2.0",
     "BSD-3-Clause, reproduced in `vendor/basisu/zstd/LICENSE`": "BSD-3-Clause",
+    "BSD-3-Clause, reproduced in `vendor/basisu/LICENSES/Zstandard.txt`": "BSD-3-Clause",
     "FreeType License or GPL-2.0-or-later": "FTL OR GPL-2.0-or-later",
     "Public domain": "Unlicense",
     "MIT or public domain": "MIT OR Unlicense",
@@ -459,37 +460,59 @@ def _collect_gameinput_dependency(root: Path) -> DependencyRecord:
 def _collect_vendored_dependencies(root: Path) -> list[DependencyRecord]:
     records: list[DependencyRecord] = []
 
-    # Basis Universal (archive SHA-256 recorded in vendor/basisu/CMakeLists.txt)
-    basisu_cmake = _read_text(root / "vendor/basisu/CMakeLists.txt")
-    basisu_sha_match = re.search(r"SHA256\s+([0-9a-f]{64})", basisu_cmake)
-    if not basisu_sha_match:
-        raise AuditError("vendor/basisu/CMakeLists.txt: missing recorded 64-hex SHA256 pin")
+    # Basis Universal (manifest-pinned in vendor/basisu/basisu-v1_60-source.json + vendor/CMakeLists.txt)
+    basisu_manifest = json.loads(_read_text(root / "vendor/basisu/basisu-v1_60-source.json"))
+    vendor_cmake = _read_text(root / "vendor/CMakeLists.txt")
+    basisu_rev = basisu_manifest.get("revision")
+    basisu_identity = basisu_manifest.get("source_identity")
+    basisu_patch_sha = basisu_manifest.get("patch_sha256")
+    if not isinstance(basisu_rev, str) or not COMMIT_RE.fullmatch(basisu_rev):
+        raise AuditError("vendor/basisu/basisu-v1_60-source.json: missing or invalid 40-hex revision")
+    if not isinstance(basisu_identity, str) or not SHA256_RE.fullmatch(basisu_identity):
+        raise AuditError("vendor/basisu/basisu-v1_60-source.json: missing or invalid 64-hex source_identity")
+    if not isinstance(basisu_patch_sha, str) or not SHA256_RE.fullmatch(basisu_patch_sha):
+        raise AuditError("vendor/basisu/basisu-v1_60-source.json: missing or invalid 64-hex patch_sha256")
+    if f'set(_basisu_identity "{basisu_identity}")' not in vendor_cmake:
+        raise AuditError("vendor/CMakeLists.txt: _basisu_identity does not match manifest source_identity")
     if not (root / "vendor/basisu/LICENSE").is_file():
         raise AuditError("vendor/basisu/LICENSE is missing")
     records.append(DependencyRecord(
         name="basis_universal",
-        version="v1_60",
-        download_location="https://codeload.github.com/BinomialLLC/basis_universal/tar.gz/refs/tags/v1_60",
-        acquisition="vendored",
-        source_file="vendor/basisu/CMakeLists.txt",
+        version=basisu_rev,
+        download_location="https://github.com/BinomialLLC/basis_universal.git",
+        acquisition="manifest-pinned",
+        source_file="vendor/basisu/basisu-v1_60-source.json",
         relationship="DEPENDS_ON",
         purpose="LIBRARY",
-        sha256=basisu_sha_match.group(1),
+        commit=basisu_rev,
+        sha256=basisu_identity,
     ))
 
-    # Zstandard bundled under vendor/basisu/zstd
-    if not (root / "vendor/basisu/zstd/LICENSE").is_file():
-        raise AuditError("vendor/basisu/zstd/LICENSE is missing")
-    zstd_sha = _hash_directory(root / "vendor/basisu/zstd")
+    # Zstandard bundled inside the pinned Basis Universal manifest
+    if not (root / "vendor/basisu/LICENSES/Zstandard.txt").is_file():
+        raise AuditError("vendor/basisu/LICENSES/Zstandard.txt is missing")
+    manifest_files = basisu_manifest.get("files")
+    if not isinstance(manifest_files, dict):
+        raise AuditError("vendor/basisu/basisu-v1_60-source.json: missing files table")
+    zstd_entries = sorted(
+        (path, meta.get("patched_sha256"))
+        for path, meta in manifest_files.items()
+        if path.startswith("zstd/") and isinstance(meta, dict)
+    )
+    if not zstd_entries or any(not isinstance(digest, str) or not SHA256_RE.fullmatch(digest) for _, digest in zstd_entries):
+        raise AuditError("vendor/basisu/basisu-v1_60-source.json: missing or invalid zstd/ file hashes")
+    zstd_hasher = hashlib.sha256()
+    for path, digest in zstd_entries:
+        zstd_hasher.update(f"{path}:{digest}\n".encode("utf-8"))
     records.append(DependencyRecord(
         name="zstd",
-        version="vendored-basisu-v1_60",
+        version="basisu-v1_60",
         download_location="https://github.com/facebook/zstd",
-        acquisition="vendored",
-        source_file="vendor/basisu/zstd",
+        acquisition="manifest-pinned",
+        source_file="vendor/basisu/basisu-v1_60-source.json",
         relationship="DEPENDS_ON",
         purpose="LIBRARY",
-        sha256=zstd_sha,
+        sha256=zstd_hasher.hexdigest(),
     ))
 
     # FastNoise2 vendored under vendor/fastnoise

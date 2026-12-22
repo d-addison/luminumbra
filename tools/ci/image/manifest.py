@@ -56,7 +56,8 @@ def check_sources():
     # verify re-reads each HEAD and recursive gitlink, plus the working tree hash.
     lock = offline_deps.verify(ROOT, cache, IMAGE / "lock.json")
     deps = lock["dependencies"]
-    compare("source inventory", [*deps, "rmlui.pack"], [p.name for p in cache.iterdir()])
+    packs = [f"{name}.pack" for name in offline_deps.PINS]
+    compare("source inventory", [*deps, *packs], [p.name for p in cache.iterdir()])
     revisions = []
     for name, entry in deps.items():
         revisions.append(f"{name}={entry['commit']}")
@@ -66,9 +67,11 @@ def check_sources():
         script = [sys.executable, "-I", "-B", HERE.parent / "rmlui_source.py"]
         build = Path(directory) / "build"
         subprocess.run([*script, "init", "--root", build], check=True)
-        subprocess.run([*script, "download", "--root", build, "--pack", cache / "rmlui.pack"], check=True)
-    revision = json.loads((ROOT / offline_deps.RMLUI_MANIFEST).read_bytes())["revision"]
-    revisions.append(f"rmlui={revision}")
+        for name, pin in offline_deps.PINS.items():
+            subprocess.run([sys.executable, "-I", "-B", HERE.parent / "dependency_source.py",
+                            "download", "--dependency", name, "--root", build,
+                            "--pack", cache / f"{name}.pack"], check=True)
+            revisions.append(f"{name}={pin.revision}")
     compare("Git", (HERE / "git.lock").read_text(encoding="utf-8").splitlines(), revisions)
 
 
@@ -93,7 +96,9 @@ def seed(profile, root):
     sources.mkdir()
     for name in selected:
         shutil.copytree(IMAGE / "sources" / name, sources / name, symlinks=True)
-    shutil.copyfile(IMAGE / "sources/rmlui.pack", sources / "rmlui.pack")
+    for name in offline_deps.PINS:
+        pack = f"{name}.pack"
+        shutil.copyfile(IMAGE / "sources" / pack, sources / pack)
     (cache / "lock.json").write_text(json.dumps(lock), encoding="utf-8")
 
 
