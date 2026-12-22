@@ -593,7 +593,7 @@ def _check_requirement(check, app_field):
     return check["context"], app_id
 
 
-PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
+PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target", "merge_group"})
 
 
 def _yaml_scalar(text) -> str:
@@ -675,11 +675,11 @@ def _workflow_jobs(lines):
 
 
 def pull_request_only_contexts(workflows_dir) -> frozenset:
-    """Return the check contexts of workflows that run only on pull requests.
+    """Return contexts confined to pull requests and merge groups.
 
     Such a context has no check run on a push commit, so a required one is
     expected to be absent on the devel head. A workflow counts only when every
-    trigger it declares is pull_request or pull_request_target. A job reports the
+    trigger is pull_request, pull_request_target or merge_group. A job reports the
     check name from its name:, or its id when it has no name; both that name and
     "<workflow name> / <job name>" are returned. A job whose name is an
     expression yields nothing, so an unreadable workflow never exempts a check.
@@ -720,8 +720,8 @@ def devel_ready(check_runs, status, rules, branch=None, pull_request_only=()) ->
     a check run from that App; commit statuses cannot supply App identity.
 
     pull_request_only lists the contexts of workflows that run only on pull
-    requests. Those produce no check run on a push commit, so a required one that
-    is absent is exempt, bound or not; one that is present still has to succeed.
+    requests or merge groups. They produce no check run on a push commit. An absent
+    context is exempt even when bound. A present one still has to succeed.
     """
     contexts = required_contexts(rules, branch)
     if contexts is None:

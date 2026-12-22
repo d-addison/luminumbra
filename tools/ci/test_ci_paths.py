@@ -1037,7 +1037,8 @@ class PathGateTests(unittest.TestCase):
     def test_workflow_bootstrap_uses_base_and_fails_open_without_executing_head(self):
         for name in ("ci", "asan", "performance", "ucrt-attribution"):
             workflow = (ROOT / f".github/workflows/{name}.yml").read_text(encoding="utf-8")
-            script = run_block(workflow, "Classify merge-base diff (all lanes for non-PR events)")
+            script = run_block(workflow, "Classify PR or merge group diff" if name in ("ci", "performance")
+                               else "Classify merge-base diff (all lanes for non-PR events)")
             for sensitive, missing, failed in ((False, False, False), (True, False, False),
                                                (False, True, False), (False, False, True)):
                 with self.subTest(workflow=name, sensitive=sensitive, missing=missing, failed=failed), tempfile.TemporaryDirectory() as directory:

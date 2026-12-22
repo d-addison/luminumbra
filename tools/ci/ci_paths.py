@@ -551,21 +551,23 @@ def needs_python(path: str) -> bool:
             or path == "cmake/rmlui_source.cmake" or path.startswith("cmake/patches/rmlui-"))
 
 
-def changed_paths(root: Path, base: str, head: str) -> list[str]:
-    merge_base = subprocess.check_output(
-        ["git", "merge-base", base, head], cwd=root, text=True, encoding="utf-8"
-    ).strip()
+def changed_paths(root: Path, base: str, head: str, *, event: str = "pull_request") -> list[str]:
+    # A queue head already combines the candidates with the event's exact base.
+    if event != "merge_group":
+        base = subprocess.check_output(
+            ["git", "merge-base", base, head], cwd=root, text=True, encoding="utf-8"
+        ).strip()
     # Disable rename detection so both the deleted source and added destination
     # are classified. NUL separation also preserves unusual filenames.
     result = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", merge_base, head, "--"], cwd=root
+        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--"], cwd=root
     )
     return [os.fsdecode(path) for path in result.split(b"\0") if path]
 
 
 def classify(root: Path, event: str, base: str, head: str,
              repository: str, head_repository: str, base_ref: str = "") -> tuple[bool, bool, bool, str]:
-    if event != "pull_request":
+    if event not in ("pull_request", "merge_group"):
         return True, True, True, "non_pr_event"
     if base_ref != "devel":
         return True, True, True, "main_or_unknown_base"
@@ -578,12 +580,12 @@ def classify(root: Path, event: str, base: str, head: str,
         if shallow != "false":
             raise ValueError("shallow repository or unknown history depth")
         if not base or not head:
-            raise ValueError("missing PR base/head SHA")
-        paths = changed_paths(root, base, head)
+            raise ValueError("missing candidate base/head SHA")
+        paths = changed_paths(root, base, head, event=event)
         if not paths:
-            raise ValueError("empty PR diff")
+            raise ValueError("empty candidate diff")
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
-        print(f"Cannot classify PR diff; running all lanes: {error}", file=sys.stderr)
+        print(f"Cannot classify {event} diff; running all lanes: {error}", file=sys.stderr)
         return True, True, True, "classification_uncertain"
     heavy = any(needs_heavy(path) for path in paths)
     # Persistence and other heavy-sensitive tooling must reach native tests even
@@ -595,21 +597,21 @@ def classify(root: Path, event: str, base: str, head: str,
 
 def classify_performance(root: Path, event: str, base: str, head: str,
                          repository: str, head_repository: str, base_ref: str) -> bool:
-    if event != "pull_request" or base_ref != "devel":
+    if event not in ("pull_request", "merge_group") or base_ref != "devel":
         return True
     try:
         if not repository or repository != head_repository or not base or not head:
-            raise ValueError("missing or untrusted PR identity")
+            raise ValueError("missing or untrusted candidate identity")
         shallow = subprocess.check_output(
             ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True, encoding="utf-8",
         ).strip()
         if shallow != "false":
             raise ValueError("shallow repository or unknown history depth")
-        paths = changed_paths(root, base, head)
+        paths = changed_paths(root, base, head, event=event)
         if not paths:
-            raise ValueError("empty PR diff")
+            raise ValueError("empty candidate diff")
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
-        print(f"Cannot classify PR diff; running server performance: {error}", file=sys.stderr)
+        print(f"Cannot classify {event} diff; running server performance: {error}", file=sys.stderr)
         return True
     return any(needs_server_perf(path) for path in paths)
 
@@ -617,21 +619,21 @@ def classify_performance(root: Path, event: str, base: str, head: str,
 def classify_native(root: Path, event: str, base: str, head: str,
                     repository: str, head_repository: str, base_ref: str) -> bool:
     """Route static analysis, GNS and ASan; fail open to the native lanes."""
-    if event != "pull_request" or base_ref != "devel":
+    if event not in ("pull_request", "merge_group") or base_ref != "devel":
         return True
     try:
         if not repository or repository != head_repository or not base or not head:
-            raise ValueError("missing or untrusted PR identity")
+            raise ValueError("missing or untrusted candidate identity")
         shallow = subprocess.check_output(
             ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True, encoding="utf-8",
         ).strip()
         if shallow != "false":
             raise ValueError("shallow repository or unknown history depth")
-        paths = changed_paths(root, base, head)
+        paths = changed_paths(root, base, head, event=event)
         if not paths:
-            raise ValueError("empty PR diff")
+            raise ValueError("empty candidate diff")
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
-        print(f"Cannot classify PR diff; running native analysis lanes: {error}", file=sys.stderr)
+        print(f"Cannot classify {event} diff; running native analysis lanes: {error}", file=sys.stderr)
         return True
     return any(needs_native(path) for path in paths)
 
@@ -646,12 +648,12 @@ def needs_shader_scenes(path: str) -> bool:
 
 
 def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool:
-    if event != "pull_request":
+    if event not in ("pull_request", "merge_group"):
         return True
     # Unlike native routing, unknown classification is an error in this lane.
     if not base or not head:
         raise ValueError("missing shader-scene comparison revisions")
-    paths = changed_paths(root, base, head)
+    paths = changed_paths(root, base, head, event=event)
     if not paths:
         raise ValueError("empty shader-scene comparison diff")
     return any(needs_shader_scenes(path) for path in paths)
