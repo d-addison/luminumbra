@@ -49,16 +49,22 @@ void main() {
     // inset keeps bilinear filtering from bleeding into neighbouring tiles.
     vec2 tuv = clamp(octaEncode(normalize(vViewDir)), 0.0, 1.0);
     vec2 tile = clamp(floor(tuv * u_grid), vec2(0.0), vec2(u_grid - 1.0));
-    float tileRes = float(textureSize(u_albedo, 0).x) / u_grid;
-    vec2 uvInTile = clamp(vQuadUV, 0.5 / tileRes, 1.0 - 0.5 / tileRes);
-    vec2 atlasUV = (tile + uvInTile) / u_grid;
+    float edge = float(textureSize(u_albedo, 0).x);
+    // The 12 by 12 bake occupies 2040 of 2048 pixels, even after mip eviction.
+    float activeUV = u_grid == 12.0 && mod(edge, u_grid) != 0.0 ? 2040.0 / 2048.0 : 1.0;
+    float tileRes = edge * activeUV / u_grid;
+    vec2 scaleUV = vQuadUV * activeUV / u_grid;
+    float lod = clamp(textureQueryLod(u_albedo, scaleUV).x, 0.0, max(0.0, log2(tileRes / 8.0)));
+    float inset = (activeUV < 1.0 ? 1.5 : 0.5) * exp2(ceil(lod)) / tileRes;
+    vec2 uvInTile = clamp(vQuadUV, inset, 1.0 - inset);
+    vec2 atlasUV = (tile + uvInTile) * activeUV / u_grid;
 
-    vec4 alb = texture(u_albedo, atlasUV);
+    vec4 alb = textureLod(u_albedo, atlasUV, lod);
     if (alb.a < 0.5) discard; // silhouette + leaf-gap cutout
 
     // Empty texels are transparent black in both atlases. Divide by coverage
     // before decoding material values so leaf edges acquire no background tint.
-    vec4 normalSample = clamp(texture(u_normal, atlasUV) / alb.a, 0.0, 1.0);
+    vec4 normalSample = clamp(textureLod(u_normal, atlasUV, lod) / alb.a, 0.0, 1.0);
     if (lodMasked()) discard;
     vec2 oct = normalSample.rg * 2.0 - 1.0;
     vec3 worldN = vec3(oct, 1.0 - abs(oct.x) - abs(oct.y));

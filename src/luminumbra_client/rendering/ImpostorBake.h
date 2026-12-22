@@ -24,7 +24,7 @@ class RenderPipeline; // for the loaded static-model texture array + per-part la
 
 struct ImpostorBakeResult {
     bool ok = false;
-    int atlas_size = 0;      // atlas side length in pixels (gridResolution * tileResolution)
+    int atlas_size = 0;      // image side length in pixels, including any clear padding
     float mean_coverage = 0; // mean fraction of non-background (tree) pixels across all tiles
     float min_coverage = 0;  // the emptiest tile's coverage (a sanity floor — 0 => a blank tile)
     std::string error;       // populated when ok == false

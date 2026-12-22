@@ -2447,6 +2447,9 @@ TEST(UiSmokeTest, GraphicsControlsUseOneBridgeAndShowSessionValuesAndFailures) {
     change("graphics_ui_blur", "half");
     EXPECT_EQ(state.Settings().overrides.size(), 8u);
     change("graphics_texture_pool_mib", "512");
+    EXPECT_FALSE(state.Display().effective.values.shared_tree_impostors);
+    change("graphics_shared_tree_impostors", "on");
+    EXPECT_TRUE(state.Display().effective.values.shared_tree_impostors);
     change("graphics_texture_overlay", "on");
     change("graphics_mip_debug", "on");
     EXPECT_EQ(state.Display().effective.values.texture_pool_mib, 512);

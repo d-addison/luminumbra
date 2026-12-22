@@ -389,6 +389,11 @@ target_compile_definitions(creature_continuation_test PRIVATE LUMINUMBRA_SOURCE_
 target_link_libraries(creature_continuation_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(creature_continuation_test)
 
+add_executable(biome_environment_test common/BiomeEnvironment_test.cpp)
+target_include_directories(biome_environment_test PRIVATE ../src)
+target_link_libraries(biome_environment_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(biome_environment_test)
+
 add_executable(common_tests
     ${_authority_profile_test_seam}
     ${MATERIAL_REGISTRY_TEST_SOURCES}
@@ -710,7 +715,8 @@ add_custom_command(
     DEPENDS "${kit_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
             "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
     VERBATIM)
-set(canopy_files "${kit_fixture_dir}/canopy/views.alpha")
+set(canopy_files "${kit_fixture_dir}/canopy/views.alpha"
+    "${kit_fixture_dir}/canopy/views-8.alpha" "${kit_fixture_dir}/canopy/views-12.alpha")
 foreach(role stem wood crown)
     foreach(level RANGE 0 2)
         list(APPEND canopy_files "${kit_fixture_dir}/canopy/${role}_${level}.lmesh")
@@ -777,6 +783,7 @@ target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf
 target_link_libraries(world_content_kit_test PRIVATE gtest luminumbra_client)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
+set_tests_properties(WorldContentKit PROPERTIES TIMEOUT 30)
 
 add_executable(surface_weather_test common/SurfaceWeather_test.cpp)
 target_include_directories(surface_weather_test PRIVATE ../src)
@@ -1115,6 +1122,12 @@ target_include_directories(clustered_lights_test PRIVATE ../src ../src/luminumbr
 target_link_libraries(clustered_lights_test PRIVATE gtest_main glm::glm)
 luminumbra_configure_first_party_target(clustered_lights_test)
 luminumbra_pin_fp_determinism(clustered_lights_test)
+
+add_executable(storm_lighting_test rendering/storm_lighting_test.cpp)
+target_include_directories(storm_lighting_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(storm_lighting_test PRIVATE gtest_main luminumbra_client_qa)
+luminumbra_configure_first_party_target(storm_lighting_test)
+luminumbra_pin_fp_determinism(storm_lighting_test)
 
 #  far-field impostors: the hemi-octahedral view<->tile mapping math (GL-free,
 # the shared source of truth for the atlas bake + the impostor shader).
@@ -2389,14 +2402,17 @@ luminumbra_configure_first_party_target(far_ladder_oracle_writer_fixture)
 
 if(WIN32)
     target_link_libraries(runtime_world_visual_validation_test PRIVATE opengl32)
+    target_link_libraries(storm_lighting_test PRIVATE opengl32)
     target_link_libraries(far_ladder_oracle_writer_fixture PRIVATE opengl32)
 elseif(APPLE)
     find_package(OpenGL REQUIRED)
     target_link_libraries(runtime_world_visual_validation_test PRIVATE ${OPENGL_LIBRARIES})
+    target_link_libraries(storm_lighting_test PRIVATE ${OPENGL_LIBRARIES})
     target_link_libraries(far_ladder_oracle_writer_fixture PRIVATE ${OPENGL_LIBRARIES})
 else()
     find_package(OpenGL REQUIRED)
     target_link_libraries(runtime_world_visual_validation_test PRIVATE OpenGL::GL)
+    target_link_libraries(storm_lighting_test PRIVATE OpenGL::GL)
     target_link_libraries(far_ladder_oracle_writer_fixture PRIVATE OpenGL::GL)
 endif()
 
@@ -3631,6 +3647,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     morph_asset_test
     client_body_kit_test
     game_assets_test
+    biome_environment_test
     common_tests
     creature_continuation_test
     net_sockets_transport_test
@@ -3654,6 +3671,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     diagnostic_bundle_test
     capture_feature_profile_test
     clustered_lights_test
+    storm_lighting_test
     temporal_sweep_test
     # the hemi-octa mapping test was built but never
     # registered — the atlas-bake/shader shared source of truth had zero
@@ -3838,7 +3856,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         # Keep every case in the required suite and give its measurement the CPU.
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES RUN_SERIAL TRUE)
-    elseif(_lum_gtest_target STREQUAL render_history_ownership_test)
+    elseif(_lum_gtest_target STREQUAL render_history_ownership_test OR
+           _lum_gtest_target STREQUAL biome_environment_test OR
+           _lum_gtest_target STREQUAL storm_lighting_test OR
+           _lum_gtest_target STREQUAL octa_impostor_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES TIMEOUT 30)
@@ -3863,6 +3884,12 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES LABELS "audio" TIMEOUT 30)
+    elseif(_lum_gtest_target STREQUAL canopy_render_test OR _lum_gtest_target STREQUAL ui_smoke_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            ${_lum_discovery_filter}
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES TIMEOUT 30 RESOURCE_LOCK luminumbra_gl_context
+                       ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0")
     elseif(_lum_gtest_target IN_LIST LUMINUMBRA_GL_GTEST_TARGETS)
         # GL tests read attached shader sources and inject link failures, which a
         # program binary cache hit skips, and must not write the user's cache

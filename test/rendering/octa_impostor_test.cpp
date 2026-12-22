@@ -6,6 +6,7 @@
 #include "luminumbra_client/rendering/ImpostorBake.h"
 #include "luminumbra_client/rendering/ImpostorBakePath.h"
 #include "luminumbra_client/rendering/OctaImpostor.h"
+#include "luminumbra_client/rendering/TreeAtlas.h"
 #include "luminumbra_client/rendering/TreeLod.h"
 
 #include <gtest/gtest.h>
@@ -48,6 +49,56 @@ std::vector<Vec3f> HemisphereSamples() {
         }
     }
     return out;
+}
+
+TEST(TreeAtlas, HardwareSelectsViewCountAndRangeIndependentlyOfPoolSize) {
+    using namespace Luminumbra::Rendering;
+    const auto floor = TreeAtlasFor(TexturePoolFor(6144 * kTextureMiB, 0, 4096));
+    const auto upper = TreeAtlasFor(TexturePoolFor(12288 * kTextureMiB, 0, 64));
+    EXPECT_EQ(floor.grid.gridResolution, 8);
+    EXPECT_EQ(floor.grid.tileResolution, 128);
+    EXPECT_EQ(floor.side, 1024u);
+    EXPECT_EQ(upper.grid.gridResolution, 12);
+    EXPECT_EQ(upper.grid.tileResolution, 170);
+    EXPECT_EQ(upper.side, 2048u);
+    EXPECT_LT(floor.range, upper.range);
+    EXPECT_EQ(OctaTileUp(OctaTileDirection(5, 5, upper.grid)).y, 1.f);
+    EXPECT_EQ(OctaTileUp(OctaTileDirection(0, 0, upper.grid)).y, 1.f);
+    EXPECT_TRUE(ValidTreeAtlasGrid(2048, 12));
+    EXPECT_FALSE(ValidTreeAtlasGrid(2047, 12));
+}
+
+TEST(TreeAtlas, PoolPressureTrimsEveryVariantAndRestoresFullDetail) {
+    using namespace Luminumbra::Rendering;
+    for (const auto capacity : {6144u, 12288u}) {
+        auto pool = TexturePoolFor(capacity * kTextureMiB, 0, 4096);
+        const auto bytes = pool.small_gpu ? 1398128u : 5592432u;
+        for (std::size_t count : {3u, 4u, 5u}) {
+            const auto plan = PlanTreeAtlases(pool, count, false);
+            EXPECT_EQ(plan.sets, count);
+            EXPECT_EQ(plan.bytes(), 2 * count * bytes);
+            EXPECT_EQ(plan.cap, (pool.small_gpu ? 512u : 1024u) * kTextureMiB);
+            const auto shared = PlanTreeAtlases(pool, count, true);
+            EXPECT_EQ(shared.sets, 1u);
+            EXPECT_EQ(shared.bytes(), 2 * bytes);
+        }
+        const auto full = PlanTreeAtlases(pool, 5, false);
+        pool.pinned = pool.budget * 9 / 10 - full.bytes() - 1;
+        EXPECT_EQ(PlanTreeAtlases(pool, 5, false).first, 0u);
+        ++pool.pinned;
+        EXPECT_EQ(PlanTreeAtlases(pool, 5, false).first, 1u);
+        pool.pinned = 0;
+        pool.budget = 64 * kTextureMiB;
+        const auto trimmed = PlanTreeAtlases(pool, 5, false);
+        EXPECT_LT(trimmed.cap, full.cap);
+        EXPECT_EQ(trimmed.sets, 5u);
+        EXPECT_EQ(trimmed.first, 1u);
+        EXPECT_LE(trimmed.bytes(), trimmed.cap);
+        pool.pinned = pool.budget;
+        EXPECT_EQ(PlanTreeAtlases(pool, 5, false).bytes(), 0u);
+        pool = TexturePoolFor(capacity * kTextureMiB, 0, 4096);
+        EXPECT_EQ(PlanTreeAtlases(pool, 5, false).bytes(), full.bytes());
+    }
 }
 
 TEST(OctaImpostor, EncodeStaysInUnitSquare) {

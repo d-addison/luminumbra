@@ -56,7 +56,7 @@ struct TreeLodConfig {
 };
 
 // Preserve all source leaf surfaces in each mesh LOD, reducing only the wooden
-// geometry. The 384-pixel atlas tiles replace the complete tree beyond 65 m.
+// geometry. The tier-selected atlas tiles replace the complete tree beyond 65 m.
 // These distances and actual pack triangle counts share the 16k-tree budget gate.
 inline TreeLodConfig AuthoredTreeLodConfig(bool impostors) {
     TreeLodConfig config;

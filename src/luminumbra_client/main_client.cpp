@@ -42,6 +42,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/RuntimeRoot.h"
 #include "app/RuntimeStateRecorder.h"
 #include "app/SessionExit.h"
+#include "app/StrikePresentation.h"
 #include "app/TraceEvents.h"
 #include "app/TraversalSoak.h"
 #include "app/WindowModeControls.h"
@@ -152,6 +153,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/ScentFieldRenderMirror.h" // one-way scent snapshot for the ground decal
 #include "rendering/Shader.h"
 #include "rendering/SnowCoverModel.h" // Render-only snow cover.
+#include "rendering/TreeAtlas.h"
 #include "rendering/TreeImpostorPolicy.h"
 #include "rendering/UploadBudget.h"
 #include "rendering/WeatherRenderBridge.h" // Live weather bridge.
@@ -1239,9 +1241,13 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                                           !g_app.capture.play_paths);
             glm::vec2 wind_xz(0.0f, 0.0f);
             if (auto* wind = gameSession->GetWindFieldSystem()) {
-                const Luminumbra::Vec2 w = wind->SampleWind(Luminumbra::Vec3(
-                    g_camera->Position.x, g_camera->Position.y, g_camera->Position.z));
-                wind_xz = glm::vec2(w.x, w.y);
+                const auto& position = g_camera->Position;
+                const auto biome = fol_ws->BiomeAtmosphereAt(position.x, position.z);
+                const auto* weather = gameSession->GetWeatherSystem();
+                const float storm = weather && biome.gust_scale != 1
+                                        ? weather->SampleAt(position).storm_intensity
+                                        : 0.f;
+                wind_xz = biome.wind(wind->SampleWind(position), storm);
             }
             foliage->set_wind(wind_xz);
             Luminumbra::Rendering::FoliageScatterContext fol_ctx{fol_ws};
@@ -2844,8 +2850,12 @@ int main(int argc, char* argv[]) {
     render_pipeline_owner = std::make_unique<Luminumbra::Rendering::RenderPipeline>();
     auto& renderPipeline = *render_pipeline_owner;
     renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);
+    const auto& gpu = g_app.hardwareInfo->recommendation;
     renderPipeline.set_texture_memory(inputs.dedicatedVideoMemoryBytes.value_or(0),
-                                      g_app.hardwareInfo.value().nvxMemoryInfoAdvertised);
+                                      g_app.hardwareInfo->nvxMemoryInfoAdvertised,
+                                      !gpu.matchedModel.empty() &&
+                                          gpu.reason.gpuCeiling ==
+                                              luminumbra::core::GraphicsPreset::Low);
     // Arm before any world render can advance the far renderer, including loading.
     std::unique_ptr<Measurement::FarBudgetMeasurement> budget_measurement;
     if (!g_app.capture.render_benchmark_path.empty())
@@ -3228,6 +3238,7 @@ int main(int argc, char* argv[]) {
     // common boundary for menu exits, world replacements and failed-entry drains.
     auto release_player_controller = [&]() {
         g_app.audio.Reset(audioManager.get());
+        renderPipeline.set_biome_atmosphere({});
         if (g_playerController) {
             ReleasePhotoModeAndHud(g_app, renderPipeline);
             g_playerController.reset();
@@ -3283,7 +3294,7 @@ int main(int argc, char* argv[]) {
         }
         if (Luminumbra::Rendering::TreeImpostorsRequested(
                 Luminumbra::Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS")) &&
-            !renderPipeline.tree_impostor_enabled() &&
+            !renderPipeline.tree_impostor_enabled() && !renderPipeline.tree_impostor_evicted() &&
             !renderPipeline.tree_impostor_coverage().refused())
             return "Required tree impostor baking failed. Check the client log for the renderer "
                    "error.";
@@ -5819,9 +5830,9 @@ int main(int argc, char* argv[]) {
         // branch.
         if (!g_app.capture.bake_impostor_path.empty() && !g_app.capture.bake_impostor_done) {
             g_app.capture.bake_impostor_done = true;
-            Luminumbra::Rendering::OctaImpostorGrid bakeGrid;
-            bakeGrid.gridResolution = 12;
-            bakeGrid.tileResolution = 384;
+            const auto bakeGrid =
+                Luminumbra::Rendering::TreeAtlasFor(renderPipeline.texture_pool_meter().config)
+                    .grid;
             const Luminumbra::Rendering::ImpostorBakeResult br =
                 Luminumbra::Rendering::BakeTreeImpostorAtlas(
                     g_app.capture.bake_impostor_path, root_dir.string(), renderPipeline, bakeGrid);
@@ -6919,6 +6930,9 @@ int main(int argc, char* argv[]) {
                             renderPipeline.set_season_tick(sim_tick);
                             renderPipeline.set_time_of_day_tick(sim_tick);
                         }
+                        const auto biome = gameSession->GetWorldSystem()->BiomeAtmosphereAt(
+                            g_camera->Position.x, g_camera->Position.z);
+                        renderPipeline.set_biome_atmosphere(biome);
                         // Sample live simulation weather at the camera and drive
                         // the atmosphere, world-space precipitation and cloud layer
                         // through the pure WeatherRenderBridge mapping. The
@@ -6930,10 +6944,12 @@ int main(int argc, char* argv[]) {
                                 const Luminumbra::Vec3 cam_pos(g_camera->Position.x,
                                                                g_camera->Position.y,
                                                                g_camera->Position.z);
-                                const auto wsample = live_weather->SampleAt(cam_pos);
+                                const auto wsample =
+                                    Luminumbra::Rendering::WeatherBridge::LocalSample(
+                                        live_weather->SampleAt(cam_pos), biome);
                                 const auto weather_state =
                                     Luminumbra::Rendering::WeatherBridge::BuildWeatherRenderState(
-                                        wsample, &live_weather->SurfaceState());
+                                        wsample, &live_weather->SurfaceState(), biome);
                                 renderPipeline.set_weather_state(weather_state);
                                 if (auto* particles = renderPipeline.particles()) {
                                     particles->set_precipitation(root_dir / "data/common/particles",
@@ -6945,7 +6961,7 @@ int main(int argc, char* argv[]) {
                                 }
                                 renderPipeline.set_cloud_state(
                                     Luminumbra::Rendering::WeatherBridge::BuildCloudRenderState(
-                                        wsample, sim_tick));
+                                        wsample, sim_tick, glm::vec3(0, -1, 0), biome));
                                 // Consume the simulation StrikeSchedule in live play. Camera
                                 // weather and distance gate bolts, flashes and thunder. Visible
                                 // strikes use the camera view-projection and distance attenuation.
@@ -6955,41 +6971,19 @@ int main(int argc, char* argv[]) {
                                     .category = wsample.category,
                                     .precip_intensity = wsample.precip_intensity,
                                     .storm_intensity = wsample.storm_intensity};
-                                // Strikes consumed on the same frame share one bolt state. Every
-                                // visible strike flashes and queues thunder; bolt geometry is
-                                // built only for the strongest strikes that fit the point budget.
-                                struct ConsumedStrike {
-                                    const Luminumbra::Systems::StrikeEvent* event;
-                                    float ground_y;
-                                };
-                                std::vector<ConsumedStrike> consumed;
-                                std::vector<float> pulses;
-                                // Parallel entries are bounded by LiveStrikeTracker::kCapacity.
-                                std::vector<float> ground_flashes;
                                 auto* lws = gameSession->GetWorldSystem();
-                                for (const auto& strike : live_weather->StrikeSchedule()) {
-                                    if (!g_app.weather.consumedStrikes.TryConsume(strike)) {
-                                        continue;
-                                    }
-                                    const float gy = lws ? lws->GetTerrainHeightAt(strike.world_x,
-                                                                                   strike.world_z)
-                                                         : 0.0f;
-                                    const glm::vec3 ground(strike.world_x, gy, strike.world_z);
-                                    const float dist = glm::length(ground - g_camera->Position);
-                                    const auto view = Luminumbra::Rendering::EvaluateLiveStrike(
-                                        dist, strike.magnitude, camera_weather);
-                                    if (!view.visible) {
-                                        continue;
-                                    }
-                                    pulses.push_back(view.pulse);
-                                    ground_flashes.push_back(view.ground_flash);
-                                    consumed.push_back({&strike, gy});
-                                    //  hook: queue the physically-delayed thunder cue.
-                                    g_app.audio.pendingThunder.push_back({strike.strike_tick,
-                                                                          glfwGetTime(),
-                                                                          dist,
-                                                                          strike.magnitude});
-                                }
+                                const auto terrain = [lws](float x, float z) {
+                                    return lws ? lws->GetTerrainHeightAt(x, z) : 0.0f;
+                                };
+                                const auto [consumed, pulses, ground_flashes] =
+                                    Luminumbra::Client::App::ConsumeStrikeSchedule(
+                                        live_weather->StrikeSchedule(),
+                                        g_app.weather.consumedStrikes,
+                                        camera_weather,
+                                        g_camera->Position,
+                                        terrain,
+                                        observedFrame,
+                                        g_app.audio.pendingThunder);
                                 std::vector<Luminumbra::Rendering::ProjectedLiveStrike>
                                     frame_strikes;
                                 glm::vec2 ground_ndc{0.0f};
@@ -7022,15 +7016,8 @@ int main(int argc, char* argv[]) {
                                         return ndc;
                                     };
                                     const auto project_strike = [&](std::size_t index) {
-                                        const auto& strike = *consumed[index].event;
-                                        const float gy = consumed[index].ground_y;
                                         const auto bolt = Luminumbra::Rendering::BuildLightningBolt(
-                                            strike.world_x,
-                                            gy,
-                                            strike.world_z,
-                                            strike.magnitude,
-                                            (static_cast<std::uint64_t>(strike.storm_salt) << 32) ^
-                                                strike.strike_tick);
+                                            consumed[index]);
                                         return Luminumbra::Rendering::ProjectLightningBolt(
                                             bolt, vp, pulses[index]);
                                     };
@@ -7068,8 +7055,9 @@ int main(int argc, char* argv[]) {
                                                 selected.begin(), selected.end(), index)) {
                                             frame_strikes.push_back(project_strike(index));
                                         } else {
-                                            const auto& flash = *consumed[index].event;
+                                            const auto& flash = consumed[index].event;
                                             auto& flash_only = frame_strikes.emplace_back();
+                                            flash_only.source = consumed[index];
                                             flash_only.pulse = pulses[index];
                                             flash_only.strike_ndc =
                                                 project(vp * glm::vec4(flash.world_x,
@@ -7083,7 +7071,7 @@ int main(int argc, char* argv[]) {
                                         if (ground_flashes[index] <= ground_flash) {
                                             continue;
                                         }
-                                        const auto& strike = *consumed[index].event;
+                                        const auto& strike = consumed[index].event;
                                         const glm::vec4 clip =
                                             vp * glm::vec4(strike.world_x,
                                                            consumed[index].ground_y,
@@ -7147,7 +7135,9 @@ int main(int argc, char* argv[]) {
                                 if (const auto* world = gameSession->GetWorldSystem())
                                     ground_sample.y =
                                         world->GetTerrainHeightAt(ground_sample.x, ground_sample.z);
-                                const auto ssample = snow_weather->SampleAt(ground_sample);
+                                const auto ssample =
+                                    Luminumbra::Rendering::WeatherBridge::LocalSample(
+                                        snow_weather->SampleAt(ground_sample), biome);
                                 const float snowing =
                                     (ssample.category == Luminumbra::Systems::WeatherCategory::Snow)
                                         ? ssample.precip_intensity

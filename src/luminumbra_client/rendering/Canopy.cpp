@@ -86,9 +86,14 @@ Canopy Canopy::Compile(std::string_view document,
             tree.variationSounds.push_back(donor(member.part));
     }
     const auto& atlas = data.at("atlas");
-    Require(atlas.size() == 5 && atlas.at("grid").is_number_unsigned() && atlas.at("grid") >= 2 &&
-                atlas.at("grid") <= kImpostorMaxGrid && atlas.at("tile_px").is_number_unsigned() &&
-                atlas.at("tile_px") > 0 &&
+    const bool capped = atlas.contains("max_distance_m");
+    if (capped) {
+        tree.impostorRange = Number(atlas.at("max_distance_m"));
+        Require(tree.impostorRange > 0, "impostor range");
+    }
+    Require(atlas.size() == (capped ? 6u : 5u) && atlas.at("grid").is_number_unsigned() &&
+                atlas.at("grid") >= 2 && atlas.at("grid") <= kImpostorMaxGrid &&
+                atlas.at("tile_px").is_number_unsigned() && atlas.at("tile_px") > 0 &&
                 atlas.at("tile_px") <= kImpostorMaxAtlasSide / atlas.at("grid").get<int>(),
             "grid");
     tree.grid = {atlas.at("grid").get<int>(), atlas.at("tile_px").get<int>()};
@@ -164,7 +169,8 @@ Canopy Canopy::Compile(std::string_view document,
         for (int i = 0; i < tree.grid.gridResolution; ++i) {
             const auto d = OctaTileDirection(i, j, tree.grid);
             const glm::vec3 view(d.x, d.y, d.z);
-            const glm::vec3 axis = std::abs(d.y) > .99f ? glm::vec3(0, 0, 1) : glm::vec3(0, 1, 0);
+            const auto basis = OctaTileUp(d);
+            const glm::vec3 axis(basis.x, basis.y, basis.z);
             const auto right = glm::normalize(glm::cross(axis, view));
             const auto up = glm::cross(view, right);
             for (const auto& mesh : tree.meshes.front()) {

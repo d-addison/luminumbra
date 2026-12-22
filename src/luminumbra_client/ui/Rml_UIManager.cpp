@@ -1741,6 +1741,8 @@ void RmlUiManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
     };
     SetControlValue(document->GetElementById("graphics_texture_pool_mib"),
                     std::to_string(values.texture_pool_mib));
+    SetControlValue(document->GetElementById("graphics_shared_tree_impostors"),
+                    values.shared_tree_impostors ? "on" : "off");
     SetControlValue(document->GetElementById("graphics_texture_overlay"),
                     values.texture_overlay ? "on" : "off");
     SetControlValue(document->GetElementById("graphics_mip_debug"),
@@ -1902,7 +1904,8 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
                 if (edit.key == "ui_blur") {
                     edit.value = text;
                 } else if (edit.key == "grass_enabled" || edit.key == "terrain_near_refinement" ||
-                           edit.key == "texture_overlay" || edit.key == "mip_debug") {
+                           edit.key == "texture_overlay" || edit.key == "mip_debug" ||
+                           edit.key == "shared_tree_impostors") {
                     if (text != "on" && text != "off")
                         return;
                     edit.value = text == "on";

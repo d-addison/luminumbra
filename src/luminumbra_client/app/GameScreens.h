@@ -56,6 +56,7 @@ inline std::vector<UI::Parameter> SettingsParameters() {
                  "Texture pool (MiB)",
                  "0",
                  {"0", "64", "128", "256", "512", "1024", "2048", "4096", "8192", "16384"}),
+          {"graphics_shared_tree_impostors", "Share tree impostors per species", false},
           {"graphics_texture_overlay", "Texture VRAM overlay", false},
           {"graphics_mip_debug", "Mip debug view", false},
           {"graphics_grass_density", "Grass density", 1.6, 0.1, 2, 0.01, "x"},

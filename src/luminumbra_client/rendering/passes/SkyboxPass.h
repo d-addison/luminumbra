@@ -95,6 +95,7 @@ private:
         unsigned int sky_lut, transmittance;
         glm::vec2 scroll;
         float coverage, variation, plane_height, shadow;
+        glm::vec3 biome_tint;
         bool operator==(const DomeKey&) const = default;
     };
     std::optional<DomeKey> m_dome;
