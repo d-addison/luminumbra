@@ -24,6 +24,8 @@ See [world format compatibility](engine-guide.md).
 
 ## Start here
 
+- The [1.0 compatibility charter](v1-compatibility-charter.md) covers Windows and
+  Linux packages, verified manual updates, save locations and uninstall behavior.
 - [Engine/framework guide](engine-guide.md) explains the runtime lifecycle,
   fixed-tick simulation, world streaming, rendering, server host, and supported
   extension paths.

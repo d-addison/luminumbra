@@ -1672,6 +1672,19 @@ int main(int argc, char* argv[]) {
     try {
         path_options = ParseRuntimePathOptions(argc, argv);
         root_dir = ResolveRuntimeRoot(argc > 0 ? argv[0] : nullptr, path_options.runtime_root);
+#if defined(LUMINUMBRA_PACKAGED_RUNTIME)
+        using luminumbra::core::SystemConfig;
+        if (path_options.save_root.empty())
+            path_options.save_root = SystemConfig::DefaultUserSaveRoot();
+        if (path_options.save_root.empty()) {
+            LUMINUMBRA_CORE_ERROR("No user data directory. Supply an absolute --save-root.");
+            return 2;
+        }
+        if (!Luminumbra::Filesystem::IsAbsolutePath(SystemConfig::DefaultUserOverlayPath())) {
+            LUMINUMBRA_CORE_ERROR("No absolute user configuration directory.");
+            return 2;
+        }
+#endif
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_ERROR("{}", error.what());
         return 2;

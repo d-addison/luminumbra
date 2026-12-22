@@ -521,7 +521,7 @@ class PackageTests(unittest.TestCase):
 
     def test_forbidden_rules_and_portable_separators(self):
         paths = ["references", "references/x", "pkg/references", "pkg/references/x"]
-        for rule in (".banso", "assets/audio", "res/audio", "vendor/steamworks"):
+        for rule in (".banso", "assets/audio", "res/audio", "vendor/steamworks", "worlds/saves"):
             for prefix in ("", "pkg/", "pkg/nested/"):
                 paths.extend((prefix + rule, prefix + rule + "/x"))
         for suffix in ("aac", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma"):
