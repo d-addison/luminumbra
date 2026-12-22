@@ -1,14 +1,14 @@
-#include "../FarDraw.h"
-#include "../../DiagnosticDrawTable.h"
-#include "../../FarWorldSelection.h"
-#include "../../GBufferTargets.h"
-#include "../../PerfLeverEnvironment.h"
-#include "../../passes/PassGlHelpers.h"
-#include "../Program.h"
+#include "rendering/rhi/FarDraw.h"
 #include "FarTilePool.h"
 #include "FarVolumeGlBackend.h"
 #include "LegacyResources.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/DiagnosticDrawTable.h"
+#include "rendering/FarWorldSelection.h"
+#include "rendering/GBufferTargets.h"
+#include "rendering/PerfLeverEnvironment.h"
+#include "rendering/passes/PassGlHelpers.h"
+#include "rendering/rhi/Program.h"
 #include <cmath>
 
 #include <glad/glad.h>
@@ -168,23 +168,24 @@ bool FarVolumeGlDriver::AppendFarDrawRecord(const FarVolumePoolSlot& slot,
                                             std::int32_t index_count,
                                             std::uint32_t& record_index) noexcept {
     if (!FarDrawRecordsAvailable() || record_pass_bound_ || !pool_->staging ||
-        pool_->staged_count == kFarDrawRecordCapacity || !ValidPoolSlot(slot, index_count) ||
-        slot.vertex_offset / sizeof(std::uint32_t) > std::numeric_limits<std::uint32_t>::max() ||
-        slot.index_offset / sizeof(std::uint32_t) > std::numeric_limits<std::uint32_t>::max()) {
+        pool_->staged_count >= kFarDrawRecordCapacity) {
         return false;
     }
+    const auto index = static_cast<std::uint32_t>(pool_->staged_count);
+    TilePool::DrawElementsIndirectCommand command;
+    if (!pool_->geometry.BuildCommand(slot, index_count, index, command))
+        return false;
     const FarDrawRecord record{
         .relative_origin = values.relative_origin,
         .arrival_eligible = values.arrival_eligible,
         .world_origin = values.world_origin,
         .vertex_word_base = static_cast<std::uint32_t>(slot.vertex_offset / sizeof(std::uint32_t)),
         .origin_chunk = values.origin_chunk,
-        .index_base = static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
+        .index_base = command.first_index,
         .origin_remainder = values.origin_remainder,
         .reserved = 0,
         .child_local_y_spans = values.child_local_y_spans,
         .tier_values = values.tier_values};
-    const auto index = static_cast<std::uint32_t>(pool_->staged_count);
     // Compare exact std430 bytes (including signed zero). Camera motion can
     // change every origin while the ordered index ranges stay identical.
     if (index >= pool_->resident_records ||
@@ -192,16 +193,9 @@ bool FarVolumeGlDriver::AppendFarDrawRecord(const FarVolumePoolSlot& slot,
         pool_->resident_records = std::min(pool_->resident_records, pool_->staged_count);
         pool_->records[index] = record;
     }
-    auto& command = pool_->commands[index];
-    const auto count = static_cast<std::uint32_t>(index_count);
-    if (index >= pool_->resident_commands || command.count != count ||
-        command.first_index != record.index_base || command.base_vertex != slot.base_vertex) {
+    if (index >= pool_->resident_commands || pool_->commands[index] != command) {
         pool_->resident_commands = std::min(pool_->resident_commands, pool_->staged_count);
-        command = {.count = count,
-                   .instance_count = 1,
-                   .first_index = record.index_base,
-                   .base_vertex = slot.base_vertex,
-                   .base_instance = index};
+        pool_->commands[index] = command;
     }
     ++pool_->staged_count;
     pool_->command_count = pool_->staged_count;
@@ -218,25 +212,25 @@ bool FarVolumeGlDriver::UploadFarDrawRecords() noexcept {
     }
     pool_->uploaded_count = 0;
     pool_->uploaded_commands = 0;
-    if (HasError()) {
+    // Reusing an unchanged prefix issues no GL calls. The batch still checks
+    // binding errors once immediately before submitting its indirect commands.
+    const bool records_dirty = pool_->staged_count > pool_->resident_records;
+    const bool commands_dirty = pool_->command_count > pool_->resident_commands;
+    if ((records_dirty || commands_dirty) && HasError())
         return false;
-    }
-    if (pool_->staged_count > pool_->resident_records) {
+    if (records_dirty) {
         glNamedBufferSubData(pool_->record_buffer,
                              0,
                              static_cast<GLsizeiptr>(pool_->staged_count * sizeof(FarDrawRecord)),
                              pool_->records.data());
     }
-    if (pool_->command_count > pool_->resident_commands) {
-        glNamedBufferSubData(pool_->command_buffer,
-                             0,
-                             static_cast<GLsizeiptr>(pool_->command_count *
-                                                     sizeof(TilePool::DrawElementsIndirectCommand)),
-                             pool_->commands.data());
+    if (commands_dirty) {
+        const auto bytes = pool_->command_count * sizeof(TilePool::DrawElementsIndirectCommand);
+        glNamedBufferSubData(
+            pool_->command_buffer, 0, static_cast<GLsizeiptr>(bytes), pool_->commands.data());
     }
-    if (HasError()) {
+    if ((records_dirty || commands_dirty) && HasError())
         return false;
-    }
     pool_->resident_records = pool_->staged_count;
     pool_->resident_commands = pool_->command_count;
     pool_->uploaded_count = pool_->staged_count;
@@ -313,17 +307,7 @@ bool FarVolumeGlDriver::DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,
 
 bool FarVolumeGlDriver::ValidPoolSlot(const FarVolumePoolSlot& slot,
                                       std::int32_t index_count) const noexcept {
-    if (!pool_ || !slot.valid() || index_count <= 0 ||
-        static_cast<std::uint64_t>(index_count) > slot.index_bytes / sizeof(std::uint32_t) ||
-        slot.vertex_offset > pool_->vertices.capacity_bytes() ||
-        slot.vertex_bytes > pool_->vertices.capacity_bytes() - slot.vertex_offset ||
-        slot.index_offset > pool_->indices.capacity_bytes() ||
-        slot.index_bytes > pool_->indices.capacity_bytes() - slot.index_offset ||
-        slot.vertex_offset % pool_->vertex_granule != 0 ||
-        slot.index_offset % pool_->index_granule != 0 || slot.base_vertex < 0)
-        return false;
-    return static_cast<std::uint64_t>(slot.base_vertex) ==
-           slot.vertex_offset / sizeof(FarTileVertex);
+    return pool_ && pool_->geometry.Valid(slot, index_count);
 }
 bool FarVolumeGlDriver::BindLiveOwnership(std::span<const FarWorldLiveCell> cells) noexcept {
     if (!ValidContext() || ownership_bound_ || cells.size() > kFarWorldLiveCellLimit ||
@@ -366,8 +350,6 @@ bool FarVolumeGlDriver::BindLiveOwnership(std::span<const FarWorldLiveCell> cell
     glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, 7, &size);
     saved_ssbo_start_ = static_cast<std::int64_t>(start);
     saved_ssbo_size_ = static_cast<std::int64_t>(size);
-    if (HasError())
-        return false;
     saved_clip_enabled_ = glIsEnabled(GL_CLIP_DISTANCE0) == GL_TRUE;
     saved_depth_enabled_ = glIsEnabled(GL_DEPTH_TEST) == GL_TRUE;
     GLboolean depth_mask = GL_FALSE;
@@ -868,12 +850,12 @@ bool FarParameters::Prepare(const FarWorldDrawCommand& command) noexcept {
     }
     glProgramUniform1i(program, arrival_, command.arrival_eligible ? 1 : 0);
     // Flatten without relying on padding between nested std::array objects.
-    GLfloat spans[8]{};
+    std::array<GLfloat, 8> spans{};
     for (std::size_t i = 0; i < command.child_local_y_spans.size(); ++i) {
         spans[2 * i] = command.child_local_y_spans[i][0];
         spans[2 * i + 1] = command.child_local_y_spans[i][1];
     }
-    glProgramUniform2fv(program, children_, 4, spans);
+    glProgramUniform2fv(program, children_, 4, spans.data());
     glProgramUniform3iv(program, chunk_, 1, command.origin_chunk.data());
     glProgramUniform3fv(program, remainder_, 1, command.origin_remainder.data());
     glProgramUniform3fv(program, relative_, 1, command.relative_origin.data());
