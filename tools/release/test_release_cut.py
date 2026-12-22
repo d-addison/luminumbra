@@ -2512,5 +2512,90 @@ esac
         self.assertIn('"tools/release/release_cut.py"', source.split("CI_ENTRYPOINTS =", 1)[1])
 
 
+
+class WeeklyAutomatedReleaseTests(unittest.TestCase):
+    def test_weekly_rc_promotes_devel_and_cuts_main_rc_with_open_issues(self):
+        open_milestone = [{
+            "title": "v0.3.4 — Distant-world verification and hardening",
+            "state": "open",
+            "open_issues": 14,
+            "closed_issues": 260,
+        }]
+        devel_gates = {
+            "commit": HEAD,
+            "results": {
+                "release-gates": "pass",
+                "windows-self-hosted": "pass",
+                "windows-hosted": "pass",
+            },
+        }
+        # Without weekly_rc, open issues refuse promotion (red-before control).
+        regular = cut.decide(
+            "0.3.4-dev", "devel", HEAD, open_milestone, devel_gates, {},
+            main_version_text="0.3.3", branches=[], open_prs=[], devel_in_main=False,
+        )
+        self.assertEqual(regular.action, "NOOP")
+        self.assertIn("14 open issues", regular.reason)
+
+        # With weekly_rc=True, devel promotes to main as 0.3.4-rc.1.
+        weekly_promote = cut.decide(
+            "0.3.4-dev", "devel", HEAD, open_milestone, devel_gates, {},
+            main_version_text="0.3.3", branches=[], open_prs=[], devel_in_main=False,
+            weekly_rc=True,
+        )
+        self.assertEqual(weekly_promote.action, "PROMOTE")
+        self.assertEqual(weekly_promote.version, "0.3.4-rc.1")
+        self.assertEqual(weekly_promote.branch, "release/v0.3.4-rc.1")
+
+        # Noop when devel has no new commits since last weekly promotion.
+        weekly_noop = cut.decide(
+            "0.3.4-dev", "devel", HEAD, open_milestone, devel_gates, {},
+            main_version_text="0.3.4-rc.1", branches=[], open_prs=[], devel_in_main=True,
+            weekly_rc=True,
+        )
+        self.assertEqual(weekly_noop.action, "NOOP")
+
+        # On main with 0.3.4-rc.1, weekly_rc=True cuts v0.3.4-rc.1 when required gates pass.
+        main_gates = {
+            "commit": HEAD,
+            "results": {
+                "release-gates": "pass",
+                "native-evidence": "pass",
+                "windows-hosted": "pass",
+            },
+        }
+        weekly_cut = cut.decide(
+            "0.3.4-rc.1", "main", HEAD, open_milestone, main_gates, {},
+            weekly_rc=True,
+        )
+        self.assertEqual(weekly_cut.action, "CUT-RC")
+        self.assertEqual(weekly_cut.tag, "v0.3.4-rc.1")
+
+        # Finalization STILL strictly requires open_issues == 0 even when weekly_rc=True.
+        weekly_finalize = cut.decide(
+            "0.3.4-rc.1", "main", HEAD, open_milestone, main_gates, {"v0.3.4-rc.1": HEAD},
+            branches=[], open_prs=[], devel_in_main=True,
+            releases=[{"tagName": "v0.3.4-rc.1", "isDraft": False}],
+            devel_version_text="0.3.4-dev",
+            weekly_rc=True,
+        )
+        self.assertEqual(weekly_finalize.action, "NOOP")
+        self.assertIn("14 open issues", weekly_finalize.reason)
+
+        weekly_final_cut = cut.decide(
+            "0.3.4", "main", HEAD, open_milestone, main_gates, {},
+            weekly_rc=True,
+        )
+        self.assertEqual(weekly_final_cut.action, "NOOP")
+        self.assertIn("14 open issues", weekly_final_cut.reason)
+
+    def test_release_cut_workflow_wires_weekly_tuesday_schedule(self):
+        wf = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+        self.assertIn('cron: "0 17 * * 2"', wf)
+        self.assertIn('cron: "0 19 * * 2"', wf)
+        self.assertIn("weekly_rc:", wf)
+        self.assertIn("--weekly-rc", wf)
+
+
 if __name__ == "__main__":
     unittest.main()
