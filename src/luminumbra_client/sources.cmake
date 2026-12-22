@@ -310,6 +310,7 @@ list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/Temporal
 if(NOT TARGET luminumbra_hybrid_lighting)
     add_library(luminumbra_hybrid_lighting OBJECT
         ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/DlssRayReconstruction.cpp
         ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/AccelerationStructure.cpp
         ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtShadows.cpp
         ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtReflections.cpp)
