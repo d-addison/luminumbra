@@ -104,7 +104,9 @@ The requirements follow SPDX 2.3
 
 ## Publication gate record
 
-The release sequence is: six pre-publication gates in order, draft release
+The release sequence starts with six pre-publication gates plus the
+[server determinism gate](../../docs/v1-release-candidate-process.md) for
+`1.x` candidates and finals. The remaining steps are draft release
 creation and any enabled uploads, publication, then independent download
 verification after publication. Manual tag pushes require owner review of the
 gate record's referenced evidence and manual publication. Automatic cuts use
@@ -132,13 +134,18 @@ publication**; replace each status and evidence only after that gate succeeds:
 }
 ```
 
-These IDs follow the pre-publication requirements in the
+For `1.x`, append `cross-platform-determinism` after the six entries above.
+Use the same pending shape in templates. A completed entry carries the
+four checked bundles in its `evidence` array. The records workflow captures
+and compares them before assembly and attests them with the record.
+
+The six common IDs follow the pre-publication requirements in the
 [acceptance tag gate](../../docs/v0.3-acceptance.md#remaining-release-gates-and-limits).
 Evidence must identify the results and coverage for the qualified revision, including
 the applicable native/manual results, the unchanged 120-second UCRT64 guard,
 server-load qualification, both performance gates,
 and the automated native Windows client/save/reload smoke. Set each
-status to exactly `passed`. Every gate, including each native gate, requires an
+status to exactly `passed`. Each of these six gates requires an
 evidence string of exactly two whitespace-separated fields: the full
 `qualified_commit` SHA and a concrete record URL. The SHA comparison ignores
 hex case. Supported URLs are:
@@ -799,8 +806,9 @@ The frame count, sampling, world choice, 120-second readiness timeout and
 | `server-load-qualification` | Successful `performance.yml` dispatch with `qualification_capture=true`, matching `expected_sha`, and successful qualification-capture job. |
 | `paired-performance-gates` | Successful `performance.yml` push run on main at the qualified commit. |
 | `owner-native-windows-smoke` | This run's successful called `native-smoke.yml` job, with output `result=pass` and a validated `luminumbra.smoke.v2` record committed as `smoke.json`. |
+| `cross-platform-determinism` | For `1.x`, matching records from the Windows MSVC and UCRT64 builds and Linux GCC and Clang builds at the qualified commit. |
 
-The workflow reports all six gates in its summary. A missing or failing smoke
+Assembly reports the required gates in its summary. A missing or failing smoke
 record, failed reusable job or output other than `pass` prevents gate 6 evidence
 and record creation. Gate evidence names the qualified commit and this Actions
 run, which contains the called native-smoke job. The 120-second UCRT64

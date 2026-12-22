@@ -821,10 +821,12 @@ luminumbra_configure_first_party_target(kit_browser_test)
 add_test(NAME KitBrowserFixture COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/kit_browser.py"
     "${_browser_fixture}" "$<TARGET_FILE:asset_processor>")
-set_tests_properties(KitBrowserFixture PROPERTIES FIXTURES_SETUP kit_browser)
+set_tests_properties(KitBrowserFixture PROPERTIES FIXTURES_SETUP kit_browser
+    LABELS "assets;tools" TIMEOUT 30)
 add_test(NAME KitBrowserModel COMMAND kit_browser_test --gtest_filter=KitBrowser.*)
 add_test(NAME ClusterLod COMMAND kit_browser_test --gtest_filter=ClusterLod.*)
-set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser)
+set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser
+    LABELS "assets;rendering" TIMEOUT 30)
 if(UNIX AND NOT APPLE)
     find_program(KIT_BROWSER_XVFB_RUN xvfb-run)
     if(KIT_BROWSER_XVFB_RUN)
@@ -833,6 +835,7 @@ if(UNIX AND NOT APPLE)
             -s "-screen 0 640x480x24 -noreset"
             "$<TARGET_FILE:kit_browser_test>" --gtest_filter=KitBrowserCapture.*)
         set_tests_properties(KitBrowserCapture PROPERTIES FIXTURES_REQUIRED kit_browser
+            LABELS "rendering;software-gl" TIMEOUT 30
             ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe;LP_NUM_THREADS=2"
             RESOURCE_LOCK luminumbra_gl_context)
     endif()
@@ -992,15 +995,14 @@ target_include_directories(raster_reflections_test PRIVATE ../src ../src/luminum
 target_link_libraries(raster_reflections_test PRIVATE gtest_main glm::glm)
 luminumbra_configure_first_party_target(raster_reflections_test)
 
-# Shared CPU reference and ghosting metrics for GL-free and software-GL motion tests.
-add_library(motion_history_test_support STATIC
+# Render-owned history and reconstruction contracts need no client or graphics device.
+add_library(motion_fixture_support STATIC
     ../src/luminumbra_client/rendering/MotionFixtures.cpp
     ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
-target_include_directories(motion_history_test_support PUBLIC ../src)
-target_link_libraries(motion_history_test_support PUBLIC glm::glm)
-luminumbra_configure_first_party_target(motion_history_test_support)
+target_include_directories(motion_fixture_support PUBLIC ../src)
+target_link_libraries(motion_fixture_support PUBLIC glm::glm)
+luminumbra_configure_first_party_target(motion_fixture_support)
 
-# Render-owned history and reconstruction contracts need no client or graphics device.
 add_executable(motion_history_test
     support/AllocationScope.cpp
     rendering/render_history_test.cpp
@@ -1011,7 +1013,7 @@ add_executable(motion_history_test
     rendering/water_motion_test.cpp)
 target_include_directories(motion_history_test PRIVATE ../src)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json asset_import_test_support motion_history_test_support)
+target_link_libraries(motion_history_test PRIVATE gtest_main motion_fixture_support glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(motion_history_test)
 add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
@@ -1019,6 +1021,7 @@ add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_motion_thresholds.py")
 add_test(NAME TransparencyMotionPlan COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_transparency_motion_plan.py")
+set_tests_properties(TransparencyMotionPlan PROPERTIES TIMEOUT 30)
 add_test(NAME FoliageMotionWiring COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_foliage_motion_wiring.py")
 set_tests_properties(FoliageMotionWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
@@ -1048,7 +1051,7 @@ target_include_directories(particle_motion_test PRIVATE
 target_link_libraries(particle_motion_test PRIVATE
     gtest_main
     luminumbra_client
-    motion_history_test_support
+    motion_fixture_support
     nlohmann_json::nlohmann_json
     glfw
     glad)
@@ -1665,6 +1668,26 @@ else()
     target_link_libraries(decal_box_gl_test PRIVATE OpenGL::GL)
 endif()
 
+add_executable(glass_motion_test rendering/glass_motion_test.cpp)
+target_compile_definitions(glass_motion_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(glass_motion_test PRIVATE ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(glass_motion_test PRIVATE gtest_main luminumbra_client motion_fixture_support)
+if(WIN32)
+    target_link_libraries(glass_motion_test PRIVATE opengl32)
+elseif(APPLE)
+    target_link_libraries(glass_motion_test PRIVATE ${OPENGL_LIBRARIES})
+else()
+    target_link_libraries(glass_motion_test PRIVATE OpenGL::GL)
+endif()
+luminumbra_configure_first_party_target(glass_motion_test)
+add_test(NAME glass-over-moving-object COMMAND glass_motion_test
+    --gtest_filter=GlassMotion.GlassOverMovingObject)
+add_test(NAME glass-history-rejection COMMAND glass_motion_test
+    --gtest_filter=GlassMotion.StableWeightAndRejectionAtOpaqueDepthEdges)
+set_tests_properties(glass-over-moving-object glass-history-rejection PROPERTIES TIMEOUT 30
+    RESOURCE_LOCK luminumbra_gl_context
+    ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0;LIBGL_ALWAYS_SOFTWARE=1")
+
 # the pilot-pass seam contract — DebugView + GroundDecal
 # execute(RenderContext&) active paths against a real hidden GL context (both are
 # default-OFF, so a headless flip is vacuous — this is the non-vacuous proof).
@@ -1731,7 +1754,7 @@ target_include_directories(pass_context_test PRIVATE
 target_link_libraries(pass_context_test PRIVATE
     gtest_main
     luminumbra_client
-    motion_history_test_support
+    motion_fixture_support
     nlohmann_json::nlohmann_json
 )
 

@@ -90,6 +90,32 @@ struct LeverTimestamps {
     static void destroy(const std::uint32_t*, std::size_t) {}
 };
 
+TEST(PerfLeverTiming, RecordsTheGlAdapterAndSoftwareClassification) {
+    using Luminumbra::Client::ScenarioHarness::PerfLeverTimingHeader;
+    luminumbra::core::GraphicsHardwareInputs inputs;
+    inputs.vendor = "AMD";
+    inputs.renderer = "AMD Radeon RX 6800 XT (radeonsi, LLVM 18.1.8)";
+    inputs.version = "4.6 Mesa";
+    const auto header = PerfLeverTimingHeader(inputs);
+    const nlohmann::json expected{{"vendor", inputs.vendor},
+                                  {"renderer", inputs.renderer},
+                                  {"version", inputs.version},
+                                  {"software", false}};
+    EXPECT_EQ(header.at("schema"), "luminumbra.perf_lever_timing.v1");
+    EXPECT_EQ(header.at("gl_renderer"), expected);
+
+    inputs.vendor = "Mesa";
+    constexpr auto software =
+        std::to_array<const char*>({"llvmpipe (LLVM 18.1)", "D3D12 (AMD Radeon RX 6800 XT)"});
+    for (const auto* renderer : software) {
+        inputs.renderer = renderer;
+        const auto fixture = PerfLeverTimingHeader(inputs);
+        EXPECT_EQ(fixture.at("gl_renderer").at("software"), true) << renderer;
+    }
+    inputs.version.clear();
+    EXPECT_THROW(PerfLeverTimingHeader(inputs), std::runtime_error);
+}
+
 TEST(PerfLeverTiming, ReplaysIdenticalPathAndResolvesEachPassInItsOwnArm) {
     using namespace Luminumbra::Client::ScenarioHarness;
     using namespace Luminumbra::Rendering;
@@ -157,6 +183,10 @@ TEST(PerfLeverTiming, StartsOneFreshWorldAndRefusesCompetingDrivers) {
     EXPECT_TRUE(config.auto_enter_world);
     EXPECT_TRUE(config.no_ui);
     EXPECT_EQ(config.world_preset, "flat_lands");
+    EXPECT_EQ(config.software_renderer_refusal({}), "perf_lever_timing");
+    const auto fixture =
+        Parse({"client", "--scenario", "perf_lever_timing", "--allow-software-renderer"});
+    EXPECT_TRUE(fixture.software_renderer_refusal({}).empty());
     for (const auto option : {"--load-world=existing",
                               "--world-preset=archipelago",
                               "--preset-json=custom.json",

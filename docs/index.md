@@ -22,6 +22,7 @@ publication order remains a deterministic function of simulation inputs.
 ## Quick Navigation
 
 ### Core Guides
+- [1.0 compatibility charter](v1-compatibility-charter.md) — Windows and Linux packages, verified manual updates, save locations, and uninstall behavior.
 - [Engine/framework guide](engine-guide.md) — runtime layers, world format compatibility, and extension paths.
 - [Architecture](architecture.md) — layer ownership and dependency boundaries.
 - [Development and testing](development.md) — toolchains, CMake presets, test tiers, and local validation.

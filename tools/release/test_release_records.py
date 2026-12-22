@@ -20,6 +20,7 @@ import release_records as records
 import validate_release_gates as gates
 from test_validate_release_gates import verdict
 from test_native_smoke import FAKE, WINDOWS_PLATFORM, smoke_record, sweep_verdict
+from test_cross_platform_determinism import make_bundles
 import native_smoke
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
@@ -43,15 +44,15 @@ class RecordsFixture:
         self.summary = self.root / "summary.md"
         self.write_verdicts()
 
-    def write_verdicts(self, commit=COMMIT):
+    def write_verdicts(self, commit=COMMIT, version=VERSION):
         for mode in ("timelapse", "survey"):
-            report = verdict(commit, VERSION)
+            report = verdict(commit, version)
             report["mode"] = mode
             if mode == "survey":
                 report["checks"] = [check for check in report["checks"]
                                     if check["id"] in gates.VERDICT_REQUIRED_CHECK_IDS["survey"]]
             (self.inputs / f"{mode}.json").write_bytes((json.dumps(report, indent=3) + "\n").encode())
-        (self.inputs / "smoke.json").write_text(json.dumps(smoke_record(VERSION, commit)), encoding="utf-8")
+        (self.inputs / "smoke.json").write_text(json.dumps(smoke_record(version, commit)), encoding="utf-8")
 
     def invoke(self, *argv):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -59,12 +60,14 @@ class RecordsFixture:
             result = records.main(list(map(str, argv)))
         return result, stdout.getvalue(), stderr.getvalue()
 
-    def assemble(self, evidence=gates.GATE_IDS, commit=COMMIT, version=VERSION):
+    def assemble(self, evidence=gates.GATE_IDS, commit=COMMIT, version=VERSION, determinism=None):
         args = ["assemble", "--repo-root", self.root, "--version", version,
                 "--qualified-commit", commit, "--verdicts-in", self.inputs,
                 "--out", self.out, "--summary", self.summary]
         for gate in evidence:
             args.extend(("--evidence", f"{gate}={URL}"))
+        if determinism is not None:
+            args.extend(("--determinism", determinism))
         return self.invoke(*args)
 
     def assert_refused(self, result, message):
@@ -78,6 +81,25 @@ class RecordsFixture:
 
 
 class RecordsTests(RecordsFixture, unittest.TestCase):
+    def test_release_assembly_requires_and_retains_the_checked_determinism_bundles(self):
+        version = "1.0.0-rc.1"
+        self.write_verdicts(version=version)
+        self.assert_refused(self.assemble(version=version), "missing cross-platform determinism")
+        path = self.root / "equality.json"
+        receipt = {"id": "cross-platform-determinism", "status": "passed",
+                   "evidence": make_bundles(COMMIT)}
+        bad = json.loads(json.dumps(receipt))
+        bad["evidence"][2]["shipping"]["replay_sha256"] = "e" * 64
+        path.write_text(json.dumps(bad), encoding="utf-8")
+        self.assert_refused(self.assemble(version=version, determinism=path), "replay_sha256")
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        result = self.assemble(version=version, determinism=path)
+        self.assertEqual(result[0], 0, result)
+        data = (self.out / records.paths(version)[0]).read_bytes()
+        record = gates.parse_json(data, gates.RECORD_LIMIT)
+        self.assertEqual(gates.validate_record(record, version), COMMIT)
+        self.assertEqual(record["gates"][-1], receipt)
+
     def test_wrong_capture_size_refuses_smoke_assembly(self):
         report = smoke_record(VERSION, COMMIT)
         sweep = sweep_verdict(VERSION, COMMIT)

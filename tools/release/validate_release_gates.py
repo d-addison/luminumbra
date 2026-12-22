@@ -30,6 +30,7 @@ GATE_IDS = (
     "paired-performance-gates",
     "owner-native-windows-smoke",
 )
+DETERMINISM_GATE = "cross-platform-determinism"
 # Native gate records are bound to GitHub artifact attestations. Only these workflows may
 # produce a record, and only a run on the trusted ref may sign one. The records workflow
 # triggers on pushes to main, so main is the one trusted ref.
@@ -1587,8 +1588,20 @@ def validate_evidence(evidence: str, qualified: str, gate_id: str) -> None:
             f"evidence record location must be a supported HTTPS URL: {gate_id}")
 
 
+def required_gate_ids(version: str) -> tuple[str, ...]:
+    if parse_release_version(version).core.startswith("1."):
+        return (*GATE_IDS, DETERMINISM_GATE)
+    return GATE_IDS
+
+
+def validate_determinism(evidence: object, commit: str) -> None:
+    from cross_platform_determinism import validate_bundles
+
+    validate_bundles(evidence, commit.lower())
+
+
 def validate_record(record: object, version: str) -> str:
-    parse_release_version(version)
+    required = required_gate_ids(version)
     require(type(record) is dict and set(record) == {
         "schema_version", "version", "qualified_commit", "gates",
     }, "record must contain exactly schema_version, version, qualified_commit, gates")
@@ -1600,15 +1613,18 @@ def validate_record(record: object, version: str) -> str:
     require(type(qualified) is str and SHA.fullmatch(qualified) is not None,
             "qualified_commit must be a full 40-hex SHA")
     gates = record["gates"]
-    require(type(gates) is list and len(gates) == len(GATE_IDS),
+    require(type(gates) is list and len(gates) == len(required),
             "record must contain every pre-publication gate")
-    for expected, gate in zip(GATE_IDS, gates):
+    for expected, gate in zip(required, gates):
         require(type(gate) is dict and set(gate) == {"id", "status", "evidence"},
                 f"invalid gate entry: {expected}")
         require(type(gate["id"]) is str and gate["id"] == expected,
                 f"expected gate in order: {expected}")
         require(type(gate["status"]) is str and gate["status"] == "passed",
                 f"gate has not passed: {expected}")
+        if expected == DETERMINISM_GATE:
+            validate_determinism(gate["evidence"], qualified)
+            continue
         require(type(gate["evidence"]) is str and bool(gate["evidence"].strip()),
                 f"gate lacks evidence: {expected}")
         validate_evidence(gate["evidence"], qualified, expected)
@@ -1621,7 +1637,7 @@ def validate_record_template(record: object, version: str) -> None:
     A template names every gate in order with status "pending", no evidence and no
     qualified commit. It never satisfies validate_record, so it cannot publish anything.
     """
-    parse_release_version(version)
+    required = required_gate_ids(version)
     require(type(record) is dict and set(record) == {
         "schema_version", "version", "qualified_commit", "gates",
     }, "record must contain exactly schema_version, version, qualified_commit, gates")
@@ -1630,9 +1646,9 @@ def validate_record_template(record: object, version: str) -> None:
     require(record["version"] == version, "record version does not match release version")
     require(record["qualified_commit"] is None, "a template has no qualified_commit yet")
     gates = record["gates"]
-    require(type(gates) is list and len(gates) == len(GATE_IDS),
+    require(type(gates) is list and len(gates) == len(required),
             "record must contain every pre-publication gate")
-    for expected, gate in zip(GATE_IDS, gates):
+    for expected, gate in zip(required, gates):
         require(type(gate) is dict and set(gate) == {"id", "status", "evidence"},
                 f"invalid gate entry: {expected}")
         require(gate["id"] == expected, f"expected gate in order: {expected}")

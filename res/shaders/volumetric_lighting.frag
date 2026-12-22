@@ -1,6 +1,8 @@
 #version 450 core
 #include "far_world_position.glsl"
-out vec4 FragColor;
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out float outReactive;
+layout (location = 2) out float outComposition;
 
 in vec2 TexCoords;
 
@@ -143,6 +145,7 @@ vec4 composeFinalFog(float analyticFog, vec3 inscatter, bool froxelOn,
 }
 
 void main() {
+    outReactive = outComposition = 0.0;
     float sceneDepth = texture(gDepth, TexCoords).r;
 
     // UNDERWATER volume: fog EVERYTHING (scene + the surface/sky above) with a
@@ -164,6 +167,7 @@ void main() {
         }
         float murk = 1.0 - exp(-d / max(1.0, u_underwaterVisibility));
         FragColor = vec4(u_underwaterTint, clamp(murk, 0.0, 0.92));
+        outReactive = outComposition = FragColor.a;
         return;
     }
 
@@ -281,4 +285,7 @@ void main() {
     FragColor = composeFinalFog(fog, inscatter, u_volumetricMode == 1,
                                fx, rawRayDistance, u_farWorldLadder != 0);
     FragColor.rgb /= max(u_displayExposure, 1e-4);
+    outComposition = FragColor.a;
+    // Froxel integration has no published temporal correspondence yet.
+    outReactive = u_volumetricMode == 1 && FragColor.a > 0.0 ? 1.0 : FragColor.a;
 }

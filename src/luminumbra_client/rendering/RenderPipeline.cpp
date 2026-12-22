@@ -72,6 +72,7 @@
 #include "rendering/TreeImpostorPolicy.h"
 #include "rendering/rhi/gl/LegacyResources.h"
 #include "rendering/rhi/gl/Resources.h"
+#include "rhi/DrawResources.h"
 #include "rhi/FarDraw.h"
 #include "rhi/Replay.h"
 #include <GLFW/glfw3.h>
@@ -1585,6 +1586,14 @@ RenderContext RenderPipeline::make_glass_oit_context(const Camera& camera) {
     // the existing attachment call byte-for-byte rather than changing GL behavior.
     ctx.lit_scene_depth =
         RenderbufferHandle{GlResources::depth_name(m_render_registry, "lighting_depth")};
+    ctx.transparency = m_transparency;
+    ctx.prev_view_proj = m_prev_view_proj;
+    if (ctx.transparency) {
+        ctx.motion_vectors = GlResources::legacy_texture(
+            m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
+        ctx.gbuffer_depth = GlResources::legacy_texture(
+            m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    }
     return ctx;
 }
 
@@ -3683,6 +3692,13 @@ void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_ca
     // wall-clock reads, no motion/history advances, no per-frame counters in any
     // stage; those live in prepare_frame. Gated by -Mode RenderParityFrame == 0.0.
 
+    // Clear before stage selection. Deferred captures may omit the glass stages.
+    m_transparency = m_taau_enabled
+                         ? Rhi::prepare_transparency_masks(m_render_registry,
+                                                           {m_internal_width, m_internal_height},
+                                                           m_far_world_paired)
+                         : Rhi::TransparencyMasks{};
+
     // Ensure no VAO is bound at start to prevent artifacts
     glBindVertexArray(0);
 
@@ -4559,6 +4575,7 @@ void RenderPipeline::execute_stage_weather_overlay(const Camera& camera) {
     // screen-space rain/fog remains a full-scene composite while sky/cloud/aurora
     // still render before water.
     RenderContext weather_ctx = make_skybox_context(camera);
+    weather_ctx.transparency = m_transparency;
     record_frame_stage("weather_overlay");
     m_skybox_pass->execute_weather_overlay(weather_ctx, camera);
     glBindVertexArray(0);
@@ -4641,6 +4658,7 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
     record_frame_stage("aerial");
     if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial)) {
         RenderContext aerial_ctx = make_aerial_context(camera);
+        aerial_ctx.transparency = m_transparency;
         if (!m_far_world_paired)
             m_aerial_pass->set_froxel_input(m_volumetric_quality,
                                             m_froxel_pass->integrated_texture());
@@ -4659,6 +4677,7 @@ void RenderPipeline::execute_stage_god_rays(const Camera& camera) {
     {
         record_frame_stage("god_rays");
         RenderContext godray_ctx = make_god_rays_context(camera);
+        godray_ctx.transparency = m_transparency;
         m_god_rays_pass->execute(godray_ctx);
     }
 }
@@ -5063,7 +5082,7 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
                 m_debug_view_pass->invalidate();
             }
             m_render_registry.clear_palette_history();
-            m_taau_pass->invalidate_history();
+            m_taau_pass->invalidate_history(HistoryReset::RenderScaleChange);
             m_prev_view_proj_valid = false;
             m_prev_motion_valid = false;
             ++m_resize_generation;
@@ -5569,6 +5588,8 @@ void RenderPipeline::init_screen_quad() {
 // stay members (pass-owned resolve state, like a pass owns its shader). Render-only.
 RenderContext RenderPipeline::make_taau_context() {
     RenderContext ctx;
+    ctx.temporal_resolve = true;
+    ctx.transparency = m_transparency;
     ctx.frozen_replay = m_far_world_paired;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;

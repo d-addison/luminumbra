@@ -5,6 +5,7 @@
 #include "LegacyResources.h"
 #include "ResourceTable.h"
 
+#include <array>
 #include <cstddef>
 #include <span>
 
@@ -14,6 +15,25 @@ class TerrainPool;
 } // namespace Luminumbra::Rendering::Rhi
 
 namespace Luminumbra::Rendering::Rhi::Gl {
+
+// Scoped extra outputs on the lit scene. Keep the diagnostic ID routing intact.
+class MaskOutputs {
+public:
+    static bool valid(const RenderResourceRegistry&, TransparencyMasks, Extent);
+    MaskOutputs(const RenderResourceRegistry&, TransparencyMasks);
+    ~MaskOutputs();
+    MaskOutputs(const MaskOutputs&) = delete;
+    MaskOutputs& operator=(const MaskOutputs&) = delete;
+
+private:
+    struct BlendState {
+        bool enabled;
+        int src, dst, src_alpha, dst_alpha;
+    };
+    std::array<BlendState, 2> blend_{};
+    std::array<unsigned, 7> buffers_{};
+    bool active_;
+};
 
 struct TextureBinding {
     u32 image = 0;

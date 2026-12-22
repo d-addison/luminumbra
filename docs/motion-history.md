@@ -186,11 +186,45 @@ adding no extra history texture allocation.
   far-world water sheets remain flat static surfaces handled by G-buffer camera
   reprojection.
 
+## Glass and transparent overlays
+
+With TAAU enabled, the RHI clears the reactive and composition images before
+stage selection, including frames without glass. All three masks use separate
+render-sized R8 UNORM images. They cost `3 × R` bytes of current-frame scratch
+outside the retained history bound. WBOIT keeps opaque depth and motion intact.
+During accumulation the disocclusion image temporarily counts layers in
+half-unit increments. A refractive tap across a depth edge or beyond one pixel
+saturates this count. So does camera-induced pane motion differing from the
+underlying vector by more than one pixel. A stationary pane keeps tracking
+the moving surface behind it.
+
+Glass resolve writes `1 - reveal` to composition. Reactive tracks that coverage
+and rises to one on saturation. This conservatively rejects any overlap and
+changes to the ordered pane, authored mesh or runtime mesh transforms. This
+avoids assuming stable instance identities for runtime batches.
+Weather, god rays and aerial fog combine their coverage with the existing
+masks. Untracked precipitation and froxel contributions reject history.
+Lightning and particles remain after temporal resolve.
+
+TAAU converts the G-buffer's jitter-free current-minus-previous NDC to
+previous-minus-current top-left render pixels at the sampling boundary.
+It overwrites disocclusion at render resolution before resolving color.
+A missing history plane, reset, clear depth, off-screen sample, depth mismatch
+or transition into or out of composition forces the current sample. Full
+reactivity also bypasses temporal blending and sharpening. Otherwise the
+resolve applies the neighborhood clamp and reactive weight described below.
+
+After copying the resolved color and current scene alpha back to lighting,
+the RHI stores reversed Z in the private RGBA16F history alpha. Its sign
+records composition coverage. Depth comparison therefore uses binary16
+precision and can miss differences within one rounding interval. A frozen
+replay writes only to scratch and cannot publish history.
+
 ## Shared fixtures and CPU reference
 
 `MotionFixtures.h` lists the scenarios. `MakeScript` produces seven ordered
-frames per scenario. Layer index identifies a surface across frames. To drive
-a future software capture, replay the script with the same render and output
+frames per scenario. Layer index identifies a surface across frames. For a
+software capture, replay the script with the same render and output
 sizes, layer transforms, depth, material, jitter index and reset events.
 `Rasterize` follows each local texel through the two transforms, removes
 jitter, rounds the vector through RG16F and checks visibility against previous
@@ -232,7 +266,8 @@ For each pixel let `e(t) = resolved(t) - instantaneous(t)`.
 
 Both values must be at or below the fixture limits. Initial calibration allows
 zero trail everywhere. Peak error is capped at 8 levels for the shadow, 2 for
-glass and 0 elsewhere. These limits qualify the synthetic CPU sequences only.
+glass and 0 elsewhere. The software GL glass capture uses the same limits
+as its CPU reference.
 The owner retains a veto on captures even when both numeric checks pass.
 
 Record each limit edit in the manifest's append-only `threshold_changes`
@@ -257,6 +292,11 @@ the 1/16 pixel reference check and the committed `foliage` ghosting limit.
 Build `motion_history_test` and run CTest with the filters `^HistoryStorage[.]`
 and `^(RenderHistory|MotionVectors|MotionFixtures|GhostingMetrics|FoliageSway|MotionThresholdRatchet|FoliageMotionWiring|TransparencyMotionPlan)`.
 Build `pass_context_test` and select `^(HistoryStorageGl|FoliageMotionGl)[.]` under software GL.
+Build `glass_motion_test` and select `^glass-(over-moving-object|history-rejection)$`
+under software GL. The first test replays the seven glass frames through WBOIT
+and TAAU, checks mask bytes and underlying motion and depth, and requires the
+same capture with glass mask writes disabled to exceed at least one limit. The
+second probes stable history weight, rejection and clearing between frames.
 The ratchet also runs with `python3 -B test/rendering/test_motion_thresholds.py`,
 and the transparency detector runs with
 `python3 -B test/rendering/test_transparency_motion_plan.py`.

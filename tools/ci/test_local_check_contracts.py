@@ -702,7 +702,7 @@ class RegistrationTests(unittest.TestCase):
                                  "${{ steps.python.outputs.python-path }}")
                 configure = policy.value(configure_step, "run", 8)
                 self.assertEqual(configure.count('"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"'), 1)
-        self.assertEqual(direct, ["windows-msvc", "windows-ucrt64", "windows-ucrt64"])
+        self.assertEqual(direct, ["windows-msvc", "windows-ucrt64", "windows-ucrt64", "windows-ucrt64"])
 
     def test_ucrt_bash_contract_rejects_missing_unquoted_or_mismatched_python(self):
         workflow = workflow_sources()
