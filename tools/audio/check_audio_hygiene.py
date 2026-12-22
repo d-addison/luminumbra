@@ -140,7 +140,7 @@ PRIVATE_AUDIO_PATH_RES = (
     ("wsl drive path", re.compile(r"(?<![A-Za-z0-9_.-])/mnt/[a-z]/[^\s\"'<>|]+")),
     ("macos volume path", re.compile(r"(?<![A-Za-z0-9_.-])/Volumes/[^\s\"'<>|]+")),
 )
-LEGACY_RES_AUDIO_RE = re.compile(r"res(?:/|\\\\|\\)audio(?:/|\\\\|\\)", re.IGNORECASE)
+LEGACY_RES_AUDIO_RE = re.compile(r"(?<![A-Za-z0-9_])res(?:/|\\\\|\\)audio(?:/|\\\\|\\)", re.IGNORECASE)
 HARDWIRED_ASSETS_AUDIO_RE = re.compile(
     r"assets(?:/|\\\\|\\)audio(?:/|\\\\|\\)[^\s\"'<>|`]*\."
     r"(?:wav|mp3|ogg|flac|aiff|aif|opus|m4a|aac|bnk|fsb|pck)\b",

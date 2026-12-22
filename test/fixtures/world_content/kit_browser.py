@@ -12,16 +12,34 @@ import kit_materials
 from luminumbra_author.contracts import canonical, digest, parse_json
 from luminumbra_author.prefab import encode_glb
 from test_part_admission import part, surface, texture
+sys.path.insert(0, str(ROOT / "test/fixtures/fracture"))
+import make_fracture_fixture
 
 
 def stage_residency(root, lods):
     """Distinct manifest pins reuse the compiled LODs and a textured fracture member."""
     manifest = parse_json(Path(__file__).with_name("prop_kit.json").read_bytes())
-    doc, binary = texture(part(surface()), "baseColorTexture", [(120, 120, 120)] * 4, repeats=2)
-    doc["buffers"][0]["byteLength"] = len(binary)
+    fdoc, fbin, fsidecar = make_fracture_fixture.build()
+    tdoc, tbin = texture(part(surface()), "baseColorTexture", [(120, 120, 120)] * 4, repeats=2)
+    img_view = tdoc["bufferViews"][tdoc["images"][0]["bufferView"]]
+    img_off = img_view.get("byteOffset", 0)
+    img_bytes = tbin[img_off:img_off + img_view["byteLength"]]
+    pad = (-len(fbin)) % 4
+    new_off = len(fbin) + pad
+    combined = fbin + (b"\x00" * pad) + img_bytes
+    view_idx = len(fdoc["bufferViews"])
+    fdoc["bufferViews"].append({"buffer": 0, "byteOffset": new_off, "byteLength": len(img_bytes)})
+    fdoc["buffers"][0]["byteLength"] = len(combined)
+    fdoc["images"] = [{"bufferView": view_idx, "mimeType": "image/png"}]
+    fdoc["textures"] = [{"source": 0}]
+    fdoc["materials"] = [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]
+    readback_glb = encode_glb(fdoc, combined)
+    readback_sidecar = canonical(fsidecar)
     files = {"near.glb": lods["near.glb"], "far.glb": lods["far.glb"],
-             "readback.glb": encode_glb(doc, binary)}
-    manifest["glbs"] = {name: digest(data) for name, data in files.items()}
+             "readback.glb": readback_glb, "readback.fracture.json": readback_sidecar}
+    manifest["parts"][0]["prop"]["fracture"] = "readback.glb"
+    manifest["glbs"] = {name: digest(data) for name, data in files.items() if name.endswith(".glb")}
+    manifest["fracture_sidecars"] = {"readback.fracture.json": digest(readback_sidecar)}
     pins, bundles = {}, {}
     for index in range(17):
         key = f"culture-{index:02d}-v1"

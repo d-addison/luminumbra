@@ -286,6 +286,15 @@ class AudioHygieneContractTests(AudioHygieneFixtureMixin, unittest.TestCase):
         self.assertIn("test-legacy-res-audio-path", stderr)
         res_leak.unlink()
 
+        fixture_ok = self._write(
+            root,
+            "test/audio/fixture_path_ok_test.cpp",
+            'const char* kFixture = "test/fixtures/audio/ref.json";\n',
+        )
+        code_ok, _, stderr_ok = self._run_cli(root)
+        self.assertEqual(code_ok, 0, stderr_ok)
+        fixture_ok.unlink()
+
         hardwired_leak = self._write(
             root,
             "test/audio/leaked_asset_binary_ref_test.cpp",
