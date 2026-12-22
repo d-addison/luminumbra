@@ -486,6 +486,25 @@ TEST_F(StoryVignette, LinkedStorylinePlacesInOrderAlongSplineWithTracesAndConsis
     }
     EXPECT_EQ(firstLegCount, 8);
     EXPECT_EQ(secondLegCount, 8);
+}
+
+TEST_F(StoryVignette, LinkedStorylineSharesStoryStateDecalsAndOverrides) {
+    const auto sets = LoadVariationSets(variations.dump(), "camp", [&](const auto& part) {
+        return defaults.parts.contains({"camp", part}) || part == "fern" || part == "bark" ||
+               part == "pine";
+    });
+    const auto docs = StorylineFixtureJson();
+    const auto storyline = Storyline::Link({Vignette::Load(docs[2].dump(), sets),
+                                            Vignette::Load(docs[0].dump(), sets),
+                                            Vignette::Load(docs[1].dump(), sets)});
+    const std::array<glm::dvec2, 3> spline{{{0.0, 0.0}, {40.0, 0.0}, {64.0, 32.0}}};
+    const StorylineSite chainSite{812, 3, 5};
+    const auto expectedStory = storyline.storyState(chainSite);
+    const auto flatGround =
+        [](SupportRule rule, std::string_view, PositionMm anchor) -> std::optional<PositionMm> {
+        anchor[1] = rule == SupportRule::Socket ? 1250 : 500;
+        return anchor;
+    };
 
     // Every authority and cosmetic piece across the linked chain shares the exact realized
     // burn and damage state, and DecalStamps derives matching damage decals on both ends.
@@ -643,14 +662,6 @@ TEST_F(StoryVignette, LinkedStorylineRefusesBrokenLinksInvalidSchemaAndMalformed
     const auto loadOne = [&](const Json& doc) {
         return Vignette::Load(doc.dump(), sets);
     };
-    const auto linkAll = [&](const std::vector<Json>& list) {
-        std::vector<Vignette> items;
-        items.reserve(list.size());
-        for (const auto& doc : list) {
-            items.push_back(loadOne(doc));
-        }
-        return Storyline::Link(std::move(items));
-    };
 
     // Single-vignette closed schema negative controls.
     {
@@ -705,6 +716,21 @@ TEST_F(StoryVignette, LinkedStorylineRefusesBrokenLinksInvalidSchemaAndMalformed
     }
 
     // Storyline linking negative controls.
+}
+
+TEST_F(StoryVignette, LinkedStorylineRefusesBrokenLinksAndMismatchedMetadata) {
+    const auto sets = LoadVariationSets(variations.dump(), "camp", [&](const auto& part) {
+        return defaults.parts.contains({"camp", part}) || part == "fern" || part == "bark" ||
+               part == "pine";
+    });
+    const auto linkAll = [&](const std::vector<Json>& list) {
+        std::vector<Vignette> items;
+        items.reserve(list.size());
+        for (const auto& doc : list) {
+            items.push_back(Vignette::Load(doc.dump(), sets));
+        }
+        return Storyline::Link(std::move(items));
+    };
     {
         const auto docs = StorylineFixtureJson();
         EXPECT_THROW((void)linkAll({docs[0]}), std::invalid_argument);
@@ -767,6 +793,21 @@ TEST_F(StoryVignette, LinkedStorylineRefusesBrokenLinksInvalidSchemaAndMalformed
     }
 
     // Spline and site validation negative controls.
+}
+
+TEST_F(StoryVignette, LinkedStorylineRefusesMalformedSplinesAndSites) {
+    const auto sets = LoadVariationSets(variations.dump(), "camp", [&](const auto& part) {
+        return defaults.parts.contains({"camp", part}) || part == "fern" || part == "bark" ||
+               part == "pine";
+    });
+    const auto linkAll = [&](const std::vector<Json>& list) {
+        std::vector<Vignette> items;
+        items.reserve(list.size());
+        for (const auto& doc : list) {
+            items.push_back(Vignette::Load(doc.dump(), sets));
+        }
+        return Storyline::Link(std::move(items));
+    };
     const auto validChain = linkAll(StorylineFixtureJson());
     const StorylineSite chainSite{812, 3, 1};
     const std::array<glm::dvec2, 1> tooShort{{{0.0, 0.0}}};
