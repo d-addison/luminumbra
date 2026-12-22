@@ -97,10 +97,10 @@ struct AcousticReverbOverride {
     float wet = 0.20f;
     float dry = 0.80f;
     float decay = 1.0f;
-    std::optional<Materials::BandValues> rt60_bands;
-    std::optional<float> pre_delay_ms;
-    std::optional<float> hf_damping;
-    std::optional<float> diffusion;
+    std::optional<Materials::BandValues> rt60_bands = std::nullopt;
+    std::optional<float> pre_delay_ms = std::nullopt;
+    std::optional<float> hf_damping = std::nullopt;
+    std::optional<float> diffusion = std::nullopt;
 };
 
 struct AcousticOverrideZone {
