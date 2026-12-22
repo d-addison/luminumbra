@@ -1157,6 +1157,25 @@ target_include_directories(soundscape_test PRIVATE ../include ../src)
 target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
 
+# Offline loudness and per-band spectral regression on rendered stereo audio.
+# Pure C++20 DSP + EnvironmentalAudioModel + MixerModel (no audio device, no GL).
+add_executable(audio_loudness_spectral_regression_test
+    audio/audio_loudness_spectral_regression_test.cpp
+    audio/OfflineAudioRegression.cpp
+)
+target_include_directories(audio_loudness_spectral_regression_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+)
+target_compile_definitions(audio_loudness_spectral_regression_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_link_libraries(audio_loudness_spectral_regression_test PRIVATE
+    gtest
+    nlohmann_json
+)
+luminumbra_configure_first_party_target(audio_loudness_spectral_regression_test)
+
 # world-dressing placement determinism. Compiles the
 # extracted client-side WorldDressing.cpp directly (it depends only on
 # luminumbra_common's DeterministicRng / plant-genome / creature-build headers +
@@ -1257,6 +1276,20 @@ add_executable(foliage_ground_work_test rendering/foliage_ground_work_test.cpp)
 target_include_directories(foliage_ground_work_test PRIVATE ../src)
 target_link_libraries(foliage_ground_work_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(foliage_ground_work_test)
+
+# GL-free, game-free sample field-to-effect consumer and hygiene checks.
+add_executable(sample_field_effect_test rendering/sample_field_effect_test.cpp)
+target_compile_definitions(sample_field_effect_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(sample_field_effect_test PRIVATE ../src)
+target_link_libraries(sample_field_effect_test PRIVATE
+    gtest_main
+    Luminumbra::SimulationClock
+    Luminumbra::Fields
+)
+luminumbra_configure_first_party_target(sample_field_effect_test)
+luminumbra_pin_fp_determinism(sample_field_effect_test)
 
 target_include_directories(foliage_cache_prune_test PRIVATE
 ../src
@@ -1960,6 +1993,17 @@ add_executable(ui_layout_test
 )
 target_include_directories(ui_layout_test PRIVATE ../src/luminumbra_client)
 target_link_libraries(ui_layout_test PRIVATE gtest_main nlohmann_json::nlohmann_json)
+
+# Pure CPU localization and accessibility policy tests (no GL or RmlUi linkage).
+add_executable(accessibility_localization_test
+    ui/accessibility_localization_test.cpp
+)
+target_compile_definitions(accessibility_localization_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(accessibility_localization_test PRIVATE ../src/luminumbra_client)
+target_link_libraries(accessibility_localization_test PRIVATE gtest_main nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(accessibility_localization_test)
 
 add_executable(ui_smoke_test
     ui/ui_smoke_test.cpp
@@ -3060,6 +3104,12 @@ target_compile_definitions(prop_foundations_test PRIVATE
 luminumbra_configure_first_party_target(prop_foundations_test)
 luminumbra_pin_fp_determinism(prop_foundations_test)
 
+add_executable(ecotope_graph_test common/EcotopeGraph_test.cpp)
+target_compile_definitions(ecotope_graph_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(ecotope_graph_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(ecotope_graph_test)
+luminumbra_pin_fp_determinism(ecotope_graph_test)
+
 add_executable(sdk_services_test sdk/Services_test.cpp)
 target_link_libraries(sdk_services_test PRIVATE gtest_main Luminumbra::SimulationClock Luminumbra::Fields)
 luminumbra_configure_first_party_target(sdk_services_test)
@@ -3162,6 +3212,11 @@ add_executable(upload_budget_test rendering/upload_budget_test.cpp
 target_include_directories(upload_budget_test PRIVATE ../src)
 target_link_libraries(upload_budget_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(upload_budget_test)
+
+add_executable(effect_budgets_quotas_test rendering/effect_budgets_quotas_test.cpp)
+target_include_directories(effect_budgets_quotas_test PRIVATE ../src)
+target_link_libraries(effect_budgets_quotas_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(effect_budgets_quotas_test)
 
 add_executable(menu_presentation_test rendering/menu_presentation_test.cpp)
 target_include_directories(menu_presentation_test PRIVATE ../src)
@@ -3480,6 +3535,11 @@ set(LUMINUMBRA_GTEST_TARGETS
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
     soundscape_test
+    audio_loudness_spectral_regression_test
+    sample_field_effect_test
+    accessibility_localization_test
+    ecotope_graph_test
+    effect_budgets_quotas_test
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).
@@ -3654,6 +3714,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             NO_PRETTY_VALUES
             TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS
             PROPERTIES TIMEOUT 1800)
+    elseif(_lum_gtest_target STREQUAL audio_loudness_spectral_regression_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            PROPERTIES LABELS "audio" TIMEOUT 30
+            TEST_LIST ${_lum_gtest_target}_TESTS)
     elseif(_lum_gtest_target IN_LIST LUMINUMBRA_GL_GTEST_TARGETS)
         # GL tests read attached shader sources and inject link failures, which a
         # program binary cache hit skips, and must not write the user's cache

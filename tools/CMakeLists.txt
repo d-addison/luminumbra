@@ -2114,6 +2114,12 @@ if(BUILD_TESTING)
     set_tests_properties(DocumentationLinkValidatorContract
         PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
     add_test(
+        NAME SupportFlowContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_support_flow_contract.py")
+    set_tests_properties(SupportFlowContract
+        PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
+    add_test(
         NAME ClientHiddenWindowLintContract
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_client_hidden_window.py")
@@ -2631,6 +2637,11 @@ if(BUILD_TESTING)
         NAME UiLayoutSourceContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ui_layout_contract.py")
     set_tests_properties(UiLayoutSourceContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME L10nA11yContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ui/test_l10n_a11y.py")
+    set_tests_properties(L10nA11yContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     include("${CMAKE_CURRENT_SOURCE_DIR}/ci/local_check_contracts.cmake")
     add_test(

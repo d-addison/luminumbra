@@ -358,6 +358,13 @@
       "source": "Lora"
     },
     {
+      "bytes": 4917,
+      "license": "MIT",
+      "path": "data/locales/en-US.json",
+      "sha256": "4a3a7775069648ef9c1504b67b14f0ce4df4e34c1489fdc874564a7331f7cc0b",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 16617,
       "license": "MIT",
       "path": "data/models/creatures/grovestrider/grovestrider.gltf",
@@ -1482,6 +1489,13 @@
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/world-manifest.json",
       "sha256": "8fbfdd8d115f612b7ec3c5c7fe27ce9d18f95af846c5b91906f2f4aba66c6bea",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 4689,
+      "license": "MIT",
+      "path": "test/fixtures/audio/loudness_spectral_reference.json",
+      "sha256": "4fcd25ef4e4e5c1a01cb8a5442c116b37652b873bc01221a046e56b2273ccfc5",
       "source": "Luminumbra test fixtures"
     },
     {

@@ -115,6 +115,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_acceptance_matrix.py",
     "tools/ci/test_check_v03_receipt.py",
     "tools/ci/test_check_docs.py",
+    "tools/ci/test_support_flow_contract.py",
     "tools/ci/test_check_client_hidden_window.py",
     "tools/ci/test_check_workflow_trusted_checkout.py",
     "tools/ci/test_changed_tus.py",
@@ -203,6 +204,8 @@ PYTHON_TESTS = (
     "tools/assets/test_acquire.py",
     "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
+    "tools/audio/test_loudness_spectral_reference.py",
+    "tools/ui/test_l10n_a11y.py",
     "tools/persistence/test_save_receipt.py",
     "tools/persistence/test_recovery_durability_evidence.py",
     "tools/persistence/test_powerloss_model.py",
@@ -290,6 +293,8 @@ PYTHON_MODULES = {
     "tools/assets/acquire.py",
     "tools/assets/validate_prop_container.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
+    "tools/audio/loudness_spectral_reference.py",
+    "tools/ui/check_l10n_a11y.py",
     "tools/persistence/recovery_durability_evidence.py",
     "tools/persistence/powerloss_model.py",
     "tools/persistence/recovery_cell_validator.py",
@@ -403,6 +408,7 @@ CI_ENTRYPOINTS = (
         "tools/gates/check-temporal-capture.py",
         "tools/gates/check-diagnostic-capture.py",
         "tools/assets/acquire.py", "tools/blender/authoring/probes/run.py",
+        "tools/ui/check_l10n_a11y.py",
         "tools/assets/test_kit_lod_visual.py",
         "tools/gates/shader-scenes.py",
         "tools/check_runtime_data_manifest.py", "tools/check_sdf_contract_doc.py",
@@ -494,6 +500,7 @@ NATIVE_PYTHON_INPUTS = frozenset({
     "tools/assets/acquire.py", "tools/check_runtime_data_manifest.py", "tools/blender/validate_glb.py",
     "test/fixtures/fracture/make_fracture_fixture.py", "test/tools/check_audio_shutdown_contract.py",
     "tools/assets/matlib.py", "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
+    "tools/ui/check_l10n_a11y.py",
 })
 SERVER_PERF_PYTHON_PREFIXES = ("tools/perf/", "tools/persistence/")
 
