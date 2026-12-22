@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio/AcousticOcclusion.h"
 #include "audio/AudioAcceptance.h"
 #include "audio/IAudioManager.h"
 #include "audio/MixerModel.h"
@@ -232,6 +233,17 @@ public:
         return m_spatial_clustering_enabled;
     }
 
+    // Bounded library occlusion, transmission, and doorway diffraction controls.
+    void SetAcousticOcclusionEnabled(bool enabled);
+    [[nodiscard]] bool IsAcousticOcclusionEnabled() const;
+    void SetAcousticOcclusionConfig(const Audio::AcousticOcclusionConfig& config);
+    [[nodiscard]] Audio::AcousticOcclusionConfig AcousticOcclusionConfig() const;
+    void SetAcousticMaterials(Audio::AcousticMaterialTable materials);
+    void SetAcousticRaycastOverride(Audio::AcousticRaycastFn raycast);
+    [[nodiscard]] std::optional<Audio::AcousticOcclusionState>
+    GetVoiceOcclusionState(AudioEventHandle handle) const;
+    [[nodiscard]] std::uint32_t LastOcclusionRayCount() const;
+
     //  read-back ceiling: geometry occlusion never scales a voice below
     // this fraction of its base gain (0.7 => a FULLY blocked sound keeps 30% of
     // its loudness, so it stays localizable rather than vanishing). Matches the
@@ -291,6 +303,8 @@ private:
     void ApplyEnvironmentalEffects(ma_sound* sound);
     void UpdateWindEffect();
     float CalculateOcclusion(const glm::vec3& source, const glm::vec3& listener);
+    void ApplySpatialOcclusionAndTransmission(const glm::vec3& listener_pos);
+    void TryLoadAcousticMaterialsFromDisk();
 
     // / bus plumbing. GroupFor maps a BusId to the ma_sound_group
     // playback attaches to (nullptr => engine endpoint, the pre-bus behaviour —
@@ -388,6 +402,9 @@ private:
 
     // Spatial audio clustering system
     std::unique_ptr<AudioSpatialCluster> m_spatial_cluster;
+    std::unique_ptr<Audio::AcousticMaterialTable> m_acousticMaterials;
+    std::unique_ptr<Audio::AcousticOcclusionSolver> m_occlusionSolver;
+    Audio::AcousticRaycastFn m_acousticRaycastOverride;
     bool m_spatial_clustering_enabled = true;
     // Last physics system handed to the spatial cluster. SetPhysicsSystem is re-issued
     // every in-game frame so a world (re)load rebinds automatically; the binding is

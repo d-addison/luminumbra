@@ -742,6 +742,20 @@ add_custom_command(OUTPUT ${kit_material_files}
     VERBATIM)
 add_custom_target(kit_material_fixture DEPENDS ${kit_material_files})
 
+# Bounded acoustic occlusion and transmission compiles once for every test target
+# that needs the solver or the device-free audio manager.
+add_library(acoustic_occlusion_test_support STATIC
+    ../src/luminumbra_client/audio/AcousticOcclusion.cpp)
+target_include_directories(acoustic_occlusion_test_support PUBLIC
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include)
+target_link_libraries(acoustic_occlusion_test_support PUBLIC
+    luminumbra_common
+    glm)
+luminumbra_configure_first_party_target(acoustic_occlusion_test_support)
+
 # The audio manager and its spatial cluster compile once for every test that needs
 # a device-free manager (constructor only; Init() never opens a device).
 add_library(audio_manager_test_support STATIC
@@ -753,6 +767,7 @@ target_include_directories(audio_manager_test_support PUBLIC
     ../src/luminumbra_common
     ../include)
 target_link_libraries(audio_manager_test_support PUBLIC
+    acoustic_occlusion_test_support
     luminumbra_common
     miniaudio
     nlohmann_json
@@ -2667,6 +2682,30 @@ target_link_libraries(audio_occlusion_test PRIVATE
     luminumbra_common
 )
 
+# Bounded library occlusion, multi-wall transmission, doorway diffraction, ray budget,
+# hysteresis, and device-free miniaudio level + low-pass DSP verification.
+add_executable(acoustic_occlusion_test
+    audio/acoustic_occlusion_test.cpp
+)
+target_compile_definitions(acoustic_occlusion_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(acoustic_occlusion_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include
+)
+target_link_libraries(acoustic_occlusion_test PRIVATE
+    gtest_main
+    audio_manager_test_support
+    luminumbra_common
+    miniaudio
+    nlohmann_json
+    glm
+)
+luminumbra_configure_first_party_target(acoustic_occlusion_test)
+
 # Metrics regressions exercise the production propagation API without an audio device.
 add_executable(audio_propagation_metrics_test
     audio/audio_propagation_metrics_test.cpp
@@ -3507,6 +3546,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     destruction_test
     surface_query_test
     audio_occlusion_test
+    acoustic_occlusion_test
     audio_propagation_metrics_test
     audio_prune_guard_test
     client_policy_test
@@ -3603,6 +3643,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
     if(_lum_gtest_target STREQUAL native_plugin_loader_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/native-plugins/$<CONFIG>"
+            TEST_LIST ${_lum_gtest_target}_TESTS)
+    elseif(_lum_gtest_target STREQUAL acoustic_occlusion_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            PROPERTIES TIMEOUT 30
             TEST_LIST ${_lum_gtest_target}_TESTS)
     elseif(_lum_gtest_target STREQUAL world_load_bounded_test)
         # This machine-sensitive latency observation is opt-in. Keep it out of
