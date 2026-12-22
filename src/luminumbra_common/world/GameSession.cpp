@@ -6876,7 +6876,8 @@ bool GameSession::ReconcileWorldStateMetadataTo(const fs::path& save_dir,
     return !directory_error && Persistence::WorldSaveService::save_metadata(bytes, save_dir);
 }
 
-bool GameSession::SavedPresetCompatible(const fs::path& save_dir, const std::string& canonical) {
+bool GameSession::SavedPresetCompatible(const std::filesystem::path& save_dir,
+                                        const std::string& canonical) {
     if (!Persistence::SavedInputLimits::JsonDepthAllowed(canonical))
         return false;
     try {
@@ -6921,7 +6922,7 @@ bool GameSession::SavedPresetCompatible(const fs::path& save_dir, const std::str
     }
 }
 
-bool GameSession::SavedPresetCompatible(const fs::path& save_dir) const {
+bool GameSession::SavedPresetCompatible(const std::filesystem::path& save_dir) const {
     return SavedPresetCompatible(save_dir, m_savedPresetJson);
 }
 
