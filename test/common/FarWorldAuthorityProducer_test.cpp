@@ -1,5 +1,7 @@
 #include "../fixtures/TerrainFixtureParams.h"
+#include "../support/PersistenceFileOps.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/core/IoExecutor.h"
 #include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
@@ -11,15 +13,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1088,6 +1095,243 @@ protected:
         ASSERT_TRUE(producer.request_capture(windows));
     }
 };
+
+TEST_F(FarWorldSourceCaptureTest, WorkerBatchesMatchSerialReceiptsAndPublication) {
+    WorldStreamingState disk;
+    ASSERT_TRUE(disk.insert_chunk(Edited({1, 0, 1}, 2)));
+    ASSERT_TRUE(disk.insert_chunk(Edited({65, 0, 1}, 3)));
+    ASSERT_TRUE(Save{}.save_world(disk, root));
+    std::string error;
+    ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+    ASSERT_TRUE(producer.configure_capture({reads, 128, SourceCaptureClock()}));
+    const std::array<Save::AuthorityWindow, 6> windows{{{65, 65, 1, 1},
+                                                        {1, 1, 1, 1},
+                                                        {33, 33, 1, 1},
+                                                        {97, 97, 1, 1},
+                                                        {129, 129, 1, 1},
+                                                        {1, 1, 1, 1}}};
+    ASSERT_TRUE(producer.request_capture(windows));
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    const auto serial = producer.capture_progress();
+    ASSERT_EQ(serial.reads, 5u);
+    const auto reference = producer.capture()->committed;
+    ASSERT_EQ(reference.chunks.size(), 2u);
+
+    for (const auto seed : {0u, 42u}) {
+        SCOPED_TRACE(seed);
+        IoExecutor io;
+        io.startup(seed);
+        const auto* serving = producer.capture();
+        ASSERT_TRUE(producer.request_capture(windows));
+        ASSERT_EQ(producer.pump_capture(128, &io), 1u);
+        EXPECT_EQ(producer.capture_progress().reads, 0u);
+        EXPECT_EQ(producer.capture_progress().io_batches, 1u);
+        io.shutdown();
+        // Consume just one operation per frame. The worker has finished, but
+        // publication and each receipt still follow the original tile order.
+        std::size_t consumed = 0;
+        for (unsigned step = 0; step < 100 && producer.capture_status().active; ++step) {
+            EXPECT_EQ(producer.capture(), serving);
+            if (consumed == Producer::kReadBatchWindows) {
+                io.startup(seed);
+                producer.pump_capture(128, &io);
+                io.shutdown();
+                ASSERT_EQ(producer.capture_progress().io_batches, 2u);
+                ASSERT_EQ(producer.capture_progress().reads, consumed);
+            }
+            ASSERT_EQ(producer.pump_capture(1, &io), 1u);
+            const auto progress = producer.capture_progress();
+            if (progress.reads != consumed) {
+                ASSERT_EQ(progress.reads, consumed + 1);
+                EXPECT_EQ(progress.last_window.min_chunk_x, windows.at(consumed).min_chunk_x);
+                ++consumed;
+            }
+        }
+        ASSERT_TRUE(producer.capture_status().latest_ready);
+        EXPECT_EQ(consumed, serial.reads);
+        const auto progress = producer.capture_progress();
+        EXPECT_EQ(progress.operations, serial.operations);
+        EXPECT_EQ(progress.compressed_bytes, serial.compressed_bytes);
+        EXPECT_EQ(progress.decoded_bytes, serial.decoded_bytes);
+        const auto& actual = producer.capture()->committed;
+        EXPECT_EQ(actual.generation, reference.generation);
+        EXPECT_EQ(actual.source_identity, reference.source_identity);
+        ASSERT_EQ(actual.members.size(), reference.members.size());
+        for (std::size_t i = 0; i < actual.members.size(); ++i) {
+            EXPECT_EQ(actual.members[i].region_x, reference.members[i].region_x);
+            EXPECT_EQ(actual.members[i].membership, reference.members[i].membership);
+        }
+        ASSERT_EQ(actual.chunks.size(), reference.chunks.size());
+        for (std::size_t i = 0; i < actual.chunks.size(); ++i) {
+            EXPECT_EQ(actual.chunks[i]->get_id(), reference.chunks[i]->get_id());
+            EXPECT_EQ(actual.chunks[i]->sdf_data, reference.chunks[i]->sdf_data);
+        }
+    }
+}
+
+TEST_F(FarWorldSourceCaptureTest, LoadingBatchSpendsRemainingBytesOnceAndStopsAtRefusal) {
+    WorldStreamingState disk;
+    ASSERT_TRUE(disk.insert_chunk(Edited({1, 0, 1})));
+    ASSERT_TRUE(Save{}.save_world(disk, root));
+    std::string error;
+    ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+    const std::array<Save::AuthorityWindow, 3> windows{{{1, 1, 1, 1}, {2, 2, 1, 1}, {3, 3, 1, 1}}};
+    const auto single = producer.read_committed(windows.front(), reads);
+    ASSERT_EQ(single.membership, Save::AuthorityMembership::Present);
+    ASSERT_GT(single.compressed_bytes, 1u);
+    ASSERT_GT(single.decoded_bytes, 1u);
+    const auto baseline = source_limits.memory->used();
+    for (const bool compressed : {true, false}) {
+        auto limits = reads;
+        if (compressed) {
+            limits.compressed_total_bytes = single.compressed_bytes + 1;
+            limits.compressed_member_bytes = single.compressed_bytes;
+        } else {
+            limits.decoded_total_bytes = single.decoded_bytes + 1;
+            limits.decoded_member_bytes = single.decoded_bytes;
+        }
+        ASSERT_TRUE(producer.configure_capture({limits, 4, SourceCaptureClock()}));
+        ASSERT_TRUE(producer.request_capture(windows));
+        const auto before = Save::chunk_record_decode_count_for_testing();
+        IoExecutor io;
+        io.startup();
+        producer.pump_loading_capture(128, io);
+        io.shutdown();
+        EXPECT_EQ(producer.capture_status().error, Producer::Error::CommittedReadRefused);
+        const auto progress = producer.capture_progress();
+        EXPECT_EQ(progress.io_batches, 1u);
+        EXPECT_EQ(progress.reads, 2u);
+        EXPECT_LE(progress.compressed_bytes, limits.compressed_total_bytes);
+        EXPECT_LE(progress.decoded_bytes, limits.decoded_total_bytes);
+        EXPECT_EQ(Save::chunk_record_decode_count_for_testing(), before + 1);
+        EXPECT_EQ(producer.capture(), nullptr);
+        EXPECT_EQ(source_limits.memory->used(), baseline);
+    }
+}
+
+TEST_F(FarWorldSourceCaptureTest, BatchStagingSharesPoolAndUnwindsOnWorkerRefusal) {
+    Request();
+    producer.pump_capture();
+    producer.pump_capture();
+    const auto* serving = producer.capture();
+    ASSERT_NE(serving, nullptr);
+    auto& pool = *source_limits.memory;
+    const auto baseline = pool.used();
+    IoExecutor io;
+    io.startup();
+    Request();
+    ASSERT_EQ(producer.pump_capture(1, &io), 1u);
+    {
+        // Leave room for batch controls but less than one reader's path
+        // scratch. No parser allocation may fall back to uncharged storage.
+        World::FarVolumeMemoryLease overlap(pool);
+        constexpr std::uint64_t remaining = 64 * 1024;
+        ASSERT_GT(pool.limit() - pool.used(), remaining);
+        ASSERT_TRUE(overlap.TryCharge(pool.limit() - pool.used() - remaining));
+        const auto held = pool.used();
+        ASSERT_EQ(producer.pump_capture(64, &io), 0u);
+        io.shutdown();
+        EXPECT_GT(pool.used(), held);
+        EXPECT_LE(pool.peak(), pool.limit());
+        EXPECT_EQ(producer.capture_progress().io_batches, 1u);
+        producer.pump_capture(64, &io);
+        EXPECT_EQ(producer.capture_status().error, Producer::Error::CommittedReadRefused);
+        EXPECT_EQ(producer.capture_progress().reads, 1u);
+        EXPECT_EQ(producer.capture(), serving);
+    }
+    EXPECT_EQ(pool.used(), baseline);
+}
+
+TEST_F(FarWorldSourceCaptureTest, QueuedBatchCancellationSkipsDecodeAndAllowsFreshCapture) {
+    WorldStreamingState disk;
+    ASSERT_TRUE(disk.insert_chunk(Edited({0, 0, 0})));
+    ASSERT_TRUE(Save{}.save_world(disk, root));
+    std::string error;
+    ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+    const auto before = Save::chunk_record_decode_count_for_testing();
+    const auto baseline = source_limits.memory->used();
+    IoExecutor io;
+    io.startup();
+    Request();
+    {
+        const Persistence::detail::SnapshotWriteOwnership writer;
+        EXPECT_EQ(producer.pump_capture(64, &io), 1u);
+        EXPECT_EQ(producer.capture_progress().io_batches, 1u);
+        producer.cancel_capture();
+    }
+    io.shutdown();
+    EXPECT_EQ(Save::chunk_record_decode_count_for_testing(), before);
+    EXPECT_EQ(source_limits.memory->used(), baseline);
+    EXPECT_EQ(producer.capture(), nullptr);
+    io.startup();
+    Request();
+    producer.pump_loading_capture(64, io);
+    io.shutdown();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    EXPECT_EQ(producer.capture_progress().reads, 2u);
+    EXPECT_EQ(producer.capture_progress().io_batches, 1u);
+    EXPECT_EQ(Save::chunk_record_decode_count_for_testing(), before + 2);
+    EXPECT_EQ(producer.capture()->committed.chunks.size(), 1u);
+}
+
+TEST_F(FarWorldSourceCaptureTest, RunningBatchCancellationStopsBeforeNextWindow) {
+    WorldStreamingState disk;
+    ASSERT_TRUE(disk.insert_chunk(Edited({0, 0, 0})));
+    ASSERT_TRUE(Save{}.save_world(disk, root));
+    std::string error;
+    ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+    Request();
+    const auto baseline = source_limits.memory->used();
+    const auto before = Save::chunk_record_decode_count_for_testing();
+    struct Gate {
+        std::thread::id owner = std::this_thread::get_id();
+        std::atomic<bool> observed{false};
+        std::promise<std::thread::id> opened;
+        std::latch release{1};
+    } gate;
+    static Gate* active = nullptr;
+    active = &gate;
+    Persistence::detail::set_file_read_observer_for_testing(
+        +[](const std::filesystem::path&, bool opening) {
+            if (opening && !active->observed.exchange(true)) {
+                const auto thread = std::this_thread::get_id();
+                active->opened.set_value(thread);
+                if (thread != active->owner)
+                    active->release.wait();
+            }
+        });
+    IoExecutor io;
+    io.startup();
+    auto opened = gate.opened.get_future();
+    EXPECT_EQ(producer.pump_capture(1, &io), 1u);
+    const auto copied = source_limits.memory->used();
+    std::uint64_t controls = 0;
+    {
+        const Persistence::detail::SnapshotWriteOwnership writer;
+        EXPECT_EQ(producer.pump_capture(64, &io), 0u);
+        controls = source_limits.memory->used() - copied;
+        EXPECT_GT(controls, 0u);
+    }
+    if (opened.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+        EXPECT_NE(opened.get(), gate.owner);
+    } else {
+        ADD_FAILURE() << "No worker opened the saved source";
+    }
+    producer.cancel_capture();
+    gate.release.count_down();
+    io.shutdown();
+    Persistence::detail::set_file_read_observer_for_testing(nullptr);
+    active = nullptr;
+    // The worker can release its decoded chunk without another frame pump.
+    EXPECT_EQ(source_limits.memory->used(), baseline + controls);
+    producer.fence_source_reads(true);
+    EXPECT_EQ(Save::chunk_record_decode_count_for_testing(), before + 1);
+    EXPECT_EQ(producer.capture_progress().reads, 0u);
+    EXPECT_EQ(producer.capture(), nullptr);
+    EXPECT_EQ(source_limits.memory->used(), baseline);
+}
 
 TEST_F(FarWorldSourceCaptureTest, MultiTileCaptureReadsEachTileWithinPerReadBounds) {
     WorldStreamingState disk;
