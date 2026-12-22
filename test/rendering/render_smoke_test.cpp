@@ -14085,6 +14085,43 @@ TEST(RenderSmokeTest, FailedCompileAndLinkPreserveGenerationAndUniformState) {
     EXPECT_FALSE(glIsProgram(id));
 }
 
+namespace {
+void VerifyLiveProgramReloadWithoutBinaryFormats(const fs::path& source_dir) {
+    namespace Test = ProgramCacheTest;
+    // Drivers without program binary formats (for example Mesa3D llvmpipe on Windows)
+    // still exercise live-program preservation across failed and recovered reloads.
+    const auto vertex = source_dir / "reload_layout.vert";
+    const auto fragment = source_dir / "reload_layout.frag";
+    const auto good = LayoutFragment("u_probe", false);
+    ASSERT_TRUE(WriteLayoutShader(vertex, kLayoutVertex));
+    ASSERT_TRUE(WriteLayoutShader(fragment, good));
+    Test::TakeCounters();
+    Shader shader(vertex.string().c_str(), fragment.string().c_str());
+    ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+    const ExpectedLayout expected{"cache", {{"u_probe", SamplerType::Sampler2D, -1}}, {}, {}};
+    ASSERT_TRUE(shader.ValidateLayout(expected));
+    EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
+    const GLuint live_id = shader.Id();
+    ASSERT_TRUE(WriteLayoutShader(fragment, LayoutFragment("u_probe", true)));
+    EXPECT_FALSE(shader.Reload());
+    EXPECT_NE(shader.Diagnostic().find("TYPE mismatch"), std::string::npos);
+    EXPECT_TRUE(shader.IsValid());
+    EXPECT_EQ(shader.Id(), live_id);
+    ASSERT_TRUE(
+        WriteLayoutShader(fragment, "#version 450 core\nvoid main() { undeclared = 1; }\n"));
+    {
+        const ComputeProgramCacheTest::ScopedExpectedShaderErrors errors;
+        EXPECT_FALSE(shader.Reload());
+    }
+    EXPECT_TRUE(shader.IsValid());
+    EXPECT_EQ(shader.Id(), live_id);
+    ASSERT_TRUE(WriteLayoutShader(fragment, good));
+    EXPECT_TRUE(shader.Reload());
+    EXPECT_TRUE(shader.IsValid());
+    EXPECT_TRUE(shader.ValidateLayout(expected));
+}
+} // namespace
+
 TEST(RenderSmokeTest, ColdAndWarmCacheFailuresCannotReplaceLiveProgram) {
     namespace Test = ProgramCacheTest;
     namespace Cache = Luminumbra::Rendering::ProgramBinaryCache;
@@ -14096,37 +14133,7 @@ TEST(RenderSmokeTest, ColdAndWarmCacheFailuresCannotReplaceLiveProgram) {
     GLint count = 0;
     glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &count);
     if (count == 0) {
-        // Drivers without program binary formats (for example Mesa3D llvmpipe on Windows)
-        // still exercise live-program preservation across failed and recovered reloads.
-        const auto vertex = sources.path / "reload_layout.vert";
-        const auto fragment = sources.path / "reload_layout.frag";
-        const auto good = LayoutFragment("u_probe", false);
-        ASSERT_TRUE(WriteLayoutShader(vertex, kLayoutVertex));
-        ASSERT_TRUE(WriteLayoutShader(fragment, good));
-        Test::TakeCounters();
-        Shader shader(vertex.string().c_str(), fragment.string().c_str());
-        ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
-        const ExpectedLayout expected{"cache", {{"u_probe", SamplerType::Sampler2D, -1}}, {}, {}};
-        ASSERT_TRUE(shader.ValidateLayout(expected));
-        EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
-        const GLuint live_id = shader.Id();
-        ASSERT_TRUE(WriteLayoutShader(fragment, LayoutFragment("u_probe", true)));
-        EXPECT_FALSE(shader.Reload());
-        EXPECT_NE(shader.Diagnostic().find("TYPE mismatch"), std::string::npos);
-        EXPECT_TRUE(shader.IsValid());
-        EXPECT_EQ(shader.Id(), live_id);
-        ASSERT_TRUE(
-            WriteLayoutShader(fragment, "#version 450 core\nvoid main() { undeclared = 1; }\n"));
-        {
-            const ComputeProgramCacheTest::ScopedExpectedShaderErrors errors;
-            EXPECT_FALSE(shader.Reload());
-        }
-        EXPECT_TRUE(shader.IsValid());
-        EXPECT_EQ(shader.Id(), live_id);
-        ASSERT_TRUE(WriteLayoutShader(fragment, good));
-        EXPECT_TRUE(shader.Reload());
-        EXPECT_TRUE(shader.IsValid());
-        EXPECT_TRUE(shader.ValidateLayout(expected));
+        VerifyLiveProgramReloadWithoutBinaryFormats(sources.path);
         return;
     }
     ASSERT_GT(count, 0);
