@@ -1173,7 +1173,7 @@ target_link_libraries(host PRIVATE Luminumbra::Runtime Luminumbra::SimulationClo
 | `Luminumbra::ModuleContracts` | C++20 declarations under `luminumbra/modules/` |
 | `Luminumbra::Runtime` | `ModuleRegistry`, `LifecycleGraph`, `PhaseScheduler` and execution traces |
 | `Luminumbra::SimulationClock` | Fixed ticks and the ordered queue in `luminumbra/core/OrderedEventBus.h` |
-| `Luminumbra::Commands` | Local command dispatch via `luminumbra/core/CommandRegistry.h` |
+| `Luminumbra::Commands` | Typed local and tick-queued commands via `luminumbra/core/CommandRegistry.h` |
 | `Luminumbra::Fields` | Optional integer grids in `luminumbra/core/FieldService.h` |
 
 For just the two header targets, pass `-DLUMINUMBRA_SDK_RUNTIME=OFF` at

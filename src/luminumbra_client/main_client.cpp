@@ -108,6 +108,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/game/PhotoMode.h" // photo-capture feature: photo-mode capture loop (read-only observer)
 #include "luminumbra_common/network/NetworkLoopbackAuthority.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
+#include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/persistence/SavedJsonAdmission.h"
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
@@ -4127,6 +4128,18 @@ int main(int argc, char* argv[]) {
     std::uint64_t inspectorFrame = 0;
     std::vector<std::string> developerShaderReloads;
     Developer::DeveloperHost developerHost;
+    const auto overlayPath = luminumbra::core::SystemConfig::DefaultUserOverlayPath();
+    if (Luminumbra::Filesystem::IsAbsolutePath(overlayPath)) {
+        const auto historyPath = overlayPath.parent_path() / "console-history.txt";
+        developerHost.load_history = [historyPath](std::string& bytes) {
+            const Luminumbra::Persistence::SavedInputFile file(historyPath);
+            return file.missing() || file.read(bytes, Developer::DeveloperHistory::kFileLimit);
+        };
+        developerHost.save_history = [historyPath](const std::string& bytes) {
+            return Luminumbra::Persistence::WorldSaveService::write_file_durably(historyPath,
+                                                                                 bytes);
+        };
+    }
     developerHost.renderer_available = [&] {
         const bool available = gameStateManager.GetCurrentState() == GameState::IN_GAME &&
                                g_app.capture.timelapse_frames == 0;

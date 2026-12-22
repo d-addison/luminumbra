@@ -18,9 +18,9 @@ protected:
             return;
         const auto severity = static_cast<LogSeverity>(
             std::min(static_cast<int>(message.level), static_cast<int>(LogSeverity::Critical)));
-        // Keep a one-byte overflow sentinel so the pure buffer counts truncations.
-        const auto length = std::min(message.payload.size(), DeveloperLogSink::kMessageLimit + 1);
-        m_target->Push(severity, std::string(message.payload.data(), length), message.time);
+        m_target->Push(severity,
+                       std::string_view(message.payload.data(), message.payload.size()),
+                       message.time);
     }
     void flush_() override {}
 
