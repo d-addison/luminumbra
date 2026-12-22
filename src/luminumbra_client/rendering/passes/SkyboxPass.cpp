@@ -255,7 +255,8 @@ bool SkyboxPass::execute_dome(const RenderContext& ctx,
                       cloud.coverage_amount,
                       cloud.biome_variation,
                       cloud.plane_height,
-                      cloud.shadow_strength};
+                      cloud.shadow_strength,
+                      ctx.biome_tint};
     if (m_dome == key) {
         // Leave the depth state a reduced dome draw would have left.
         PassDepthState{.function = GL_GREATER, .write_mask = GL_FALSE, .test_enabled = GL_FALSE}
@@ -341,6 +342,7 @@ void SkyboxPass::execute(const RenderContext& ctx,
         // dusk dome warms/darkens and the night dome goes genuinely dark in lockstep
         // with the terrain lighting that shares the same elevation signal.
         m_skybox_shader->setFloat("u_skyDayFactor", ctx.sky_day_factor);
+        m_skybox_shader->setVec3("u_biomeTint", ctx.biome_tint);
         m_skybox_shader->setFloat("u_nightSkyGain",
                                   NightSkyRadianceGain(SkyTwilightGlow(toward_sun.y)));
         m_skybox_shader->setFloat("u_moonSkyLight",

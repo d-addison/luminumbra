@@ -1360,8 +1360,11 @@ only the selected part's LOD.
   plants use their persistent simulation ID and clamp to the last available LOD.
 - For the authored tree pack, compile one canopy per part with `Canopy::Compile`
   and supply the group to `RenderPipeline::set_canopy_variants` before startup.
-  Each canopy owns its mesh levels and a separate impostor bake. All three
-  roles use the same site seed, formed from the float bits of world X in the
+  Each canopy owns its mesh levels and by default a separate impostor pair.
+  With `shared_tree_impostors` enabled, the first part in the species list
+  supplies the pair and quad bounds for every variant. All variants still
+  undergo [canopy qualification](@ref parts-canopy). All three roles use
+  the same site seed, formed from the float bits of world X in the
   high word and Z in the low word. Terrain height changes preserve the choice.
 - Props vary tint, dirt and edge wear deterministically from the instance seed
   without changing authority state.

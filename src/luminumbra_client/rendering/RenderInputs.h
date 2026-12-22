@@ -85,6 +85,8 @@ struct GBufferPassInput {
     // The primary pair above is variant zero. Additional pairs follow manifest order.
     std::span<const Rhi::ImpostorImages> tree_variant_images{};
     int tree_impostor_grid = 0;
+    bool shared_tree_impostors = false;
+    float tree_impostor_range = 3000.f;
     bool gpu_instances = true;
     bool capture_instance_counts = false; // synchronous diagnostic capture only
     float tree_impostor_radius = 0.0f;

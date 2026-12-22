@@ -8,6 +8,7 @@
 #include "DiagnosticCapture.h"
 #include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_common/core/SimulationClock.h"
+#include "luminumbra_common/world/BiomeAtmosphere.h"
 #include "luminumbra_common/world/WorldClock.h"
 #include <optional>
 
@@ -31,11 +32,13 @@
 #include "ShadowMap.h"              // ShadowMap (extracted)
 #include "SkyAtmosphereLut.h"       //  Hillaire 2020 scattering LUTs
 #include "StaticModelTex.h"         // StaticModelTex hoisted to namespace scope
+#include "StormLighting.h"
 #include "SurfaceWeatherFrame.h"
 #include "TerrainStreamRing.h"
 #include "TerrainSubmit.h" // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "TexturePool.h"
 #include "TransientTargetPool.h" // transient render-target plan + diagnostic
+#include "TreeAtlas.h"
 #include "UploadBudget.h"
 #include "core/AssetManager.h"
 #include "core/IsolationConfig.h" // isolation/layer render mode (backdrop + spawn-suppression)
@@ -85,6 +88,7 @@ enum class BodyPass;
 struct BodyViewFrame;
 struct Canopy;
 struct CanopySource;
+struct TreeAtlasBake;
 struct StaticDrawSnapshot;
 class DiagnosticFrameCapture;
 
@@ -305,6 +309,8 @@ public:
         size_t ssao_draws = 0;
         size_t ssao_blur_draws = 0;
         size_t lighting_draws = 0;
+        size_t point_lights = 0;
+        size_t strike_lights = 0;
         size_t water_draws = 0;
         size_t water_indices_drawn = 0;
         size_t skybox_draws = 0;
@@ -535,7 +541,7 @@ public:
     bool apply_graphics(const luminumbra::core::ResolvedGraphics& resolved);
     // Narrow const diagnostic of the values the passes actually receive.
     GraphicsRuntimeConfig graphics_runtime_config() const;
-    void set_texture_memory(std::uint64_t capacity, bool nvx);
+    void set_texture_memory(std::uint64_t capacity, bool nvx, bool low_model = false);
     TexturePoolMeter texture_pool_meter() const;
     LodView lod_view(const Camera& camera) const;
     // Select the presented body for this view. A null frame clears the selection.
@@ -995,6 +1001,12 @@ public:
     // warmer (R>B) toward summer, cooler (B>R) toward winter. Render-only.
     glm::vec3 get_season_palette_tint() const {
         return m_seasonPaletteTint;
+    }
+    void set_biome_atmosphere(const World::BiomeAtmosphere& atmosphere) {
+        m_biomeAtmosphere = atmosphere;
+    }
+    glm::vec3 biome_tint() const {
+        return m_biomeAtmosphere.tint(m_skyDayFactor);
     }
     // Long-period season cycle length in ticks (a full "year"). The phase wraps
     // on this; integer epoch math keeps it a pure tick function.
@@ -1706,6 +1718,7 @@ private:
     // of the clamped m_sun.intensity (which saturates to 1 while the sun is still low,
     // leaving the dusk dome stuck at full midday and the night dome bright).
     float m_skyDayFactor = 1.0f;
+    World::BiomeAtmosphere m_biomeAtmosphere;
     //  rendering: deterministic time-of-day exposure (eye adaptation),
     // computed in update_time_of_day as a pure function of the sun elevation and fed to
     // the lighting pass via RenderContext.exposure. DAY == the prior static LUMIN_GRADE
@@ -2047,9 +2060,8 @@ private:
     void init_static_model_texture_array();
 
 public:
-    // Far-field tree impostors (default ON; LUMIN_TREE_IMPOSTORS=0 disables). The atlas is
-    // baked once at init (BakeTreeImpostorAtlasToTextures) and the GBuffer LOD3 path draws one
-    // camera-facing quad per far tree sampling it. Read-only accessors for GBufferPass.
+    // Far-field tree impostors (default ON, LUMIN_TREE_IMPOSTORS=0 disables).
+    // One binding covers the species placed under the tree pack's three role keys.
     // Optional authored replacement, supplied by the content owner before startup.
     void set_canopy(Canopy tree);
     void set_canopy_variants(const Client::App::WorldContentKit& kit,
@@ -2059,6 +2071,9 @@ public:
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
         return m_treeImpostorsEnabled && m_treeImpostorCoverage.usable();
+    }
+    bool tree_impostor_evicted() const {
+        return m_treeAtlasPlan.first && !m_treeAtlasPlan.sets;
     }
     // Last bake's immutable alpha diagnostic, including refused atlases.
     const ImpostorCoverage& tree_impostor_coverage() const {
@@ -2076,12 +2091,17 @@ public:
 
 private:
     std::vector<std::shared_ptr<const Canopy>> m_canopies;
+    void refresh_tree_atlases(TexturePoolConfig pool, bool shared);
+    std::vector<std::shared_ptr<const TreeAtlasBake>> m_treeBakes;
+    TreeAtlasPlan m_treeAtlasPlan;
+    bool m_sharedTreeImpostors = false;
+    bool m_treeAtlasAlternate = false;
+    float m_treeImpostorRange = 0;
     std::vector<Rhi::ImpostorImages> m_treeVariantImages;
     bool m_treeImpostorsEnabled = false;
     ImpostorCoverage m_treeImpostorCoverage;
     Rhi::ImpostorImages m_treeImpostorImages;
     int m_treeImpostorGrid = 0;
-    int m_treeImpostorAtlasSize = 0;
     float m_treeImpostorRadius = 0.0f;
     glm::vec3 m_treeImpostorCenter{0.0f};
     // Loads albedo+normal.ltex into the next free layer pair; returns false +
@@ -2201,17 +2221,12 @@ private:
     // false on any header/size error.
     static bool load_ltex_cpu_image(const std::filesystem::path& path, LtexCpuImage& out);
 
-    struct LightCandidate {
-        PointLight light;
-        float d2 = 0;
-    };
-    ScratchVector<LightCandidate> m_light_candidate_scratch{
-        RenderScratchAllocator<LightCandidate>(m_preparation_scratch_allocations)};
+    ScratchVector<PointLightCandidate> m_light_candidate_scratch{
+        RenderScratchAllocator<PointLightCandidate>(m_preparation_scratch_allocations)};
     std::vector<PointLight> m_point_lights_this_frame;
     std::vector<Landmark> m_landmarks;
-    const int MAX_POINT_LIGHTS = 32;
 
-    void gather_lights(entt::registry& registry, const glm::vec3& camera_pos);
+    std::size_t gather_lights(entt::registry& registry, const glm::vec3& camera_pos);
 
     std::uint64_t m_mid_frame_program_creations = 0;
     bool m_started = false;

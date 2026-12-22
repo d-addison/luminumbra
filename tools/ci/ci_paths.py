@@ -101,6 +101,7 @@ PYTHON_TESTS = (
     "tools/ci/test_load_sensitive_tests.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
+    "tools/ci/test_public_api.py",
     "tools/ci/test_workflow_ccache_provisioning.py",
     "tools/ci/test_workflow_fast_linker.py",
     "tools/ci/test_msvc_environment_reads.py",
@@ -111,6 +112,7 @@ PYTHON_TESTS = (
     "tools/ci/test_terrain_shader_contract.py",
     "tools/ci/test_terrain_winding_contract.py",
     "tools/ci/test_water_mesh_contract.py",
+    "tools/ci/test_storm_lighting.py",
     "tools/ci/test_shader_hash_contract.py",
     "tools/ci/test_cache_retention.py",
     "tools/ci/test_ccache_report.py",
@@ -231,6 +233,8 @@ PYTHON_TESTS = (
     "tools/blender/authoring/probes/test_probes.py",
 )
 PYTHON_MODULES = {
+    "tools/ci/check_public_api.py",
+    "tools/ci/public_api_snapshot.py",
     "tools/ci/check_python_floor.py",
     "tools/gates/build-visual-sweep-montages.py",
     "tools/gates/shader-scenes.py",
@@ -579,6 +583,7 @@ def needs_python(path: str) -> bool:
             or path == "tools/perf/fixtures/regional-admission-workloads.json"
             or path == "tools/perf/qualification/reference-workloads.v1.json"
             or path == "docs/schemas/reference-workloads.v1.schema.json"
+            or path in {"VERSION", "docs/schemas/mod-manifest.v1.schema.json"}
             or path == "test/fixtures/world_content/placements.json"
             or path == "tools/rendering/acceptance/world_content_routes.v1.json"
             or path == "tools/rendering/acceptance/lighting_baseline_scenes.json"

@@ -17,6 +17,7 @@
 #include "LegacyLabels.h"
 #include "Resources.h"
 #include "core/Log.h"
+#include "rendering/TreeAtlas.h"
 
 #include <algorithm>
 #include <array>
@@ -130,14 +131,17 @@ bool sampleable(GLuint name, GLenum dimension) {
     return static_cast<GLenum>(target) == dimension;
 }
 
-GLint atlas_side(GLuint image) {
+GLint atlas_side(GLuint image, u32* storage = nullptr) {
     if (!sampleable(image, GL_TEXTURE_2D))
         return 0;
     GLint width = 0, height = 0, format = 0;
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_HEIGHT, &height);
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
-    return width == height && format == GL_RGBA8 ? width : 0;
+    if (storage)
+        *storage = static_cast<u32>(format);
+    const bool supported = format == GL_RGBA8 || format == GL_COMPRESSED_RGBA_BPTC_UNORM;
+    return width == height && supported ? width : 0;
 }
 
 bool model_array(GLuint name, bool albedo) {
@@ -748,13 +752,17 @@ TextureHandle Gl::Resources::adopt_atlas_image(RenderResourceRegistry& registry,
                                                u32 side) {
     TextureDesc desc;
     desc.width = desc.height = side;
-    desc.internal_format = GL_RGBA8;
+    if (static_cast<u32>(atlas_side(name, &desc.internal_format)) != side)
+        throw std::invalid_argument("Invalid atlas image");
+    const bool packed = desc.internal_format == GL_COMPRESSED_RGBA_BPTC_UNORM;
     desc.format = GL_RGBA;
     desc.type = GL_UNSIGNED_BYTE;
-    desc.min_filter = desc.mag_filter = GL_LINEAR;
+    desc.min_filter = packed ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR;
+    desc.mag_filter = GL_LINEAR;
     desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_EDGE;
     desc.expected_layout = "sampled";
-    const auto bytes = RenderResourceRegistry::texture_allocation_bytes(desc);
+    const auto bytes =
+        packed ? TreeAtlasBytes(side) : RenderResourceRegistry::texture_allocation_bytes(desc);
     const auto [it, inserted] = registry.m_owned_textures.try_emplace(key);
     if (!inserted)
         throw std::logic_error("Duplicate impostor atlas image");
@@ -1056,8 +1064,9 @@ bool Gl::draw_impostors(const ImpostorDraw& draw) {
     if (!albedo || !normal || albedo == normal)
         return false;
     const auto side = atlas_side(albedo);
-    if (!side || side % draw.grid || side != atlas_side(normal) ||
-        feedback(draw.stage.resources, albedo) || feedback(draw.stage.resources, normal))
+    if (!side || !ValidTreeAtlasGrid(static_cast<u32>(side), draw.grid) ||
+        side != atlas_side(normal) || feedback(draw.stage.resources, albedo) ||
+        feedback(draw.stage.resources, normal))
         return false;
     bind_program(draw.program);
     draw.parameters(draw.program);
@@ -1130,8 +1139,8 @@ ImpostorAtlasTextures::adopt(RenderResourceRegistry& resources, u32 side, const 
     using Rhi::Gl::Resources;
     Rhi::ImpostorImages images;
     try {
-        if (!drawable() || !side || grid <= 0 || side % static_cast<u32>(grid) ||
-            albedoTex == normalTex || static_cast<u32>(Rhi::atlas_side(albedoTex)) != side ||
+        if (!drawable() || !side || !ValidTreeAtlasGrid(side, grid) || albedoTex == normalTex ||
+            static_cast<u32>(Rhi::atlas_side(albedoTex)) != side ||
             static_cast<u32>(Rhi::atlas_side(normalTex)) != side)
             throw std::invalid_argument("Invalid baked impostor atlas");
         const auto suffix = part.empty() ? std::string{} : "_" + part;

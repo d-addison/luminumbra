@@ -71,6 +71,7 @@ luminumbra_configure_first_party_target(luminumbra_matlib)
 luminumbra_pin_fp_determinism(luminumbra_matlib)
 
 add_library(kit_texture STATIC
+    ../src/luminumbra_client/rendering/kit/AtlasTexture.cpp
     ../src/luminumbra_client/rendering/kit/KitTexture.cpp
     ../src/luminumbra_common/authoring/PrefabDigest.cpp)
 target_include_directories(kit_texture PUBLIC ../include ../src/luminumbra_client PRIVATE ../src)
@@ -295,6 +296,12 @@ if(BUILD_TESTING)
     get_property(_tools_existing_tests DIRECTORY PROPERTY TESTS)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(
+        NAME PublicApiCompatibility
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_public_api.py")
+    set_tests_properties(PublicApiCompatibility
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
         NAME TerrainShaderContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_terrain_shader_contract.py")
@@ -312,6 +319,12 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_water_mesh_contract.py")
     set_tests_properties(WaterMeshContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME StormLightingContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_storm_lighting.py")
+    set_tests_properties(StormLightingContract
+        PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
     add_test(
         NAME ShaderHashContract
         COMMAND "${Python3_EXECUTABLE}" -I -B

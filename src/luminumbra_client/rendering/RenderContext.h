@@ -193,14 +193,16 @@ struct RenderContext {
         glm::vec3(0.40f, 0.52f, 0.92f); // <- m_moonRadiance (rendering : the moon's
                                         // dedicated cool key colour; default == prior shader const)
     float sky_day_factor = 0.0f;        // <- m_skyDayFactor
-    float underwater_factor = 0.0f;     // <- m_underwater_factor
-    float emissive_lut_scale = 0.0f;    // <- kEmissiveLutScale
+    glm::vec3 biome_tint{1.f};
+    float underwater_factor = 0.0f;  // <- m_underwater_factor
+    float emissive_lut_scale = 0.0f; // <- kEmissiveLutScale
     glm::vec4 cascade_splits =
         glm::vec4(0.0f); // <- shadow_map.cascade_splits[1..4] (resolved at call site)
     const std::vector<glm::mat4>* light_space_matrices =
         nullptr;                                           // <- &shadow_map.light_space_matrices
     const std::vector<PointLight>* point_lights = nullptr; // <- &m_point_lights_this_frame
-    CloudRenderState cloud_state{};                        // <- m_cloud_state (by value)
+    std::size_t strike_light_count = 0; // Prefix of point_lights from active strikes.
+    CloudRenderState cloud_state{};     // <- m_cloud_state (by value)
     const WeatherRenderState* weather_state = nullptr;     // <- &m_weather_state
     WeatherType weather_type = WeatherType::None;          // <- m_weather_type
     float weather_intensity = 0.0f;                        // <- m_weather_intensity

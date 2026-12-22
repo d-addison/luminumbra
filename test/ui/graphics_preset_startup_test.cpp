@@ -168,8 +168,10 @@ TEST_F(GraphicsPresetStartup, TexturePoolOverridesRoundTripAndRejectInvalidSizes
     auto config = Load();
     ASSERT_NO_FATAL_FAILURE(Start(config));
     auto& graphics = config.user().graphics;
-    graphics.overrides = {
-        {"texture_pool_mib", 256.0}, {"texture_overlay", true}, {"mip_debug", true}};
+    graphics.overrides = {{"texture_pool_mib", 256.0},
+                          {"texture_overlay", true},
+                          {"mip_debug", true},
+                          {"shared_tree_impostors", true}};
     ASSERT_TRUE(config.SaveUserOverlay(overlay.Path()));
     auto reloaded = Load();
     ASSERT_NO_FATAL_FAILURE(Start(reloaded));
@@ -180,6 +182,10 @@ TEST_F(GraphicsPresetStartup, TexturePoolOverridesRoundTripAndRejectInvalidSizes
     EXPECT_EQ(resolved.values.texture_pool_mib, 256);
     EXPECT_TRUE(resolved.values.texture_overlay);
     EXPECT_TRUE(resolved.values.mip_debug);
+    EXPECT_TRUE(resolved.values.shared_tree_impostors);
+    graphics.overrides["shared_tree_impostors"] = 1.0;
+    EXPECT_FALSE(ResolveGraphics(graphics, {}, resolved, error));
+    graphics.overrides["shared_tree_impostors"] = true;
     for (double invalid : {-1.0, 32.0, 64.5, 32768.0}) {
         graphics.overrides["texture_pool_mib"] = invalid;
         EXPECT_FALSE(ResolveGraphics(graphics, {}, resolved, error));

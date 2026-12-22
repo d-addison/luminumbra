@@ -3,12 +3,15 @@
 #include "../../ImpostorBake.h"
 #include "../../Mesh.h"
 #include "../../UploadBudget.h"
+#include "KitTexture.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
 #include "app/FrameAttribution.h"
 #include "core/Profiler.h"
+#include "rendering/TreeAtlasBake.h"
 
 #include <algorithm>
+#include <bit>
 #include <glad/glad.h>
 #include <limits>
 #include <utility>
@@ -18,6 +21,48 @@ namespace Luminumbra::Rendering {
 void DeleteImpostorTextures(unsigned int albedo, unsigned int normal) {
     const GLuint textures[] = {albedo, normal};
     glDeleteTextures(2, textures);
+}
+
+ImpostorAtlasTextures TreeAtlasBake::upload(unsigned first) const {
+    ImpostorAtlasTextures result;
+    result.alpha_coverage = coverage;
+    result.center = center;
+    result.radius = radius;
+    result.grid = grid;
+    const auto valid = [&](const StaticTexture& map) {
+        if (map.storage != StaticStorage::Bc7 || map.encoding != StaticEncoding::Linear ||
+            first >= map.mips.size())
+            return false;
+        auto side = map.mips[first].width;
+        if (!ValidTreeAtlasGrid(side, grid) || !std::has_single_bit(side))
+            return false;
+        for (auto i = first; i < map.mips.size(); ++i) {
+            const auto& mip = map.mips[i];
+            if (!side || mip.width != side || mip.height != side ||
+                mip.rgba8.size() != TreeAtlasLevelBytes(side))
+                return false;
+            side >>= 1;
+        }
+        return side == 0;
+    };
+    if (!coverage.usable() || !valid(albedo) || !valid(normal) ||
+        albedo.mips.size() != normal.mips.size()) {
+        result.error = error.empty() ? "invalid atlas mip chain" : error;
+        return result;
+    }
+    const Rhi::Gl::TextureUnpack unpack;
+    const StaticSampler sampler{
+        GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR};
+    const auto uploadMap = [&](const StaticTexture& map, GLuint& name) {
+        return Rhi::Gl::UploadSampledTexture(map, sampler, name, "tree_impostor", first);
+    };
+    if (!uploadMap(albedo, result.albedoTex) || !uploadMap(normal, result.normalTex)) {
+        result.discard();
+        result.error = "impostor upload failed";
+        return result;
+    }
+    result.ok = true;
+    return result;
 }
 
 namespace Rhi {
@@ -386,13 +431,15 @@ struct BakeTarget {
 
 } // namespace
 
-bool BakedAtlas::read_normal_rgb(std::span<u8> pixels) const {
-    if (!colors_ || pixels.size() != ImpostorRgbaBytes(colors_->side, colors_->side, 1) / 4 * 3)
+bool BakedAtlas::read_normal_rgb(std::span<u8> pixels, bool include_alpha) const {
+    const auto channels = include_alpha ? 4u : 3u;
+    if (!colors_ ||
+        pixels.size() != ImpostorRgbaBytes(colors_->side, colors_->side, 1) / 4 * channels)
         return false;
     const BakeGlState gl_state;
     glGetTextureImage(colors_->normal,
                       0,
-                      GL_RGB,
+                      include_alpha ? GL_RGBA : GL_RGB,
                       GL_UNSIGNED_BYTE,
                       static_cast<GLsizei>(pixels.size()),
                       pixels.data());

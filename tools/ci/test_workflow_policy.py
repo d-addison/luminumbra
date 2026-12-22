@@ -2839,8 +2839,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             # Runs in the pinned image and follows the base-loaded native route (8 shards).
             "tidy-shard": "4dbf70180ef874b87e926c77be50da9ab08e91e18d07dfdd0432b6bc4cfa2d16",
             "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
-            # Includes the literal array check against the integration base and merge_group base.
-            "public-tree": "4535d1beeb097b148cf81bc438183bbd7741e9a74ae3f28045457f6a62242173",
+            # Includes literal array and public API checks against the integration base.
+            "public-tree": "b56a315fa3d687f405f884e41d6f86206729e13fe044608981233d89afa149f7",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
@@ -8831,7 +8831,9 @@ class WorkflowRunnerEfficiencyPolicyTests(unittest.TestCase):
         self.assertEqual(actions_eval(fast["shader-scenes"]["env"]["CI_HEAD_SHA"], self.queue),
                          self.queue["github.event.merge_group.head_sha"])
         baselines = [step for step in ci["public-tree"]["steps"] if "BASE" in step.get("env", {})]
-        self.assertEqual(len(baselines), 4)
+        self.assertEqual(len(baselines), 5)
+        self.assertIn('python3 -I -B tools/ci/check_public_api.py --base-ref "$BASE"',
+                      [step["run"] for step in baselines])
         for step in baselines:
             with self.subTest(step=step["name"]):
                 self.assertTrue(actions_eval(step.get("if", "success()"), self.queue))
