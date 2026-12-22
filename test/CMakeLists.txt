@@ -799,10 +799,12 @@ luminumbra_configure_first_party_target(kit_browser_test)
 add_test(NAME KitBrowserFixture COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/kit_browser.py"
     "${_browser_fixture}" "$<TARGET_FILE:asset_processor>")
-set_tests_properties(KitBrowserFixture PROPERTIES FIXTURES_SETUP kit_browser)
+set_tests_properties(KitBrowserFixture PROPERTIES FIXTURES_SETUP kit_browser
+    LABELS "assets;tools" TIMEOUT 30)
 add_test(NAME KitBrowserModel COMMAND kit_browser_test --gtest_filter=KitBrowser.*)
 add_test(NAME ClusterLod COMMAND kit_browser_test --gtest_filter=ClusterLod.*)
-set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser)
+set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser
+    LABELS "assets;rendering" TIMEOUT 30)
 if(UNIX AND NOT APPLE)
     find_program(KIT_BROWSER_XVFB_RUN xvfb-run)
     if(KIT_BROWSER_XVFB_RUN)
@@ -811,6 +813,7 @@ if(UNIX AND NOT APPLE)
             -s "-screen 0 640x480x24 -noreset"
             "$<TARGET_FILE:kit_browser_test>" --gtest_filter=KitBrowserCapture.*)
         set_tests_properties(KitBrowserCapture PROPERTIES FIXTURES_REQUIRED kit_browser
+            LABELS "rendering;software-gl" TIMEOUT 30
             ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe;LP_NUM_THREADS=2"
             RESOURCE_LOCK luminumbra_gl_context)
     endif()

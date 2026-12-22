@@ -570,12 +570,14 @@ keeps the native compiler's `part.lmesh` and `part.lmesh.matlib.json` together
 under `parts/<GLB digest>/<companion digest>`. The companion binds the mesh
 digest and ordered index ranges to material IDs and optional strips.
 
-The browser reads the expected slots from the installed, pinned GLB. At
-selection it loads the pack once per pin with `MaterialLibrary::Load` and
-resolves the range draws with `LoadPart`. A missing receipt, stale companion,
-unknown entry, invalid strip or physical mismatch refuses selection before
-the host can spawn anything. A `matlib.*` diagnostic identifies the failed
-check. Restore the reviewed inputs, prepare a fresh cache and reload the kits.
+After checking the residency limits, the browser loads each pack once per
+scan with `MaterialLibrary::Load`. It checks every linked LOD against the
+installed, pinned GLB and resolves its range draws with `LoadPart`. Parts
+sharing a GLB must each match its physical slots. A missing receipt, stale
+companion, unknown entry, invalid strip or physical mismatch aborts the
+refresh and preserves the previous list and preview. The `matlib.*` message
+identifies the affected bundle and GLB. Restore the reviewed inputs, prepare
+a fresh cache and reload the kits.
 
 Preview and placement share immutable meshes and materials. `Resolve(id, strip)`
 exposes the shared material, finish and physical ID. Draw submission does no
@@ -604,5 +606,7 @@ available, build `kit_browser_test` and run `KitBrowserModel` and
 `KitBrowserCapture` for the placement path. The capture compares a placed trim
 strip against the same geometry with ordinary PBR factors. Coverage must match
 exactly. Each covered pixel allows one 8-bit step for linear albedo and
-roughness and two steps for display RGB. Repeat the producer and appearance
-checks on real art before promotion.
+roughness and two steps for display RGB. Disabling the placed draw's library
+binding must break that match. A second scene renders two strips side by
+side and checks that both share two texture uploads across repeated frames.
+Repeat the producer and appearance checks on real art before promotion.
