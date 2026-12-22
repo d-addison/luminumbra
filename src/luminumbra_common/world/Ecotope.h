@@ -135,6 +135,7 @@ public:
 
 private:
     friend class EcotopePlacement;
+    friend struct EcotopeProgramAccess;
     static constexpr std::size_t maxFileBytes = 64 * 1024;
     static std::string LowerLuau(const std::string& source);
     struct Program;
