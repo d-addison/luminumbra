@@ -143,6 +143,8 @@ public:
         if (native) {
             ASSERT_TRUE(expected_vendor.has_value());
             ASSERT_TRUE(expected_renderer.has_value());
+            if (!expected_vendor || !expected_renderer)
+                return;
             ASSERT_FALSE(expected_vendor->empty());
             ASSERT_FALSE(expected_renderer->empty());
         }

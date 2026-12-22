@@ -150,6 +150,22 @@ struct Pixels {
     bool operator==(const Pixels&) const = default;
 };
 
+void CheckLoadingGlStateRestored(bool enabled, GLuint program, GLuint vao, GLuint buffer) {
+    EXPECT_EQ(line_width(), 2.0f);
+    EXPECT_EQ(glIsEnabled(GL_DEPTH_TEST) == GL_TRUE, enabled);
+    EXPECT_EQ(state(GL_DEPTH_FUNC), GL_GREATER);
+    EXPECT_EQ(glIsEnabledi(GL_BLEND, 0) == GL_TRUE, enabled);
+    EXPECT_TRUE(glIsEnabledi(GL_BLEND, 1));
+    EXPECT_EQ(state(GL_BLEND_SRC_RGB), GL_ONE);
+    EXPECT_EQ(state(GL_BLEND_DST_RGB), GL_ZERO);
+    EXPECT_EQ(state(GL_BLEND_SRC_ALPHA), GL_ZERO);
+    EXPECT_EQ(state(GL_BLEND_DST_ALPHA), GL_ONE);
+    EXPECT_EQ(static_cast<GLuint>(state(GL_CURRENT_PROGRAM)), program);
+    EXPECT_EQ(static_cast<GLuint>(state(GL_VERTEX_ARRAY_BINDING)), vao);
+    EXPECT_EQ(static_cast<GLuint>(state(GL_ARRAY_BUFFER_BINDING)), buffer);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RhiMigration, LoadingDirtyInstances) {
     luminumbra_shieldrt::HiddenGlContext context("loading");
     ASSERT_TRUE(context.ready()) << context.error();
@@ -187,19 +203,7 @@ TEST(RhiMigration, LoadingDirtyInstances) {
 
     bool enabled = false;
     const auto check_exit = [&] {
-        EXPECT_EQ(line_width(), 2.0f);
-        EXPECT_EQ(glIsEnabled(GL_DEPTH_TEST) == GL_TRUE, enabled);
-        EXPECT_EQ(state(GL_DEPTH_FUNC), GL_GREATER);
-        EXPECT_EQ(glIsEnabledi(GL_BLEND, 0) == GL_TRUE, enabled);
-        EXPECT_TRUE(glIsEnabledi(GL_BLEND, 1));
-        EXPECT_EQ(state(GL_BLEND_SRC_RGB), GL_ONE);
-        EXPECT_EQ(state(GL_BLEND_DST_RGB), GL_ZERO);
-        EXPECT_EQ(state(GL_BLEND_SRC_ALPHA), GL_ZERO);
-        EXPECT_EQ(state(GL_BLEND_DST_ALPHA), GL_ONE);
-        EXPECT_EQ(static_cast<GLuint>(state(GL_CURRENT_PROGRAM)), program);
-        EXPECT_EQ(static_cast<GLuint>(state(GL_VERTEX_ARRAY_BINDING)), vao);
-        EXPECT_EQ(static_cast<GLuint>(state(GL_ARRAY_BUFFER_BINDING)), buffer);
-        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        CheckLoadingGlStateRestored(enabled, program, vao, buffer);
     };
     WorldLoadingVisualizer visualizer;
     visualizer.Startup(LUMINUMBRA_SOURCE_ROOT, width, height);

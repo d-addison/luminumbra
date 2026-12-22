@@ -113,6 +113,8 @@ TEST(RhiMigration, QaCaptureRegions) {
     }
     const auto sample = SampleBackbufferWaterLuminance(mask, width, height, 2.5);
     ASSERT_TRUE(sample.has_value());
+    if (!sample)
+        return;
     EXPECT_EQ(sample->water_pixels, 2u);
     const auto luminance = [&](int x, int y) {
         const auto offset = static_cast<std::size_t>((y * width + x) * 3);
@@ -125,10 +127,14 @@ TEST(RhiMigration, QaCaptureRegions) {
     std::vector<unsigned char> texels;
     const auto missing = SampleCausticsTextureDelta({resources, {}}, texels);
     ASSERT_TRUE(missing.has_value());
+    if (!missing)
+        return;
     EXPECT_EQ(*missing, -1.0);
     EXPECT_TRUE(texels.empty());
     const auto initial = SampleCausticsTextureDelta(texture, texels);
     ASSERT_TRUE(initial.has_value());
+    if (!initial)
+        return;
     EXPECT_EQ(*initial, -1.0);
     ASSERT_EQ(texels, rgba);
     scene.capture.plane(
@@ -137,6 +143,8 @@ TEST(RhiMigration, QaCaptureRegions) {
     texels.front() = 255;
     const auto delta = SampleCausticsTextureDelta(texture, texels);
     ASSERT_TRUE(delta.has_value());
+    if (!delta)
+        return;
     EXPECT_DOUBLE_EQ(*delta, 255.0 / static_cast<double>(rgba.size()));
     ASSERT_EQ(texels, rgba);
 

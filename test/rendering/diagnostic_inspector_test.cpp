@@ -2494,6 +2494,25 @@ TEST(DiagnosticInspector, WidgetAndPanelHidingShareThePassOwnedInspectorClosePat
     EXPECT_TRUE(control.result.empty());
 }
 
+void VerifyPackedIdentityMetadata(const DiagnosticId& expected_id) {
+    glActiveTexture(GL_TEXTURE5);
+    const auto metadata =
+        Luminumbra::TestSupport::DiagnosticScene::state(GL_TEXTURE_BINDING_BUFFER);
+    ASSERT_GT(metadata, 0);
+    GLint buffer = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_BUFFER, 0, GL_TEXTURE_BUFFER_DATA_STORE_BINDING, &buffer);
+    ASSERT_GT(buffer, 0);
+    std::array<DiagnosticId, 4> records{};
+    glGetNamedBufferSubData(static_cast<GLuint>(buffer), 0, sizeof(records), records.data());
+    EXPECT_EQ(records[0], DiagnosticId{});
+    EXPECT_EQ(records[1], DiagnosticId{});
+    EXPECT_EQ(records[2], expected_id);
+    EXPECT_EQ(
+        records[3][0],
+        Pass::hash_id(Pass::hash_id(Pass::hash_id(1U) ^ static_cast<std::uint32_t>(-3)) ^ 5U));
+    EXPECT_EQ(records[3][1], static_cast<std::uint32_t>(Pass::ProducerKind::Static));
+}
+
 TEST(RhiMigration, InspectorSnapshotAndZoom) {
     using Luminumbra::TestSupport::DiagnosticScene;
     luminumbra_shieldrt::HiddenGlContext context("Retained inspector");
@@ -2583,21 +2602,7 @@ TEST(RhiMigration, InspectorSnapshotAndZoom) {
     // Read the actual identity shader's two packed metadata texels and its zero entry.
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     pass.execute(ctx);
-    glActiveTexture(GL_TEXTURE5);
-    const auto metadata = DiagnosticScene::state(GL_TEXTURE_BINDING_BUFFER);
-    ASSERT_GT(metadata, 0);
-    GLint buffer = 0;
-    glGetTexLevelParameteriv(GL_TEXTURE_BUFFER, 0, GL_TEXTURE_BUFFER_DATA_STORE_BINDING, &buffer);
-    ASSERT_GT(buffer, 0);
-    std::array<DiagnosticId, 4> records{};
-    glGetNamedBufferSubData(static_cast<GLuint>(buffer), 0, sizeof(records), records.data());
-    EXPECT_EQ(records[0], DiagnosticId{});
-    EXPECT_EQ(records[1], DiagnosticId{});
-    EXPECT_EQ(records[2], reads.pixel.id);
-    EXPECT_EQ(
-        records[3][0],
-        Pass::hash_id(Pass::hash_id(Pass::hash_id(1U) ^ static_cast<std::uint32_t>(-3)) ^ 5U));
-    EXPECT_EQ(records[3][1], static_cast<std::uint32_t>(Pass::ProducerKind::Static));
+    VerifyPackedIdentityMetadata(reads.pixel.id);
     EXPECT_EQ(records[3][2], static_cast<std::uint32_t>(DiagnosticProvenance::Mesh));
     scene.capture.plane(
         "metadata", 4, 1, "RGBA32UI", sizeof(records), std::as_bytes(std::span(records)));
