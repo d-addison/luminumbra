@@ -96,7 +96,7 @@ PRODUCERS = {
 # A shared GL helper can submit several kinds of command. Keep all owners here.
 SUBMISSIONS = {
     "rhi/gl/CoverageCapture.cpp": [("glDrawArrays", "FogReadback")],
-    "passes/DebugViewPass.cpp": [("glDrawArrays", "DebugViewPass")] * 2,
+    "rhi/gl/DebugView.cpp": [("glDrawArrays", "DebugViewPass")] * 2,
     "rhi/gl/AtlasBake.cpp": [("glDrawElements", "AtlasBake")],
     "rhi/gl/DecalBoxDraw.cpp": [("glDrawArraysInstanced", "DecalBoxDraw")],
     "rhi/gl/FarDraw.cpp": [
