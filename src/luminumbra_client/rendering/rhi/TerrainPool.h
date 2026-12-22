@@ -5,6 +5,7 @@
 #include "../TerrainStreamRing.h"
 #include "../TerrainSubmit.h"
 #include <cstddef>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <utility>
@@ -12,6 +13,10 @@
 
 namespace Luminumbra {
 struct VoxelVertex;
+
+namespace Rendering {
+class RenderResourceRegistry;
+}
 
 namespace Rendering::Rhi {
 namespace Gl {
@@ -45,6 +50,7 @@ public:
         u32 index_slot = 0;
         u64 geometry_generation = 0;
         bool live = false;
+        Vec3 minimum{}, maximum{}; // Local bounds include seams and refined vertices.
     };
 
     struct Block {
@@ -186,6 +192,56 @@ public:
         bool ladder = false;
     };
 
+    // A camera supplies its jittered projection. Cascades select their own
+    // light matrix using the layer actually attached by the shadow encoder.
+    struct OcclusionView {
+        const RenderResourceRegistry* resources = nullptr;
+        TextureHandle depth{};
+        u32 width = 0, height = 0;
+        u64 frame = 0, resize = 0;
+        Vec3 eye{}, forward{};
+        Mat4 projection{1.f}, view{1.f};
+        std::span<const Mat4> cascades{};
+    };
+
+    class Occlusion {
+    public:
+        virtual ~Occlusion() = default;
+        virtual bool available() const = 0;
+        virtual void begin(const OcclusionView& view) = 0;
+        virtual void reset() = 0;
+        virtual bool submit_visible(TerrainPool& pool,
+                                    const Submission& submission,
+                                    std::span<const u32> arrays,
+                                    u32 origins) = 0;
+        virtual void seed() = 0;
+        virtual void bind_far() = 0;
+        virtual bool begin_primitives() = 0;
+    };
+    bool prewarm_occlusion(const std::filesystem::path& root, bool enabled = true);
+    void begin_occlusion(const OcclusionView& view);
+    void reset_occlusion();
+    // Optional, nonblocking primitive queries include the unculled baseline.
+    class PrimitiveScope {
+    public:
+        explicit PrimitiveScope(TerrainStream& stream);
+        ~PrimitiveScope();
+        PrimitiveScope(const PrimitiveScope&) = delete;
+        PrimitiveScope& operator=(const PrimitiveScope&) = delete;
+
+    private:
+        bool m_active;
+    };
+
+    // Only the synchronous ladder submission may borrow the camera pyramid.
+    class FarScope {
+    public:
+        explicit FarScope(TerrainStream& stream);
+        ~FarScope();
+        FarScope(const FarScope&) = delete;
+        FarScope& operator=(const FarScope&) = delete;
+    };
+
     TerrainStream();
     ~TerrainStream();
     TerrainStream(const TerrainStream&) = delete;
@@ -211,6 +267,7 @@ private:
     struct Storage;
     std::unique_ptr<Storage> m_storage;
     TerrainStreamRing m_ring;
+    std::unique_ptr<Occlusion> m_occlusion;
 };
 
 // Capture-only submission of one pool bucket, including its unattributed tail.

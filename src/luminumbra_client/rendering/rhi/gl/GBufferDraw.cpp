@@ -642,39 +642,6 @@ struct IndirectStreams {
                                          sizeof(CullCounters) + (args.bin + 1) * sizeof(u32));
         return items && commands && counts;
     }
-
-    void submit(const InstanceIndirect& args, DrawCount counted) const {
-        constexpr GLenum parameter = 0x80EE;
-        constexpr GLenum parameter_binding = 0x80EF;
-        const auto* offset = reinterpret_cast<const void*>(args.first * sizeof(IndexedRange));
-        const auto limit = static_cast<GLsizei>(args.capacity);
-        GLint saved = 0;
-        glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &saved);
-        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, commands);
-        if (counted) {
-            GLint old = 0;
-            glGetIntegerv(parameter_binding, &old);
-            glBindBuffer(parameter, counts);
-            const auto counter =
-                static_cast<GLintptr>(sizeof(CullCounters) + args.bin * sizeof(u32));
-            AttributedGl::Submit(counted,
-                                 GLenum{GL_TRIANGLES},
-                                 GLenum{GL_UNSIGNED_INT},
-                                 offset,
-                                 counter,
-                                 limit,
-                                 GLsizei{0});
-            glBindBuffer(parameter, static_cast<GLuint>(old));
-        } else {
-            AttributedGl::Submit(glMultiDrawElementsIndirect,
-                                 GLenum{GL_TRIANGLES},
-                                 GLenum{GL_UNSIGNED_INT},
-                                 offset,
-                                 limit,
-                                 GLsizei{0});
-        }
-        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, static_cast<GLuint>(saved));
-    }
 };
 
 struct InstanceStorage {
@@ -716,6 +683,47 @@ bool active_program(ProgramHandle handle) {
 }
 
 } // namespace
+
+namespace Gl {
+DrawCount terrain_count_entry() {
+    return resolve_draw_count();
+}
+
+// Props, chunk buckets and pooled tiles share the five-word command ABI
+// and the four-word statistics prefix before the per-bin counts.
+void submit_elements(
+    DrawCount counted, GLuint commands, GLuint counts, u32 first, u32 capacity, u32 bin) {
+    constexpr GLenum parameter = 0x80EE;
+    constexpr GLenum parameter_binding = 0x80EF;
+    const auto* offset = reinterpret_cast<const void*>(first * sizeof(IndexedRange));
+    const auto limit = static_cast<GLsizei>(capacity);
+    GLint saved = 0;
+    glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &saved);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, commands);
+    if (counted) {
+        GLint old = 0;
+        glGetIntegerv(parameter_binding, &old);
+        glBindBuffer(parameter, counts);
+        const auto counter = static_cast<GLintptr>(sizeof(CullCounters) + bin * sizeof(u32));
+        AttributedGl::Submit(counted,
+                             GLenum{GL_TRIANGLES},
+                             GLenum{GL_UNSIGNED_INT},
+                             offset,
+                             counter,
+                             limit,
+                             GLsizei{0});
+        glBindBuffer(parameter, static_cast<GLuint>(old));
+    } else {
+        AttributedGl::Submit(glMultiDrawElementsIndirect,
+                             GLenum{GL_TRIANGLES},
+                             GLenum{GL_UNSIGNED_INT},
+                             offset,
+                             limit,
+                             GLsizei{0});
+    }
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, static_cast<GLuint>(saved));
+}
+} // namespace Gl
 
 bool Gl::valid_static_mesh(MeshNames mesh, u32 indices) {
     if (!mesh.vao || !mesh.vbo || !mesh.ebo || !indices ||
@@ -1008,7 +1016,12 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         attribute(10, GL_UNSIGNED_BYTE, story);
         attribute(11, GL_UNSIGNED_BYTE, story + offsetof(Props::StoryState, flood_line));
         if (draw.indirect) {
-            indirect.submit(*draw.indirect, storage->counted);
+            Gl::submit_elements(storage->counted,
+                                indirect.commands,
+                                indirect.counts,
+                                draw.indirect->first,
+                                draw.indirect->capacity,
+                                draw.indirect->bin);
         } else if (draw.split_ids) {
             for (GLuint instance = 0; instance < count; ++instance) {
                 draw.identity(pipeline.program);

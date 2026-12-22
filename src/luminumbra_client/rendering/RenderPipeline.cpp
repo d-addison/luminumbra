@@ -3386,6 +3386,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
             m_taau_frame = m_far_world_pair_jitter_frame;
             m_taau_jitter_ndc = m_far_world_pair_jitter;
             m_mdi_stream.restore_cursor(m_far_world_pair_mdi_cursor);
+            m_mdi_stream.reset_occlusion();
             m_far_world_paired = true;
             m_gpu_timers_suppressed = !FarReplayEffects{true}.Timers();
             m_frame_far_selection = FarWorldSubmissionOverride(m_frame_far_selection, false);
@@ -3811,6 +3812,23 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
                                              .clear_depth = 0.0,
                                              .cull_face = Rhi::CullFace::Back,
                                              .cull_enabled = true};
+        const auto& map = m_shadow_pass->shadow_map();
+        if (m_far_world_paired || m_gpu_timers_suppressed || DebugViewPass::replaying() ||
+            GBufferDiagnosticCapture::Current() || m_terrain_coverage_enabled ||
+            m_far_world_full_manifest) {
+            m_mdi_stream.reset_occlusion();
+        } else {
+            m_mdi_stream.begin_occlusion({.resources = &m_render_registry,
+                                          .depth = map.targets.depth,
+                                          .width = map.resolution,
+                                          .height = map.resolution,
+                                          .frame = m_far_world_frame,
+                                          .resize = m_resize_generation,
+                                          .eye = camera.Position,
+                                          .forward = camera.Front,
+                                          .cascades = shadow_input.light_space_matrices});
+        }
+        const Rhi::TerrainStream::PrimitiveScope primitives(m_mdi_stream);
         const auto shadow_stats = m_shadow_pass->execute(shadow_ctx, shadow_input, caller);
         for (std::size_t i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
             m_last_render_pass_stats.shadow_cascade_visible_chunks[i] =
@@ -3983,6 +4001,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
                 // The renderer is GL-free, so its debug group lives at the call site.
                 PassGl::ScopedDebugGroup group("far_world");
                 const auto begin = std::chrono::steady_clock::now();
+                const Rhi::TerrainStream::FarScope far_scope(m_mdi_stream);
                 const auto result = m_far_world->Submit(
                     {camera.Position.x, camera.Position.y, camera.Position.z}, prepare);
                 m_last_render_pass_stats.cpu_far_submit_ms =
@@ -4010,6 +4029,23 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         gbuffer_input.tree_impostor_radius = tree_impostor_radius();
         gbuffer_input.tree_impostor_center = tree_impostor_center();
         const GBufferPass::CallerState caller{.cull_enabled = GL_TRUE};
+        if (m_far_world_paired || m_gpu_timers_suppressed || DebugViewPass::replaying() ||
+            GBufferDiagnosticCapture::Current() || m_terrain_coverage_enabled ||
+            m_far_world_full_manifest) {
+            m_mdi_stream.reset_occlusion();
+        } else {
+            m_mdi_stream.begin_occlusion({.resources = &m_render_registry,
+                                          .depth = m_render_registry.texture("gbuffer_depth"),
+                                          .width = gbuffer_ctx.internal_w(),
+                                          .height = gbuffer_ctx.internal_h(),
+                                          .frame = m_far_world_frame,
+                                          .resize = m_resize_generation,
+                                          .eye = camera.Position,
+                                          .forward = camera.Front,
+                                          .projection = gbuffer_ctx.gbuffer_projection,
+                                          .view = camera.GetViewMatrix()});
+        }
+        const Rhi::TerrainStream::PrimitiveScope primitives(m_mdi_stream);
         const GBufferDrawStats gstats =
             m_gbuffer_pass->execute(gbuffer_ctx, registry, gbuffer_input, caller);
         if (gstats.refusal != FarWorldRefusal::None)
@@ -4571,6 +4607,8 @@ void RenderPipeline::prewarm_lazy_programs() {
         {"instance_cull,hiz_pyramid",
          [](RenderPipeline& pipeline, const RenderContext&) {
              pipeline.m_gbuffer_pass->prewarm_instance_culling(pipeline.m_root_path);
+             pipeline.m_mdi_stream.prewarm_occlusion(pipeline.m_root_path,
+                                                     Core::ReadEnvironment("LUMIN_HIZ") != "0");
          }},
         {"luminance_reduce",
          [](RenderPipeline& pipeline, const RenderContext& context) {
@@ -5190,6 +5228,7 @@ void RenderPipeline::clear_offscreen_target() {
 }
 
 void RenderPipeline::clear_all_chunk_data() {
+    m_mdi_stream.reset_occlusion();
     if (m_farlod) {
         m_farlod->resident_live_terrain().clear();
         m_farlod->submitted_live_terrain().clear();

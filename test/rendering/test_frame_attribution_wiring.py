@@ -1586,6 +1586,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
         ('rendering/passes/LuminanceMeterPass.cpp', 'LuminanceMeterPass::ensure_reduce_program'):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
+        ('rendering/rhi/gl/FarDraw.cpp', 'terrain_variant'):
+            ("prewarm", 'm_mdi_stream.prewarm_occlusion('),
         ('rendering/passes/HizPyramidPass.cpp', 'HizPyramidPass::ensure_program'):
             ("prewarm", 'm_gbuffer_pass->prewarm_instance_culling('),
         ('rendering/passes/InstanceCullPass.cpp', 'InstanceCullPass::prepare'):
