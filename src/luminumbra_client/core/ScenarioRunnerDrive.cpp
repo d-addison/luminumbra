@@ -11,6 +11,7 @@
 #include "core/Log.h"
 #include "core/PresentationClock.h"
 #include "core/scenarios/ScenarioCommon.h"
+#include "core/scenarios/StormCapture.h"
 #include "core/scenarios/StormReloadEvidence.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -349,8 +350,7 @@ bool ScenarioRunnerImpl::driveWeatherVisual() {
             const auto* world = gameSession->GetWorldSystem();
             const float ground_y =
                 world ? world->GetTerrainHeightAt(strike_xz.x, strike_xz.z) : spawn.y;
-            const auto bolt = Luminumbra::Rendering::BuildLightningBolt(
-                strike_xz.x, ground_y, strike_xz.z, 0.9f, 0x5A5A1357ull);
+            const auto bolt = BuildCaptureBolt(strike_xz, ground_y);
             int width = 0, height = 0;
             glfwGetFramebufferSize(window, &width, &height);
             const glm::mat4 viewproj =
@@ -697,12 +697,7 @@ bool ScenarioRunnerImpl::drivePrecipitation() {
                 const float ground_y =
                     gameSession->GetWorldSystem()->GetTerrainHeightAt(strike_xz.x, strike_xz.z);
                 const uint64_t cycle_index = static_cast<uint64_t>(elapsed_play_seconds / 1.6);
-                const auto bolt = Luminumbra::Rendering::BuildLightningBolt(
-                    strike_xz.x,
-                    ground_y,
-                    strike_xz.z,
-                    0.9f,
-                    0x5A5A1357ull + cycle_index * 0x9E3779B1ull);
+                const auto bolt = BuildCaptureBolt(strike_xz, ground_y, cycle_index);
                 int width = 0, height = 0;
                 glfwGetFramebufferSize(window, &width, &height);
                 const glm::mat4 viewproj =

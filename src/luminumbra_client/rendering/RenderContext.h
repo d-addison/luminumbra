@@ -200,6 +200,7 @@ struct RenderContext {
     const std::vector<glm::mat4>* light_space_matrices =
         nullptr;                                           // <- &shadow_map.light_space_matrices
     const std::vector<PointLight>* point_lights = nullptr; // <- &m_point_lights_this_frame
+    std::size_t strike_light_count = 0; // Prefix of point_lights from active strikes.
     CloudRenderState cloud_state{};                        // <- m_cloud_state (by value)
     const WeatherRenderState* weather_state = nullptr;     // <- &m_weather_state
     WeatherType weather_type = WeatherType::None;          // <- m_weather_type

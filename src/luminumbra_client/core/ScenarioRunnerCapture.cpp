@@ -1381,6 +1381,8 @@ void ScenarioRunnerImpl::captureLightningStrike(std::chrono::steady_clock::time_
                             stats,
                             lightning_sim_strikes_scheduled,
                             render_pass_stats.lightning_pulse_gpu_ms,
+                            renderPipeline.get_weather_state(),
+                            renderPipeline.get_cloud_state(),
                             render_pass_stats);
                     }
                 }

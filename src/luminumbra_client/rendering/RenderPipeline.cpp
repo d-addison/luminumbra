@@ -1378,6 +1378,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
             auto_exposure, -m_sun.direction.y, m_moonIllumination, m_moonUpFactor));
     ctx.emissive_lut_scale = kEmissiveLutScale;
     ctx.point_lights = &m_point_lights_this_frame;
+    ctx.strike_light_count = m_last_render_pass_stats.strike_lights;
     ctx.cloud_state = m_cloud_state;
     ctx.lightning_state = &m_lightning_state;
 
@@ -2977,8 +2978,7 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
     }
 }
 
-void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
-    m_point_lights_this_frame.clear();
+std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
     m_landmarks.clear();
     if (m_authored_draws)
         OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos);
@@ -2986,10 +2986,6 @@ void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& ca
         registry
             .view<const Components::TransformComponent, const Components::PointLightComponent>();
 
-    // Gather ALL candidate lights with squared distance to the camera, then keep the
-    // NEAREST MAX_POINT_LIGHTS. Fixes the gap where the old code took the first 32 in
-    // arbitrary ECS order — so a cave full of crystals lights the ones AROUND the player,
-    // not random distant ones. Render-only (never touches world_hash).
     auto& cands = m_light_candidate_scratch;
     cands.clear();
     for (auto entity : view) {
@@ -3012,20 +3008,15 @@ void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& ca
         const auto delta = landmark.light.position - camera_pos;
         cands.push_back({landmark.light, glm::dot(delta, delta)});
     }
-    if (static_cast<int>(cands.size()) > MAX_POINT_LIGHTS) {
-        std::nth_element(
-            cands.begin(),
-            cands.begin() + MAX_POINT_LIGHTS,
-            cands.end(),
-            [](const LightCandidate& a, const LightCandidate& b) { return a.d2 < b.d2; });
-        cands.resize(static_cast<std::size_t>(MAX_POINT_LIGHTS));
-    }
-    if (m_point_lights_this_frame.capacity() < cands.size()) {
-        m_point_lights_this_frame.reserve(cands.size());
+    if (m_point_lights_this_frame.capacity() < kLegacyUniformLightLimit) {
+        m_point_lights_this_frame.reserve(kLegacyUniformLightLimit);
         ++m_preparation_scratch_allocations;
     }
-    for (const auto& c : cands)
-        m_point_lights_this_frame.push_back(c.light);
+    const bool enabled =
+        m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Lightning);
+    const LightningRenderState quiet;
+    return GatherFramePointLights(
+        cands, enabled ? m_lightning_state : quiet, m_point_lights_this_frame);
 }
 
 void RenderPipeline::build_chunk_snapshots(const std::vector<Chunk*>& renderable_chunks) {
@@ -3431,7 +3422,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
             m_metered_valid = true;
         }
     }
-    gather_lights(registry, camera.Position);
+    const auto strike_lights = gather_lights(registry, camera.Position);
     // Underwater is a water-volume membership query, not a global height cutoff.
     // Dry caves below sea/lake level retain their air lighting.
     m_underwater_factor = world_system.IsUnderwater(camera.Position) ? 1.0f : 0.0f;
@@ -3445,6 +3436,8 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
     m_last_mesh_upload_stats.snapshot_count = renderable_chunk_snapshots.size();
     m_last_render_pass_stats = {};
+    m_last_render_pass_stats.point_lights = m_point_lights_this_frame.size();
+    m_last_render_pass_stats.strike_lights = strike_lights;
     m_last_render_pass_stats.snapshot_count = renderable_chunk_snapshots.size();
     //  carry the sky-LUT precompute (startup one-shot) + this frame's
     // sky-view refresh cost (set by update_time_of_day above, before this reset).

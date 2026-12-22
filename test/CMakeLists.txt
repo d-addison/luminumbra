@@ -1121,6 +1121,12 @@ target_link_libraries(clustered_lights_test PRIVATE gtest_main glm::glm)
 luminumbra_configure_first_party_target(clustered_lights_test)
 luminumbra_pin_fp_determinism(clustered_lights_test)
 
+add_executable(storm_lighting_test rendering/storm_lighting_test.cpp)
+target_include_directories(storm_lighting_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(storm_lighting_test PRIVATE gtest_main luminumbra_client_qa)
+luminumbra_configure_first_party_target(storm_lighting_test)
+luminumbra_pin_fp_determinism(storm_lighting_test)
+
 #  far-field impostors: the hemi-octahedral view<->tile mapping math (GL-free,
 # the shared source of truth for the atlas bake + the impostor shader).
 add_executable(octa_impostor_test
@@ -2394,14 +2400,17 @@ luminumbra_configure_first_party_target(far_ladder_oracle_writer_fixture)
 
 if(WIN32)
     target_link_libraries(runtime_world_visual_validation_test PRIVATE opengl32)
+    target_link_libraries(storm_lighting_test PRIVATE opengl32)
     target_link_libraries(far_ladder_oracle_writer_fixture PRIVATE opengl32)
 elseif(APPLE)
     find_package(OpenGL REQUIRED)
     target_link_libraries(runtime_world_visual_validation_test PRIVATE ${OPENGL_LIBRARIES})
+    target_link_libraries(storm_lighting_test PRIVATE ${OPENGL_LIBRARIES})
     target_link_libraries(far_ladder_oracle_writer_fixture PRIVATE ${OPENGL_LIBRARIES})
 else()
     find_package(OpenGL REQUIRED)
     target_link_libraries(runtime_world_visual_validation_test PRIVATE OpenGL::GL)
+    target_link_libraries(storm_lighting_test PRIVATE OpenGL::GL)
     target_link_libraries(far_ladder_oracle_writer_fixture PRIVATE OpenGL::GL)
 endif()
 
@@ -3660,6 +3669,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     diagnostic_bundle_test
     capture_feature_profile_test
     clustered_lights_test
+    storm_lighting_test
     temporal_sweep_test
     # the hemi-octa mapping test was built but never
     # registered — the atlas-bake/shader shared source of truth had zero
@@ -3845,7 +3855,8 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES RUN_SERIAL TRUE)
     elseif(_lum_gtest_target STREQUAL render_history_ownership_test OR
-           _lum_gtest_target STREQUAL biome_environment_test)
+           _lum_gtest_target STREQUAL biome_environment_test OR
+           _lum_gtest_target STREQUAL storm_lighting_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES TIMEOUT 30)

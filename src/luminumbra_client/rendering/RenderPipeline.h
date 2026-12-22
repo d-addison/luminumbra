@@ -32,6 +32,7 @@
 #include "ShadowMap.h"              // ShadowMap (extracted)
 #include "SkyAtmosphereLut.h"       //  Hillaire 2020 scattering LUTs
 #include "StaticModelTex.h"         // StaticModelTex hoisted to namespace scope
+#include "StormLighting.h"
 #include "SurfaceWeatherFrame.h"
 #include "TerrainStreamRing.h"
 #include "TerrainSubmit.h" // SubmitTerrainChunksFn + TerrainSubmitStats
@@ -306,6 +307,8 @@ public:
         size_t ssao_draws = 0;
         size_t ssao_blur_draws = 0;
         size_t lighting_draws = 0;
+        size_t point_lights = 0;
+        size_t strike_lights = 0;
         size_t water_draws = 0;
         size_t water_indices_drawn = 0;
         size_t skybox_draws = 0;
@@ -2208,17 +2211,12 @@ private:
     // false on any header/size error.
     static bool load_ltex_cpu_image(const std::filesystem::path& path, LtexCpuImage& out);
 
-    struct LightCandidate {
-        PointLight light;
-        float d2 = 0;
-    };
-    ScratchVector<LightCandidate> m_light_candidate_scratch{
-        RenderScratchAllocator<LightCandidate>(m_preparation_scratch_allocations)};
+    ScratchVector<PointLightCandidate> m_light_candidate_scratch{
+        RenderScratchAllocator<PointLightCandidate>(m_preparation_scratch_allocations)};
     std::vector<PointLight> m_point_lights_this_frame;
     std::vector<Landmark> m_landmarks;
-    const int MAX_POINT_LIGHTS = 32;
 
-    void gather_lights(entt::registry& registry, const glm::vec3& camera_pos);
+    std::size_t gather_lights(entt::registry& registry, const glm::vec3& camera_pos);
 
     std::uint64_t m_mid_frame_program_creations = 0;
     bool m_started = false;

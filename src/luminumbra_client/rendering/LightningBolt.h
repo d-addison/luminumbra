@@ -16,6 +16,7 @@
 #include "LiveStrikeComposer.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -29,6 +30,7 @@ struct LightningBoltGeometry {
     std::vector<std::vector<glm::vec3>> branches; // optional forks (may be empty)
     glm::vec3 ground_point = glm::vec3(0.0f);     // strike terminus (world)
     float magnitude = 0.0f;                       // [0,1] strike strength (copied)
+    std::optional<GroundedStrike> source = std::nullopt;
 };
 
 // Project the generated world geometry without re-anchoring or reshaping it in
@@ -62,6 +64,7 @@ inline ProjectedLiveStrike ProjectLightningBolt(const LightningBoltGeometry& bol
         return points;
     };
     ProjectedLiveStrike projected;
+    projected.source = bolt.source;
     projected.main_channel = project_stroke(bolt.main_channel);
     projected.branches.reserve(bolt.branches.size());
     for (const auto& branch : bolt.branches) {
@@ -93,5 +96,20 @@ LightningBoltGeometry BuildLightningBolt(float ground_x,
                                          float magnitude,
                                          std::uint64_t strike_seed,
                                          const LightningBoltParams& params = {});
+
+inline LightningBoltGeometry BuildLightningBolt(const GroundedStrike& source,
+                                                std::uint64_t geometry_seed) {
+    const auto& event = source.event;
+    auto bolt = BuildLightningBolt(
+        event.world_x, source.ground_y, event.world_z, event.magnitude, geometry_seed);
+    bolt.source = source;
+    return bolt;
+}
+
+inline LightningBoltGeometry BuildLightningBolt(const GroundedStrike& source) {
+    const auto& event = source.event;
+    const auto seed = (static_cast<std::uint64_t>(event.storm_salt) << 32) ^ event.strike_tick;
+    return BuildLightningBolt(source, seed);
+}
 
 } // namespace Luminumbra::Rendering

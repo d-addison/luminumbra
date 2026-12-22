@@ -24,6 +24,7 @@
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include "rendering/Camera.h"
+#include "rendering/ClusteredLights.h"
 #include "rendering/LightningBolt.h"
 #include "rendering/passes/FoliagePass.h"
 #include "rendering/passes/ParticlePass.h"
@@ -176,6 +177,8 @@ void WriteStrikeVisualAnalysis(
     const StrikePixelStats& strike_stats,
     int sim_strikes_scheduled,
     double lightning_pulse_gpu_ms,
+    const Rendering::WeatherRenderState& weather,
+    const Rendering::CloudRenderState& clouds,
     const Luminumbra::Rendering::RenderPipeline::RenderPassFrameStats& render_pass) {
     // The strike frame must (a) show a full-scene luminance PULSE -- frame-mean
     // luminance markedly higher than the neighbour pre-strike frame -- and (b)
@@ -217,11 +220,20 @@ void WriteStrikeVisualAnalysis(
     // The strike's SIM determinism (the schedule is a replayable WORLD EVENT folded
     // into the `weather` world_hash sub-hash) is proven by the weather-bench arm of
     // the WeatherVisual gate (strikes_scheduled there is asserted > 0). Here in the
-    // VISUAL arm the strike count is reported as telemetry; the visual PASS is the
-    // pulse + bolt, and it does NOT depend on audio (regression review).
+    // visual capture the simulated count is telemetry. The pinned bolt and
+    // local light can be measured even when the audio device is disabled.
     const bool sim_scheduled = sim_strikes_scheduled > 0; // telemetry (not a pass gate here)
+    // A bright overlay alone must not qualify as a lit storm. This fixture has
+    // exactly one strike against the pinned rainy comparison atmosphere.
+    const bool storm_passed = render_pass.strike_lights == 1 &&
+                              render_pass.point_lights >= render_pass.strike_lights &&
+                              render_pass.point_lights <= Rendering::kLegacyUniformLightLimit &&
+                              clouds.enabled && clouds.shadow_enabled &&
+                              clouds.coverage_amount > 0.0f && clouds.shadow_strength > 0.0f &&
+                              weather.wetness > 0.0f && weather.storm_intensity > 0.0f;
     const bool passed = render_pass.lighting_draws > 0 && pulse_passed && bolt_passed &&
-                        bolt_shape_passed && strike_contrast_passed && gl_debug.errors == 0;
+                        bolt_shape_passed && strike_contrast_passed && storm_passed &&
+                        gl_debug.errors == 0;
 
     nlohmann::json artifact = {
         {"schema", "luminumbra.lightning_strike_visual.v1"},
@@ -251,6 +263,16 @@ void WriteStrikeVisualAnalysis(
          {{"passed", strike_contrast_passed},
           {"neighbor_frame_mean_luminance", neighbor_stats.frame_mean_luminance}}},
         {"sim", {{"strikes_scheduled", sim_strikes_scheduled}, {"sim_scheduled", sim_scheduled}}},
+        {"storm_lighting",
+         {{"passed", storm_passed},
+          {"strike_lights", render_pass.strike_lights},
+          {"point_lights", render_pass.point_lights},
+          {"light_limit", Rendering::kLegacyUniformLightLimit},
+          {"cloud_shadows", clouds.enabled && clouds.shadow_enabled},
+          {"coverage", clouds.coverage_amount},
+          {"shadow_strength", clouds.shadow_strength},
+          {"storm_intensity", weather.storm_intensity},
+          {"wetness", weather.wetness}}},
         {"thresholds",
          {{"min_pulse_delta", kMinPulseDelta},
           {"min_bolt_pixels", kMinBoltPixels},

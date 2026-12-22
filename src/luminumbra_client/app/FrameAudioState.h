@@ -1,9 +1,10 @@
 #pragma once
 
-#include "../../../include/luminumbra/core/Types.h"
 #include "audio/IAudioManager.h"
 #include "audio/PropAudio.h"
 #include "audio/Soundscape.h"
+#include "luminumbra/core/Types.h"
+#include "luminumbra_common/systems/AmbientContinuation.h"
 #include "rendering/Landmarks.h"
 
 #include <glm/glm.hpp>
@@ -23,10 +24,17 @@ namespace Luminumbra::Client::App {
 
 // Client presentation cues only; never serialized or included in authority hashes.
 struct PendingThunder {
-    std::uint64_t strike_tick = 0;
+    Systems::StrikeEvent event;
     double fired_at_seconds = 0.0;
     float distance_m = 0.0f;
-    float magnitude = 0.0f;
+
+    [[nodiscard]] bool due(double now_seconds) const {
+        return now_seconds - fired_at_seconds >= distance_m / 343.0;
+    }
+
+    [[nodiscard]] float gain() const {
+        return ThunderCueGain(event.magnitude, distance_m);
+    }
 };
 
 // App-owned history for one world presentation. Reset on replacement, clear or menu exit.

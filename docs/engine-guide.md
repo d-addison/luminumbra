@@ -876,6 +876,19 @@ The weather fog layer activates for fog weather; clear-air haze belongs to the
 aerial pass. Both layers account for how much of an elevated sightline passes
 through air near the ground.
 
+Live thunder and lightning consume the same visible weather events, including
+the strike tick, storm salt, position and magnitude. The terrain height sampled
+at impact fixes both the listener distance and the base of the bolt. Thunder
+travels at 343 m/s. The renderer keeps the eight strongest flashes, resolving
+ties in schedule order. Each flash reserves one of the 32 point-light slots
+for its lower channel, leaving the remaining slots for the nearest scene lights.
+Clipping the bolt out of view still lets it light nearby ground.
+
+The moving cloud field can screen up to 35% of the flash even at night.
+The point light uses the same rain-darkened albedo and film-dependent roughness
+as other lights. The weather capture checks the light count, cloud shadows and
+wetness alongside the measured pulse, bolt shape and contrast.
+
 Underwater effects require the camera to be between a water bed and its surface.
 Dry underground space below sea level remains air. Underground streaming retains
 a bounded full-SDF neighbourhood around the player below the surface band,
