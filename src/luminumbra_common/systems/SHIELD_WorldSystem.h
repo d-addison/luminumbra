@@ -607,7 +607,32 @@ public:
     // Generated initial surface: sea, lake, or river bed plus generated river
     // depth, bounded by its carved bank. Pure; finite hydrology seeds this once
     // and subsequently evolves saved integer volumes without restoring the surface.
+    enum class WaterSource {
+        Sea,
+        Lake,
+        River,
+        Resident
+    };
+    struct GeneratedWater {
+        WaterSource source;
+        float level;
+    };
+    GeneratedWater GeneratedWaterAt(float world_x, float world_z) const;
     float WaterLevelAt(float world_x, float world_z) const;
+
+    static constexpr std::int64_t kImmersionMarginMm = 50;
+    static bool ValidWaterPosition(float x, float z);
+    struct ResidentWater {
+        std::int64_t bed_mm, level_mm;
+        Vec2 flow;
+        u32 revision;
+
+        bool wet() const {
+            return level_mm > bed_mm;
+        }
+    };
+    // Copy one fixed-point cell on the owner thread. A dry cell is a valid observation.
+    std::optional<ResidentWater> ResidentWaterAt(float world_x, float world_z) const;
     // Owner-thread, read-only volume query for presentation. Uses resident water
     // beds/depths (including edits and rainfall), with worldgen fallback before
     // a column's water grid is ready. A dry cave below a lake bed is not water.

@@ -2209,13 +2209,15 @@ float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x,
                                                                          : bank;
 }
 
-float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
+SHIELD_WorldSystem::GeneratedWater SHIELD_WorldSystem::GeneratedWaterAt(float world_x,
+                                                                        float world_z) const {
     // Initial surfaces only: finite hydrology never restores these levels after
     // seeding. Sea and lake surfaces retain precedence where they are deeper.
     float level = SEA_LEVEL;
     if (m_params.lakes_enabled && LakeInfluenceFromNoise(world_x, world_z) > 0.0f) {
         level = std::max(level, LakeSurfaceLevel(world_x, world_z));
     }
+    auto source = level > SEA_LEVEL ? WaterSource::Lake : WaterSource::Sea;
     const float influence = RiverInfluenceFromNoise(world_x, world_z);
     if (influence > 0.0f) {
         const auto shaped = ComputeShapedHeightSample(world_x, world_z);
@@ -2225,50 +2227,89 @@ float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
         const float bank_depth =
             std::max(0.0f, RiverCarveAmount(shaped.pre_carve_height, influence));
         const float depth = std::clamp(m_params.river_depth * influence, 0.0f, bank_depth);
-        level = std::max(level, shaped.final_height + depth);
+        const float channel = shaped.final_height + depth;
+        if (channel > level) {
+            level = channel;
+            source = WaterSource::River;
+        }
     }
-    return level;
+    return {.source = source, .level = level};
+}
+
+float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
+    return GeneratedWaterAt(world_x, world_z).level;
+}
+
+bool SHIELD_WorldSystem::ValidWaterPosition(float x, float z) {
+    return std::isfinite(x) && std::isfinite(z) &&
+           std::abs(x) < World::kFarVolumeExactCoordinateLimitMeters &&
+           std::abs(z) < World::kFarVolumeExactCoordinateLimitMeters;
+}
+
+std::optional<SHIELD_WorldSystem::ResidentWater>
+SHIELD_WorldSystem::ResidentWaterAt(float world_x, float world_z) const {
+    if (!ValidWaterPosition(world_x, world_z))
+        return std::nullopt;
+    const auto coords = world_to_chunk_coords({world_x, 0, world_z});
+    const auto& columns = m_activation_index.columns();
+    const auto column = columns.find(horizontal_chunk_key(coords.x, coords.z));
+    if (column == columns.end())
+        return std::nullopt;
+
+    const auto sample = [&](const Chunk& chunk) -> std::optional<ResidentWater> {
+        if (!chunk.has_water_sim.load(std::memory_order_acquire))
+            return std::nullopt;
+        const int res = chunk.current_water_resolution.load(std::memory_order_acquire);
+        if (!IsBoundedWaterResolution(res))
+            return std::nullopt;
+        const auto cells = static_cast<std::size_t>(res * res);
+        if (chunk.water_bed_mm.size() != cells || chunk.water_depth_mm.size() != cells)
+            return std::nullopt;
+        const auto local = [res](float pos, int block, int size) {
+            const float offset = pos - static_cast<float>(block) * static_cast<float>(size);
+            const float cell = offset * static_cast<float>(res) / static_cast<float>(size);
+            return std::clamp(static_cast<int>(cell), 0, res - 1);
+        };
+        const int x = local(world_x, coords.x, CHUNK_SIZE_X);
+        const int z = local(world_z, coords.z, CHUNK_SIZE_Z);
+        const auto cell = static_cast<std::size_t>(z * res + x);
+        const std::int64_t bed = chunk.water_bed_mm[cell];
+        return ResidentWater{
+            .bed_mm = bed,
+            .level_mm = bed + chunk.water_depth_mm[cell],
+            .flow = chunk.water_flow_data.size() == cells ? chunk.water_flow_data[cell] : Vec2(0),
+            .revision = chunk.water_revision()};
+    };
+    // Match mesh ownership, using complete integer grids even before the float
+    // mirror is ready. A stale lower slab must never refill a drained owner.
+    const auto& layers = column->second.water_layers;
+    if (const auto zero = layers.find(0); zero != layers.end()) {
+        if (auto water = sample(*zero->second))
+            return water;
+    }
+    for (const auto& [y, layer] : layers) {
+        if (y != 0) {
+            if (auto water = sample(*layer))
+                return water;
+        }
+    }
+    return std::nullopt;
 }
 
 bool SHIELD_WorldSystem::IsUnderwater(const Vec3& world_pos) const {
-    if (!std::isfinite(world_pos.x) || !std::isfinite(world_pos.y) || !std::isfinite(world_pos.z))
+    if (!ValidWaterPosition(world_pos.x, world_pos.z) || !std::isfinite(world_pos.y))
         return false;
-    const IVec3 column = world_to_chunk_coords(world_pos);
-    bool has_live_grid = false;
-    for (const auto& [id, chunk] : m_streaming_state.chunks) {
-        (void)id;
-        if (!chunk || !chunk->has_water_sim.load(std::memory_order_acquire))
-            continue;
-        const IVec3 coords = chunk->get_coords();
-        if (coords.x != column.x || coords.z != column.z)
-            continue;
-        const int res = chunk->current_water_resolution.load(std::memory_order_relaxed);
-        if (!IsBoundedWaterResolution(res))
-            continue;
-        const std::size_t side = static_cast<std::size_t>(res);
-        if (chunk->water_bed_mm.size() != side * side ||
-            chunk->water_depth_mm.size() != side * side)
-            continue;
-        has_live_grid = true;
-        const float lx = world_pos.x - static_cast<float>(coords.x * CHUNK_SIZE_X);
-        const float lz = world_pos.z - static_cast<float>(coords.z * CHUNK_SIZE_Z);
-        const int x =
-            std::clamp(static_cast<int>(lx * static_cast<float>(res) / CHUNK_SIZE_X), 0, res - 1);
-        const int z =
-            std::clamp(static_cast<int>(lz * static_cast<float>(res) / CHUNK_SIZE_Z), 0, res - 1);
-        const std::size_t cell = static_cast<std::size_t>(z) * side + static_cast<std::size_t>(x);
-        const float bed = static_cast<float>(chunk->water_bed_mm[cell]) / 1000.0f;
-        const float depth = static_cast<float>(chunk->water_depth_mm[cell]) / 1000.0f;
-        if (depth > 0.05f && world_pos.y >= bed && world_pos.y < bed + depth - 0.05f)
-            return true;
+    if (const auto live = ResidentWaterAt(world_pos.x, world_pos.z)) {
+        const float bed = static_cast<float>(live->bed_mm) / 1000.0f;
+        const float surface = static_cast<float>(live->level_mm - kImmersionMarginMm) / 1000.0f;
+        return world_pos.y >= bed && world_pos.y < surface;
     }
-    if (has_live_grid)
-        return false; // a dry/drained live cell overrides the worldgen rest level
+    constexpr float margin = static_cast<float>(kImmersionMarginMm) / 1000.0f;
     const float surface = WaterLevelAt(world_pos.x, world_pos.z);
-    if (world_pos.y >= surface - 0.05f)
+    if (world_pos.y >= surface - margin)
         return false;
     const float bed = GetTerrainHeightAt(world_pos.x, world_pos.z);
-    return world_pos.y >= bed && surface > bed + 0.05f;
+    return world_pos.y >= bed && surface > bed + margin;
 }
 
 float SHIELD_WorldSystem::LakeCarveAmount(float final_height,
