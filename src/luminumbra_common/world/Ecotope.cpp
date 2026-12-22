@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -34,13 +36,166 @@ int Unsigned(const Json& row, const char* key, int low, int high) {
 }
 
 constexpr auto influenceFields = std::to_array<std::string_view>(
-    {"near:road", "near:log", "near:water", "near:structure", "trodden"});
+    {"near:road", "near:log", "near:water", "near:structure", "trodden", "attract:landmark"});
 
 std::size_t Field(const Json& value) {
     const auto name = value.get<std::string>();
     const auto it = std::find(influenceFields.begin(), influenceFields.end(), name);
     Require(it != influenceFields.end(), "unknown influence field " + name);
     return static_cast<std::size_t>(it - influenceFields.begin());
+}
+
+void NormalizeIntegral(Json& value, double number) {
+    if (number >= -999999.0 && number <= 999999.0 && std::trunc(number) == number) {
+        value = static_cast<int>(number);
+    }
+}
+
+double NormalizedNumber(Json& value, double lo, double hi, const char* what) {
+    const double number = Number(value, lo, hi, what);
+    NormalizeIntegral(value, number);
+    return number == 0.0 ? 0.0 : number;
+}
+
+std::array<double, 2> ParsePoint2(Json& value, const char* what) {
+    Require(value.is_array() && value.size() == 2, std::string(what) + " must have 2 numbers");
+    return {NormalizedNumber(value[0], -999999.0, 999999.0, what),
+            NormalizedNumber(value[1], -999999.0, 999999.0, what)};
+}
+
+EcotopeRules::Program::VistaCone ParseVistaCone(Json& item) {
+    const auto eye = ParsePoint2(item.at("eye"), "landmark cone eye");
+    const auto target = ParsePoint2(item.at("landmark"), "landmark cone target");
+    const double slope = NormalizedNumber(item.at("slope"), 0.0, 10.0, "landmark cone slope");
+    Require(slope > 0.0, "landmark cone slope must be positive");
+    const double ax = target[0] - eye[0];
+    const double az = target[1] - eye[1];
+    const double lengthSq = ax * ax + az * az;
+    Require(lengthSq > 0.0, "landmark cone eye and target must differ");
+    return {eye,
+            {ax, az},
+            {-az, ax},
+            lengthSq,
+            std::sqrt(lengthSq),
+            slope,
+            std::sqrt(1.0 + slope * slope)};
+}
+
+void ParseProtectList(Json& list, ModTier tier, EcotopeRules::Program& program) {
+    Require(list.is_array() && list.size() <= EcotopeRules::Program::maxVolumesPerList,
+            "invalid landmark protect list");
+    for (auto& volume : list) {
+        Require(volume.is_object(), "invalid landmark protect volume");
+        if (volume.contains("center")) {
+            Fields(volume, {"center", "radius_m", "max_height_m"});
+            const auto center = ParsePoint2(volume.at("center"), "protect center");
+            const double radius =
+                NormalizedNumber(volume.at("radius_m"), 0.0, 10000.0, "protect radius_m");
+            Require(radius > 0.0, "protect radius_m must be positive");
+            const double ceiling =
+                NormalizedNumber(volume.at("max_height_m"), 0.0, 1000.0, "protect max_height_m");
+            program.protectDiscs.push_back({tier, center, radius, ceiling});
+        } else {
+            Fields(volume, {"eye", "landmark", "slope", "max_height_m"});
+            const auto cone = ParseVistaCone(volume);
+            const double ceiling =
+                NormalizedNumber(volume.at("max_height_m"), 0.0, 1000.0, "protect max_height_m");
+            program.protectCones.push_back({tier, cone, ceiling});
+        }
+    }
+}
+
+void ParseFrameList(Json& list, ModTier tier, EcotopeRules::Program& program) {
+    Require(list.is_array() && list.size() <= EcotopeRules::Program::maxVolumesPerList,
+            "invalid landmark frame list");
+    for (auto& volume : list) {
+        Fields(volume, {"eye", "landmark", "slope"});
+        program.frameCones.push_back({tier, ParseVistaCone(volume)});
+    }
+}
+
+bool ParseAttractList(Json& list,
+                      ModTier tier,
+                      std::size_t landmarkIndex,
+                      EcotopeRules::Program& program) {
+    Require(list.is_array() && list.size() <= EcotopeRules::Program::maxVolumesPerList,
+            "invalid landmark attract list");
+    for (auto& entry : list) {
+        Fields(entry, {"spline", "distance_m"});
+        const double distance =
+            NormalizedNumber(entry.at("distance_m"), 0.0, 120.0, "attract distance_m");
+        Require(distance > 0.0, "attract distance_m must be positive");
+        auto& spline = entry.at("spline");
+        Require(spline.is_array() && spline.size() >= 2 &&
+                    spline.size() <= EcotopeRules::Program::maxSplinePoints,
+                "attract spline needs 2 to 64 waypoints");
+        std::vector<std::array<double, 2>> points;
+        points.reserve(spline.size());
+        for (auto& node : spline) {
+            const auto pt = ParsePoint2(node, "attract waypoint");
+            if (!points.empty()) {
+                Require(pt[0] != points.back()[0] || pt[1] != points.back()[1],
+                        "degenerate attract spline segment");
+            }
+            points.push_back(pt);
+        }
+        program.attractSplines.push_back({tier, landmarkIndex, std::move(points), distance});
+    }
+    return !list.empty();
+}
+
+bool ParseLandmarks(Json& root,
+                    ModTier tier,
+                    EcotopeRules::Program& program,
+                    Names& allLandmarkIds) {
+    if (!root.contains("landmarks")) {
+        return false;
+    }
+    auto& list = root.at("landmarks");
+    Require(list.is_array() && list.size() <= EcotopeRules::Program::maxLandmarks,
+            "invalid landmarks list");
+    Require(program.landmarks.size() + list.size() <= EcotopeRules::Program::maxLandmarks,
+            "too many landmarks");
+    for (auto& item : list) {
+        Fields(item, {"id", "protect", "frame", "attract"});
+        const auto landmarkId = Id(item, "id");
+        Require(allLandmarkIds.insert(landmarkId).second, "duplicate landmark " + landmarkId);
+        const auto landmarkIndex = program.landmarks.size();
+        ParseProtectList(item.at("protect"), tier, program);
+        ParseFrameList(item.at("frame"), tier, program);
+        const bool hasAttract =
+            ParseAttractList(item.at("attract"), tier, landmarkIndex, program);
+        program.landmarks.push_back({landmarkId, tier, hasAttract});
+    }
+    return !list.empty();
+}
+
+EcotopePartBounds ValidateBounds(const EcotopePartBounds& bounds, const std::string& part) {
+    Require(std::isfinite(bounds.heightM) && bounds.heightM >= 0.0,
+            "invalid part height for " + part);
+    Require(std::isfinite(bounds.footprintRadiusM) && bounds.footprintRadiusM >= 0.0,
+            "invalid part footprint radius for " + part);
+    return {bounds.heightM == 0.0 ? 0.0 : bounds.heightM,
+            bounds.footprintRadiusM == 0.0 ? 0.0 : bounds.footprintRadiusM};
+}
+
+std::vector<EcotopePartBounds> MeasureRuleParts(const Authoring::VariationSet& variations,
+                                                ModTier tier,
+                                                const EcotopeRules::Measure& measure) {
+    std::vector<EcotopePartBounds> measured;
+    measured.reserve(variations.pool.size());
+    if (!measure) {
+        measured.assign(variations.pool.size(),
+                        {std::numeric_limits<double>::infinity(), 0.0});
+        return measured;
+    }
+    const double scaleTop = variations.scaleRange[1];
+    for (const auto& member : variations.pool) {
+        const auto bounds = ValidateBounds(measure(member.part), member.part);
+        const double margin = tier == ModTier::SimData ? bounds.footprintRadiusM * scaleTop : 0.0;
+        measured.push_back({bounds.heightM * scaleTop, margin});
+    }
+    return measured;
 }
 
 ModPackage Package(const std::string& id, ModTier tier, std::string_view bytes) {
@@ -60,11 +215,34 @@ ModPackage Package(const std::string& id, ModTier tier, std::string_view bytes) 
 }
 } // namespace
 
+EcotopePartBounds
+EcotopePartBounds::FromPropFootprint(std::span<const std::array<double, 2>> footprint,
+                                     std::array<double, 2> contactCentroid,
+                                     double heightM) {
+    Require(footprint.size() >= 3 && footprint.size() <= maxFootprintVertices,
+            "prop footprint needs 3 to 32 vertices");
+    Require(std::isfinite(contactCentroid[0]) && std::isfinite(contactCentroid[1]),
+            "invalid prop contact centroid");
+    Require(std::isfinite(heightM) && heightM >= 0.0, "invalid prop height");
+    double radiusSq = 0.0;
+    for (const auto& vertex : footprint) {
+        Require(std::isfinite(vertex[0]) && std::isfinite(vertex[1]),
+                "invalid prop footprint vertex");
+        const double dx = vertex[0] - contactCentroid[0];
+        const double dz = vertex[1] - contactCentroid[1];
+        const double squared = dx * dx + dz * dz;
+        Require(std::isfinite(squared), "invalid prop footprint extent");
+        radiusSq = std::max(radiusSq, squared);
+    }
+    return {heightM == 0.0 ? 0.0 : heightM, std::sqrt(radiusSq)};
+}
+
 EcotopeRules EcotopeRules::Load(std::span<const std::filesystem::path> paths,
                                 const BiomeTable& biomes,
                                 const Authoring::VariationSets& pools,
                                 const Classify& classify,
-                                const WorldgenFileReader& read) {
+                                const WorldgenFileReader& read,
+                                const Measure& measure) {
     Require(paths.size() <= 64, "too many ecotope files");
     std::vector<std::string> files;
     for (const auto& path : paths) {
@@ -79,13 +257,14 @@ EcotopeRules EcotopeRules::Load(std::span<const std::filesystem::path> paths,
             }
         }
     }
-    return Compile(files, biomes, pools, classify);
+    return Compile(files, biomes, pools, classify, measure);
 }
 
 EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
                                    const BiomeTable& biomes,
                                    const Authoring::VariationSets& pools,
-                                   const Classify& classify) try {
+                                   const Classify& classify,
+                                   const Measure& measure) try {
     Require(files.size() <= 64, "too many ecotope files");
     Require(files.empty() || (biomes.ok() && classify),
             "ecotope rules require biomes and part tiers");
@@ -101,8 +280,9 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
     }
     int serverOrdinal = 0;
     int clientOrdinal = 0;
+    Names allLandmarkIds;
     for (auto& [id, root] : ordered) {
-        Fields(root, {"schema", "kit_id", "id", "tier", "ecotopes"});
+        FieldsOptional(root, {"schema", "kit_id", "id", "tier", "ecotopes"}, {"landmarks"});
         Require(root.at("schema") == "luminumbra.ecotope.v1", "unsupported ecotope schema");
         Require(Id(root, "kit_id") == pools.kitId, "ecotope kit_id mismatch");
         const auto tierName = root.at("tier").get<std::string>();
@@ -110,8 +290,9 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
         const bool server = tierName == "sim_data";
         const auto tier = server ? ModTier::SimData : ModTier::ClientCosmetic;
         auto& ordinal = server ? serverOrdinal : clientOrdinal;
+        const bool hasLandmarks = ParseLandmarks(root, tier, *result, allLandmarkIds);
         auto& rows = root.at("ecotopes");
-        Require(rows.is_array() && !rows.empty(), "expected ecotopes");
+        Require(rows.is_array() && (!rows.empty() || hasLandmarks), "expected ecotopes");
         Names ids;
         Names referenced;
         const auto start = result->rules.size();
@@ -169,6 +350,7 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
                                 "ecotope tier mismatch for " + member.part);
                     }
                 }
+                rule.partBounds = MeasureRuleParts(*rule.variations, tier, measure);
                 rule.attempts = Unsigned(spec, "attempts", 1, 64);
                 rule.ordinal = ordinal;
                 ordinal += rule.attempts;
@@ -200,6 +382,7 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
                         "invalid field writes");
                 for (const auto& value : writes) {
                     const auto field = Field(value);
+                    Require(field < Program::fields, "cannot write attract:landmark field");
                     Require(std::find(rule.writes.begin(), rule.writes.end(), field) ==
                                 rule.writes.end(),
                             "duplicate influence field write");
@@ -212,8 +395,17 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
                         Program::Condition condition;
                         condition.mode = mode;
                         if (value.contains("field")) {
-                            Fields(value, {"field", "radius_m"});
+                            FieldsOptional(value, {"field", "radius_m"}, {"landmark"});
                             condition.field = Field(value.at("field"));
+                            if (value.contains("landmark")) {
+                                Require(condition.field == Program::attractField,
+                                        "landmark filter requires attract:landmark");
+                                condition.landmark = Id(value, "landmark");
+                            }
+                            if (mode == Program::Mode::Require &&
+                                condition.field == Program::attractField) {
+                                rule.attracted = true;
+                            }
                         } else {
                             Fields(value, {"pool", "radius_m"});
                             Require(
@@ -258,6 +450,11 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
             for (const auto& member : members) {
                 content.id(member.part);
                 content.put(std::bit_cast<std::uint64_t>(member.weight));
+                if (measure) {
+                    const auto bounds = ValidateBounds(measure(member.part), member.part);
+                    content.put(std::bit_cast<std::uint64_t>(bounds.heightM));
+                    content.put(std::bit_cast<std::uint64_t>(bounds.footprintRadiusM));
+                }
             }
         }
         const auto package = Package(id, tier, content.bytes);
@@ -296,6 +493,25 @@ void EcotopeRules::Program::link() {
         auto& margin = padding[static_cast<std::size_t>(reader.pass)];
         for (auto& condition : reader.conditions) {
             const bool direct = !condition.pool.empty();
+            if (!direct && condition.field == attractField) {
+                if (!condition.landmark.empty()) {
+                    const auto found = std::find_if(
+                        landmarks.begin(), landmarks.end(), [&](const LandmarkInfo& entry) {
+                            return entry.id == condition.landmark;
+                        });
+                    Require(found != landmarks.end(),
+                            "unknown attract landmark " + condition.landmark);
+                    Require(found->hasAttract,
+                            "landmark has no attract spline: " + condition.landmark);
+                    if (reader.tier == Tier::SimData) {
+                        Require(found->tier == Tier::SimData,
+                                "sim_data rule cannot reference client_cosmetic landmark " +
+                                    condition.landmark);
+                    }
+                    condition.landmarkIndex = static_cast<std::size_t>(found - landmarks.begin());
+                }
+                continue;
+            }
             for (const auto& writer : rules) {
                 const auto& writes = writer.writes;
                 const bool matches =

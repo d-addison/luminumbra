@@ -189,7 +189,8 @@ A `client_cosmetic` file can only select presentation parts.
 Return one table per script. Use the JSON field names and dense lists starting at
 index one. An empty table represents an empty list. `ecotope.file` supplies the
 schema when omitted. `ecotope.rule` supplies empty lists for omitted `requires`,
-`excludes`, `falloff` and `writes`. Both helpers return the table they update.
+`excludes`, `falloff` and `writes`. `ecotope.landmark` supplies empty lists for
+omitted `protect`, `frame` and `attract`. All helpers return the table they update.
 
 ```luau
 local logs = ecotope.rule {
@@ -266,6 +267,43 @@ rules depend on them. Send the finished client result to
 active cover pass replaces scatter for the supplied snapshot, even when
 it emits no sites. Empty rule lists leave existing scatter and identity
 unchanged.
+
+### Landmark protect, frame and attract volumes {#prop-kit-landmark-volumes}
+
+Any `luminumbra.ecotope.v1` file may declare an optional top-level `landmarks`
+array (up to 64 unique landmark IDs across the admitted rule set). A file with
+non-empty `landmarks` may leave `ecotopes` empty so sightline volumes can be
+layered or removed without editing scatter rules. Pass 0 authored landmarks and
+scenes always take precedence and are never rejected or thinned by landmark
+volumes.
+
+Each landmark declares three lists:
+
+- `protect`: radius volumes (`center`, `radius_m`, `max_height_m`) and vista
+  cones (`eye`, `landmark`, `slope`, `max_height_m`). Any non-authored scatter
+  taller than `max_height_m` inside a protect volume is rejected before
+  stamping influence fields. Pass an optional `EcotopeRules::Measure` callback
+  to supply part heights and prop-kit v2 exclusions; derive conservative
+  yaw-invariant footprint radii from a prop's `footprint` and
+  `contact_centroid` with `EcotopePartBounds::FromPropFootprint`. Authority
+  props (`sim_data`) expand protect volumes by their scaled footprint radius.
+  Unmeasured parts conservatively count as tall inside protect volumes.
+- `frame`: vista cones (`eye`, `landmark`, `slope`). Non-authored scatter that
+  is not driven by an attract requirement has its density multiplied by
+  `lateral_distance / (along_distance * slope)`, clamped to `[0, 1]`, taking
+  the minimum across overlapping cones so density falls monotonically toward
+  the vista.
+- `attract`: piecewise-linear splines (`spline` of 2 to 64 distinct consecutive
+  XZ waypoints toward the landmark, plus `distance_m` up to 120 m). Rules
+  consume attract fields with `{"field": "attract:landmark", "radius_m": ...}`
+  in `requires`, `excludes` or `falloff`, with an optional `"landmark"` ID
+  filter. Exact Euclidean point-to-spline distance is evaluated against
+  `min(radius_m, distance_m)`. `attract:landmark` cannot be written in `writes`.
+
+Tier isolation matches rule passes: `sim_data` landmarks enter
+`authorityIdentity` and apply to both server and client passes, whereas
+`client_cosmetic` landmarks apply only to client passes and cannot be referenced
+by `sim_data` rules.
 
 ### Preview a region {#prop-kit-ecotope-preview}
 

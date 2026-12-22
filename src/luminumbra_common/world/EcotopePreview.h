@@ -11,6 +11,7 @@ struct EcotopePreviewInput {
     Authoring::VariationSets pools;
     EcotopeRules::Classify classify;
     EcotopeSampler sample;
+    EcotopeRules::Measure measure{};
 };
 
 struct PreviewSite {

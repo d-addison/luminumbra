@@ -3030,6 +3030,7 @@ target_link_libraries(eventbus_order_gate_test PRIVATE
 
 add_executable(prop_foundations_test
     common/Ecotope_test.cpp
+    common/EcotopeLandmarks_test.cpp
     common/EcotopePreview_test.cpp
     common/PropIslandFoundation_test.cpp
     common/PropStateFoundation_test.cpp

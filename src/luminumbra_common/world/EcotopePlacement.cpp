@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -74,6 +76,32 @@ int LowerDistance(int code) {
     const int centre =
         code >= 16 ? code - 5 : HalfMetres(2 + 8 * ((code >> 2) & 1) + 8 * ((code >> 3) & 1));
     return centre - 4;
+}
+
+double DistanceSquaredToSpline(const std::vector<std::array<double, 2>>& points,
+                               double px,
+                               double pz) {
+    double best = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 1; i < points.size(); ++i) {
+        const double ax = points[i - 1][0];
+        const double az = points[i - 1][1];
+        const double dx = points[i][0] - ax;
+        const double dz = points[i][1] - az;
+        const double lenSq = dx * dx + dz * dz;
+        double t = ((px - ax) * dx + (pz - az) * dz) / lenSq;
+        if (t < 0.0) {
+            t = 0.0;
+        } else if (t > 1.0) {
+            t = 1.0;
+        }
+        const double cx = ax + t * dx - px;
+        const double cz = az + t * dz - pz;
+        const double distSq = cx * cx + cz * cz;
+        if (distSq < best) {
+            best = distSq;
+        }
+    }
+    return best;
 }
 } // namespace
 
@@ -241,8 +269,108 @@ struct EcotopePlacement::State {
         }
     }
 
+    bool volumeActive(ModTier volumeTier) const {
+        return tier == ModTier::ClientCosmetic || volumeTier == ModTier::SimData;
+    }
+
+    double frameFactor(double wx, double wz) const {
+        double factor = 1.0;
+        for (const auto& entry : program->frameCones) {
+            if (!volumeActive(entry.tier)) {
+                continue;
+            }
+            const auto& cone = entry.cone;
+            const double ox = wx - cone.eye[0];
+            const double oz = wz - cone.eye[1];
+            const double along = ox * cone.axis[0] + oz * cone.axis[1];
+            if (along < 0.0 || along > cone.lengthSq) {
+                continue;
+            }
+            const double halfWidth = along * cone.slope;
+            const double side = std::abs(ox * cone.normal[0] + oz * cone.normal[1]);
+            if (side <= halfWidth) {
+                const double local =
+                    halfWidth > 0.0 ? std::clamp(side / halfWidth, 0.0, 1.0) : 0.0;
+                factor = std::min(factor, local);
+            }
+        }
+        return factor;
+    }
+
+    bool isProtected(double wx, double wz, const EcotopePartBounds& part) const {
+        const double margin = part.footprintRadiusM;
+        for (const auto& disc : program->protectDiscs) {
+            if (!volumeActive(disc.tier) || part.heightM <= disc.maxHeight) {
+                continue;
+            }
+            const double dx = wx - disc.center[0];
+            const double dz = wz - disc.center[1];
+            const double radius = disc.radius + margin;
+            if (dx * dx + dz * dz <= radius * radius) {
+                return true;
+            }
+        }
+        for (const auto& entry : program->protectCones) {
+            if (!volumeActive(entry.tier) || part.heightM <= entry.maxHeight) {
+                continue;
+            }
+            const auto& cone = entry.cone;
+            const double ox = wx - cone.eye[0];
+            const double oz = wz - cone.eye[1];
+            const double along = ox * cone.axis[0] + oz * cone.axis[1];
+            const double pad = margin == 0.0 ? 0.0 : margin * cone.length;
+            if (along < -pad || along > cone.lengthSq + pad) {
+                continue;
+            }
+            const double sidePad = pad == 0.0 ? 0.0 : pad * cone.sideScale;
+            const double side = std::abs(ox * cone.normal[0] + oz * cone.normal[1]);
+            if (side <= along * cone.slope + sidePad) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool evaluateAttractCondition(const Program::Condition& test,
+                                  double wx,
+                                  double wz,
+                                  std::uint64_t& threshold) const {
+        bool matched = false;
+        double bestWeight = 0.0;
+        for (const auto& spline : program->attractSplines) {
+            if (!volumeActive(spline.tier)) {
+                continue;
+            }
+            if (test.landmarkIndex.has_value()) {
+                if (spline.landmarkIndex != *test.landmarkIndex) {
+                    continue;
+                }
+            }
+            const double effective = std::min(static_cast<double>(test.radius), spline.distance);
+            const double distSq = DistanceSquaredToSpline(spline.points, wx, wz);
+            if (distSq <= effective * effective) {
+                matched = true;
+                if (test.mode == Program::Mode::Falloff) {
+                    const double weight =
+                        std::clamp(1.0 - std::sqrt(distSq) / effective, 0.0, 1.0);
+                    if (weight > bestWeight) {
+                        bestWeight = weight;
+                    }
+                }
+            }
+        }
+        if (test.mode == Program::Mode::Falloff) {
+            const auto scale = static_cast<std::uint64_t>(bestWeight * 16777216.0);
+            threshold = (threshold * scale) >> 24;
+            return true;
+        }
+        return matched == (test.mode == Program::Mode::Require);
+    }
+
     bool accepts(const Rule& rule, int x, int z, std::uint64_t draw) const {
-        const auto local = sample(x + bounds.cellX * cell, z + bounds.cellZ * cell);
+        const int wx = x + bounds.cellX * cell;
+        const int wz = z + bounds.cellZ * cell;
+        const auto local = sample(wx, wz);
         if (local.biome != rule.biome ||
             (!rule.cultures.empty() &&
              std::find(rule.cultures.begin(), rule.cultures.end(), local.culture) ==
@@ -251,7 +379,21 @@ struct EcotopePlacement::State {
         }
         std::uint64_t threshold =
             static_cast<std::uint64_t>(rule.density) * local.weights[rule.channel] / 255;
+        if (rule.pass != EcotopePass::Authored && !rule.attracted && !program->frameCones.empty()) {
+            const double factor = frameFactor(static_cast<double>(wx), static_cast<double>(wz));
+            if (factor < 1.0) {
+                const auto scale = static_cast<std::uint64_t>(factor * 16777216.0);
+                threshold = (threshold * scale) >> 24;
+            }
+        }
         for (const auto& test : rule.conditions) {
+            if (test.pool.empty() && test.field == Program::attractField) {
+                if (!evaluateAttractCondition(
+                        test, static_cast<double>(wx), static_cast<double>(wz), threshold)) {
+                    return false;
+                }
+                continue;
+            }
             bool nearSource = false;
             if (!test.pool.empty()) {
                 nearSource = (haloMasks[index(x, z, 2)] & (1u << test.mask)) != 0;
@@ -305,12 +447,19 @@ struct EcotopePlacement::State {
         if (!accepts(rule, x, z, rng.next_u64())) {
             return;
         }
+        const auto variant = rng.next_u64();
+        const auto selectedIndex = rule.variations->selectIndex(variant);
+        if (rule.pass != EcotopePass::Authored &&
+            isProtected(static_cast<double>(wx),
+                        static_cast<double>(wz),
+                        rule.partBounds[selectedIndex])) {
+            return;
+        }
         stamp(rule, x, z);
         if (!Contains(output, cx, cz)) {
             return;
         }
-        const auto variant = rng.next_u64();
-        EcotopeSite site{wx, wz, rule.pass, rule.variations->select(variant).part, variant};
+        EcotopeSite site{wx, wz, rule.pass, rule.variations->pool[selectedIndex].part, variant};
         if (observer)
             observer(site, rule.description);
         if (tier == ModTier::SimData) {
