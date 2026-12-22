@@ -839,6 +839,15 @@ std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_water_seed
         new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{}));
 }
 
+std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_save_sampler() const {
+    const auto scope = acquire_worldgen_sample_scope();
+    auto sampler =
+        std::shared_ptr<SHIELD_WorldSystem>(new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{}));
+    sampler->m_biome_table = m_biome_table;
+    sampler->m_biomes_enabled = m_biomes_enabled;
+    return sampler;
+}
+
 SHIELD_WorldSystem::~SHIELD_WorldSystem() {
     // Teardown fences every owned callback without publishing or admitting work.
     quiesce_streaming_jobs_for_save();
@@ -1238,7 +1247,7 @@ void SHIELD_WorldSystem::process_completed_promotion_jobs(bool force) {
                 // process_completed_meshing_jobs by ): pure
                 // generation output, not an edit — the dirty flag stays
                 // clear (matching GenerateChunkData's contract).
-                const Persistence::WorldSaveService::SaveOwnership ownership;
+                const Persistence::WorldSaveService::LiveSaveOwnership ownership;
                 const bool replaced_authority =
                     chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
                 chunk->sdf_data = std::move(chunk->pending_sdf_data);
@@ -4910,7 +4919,7 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                         // autosave.
                         if (dirty || !m_durable_chunks.contains(id)) {
                             ++m_parking_blocked_dirty;
-                            m_persistence_save_requested = true;
+                            request_persistence_save();
                         }
                         // Stays resident. Counted as deferred so activation elision cannot hide a
                         // later dirty transition (renewed pressure request) from the next pass.
@@ -5284,7 +5293,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                      chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited);
                 // Fresh Loading generation is private to owner-thread publication;
                 // keep those independent jobs parallel. Replacements own persistence.
-                std::optional<Persistence::WorldSaveService::SaveOwnership> ownership;
+                std::optional<Persistence::WorldSaveService::LiveSaveOwnership> ownership;
                 if (changes_authority) {
                     ownership.emplace();
                     // Generation can throw after changing buffers; invalidate first.
@@ -6279,7 +6288,7 @@ world::SimulationTerrain::Admission SHIELD_WorldSystem::PublishTerrainVoxelEdits
     } catch (const std::bad_alloc&) {
         return Admission::WorkLimit;
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     // At most 512 region nodes. Allocate missing notification metadata privately so
     // allocation refusal cannot follow canonical/live publication or bump a revision.
     std::map<std::pair<i32, i32>, u64> regions;
@@ -6377,7 +6386,7 @@ bool SHIELD_WorldSystem::PrepareTerrainVoxelEdit(const Vec3& world_pos, float ra
                 if (!chunk)
                     return false;
                 if (chunk->sdf_data.empty()) {
-                    const Persistence::WorldSaveService::SaveOwnership ownership;
+                    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
                     bump_far_lod_authority_revision(chunk->get_coords());
                     GenerateChunkData(*chunk, 1);
                     publish_generated_column_span(*chunk);
@@ -6551,7 +6560,7 @@ int SHIELD_WorldSystem::EditCanonicalTerrainVoxel(const Vec3& world_pos,
                               world::SimulationTerrain::Admission::Accepted)
             return 0;
         edited = static_cast<int>(count);
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (std::size_t i = 0; i < count; ++i) {
             m_activation_index.content_changed(replacements[i].chunk->get_coords());
             ++m_dirty_generation;
@@ -6648,7 +6657,7 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
                 // Authority mutation owns persistence from the first byte through
                 // its revision bump. Never dispatch or wait for jobs under ownership;
                 // the lock order is save ownership, then region-revision mutex.
-                const Persistence::WorldSaveService::SaveOwnership ownership;
+                const Persistence::WorldSaveService::LiveSaveOwnership ownership;
                 bool changed = false;
                 std::array<bool, kCollisionSamples> changed_samples{};
                 for (int z = 0; z < size_z; ++z)
@@ -8423,7 +8432,7 @@ void SHIELD_WorldSystem::set_params(const TerrainGenParams& params) {
     wait_for_streaming_jobs();
 
     {
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (const auto& [id, chunk] : m_streaming_state.chunks) {
             (void)id;
             chunk->invalidate_near_terrain_snapshot();
@@ -8441,7 +8450,7 @@ void SHIELD_WorldSystem::set_seed(int seed) {
     wait_for_streaming_jobs();
 
     {
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (const auto& [id, chunk] : m_streaming_state.chunks) {
             (void)id;
             chunk->invalidate_near_terrain_snapshot();
@@ -8535,7 +8544,7 @@ void SHIELD_WorldSystem::regenerate_all_chunks(PhysicsSystem* physics_system) {
         coords_to_regenerate.push_back(chunk->get_coords());
     }
     {
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (const auto& coords : coords_to_regenerate)
             bump_far_lod_authority_revision(coords);
     }
@@ -8880,7 +8889,7 @@ void SHIELD_WorldSystem::bump_far_lod_authority_revision(const IVec3& chunk_coor
     // Take ownership before the region mutex, matching the durable-save path.
     // Recursive ownership permits notification inside an existing session save;
     // no jobs are dispatched or awaited while these locks are held.
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     const auto terrain_revision = m_terrain_edit_revision.load(std::memory_order_relaxed);
     if (terrain_changed && terrain_revision != std::numeric_limits<u64>::max()) {
         m_terrain_edit_revision.store(terrain_revision + 1u, std::memory_order_release);
@@ -10103,7 +10112,7 @@ bool SHIELD_WorldSystem::reserve_water_columns(std::span<const ChunkID> ids) {
     }
     if (m_water_column_reservations.size() > limit ||
         additions.size() > limit - m_water_column_reservations.size()) {
-        m_persistence_save_requested = true;
+        request_persistence_save();
         return false;
     }
     // Nodes are allocated privately before publishing any reservation.
@@ -10207,7 +10216,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
         throw std::invalid_argument("Regional water admission cap exceeded");
     }
 
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     const auto previous_bytes = parked == m_parked.end() ? 0 : parked->second.bytes;
     const auto retained_bytes = m_parked_bytes - previous_bytes;
     // Reserve the largest 32x32 grid and source scratch (40 KiB), plus full
@@ -10228,7 +10237,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
         ((parked == m_parked.end() && m_parked.size() >= World::kMaxParkedChunks) ||
          (m_parked_bytes_limit > 0 && (retained_bytes > m_parked_bytes_limit ||
                                        bytes > m_parked_bytes_limit - retained_bytes)))) {
-        m_persistence_save_requested = true;
+        request_persistence_save();
         return nullptr;
     }
     if (generate) {
@@ -10286,7 +10295,7 @@ void SHIELD_WorldSystem::discard_unclaimed_water_columns(
         reservations.size() > RegionalWater::kMaxSimulationColumns) {
         throw std::invalid_argument("Regional water candidate cleanup cap exceeded");
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     for (const auto& chunk : candidates) {
         const auto parked = chunk ? m_parked.find(chunk->get_id()) : m_parked.end();
         const auto live =
@@ -10915,7 +10924,7 @@ bool SHIELD_WorldSystem::adopt_streamed_chunk(const std::shared_ptr<Luminumbra::
     if (!chunk) {
         return false;
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     //   lifecycle rule (streaming-owned, NOT the persistence
     // codec's business): a save captured between generation-job completion and
     // the main-thread Loading→Idle publish (the save quiesce is deliberately

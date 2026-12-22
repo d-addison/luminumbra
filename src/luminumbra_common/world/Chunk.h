@@ -72,6 +72,8 @@ public:
     static constexpr i32 kPackedMaxY = (1 << 21) - 1;
 
     Chunk(const IVec3& coords);
+    // Owner only, after streaming quiescence. No runtime bindings or job state escape.
+    [[nodiscard]] std::shared_ptr<Chunk> capture_save_snapshot() const;
     const IVec3& get_coords() const {
         return m_coords;
     }
@@ -313,7 +315,12 @@ public:
     // Re-arms the save-dirty bit WITHOUT touching provenance or the voxel revision (used to
     // transfer water divergence into the existing save selection and to retry after a failed save).
     void mark_dirty_for_save() {
+        m_save_request_generation.fetch_add(1, std::memory_order_acq_rel);
         m_voxel_data_dirty.store(true, std::memory_order_release);
+    }
+    // A retry can be requested while an earlier write of the same revision is in flight.
+    [[nodiscard]] u64 save_request_generation() const {
+        return m_save_request_generation.load(std::memory_order_acquire);
     }
     // Approximate heap footprint: sum of vector capacities * element size, including water and
     // mesh buffers. Used for the parked-bytes budget.
@@ -616,6 +623,7 @@ private:
     mutable std::mutex m_lifecycle_mutex;
     std::weak_ptr<ChunkLifecycleChanges> m_lifecycle_changes;
     std::atomic<bool> m_voxel_data_dirty{false};
+    std::atomic<u64> m_save_request_generation{0};
     std::atomic<u8> m_sdf_provenance{static_cast<u8>(ChunkSdfProvenance::GeneratedCurrentParams)};
     std::atomic<u64> m_hash_revision{0};
     std::atomic<u32> m_voxel_revision{0};
