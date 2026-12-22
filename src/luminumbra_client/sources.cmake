@@ -10,6 +10,14 @@ if(NOT TARGET luminumbra_look_model)
     luminumbra_configure_first_party_target(luminumbra_look_model)
 endif()
 
+if(NOT TARGET luminumbra_hybrid_rt_gi)
+    add_library(luminumbra_hybrid_rt_gi OBJECT ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtGi.cpp)
+    target_include_directories(luminumbra_hybrid_rt_gi PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+    target_link_libraries(luminumbra_hybrid_rt_gi PUBLIC glm::glm nlohmann_json::nlohmann_json)
+    luminumbra_configure_first_party_target(luminumbra_hybrid_rt_gi)
+    luminumbra_pin_fp_determinism(luminumbra_hybrid_rt_gi)
+endif()
+
 set(CLIENT_INTERNAL_SOURCES
     # App (pre-main() helpers + frame-loop regions peeled out of main_client.cpp)
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAttribution.cpp
@@ -91,6 +99,7 @@ set(CLIENT_INTERNAL_SOURCES
     # Rendering
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusteredLights.cpp
     $<TARGET_OBJECTS:luminumbra_look_model>
+    $<TARGET_OBJECTS:luminumbra_hybrid_rt_gi>
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h
