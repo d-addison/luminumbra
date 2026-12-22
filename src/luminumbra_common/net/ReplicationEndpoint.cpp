@@ -456,6 +456,12 @@ bool ReplicationServer::DrainClientInbound(ClientLink& link, FrameReceiveBudget&
             if (DecodeContainerFrame(frame, ReplMessageType::ContainerAck, payload) &&
                 Containers::DecodeContainerAck(payload, ack))
                 Containers::ApplyContainerAck(link.container_acked, ack);
+        } else if (type == ReplMessageType::TraceAck) {
+            std::vector<std::uint8_t> payload;
+            world::TraceAckMsg ack;
+            if (DecodeTraceFrame(frame, ReplMessageType::TraceAck, payload) &&
+                world::DecodeTraceAck(payload, ack))
+                world::ApplyTraceAck(link.trace_acked, ack);
         } else if (IsBodyReplMessageType(type)) {
             DrainBodyFrame(link, type, frame, delivery);
         }
@@ -640,6 +646,57 @@ const UsercmdMsg* ReplicationServer::LatestUsercmd(std::uint32_t client_id) cons
     return &it->second.inbound.latest();
 }
 
+std::size_t ReplicationServer::BroadcastDestruction(const entt::registry& registry,
+                                                    std::size_t budget) {
+    if (m_clients.empty() || budget <= kDestructionHeaderBytes)
+        return 0;
+    const auto objects = Persistence::sorted_destructibles(registry);
+    std::size_t sent = 0;
+    for (auto& entry : m_clients) {
+        auto& link = entry.second;
+        if (!link.transport || link.close_pending || link.closed)
+            continue;
+        const auto limit = std::min(budget, link.transport->MaxFramePayloadBytes());
+        if (limit <= kDestructionHeaderBytes)
+            continue;
+        const auto capacity = std::min(limit - kDestructionHeaderBytes, kMaxDestructionPacketBytes);
+        auto& pending = link.destruction_pending;
+        auto& offset = link.destruction_offset;
+        if (pending.empty()) {
+            // The cursor advances into a retained queue. A refused send leaves the
+            // exact same bytes at the front for the next broadcast.
+            auto packet =
+                Persistence::encode_replication(objects, link.destruction_cursor, capacity);
+            link.destruction_has_stages = packet.has_stages;
+            pending = std::move(packet.bytes);
+            if (pending.empty())
+                continue;
+        } else if (!link.destruction_has_stages && capacity >= Persistence::kStageDeltaBytes) {
+            // Complete stage frames may overtake an unfinished rubble snapshot.
+            auto next = link.destruction_cursor;
+            const auto stages = Persistence::encode_replication(objects, next, capacity, true);
+            if (!stages.bytes.empty()) {
+                const auto frame = EncodeDestructionFrame(stages.bytes, 0, limit);
+                if (link.transport->SendFrame(frame, FrameDelivery::Reliable)) {
+                    link.destruction_cursor = std::move(next);
+                    ++sent;
+                }
+                continue;
+            }
+        }
+        const auto frame = EncodeDestructionFrame(pending, offset, limit);
+        if (frame.empty() || !link.transport->SendFrame(frame, FrameDelivery::Reliable))
+            continue;
+        ++sent;
+        offset += frame.size() - kDestructionHeaderBytes;
+        if (offset == pending.size()) {
+            pending.clear();
+            offset = 0;
+        }
+    }
+    return sent;
+}
+
 std::size_t
 ReplicationServer::BroadcastContainerDeltas(std::uint64_t server_tick,
                                             const entt::registry& registry,
@@ -668,6 +725,35 @@ ReplicationServer::BroadcastContainerDeltas(std::uint64_t server_tick,
 const Containers::AckedRevisions* ReplicationServer::ContainerAcked(std::uint32_t client_id) const {
     const auto it = m_clients.find(client_id);
     return it == m_clients.end() ? nullptr : &it->second.container_acked;
+}
+
+std::size_t ReplicationServer::BroadcastTraceDeltas(std::uint64_t server_tick,
+                                                    const world::SimulatedTraceField& field,
+                                                    const world::TraceReplBudgets& budgets,
+                                                    const TraceInterestFactory& interest_for) {
+    std::size_t sent = 0;
+    for (auto& [client_id, link] : m_clients) {
+        if (!link.transport || link.close_pending || link.closed)
+            continue;
+        const auto interest = interest_for ? interest_for(client_id) : world::TraceInterestFilter{};
+        const auto delta =
+            world::BuildTraceDelta(field, server_tick, link.trace_acked, budgets, interest);
+        if (delta.empty())
+            continue;
+        const auto frame =
+            EncodeTraceFrame(ReplMessageType::TraceDelta, world::EncodeTraceDelta(delta));
+        if (frame.empty() ||
+            frame.size() > std::min(kMaxFramePayloadBytes, link.transport->MaxFramePayloadBytes()))
+            continue;
+        if (link.transport->SendFrame(frame, FrameDelivery::Unreliable))
+            ++sent;
+    }
+    return sent;
+}
+
+const world::TraceAckedRevisions* ReplicationServer::TraceAcked(std::uint32_t client_id) const {
+    const auto it = m_clients.find(client_id);
+    return it == m_clients.end() ? nullptr : &it->second.trace_acked;
 }
 
 std::uint32_t ReplicationServer::AckedSnapshotSeq(std::uint32_t client_id) const {
@@ -1011,10 +1097,18 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
                     m_recon_history.erase(m_recon_history.begin());
                 }
             }
+        } else if (type == ReplMessageType::Destruction) {
+            if (delivery == FrameDelivery::Reliable &&
+                frame.size() <= m_transport->MaxReceiveFramePayloadBytes())
+                ApplyDestructionFrame(frame);
         } else if (type == ReplMessageType::ContainerDelta) {
             if (frame.size() <=
                 std::min(kMaxFramePayloadBytes, m_transport->MaxReceiveFramePayloadBytes()))
                 ApplyContainerFrame(frame);
+        } else if (type == ReplMessageType::TraceDelta) {
+            if (frame.size() <=
+                std::min(kMaxFramePayloadBytes, m_transport->MaxReceiveFramePayloadBytes()))
+                ApplyTraceFrame(frame);
         }
         if (m_body && IsBodyReplMessageType(type) &&
             BodyTagIsReliable(type) == (delivery == FrameDelivery::Reliable)) {
@@ -1051,6 +1145,40 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
             }
         }
         // Usercmd/Ack are client->server only; ignore if echoed back.
+    }
+}
+
+void ReplicationClient::ApplyDestructionFrame(const std::vector<std::uint8_t>& frame) {
+    std::vector<std::uint8_t> bytes;
+    Persistence::DecodedReplication decoded;
+    if (!DecodeDestructionFrame(frame, m_destruction_partial, bytes) ||
+        !Persistence::decode_replication(bytes, decoded))
+        return;
+    std::set<std::uint64_t> stages;
+    for (const auto& delta : decoded.deltas) {
+        if (!stages.insert(delta.stable_id).second)
+            return;
+    }
+    for (const auto& snapshot : decoded.snapshots)
+        if (!stages.contains(snapshot.stable_id) &&
+            !m_destruction_mirror.contains(snapshot.stable_id))
+            return;
+    const auto added = std::count_if(stages.begin(), stages.end(), [this](auto id) {
+        return !m_destruction_mirror.contains(id);
+    });
+    constexpr std::size_t max_mirrored_destructibles = 8192;
+    if (m_destruction_mirror.size() + static_cast<std::size_t>(added) > max_mirrored_destructibles)
+        return;
+    for (const auto& delta : decoded.deltas) {
+        auto& object = m_destruction_mirror[delta.stable_id];
+        object.stable_id = delta.stable_id;
+        Persistence::apply_stage_delta(object, delta);
+    }
+    // The mirror has no physics bodies. An omitted suffix means attached fragments.
+    for (const auto& snapshot : decoded.snapshots) {
+        auto& object = m_destruction_mirror.at(snapshot.stable_id);
+        object.fragments = {};
+        Persistence::apply_snapshot(object, snapshot);
     }
 }
 
@@ -1107,6 +1235,62 @@ void ReplicationClient::SendContainerAck() {
     }
     for (const std::uint64_t id : ack.removed)
         m_container_ack_removed.erase(id);
+}
+
+void ReplicationClient::ApplyTraceFrame(const std::vector<std::uint8_t>& frame) {
+    std::vector<std::uint8_t> payload;
+    world::TraceDeltaMsg delta;
+    if (!DecodeTraceFrame(frame, ReplMessageType::TraceDelta, payload) ||
+        !world::DecodeTraceDelta(payload, delta) || delta.empty())
+        return;
+    // Deltas are unreliable and can reorder: an older tick must not regress newer state.
+    if (delta.server_tick < m_trace_last_tick)
+        return;
+    std::size_t removed_existing = 0;
+    for (const world::TraceCellKey key : delta.removed)
+        removed_existing += m_trace_mirror.find_cell(key) ? 1u : 0u;
+    std::size_t added = 0;
+    for (const auto& entry : delta.changed)
+        added += m_trace_mirror.find_cell(entry.key) ? 0u : 1u;
+    if (m_trace_mirror.cell_count() - removed_existing + added > world::kMaxAckedTraceCells)
+        return;
+    m_trace_last_tick = delta.server_tick;
+    world::ApplyTraceDelta(m_trace_mirror, delta);
+    for (const auto& entry : delta.changed) {
+        m_trace_ack_removed.erase(entry.key);
+        m_trace_ack_changed[entry.key] = entry.state.revision;
+    }
+    for (const world::TraceCellKey key : delta.removed) {
+        m_trace_ack_changed.erase(key);
+        m_trace_ack_removed.insert(key);
+    }
+}
+
+void ReplicationClient::SendTraceAck() {
+    if (m_trace_ack_changed.empty() && m_trace_ack_removed.empty())
+        return;
+    world::TraceAckMsg ack;
+    for (const auto& [key, revision] : m_trace_ack_changed) {
+        if (ack.changed.size() + ack.removed.size() >= world::kMaxTraceReplRecords)
+            break;
+        ack.changed.emplace_back(key, revision);
+    }
+    for (const world::TraceCellKey key : m_trace_ack_removed) {
+        if (ack.changed.size() + ack.removed.size() >= world::kMaxTraceReplRecords)
+            break;
+        ack.removed.push_back(key);
+    }
+    const auto frame = EncodeTraceFrame(ReplMessageType::TraceAck, world::EncodeTraceAck(ack));
+    if (frame.empty() ||
+        frame.size() > std::min(kMaxFramePayloadBytes, m_transport->MaxFramePayloadBytes()) ||
+        !m_transport->SendFrame(frame, FrameDelivery::Unreliable))
+        return; // Retained: the next pump retries.
+    for (const auto& [key, revision] : ack.changed) {
+        (void)revision;
+        m_trace_ack_changed.erase(key);
+    }
+    for (const world::TraceCellKey key : ack.removed)
+        m_trace_ack_removed.erase(key);
 }
 
 void ReplicationClient::ReleaseBodyReliable() {
@@ -1195,8 +1379,10 @@ void ReplicationClient::PumpInbound() {
             m_ack_pending = false;
         }
     }
-    if (!m_disconnected && !m_disconnect_pending)
+    if (!m_disconnected && !m_disconnect_pending) {
         SendContainerAck();
+        SendTraceAck();
+    }
 }
 
 } // namespace Luminumbra::Net

@@ -197,7 +197,35 @@ Json Fixture(const TerrainSetting& spec) {
 
 using Observations = std::vector<double>;
 Observations Observe(const Json& preset, Metric metric, int seed) {
-    const auto loaded = LoadTerrainPresetFromJson(preset, root / "data");
+    const auto data = root / "data";
+    const auto loaded = metric == Metric::Culture
+                            ? LoadTerrainPresetFromJson(
+                                  preset,
+                                  data,
+                                  "terrain_settings",
+                                  World::ReadWorldgenSymlinkStatus,
+                                  [&](const std::filesystem::path& path, std::string& bytes) {
+                                      if (path.lexically_relative(data) == "common/cultures.json") {
+                                          bytes = R"({
+                            "schema": "luminumbra.culture_table.v1",
+                            "cultures": [{"key": "atlas", "structures": {}, "props": [], "items": []}],
+                            "bindings": [
+                              {"biome": "alpine", "culture": "atlas"},
+                              {"biome": "desert", "culture": "atlas"},
+                              {"biome": "wetland", "culture": "atlas"},
+                              {"biome": "tundra", "culture": "atlas"},
+                              {"biome": "badlands", "culture": "atlas"},
+                              {"biome": "highlands", "culture": "atlas"},
+                              {"biome": "woodland", "culture": "atlas"},
+                              {"biome": "strand", "culture": "atlas"},
+                              {"biome": "plains", "culture": "atlas"}
+                            ]
+                          })";
+                                          return true;
+                                      }
+                                      return World::ReadWorldgenFile(path, bytes);
+                                  })
+                            : LoadTerrainPresetFromJson(preset, data);
     if (!loaded.ok)
         throw std::runtime_error(loaded.errors.at(0));
     Generator w(nullptr, nullptr, loaded.params, seed);
@@ -243,6 +271,9 @@ Observations Observe(const Json& preset, Metric metric, int seed) {
                     break;
                 case Metric::Climate:
                     samples.push_back(w.BiomeIdAt(x, z));
+                    break;
+                case Metric::Culture:
+                    samples.push_back(w.CultureAt(x, z) != nullptr ? 1.0 : 0.0);
                     break;
                 case Metric::Mask:
                     samples.push_back(w.SampleWorldGenLayers({x, h, z}).island_mask);
@@ -340,7 +371,10 @@ TEST(TerrainSettings, AllRawControlsMoveGeneratedFields) {
             const double v = std::lerp(spec.low, spec.high, step * 0.5);
             switch (spec.kind) {
                 case SettingKind::Table:
-                    field = step ? "common/atlas_biomes.json" : "";
+                    field = step
+                                ? (spec.path == "biomes.culture_table" ? "common/cultures.json"
+                                                                       : "common/atlas_biomes.json")
+                                : "";
                     break;
                 case SettingKind::Integer:
                     field = static_cast<int>(v);

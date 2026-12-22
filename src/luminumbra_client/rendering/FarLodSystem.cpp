@@ -1791,7 +1791,8 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
                                 .generated_mesh = mesh_key});
             }
         };
-        pass.draw(region.terrain, region.element_count, Rhi::ParameterWriter(identity));
+        const Rhi::FarRegionDraw draw{HistoryClass::Rigid, Rhi::ParameterWriter(identity)};
+        pass.draw(region.terrain, region.element_count, draw);
         ++draws_out;
         indices_out += region.element_count;
     }
@@ -1842,7 +1843,8 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
                                     .generated_mesh = mesh_key});
                 }
             };
-            pass.draw(region.water, region.water_element_count, Rhi::ParameterWriter(identity));
+            const Rhi::FarRegionDraw draw{HistoryClass::Water, Rhi::ParameterWriter(identity)};
+            pass.draw(region.water, region.water_element_count, draw);
             ++draws_out;
             indices_out += region.water_element_count;
             ++water_draws;

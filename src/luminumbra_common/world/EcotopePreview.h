@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Ecotope.h"
+#include "EcotopeGraph.h"
 #include "PreviewCamera.h"
 
 namespace Luminumbra::World {
@@ -49,7 +50,15 @@ public:
     static EcotopePreview Open(const std::filesystem::path& scene,
                                EcotopeWindow bounds = {-2, -2, 4, 4},
                                std::uint64_t initialSeed = 0);
+    static EcotopePreview FromGraphs(std::span<const EcotopeGraph> graphs,
+                                     EcotopePreviewInput source,
+                                     EcotopeWindow bounds,
+                                     std::uint64_t initialSeed);
     bool reload();
+    // Compile and apply updated node graphs through standard ecotope.v1 admission.
+    // Returns false when canonical IR bytes are unchanged (for example layout-only
+    // edits). Throws without replacing the last valid preview on error.
+    bool applyGraphs(std::span<const EcotopeGraph> graphs);
     void scrub(std::uint64_t value);
     void setRegion(EcotopeWindow bounds);
     [[nodiscard]] std::uint64_t seed() const {
@@ -64,6 +73,9 @@ public:
     [[nodiscard]] auto descriptions() const {
         return rules.descriptions();
     }
+    [[nodiscard]] std::span<const std::string> canonicalFiles() const {
+        return rules.canonicalFiles();
+    }
     [[nodiscard]] const auto& layers() const {
         return filters;
     }
@@ -74,6 +86,13 @@ public:
     [[nodiscard]] std::vector<PreviewMarker> project(PreviewCamera camera, double aspect) const;
 
 private:
+    EcotopePreview(EcotopePreviewInput source,
+                   EcotopeWindow bounds,
+                   std::uint64_t initialSeed,
+                   EcotopeRules compiled,
+                   std::vector<PreviewLayer> initialLayers,
+                   std::vector<PreviewSite> initialFootprint,
+                   std::vector<std::string> initialBytes);
     EcotopePreviewInput input;
     EcotopeWindow window;
     std::uint64_t currentSeed;

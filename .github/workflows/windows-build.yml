@@ -7,6 +7,11 @@ on:
         description: 'Runner labels as a JSON array'
         required: true
         type: string
+      python_runner:
+        description: 'Optional runner labels JSON array for standalone Python contracts'
+        required: false
+        type: string
+        default: ''
       qualification_capture:
         type: boolean
         default: false
@@ -498,7 +503,7 @@ jobs:
     name: ${{ inputs.qualification_capture && 'Windows / MSVC Python contracts qualification' || 'Windows / MSVC Python contracts' }}
     needs: changes
     if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
-    runs-on: ${{ fromJSON(inputs.runner) }}
+    runs-on: ${{ fromJSON(inputs.python_runner != '' && inputs.python_runner || inputs.runner) }}
     timeout-minutes: 90
     steps:
       - name: Check out repository
@@ -598,7 +603,7 @@ jobs:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 1200M
+      CCACHE_MAXSIZE: 4G
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -786,6 +786,9 @@ namespace {
 bool IsContainerFrameType(ReplMessageType type) {
     return type == ReplMessageType::ContainerDelta || type == ReplMessageType::ContainerAck;
 }
+bool IsTraceFrameType(ReplMessageType type) {
+    return type == ReplMessageType::TraceDelta || type == ReplMessageType::TraceAck;
+}
 } // namespace
 
 std::vector<std::uint8_t> EncodeContainerFrame(ReplMessageType type,
@@ -799,6 +802,65 @@ std::vector<std::uint8_t> EncodeContainerFrame(ReplMessageType type,
     PutU32(frame, static_cast<std::uint32_t>(payload.size()));
     frame.insert(frame.end(), payload.begin(), payload.end());
     return frame;
+}
+
+std::vector<std::uint8_t> EncodeTraceFrame(ReplMessageType type,
+                                           const std::vector<std::uint8_t>& payload) {
+    std::vector<std::uint8_t> frame;
+    if (!IsTraceFrameType(type) || payload.empty() || payload.size() > kMaxTraceFramePayloadBytes)
+        return frame;
+    frame.reserve(5 + payload.size());
+    PutU8(frame, static_cast<std::uint8_t>(type));
+    PutU32(frame, static_cast<std::uint32_t>(payload.size()));
+    frame.insert(frame.end(), payload.begin(), payload.end());
+    return frame;
+}
+
+std::vector<std::uint8_t> EncodeDestructionFrame(const std::vector<std::uint8_t>& packet,
+                                                 std::size_t offset,
+                                                 std::size_t limit) {
+    if (offset >= packet.size() || limit <= kDestructionHeaderBytes ||
+        packet.size() > kMaxDestructionPacketBytes)
+        return {};
+    const auto count = std::min(limit - kDestructionHeaderBytes, packet.size() - offset);
+    std::vector<std::uint8_t> frame;
+    frame.reserve(kDestructionHeaderBytes + count);
+    PutHeader(frame, ReplMessageType::Destruction);
+    PutU8(frame,
+          static_cast<std::uint8_t>((offset == 0 ? 1 : 0) |
+                                    (offset + count == packet.size() ? 2 : 0)));
+    frame.insert(frame.end(), packet.data() + offset, packet.data() + offset + count);
+    return SealFrame(std::move(frame));
+}
+
+bool DecodeDestructionFrame(const std::vector<std::uint8_t>& frame,
+                            std::vector<std::uint8_t>& partial,
+                            std::vector<std::uint8_t>& packet) {
+    Cursor cursor(frame);
+    std::uint8_t flags = 0;
+    if (!OpenFrame(frame, ReplMessageType::Destruction, cursor) || !cursor.GetU8(flags) ||
+        flags > 3 || !cursor.RemainingBytes() ||
+        cursor.RemainingBytes() > kMaxDestructionPacketBytes)
+        return false;
+    const auto begin = frame.begin() + kDestructionHeaderBytes;
+    if (flags == 3) {
+        packet.assign(begin, frame.end());
+        return true;
+    }
+    if (flags == 1)
+        partial.clear();
+    else if (partial.empty())
+        return false;
+    if (partial.size() + cursor.RemainingBytes() > kMaxDestructionPacketBytes) {
+        partial.clear();
+        return false;
+    }
+    partial.insert(partial.end(), begin, frame.end());
+    if (flags != 2)
+        return false;
+    packet.swap(partial);
+    partial.clear();
+    return true;
 }
 
 bool PeekReplMessageType(const std::vector<std::uint8_t>& frame, ReplMessageType& out_type) {
@@ -872,6 +934,19 @@ bool DecodeContainerFrame(const std::vector<std::uint8_t>& frame,
         return false;
     const std::size_t length = frame.size() - 5;
     if (length == 0 || length > kMaxContainerFramePayloadBytes)
+        return false;
+    payload.assign(frame.begin() + 5, frame.end());
+    return true;
+}
+
+bool DecodeTraceFrame(const std::vector<std::uint8_t>& frame,
+                      ReplMessageType expected,
+                      std::vector<std::uint8_t>& payload) {
+    Cursor c(frame);
+    if (!IsTraceFrameType(expected) || !OpenFrame(frame, expected, c))
+        return false;
+    const std::size_t length = frame.size() - 5;
+    if (length == 0 || length > kMaxTraceFramePayloadBytes)
         return false;
     payload.assign(frame.begin() + 5, frame.end());
     return true;

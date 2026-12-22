@@ -53,8 +53,7 @@ struct WorldDressingCallbacks {
     std::function<float(float, float, float)> density_at;
     // Generated structure stamps are absent from the scalar density field.
     std::function<bool(int, int)> structure_in_cell;
-    // biomes_enabled ? biome_table.vegetation_for(BiomeIdAt(x, z)).density
-    // 0.3f — the per-biome vegetation density gating shrubs.
+    // Blended ground-cover density gating shrubs, or 0.3f with biomes disabled.
     std::function<float(float, float)> vegetation_density;
     // biome_table.name_for(BiomeIdAt(x, z)): the wildlife species-selection key.
     std::function<std::string(float, float)> biome_name;

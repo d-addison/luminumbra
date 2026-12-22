@@ -35,7 +35,7 @@ ENGINE_RELEASES = "https://github.com/d-addison/luminumbra/releases/download"
 GAME_RELEASES = "https://github.com/d-addison/luminumbra-game/releases/download"
 FIXTURE = "atlas-fixture-v1"
 MANIFEST = "manifest.json"
-GLB = re.compile(r"(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\.glb")
+KIT_MEMBER = re.compile(r"(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\.(?:glb|fracture\.json)")
 # ZIP member streams are binary-only. Their modes are "r" and "w".
 open_zip_member = zipfile.ZipFile.open
 
@@ -97,7 +97,7 @@ def catalog(library=LIBRARY):
             raise ValueError(f"{name}: expected manifest and GLB pins")
         for path, identity in members.items():
             acquire.relative_path(path)
-            if path != MANIFEST and (len(path) > 255 or not GLB.fullmatch(path)):
+            if path != MANIFEST and (len(path) > 255 or not KIT_MEMBER.fullmatch(path)):
                 raise ValueError(f"{name}: invalid GLB path {path!r}")
             check_identity(f"{name} member {path}", identity)
         if sum(entry["size"] for entry in members.values()) > acquire.MAX_PACK_BYTES:
@@ -118,9 +118,10 @@ def catalog(library=LIBRARY):
                    if not part.get("prop", {}).get("morph") for lod in part["lods"]):
                 raise ValueError(f"{name}: GLB shared between mesh and morph profiles")
         expected = {path: item["sha256"] for path, item in members.items() if path != MANIFEST}
-        inventory(f"{name} GLB pins", expected, document["glbs"])
+        assets = {**document["glbs"], **document.get("fracture_sidecars", {})}
+        inventory(f"{name} GLB pins", expected, assets)
         for path, digest in expected.items():
-            if document["glbs"][path] != digest:
+            if assets[path] != digest:
                 raise ValueError(f"{name}: GLB pin mismatch {path}")
         sidecar = None
         if "part_sound" in pin:
@@ -144,7 +145,7 @@ def pack(source: Path, output: Path, *, compression=zipfile.ZIP_STORED):
             raise ValueError(f"unexpected link {name}")
         if path.is_dir():
             continue
-        if not path.is_file() or (name != MANIFEST and not GLB.fullmatch(name)):
+        if not path.is_file() or (name != MANIFEST and not KIT_MEMBER.fullmatch(name)):
             raise ValueError(f"unexpected file {name}")
         paths[name] = path
     if MANIFEST not in paths or len(paths) < 2:
@@ -317,7 +318,7 @@ def validate_parts(kit, directory, processor, library=None):
     profiles = {}
     wind_glbs = set()
     for name in kit.members:
-        if name == MANIFEST:
+        if name == MANIFEST or name.endswith(".fracture.json"):
             continue
         profile = "morph" if name in kit.morphs else "kit"
         report, status = report_for_path(directory / name, profile=profile, matlib=library, processor=processor)
@@ -331,6 +332,13 @@ def validate_parts(kit, directory, processor, library=None):
     if wind_glbs:
         validate_wind_lods(parse_json((directory / MANIFEST).read_bytes())["parts"], wind_glbs)
     return profiles
+
+
+def compile_static_lods(kit, directory, manifest, processor, work):
+    """Read back every authored and generated mesh against the reviewed canonical pin."""
+    subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
+                    ROOT / "data/common/physical_materials.json"], check=True)
+    return kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
 
 
 def admit(kit, directory, checker, processor, library_args=None, *, strict=False,
@@ -350,6 +358,10 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         root, pin, registry = library_args
         library = pin, matlib.load(root, pin, registry)[1]
         options = ["--matlib", *library_args]
+    if "fracture_sidecars" in manifest:
+        asset_kit.load_manifest(manifest, asset_kit.read_glbs(manifest, directory),
+                                asset_kit.material_ids(ROOT / "data/common/physical_materials.json"),
+                                library=library)
     profiles = validate_parts(kit, directory, processor, library)
 
     compiled = None
@@ -369,9 +381,7 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         # level and go through individual compilation and readback below.
         if all(not part["prop"].get("morph", False) for part in manifest["parts"]):
             with tempfile.TemporaryDirectory(dir=directory.parent) as work:
-                subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
-                                ROOT / "data/common/physical_materials.json"], check=True)
-                compiled = kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
+                compiled = compile_static_lods(kit, directory, manifest, processor, work)
                 if renderer is not None:
                     from kit_turntable import compare_lods
                     reports = lod_reports if lod_reports is not None else directory.parent / "lod-reports"

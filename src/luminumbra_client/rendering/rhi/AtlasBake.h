@@ -30,6 +30,8 @@ struct AtlasPart {
 // Three indexed parts per view, in order. The caller selects the cameras
 // and supplies tightly packed lower-left RGBA8 storage for coverage checks.
 struct AtlasBake {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
     const RenderResourceRegistry& resources;
     AtlasInputs inputs;
     std::array<AtlasPart, 3> parts;

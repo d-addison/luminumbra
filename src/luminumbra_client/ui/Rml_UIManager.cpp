@@ -398,6 +398,18 @@ void RmlUiManager::Update() {
         }
         ProcessDocumentLoadRequest();
         PollWorldScan();
+        if (m_settingsBridge.TexturePoolText) {
+            for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
+                auto* document = m_context->GetDocument(i);
+                if (auto* meter = document->GetElementById("texture_pool_meter")) {
+                    const auto text =
+                        m_settingsBridge.TexturePoolText(meter->IsClassSet("texture-overlay"));
+                    meter->SetClass("hidden", text.empty());
+                    if (meter->GetInnerRML() != text)
+                        meter->SetInnerRML(Rml::StringUtilities::EncodeRml(text));
+                }
+            }
+        }
         if (m_notificationUntil > 0 && m_systemInterface.GetElapsedTime() >= m_notificationUntil) {
             for (int i = 0; i < m_context->GetNumDocuments(); ++i)
                 if (auto* note = m_context->GetDocument(i)->GetElementById("notification"))
@@ -1727,6 +1739,12 @@ void RmlUiManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
         SetControlValue(document->GetElementById(id), text);
         SetValueLabel(document, id + "_value", text);
     };
+    SetControlValue(document->GetElementById("graphics_texture_pool_mib"),
+                    std::to_string(values.texture_pool_mib));
+    SetControlValue(document->GetElementById("graphics_texture_overlay"),
+                    values.texture_overlay ? "on" : "off");
+    SetControlValue(document->GetElementById("graphics_mip_debug"),
+                    values.mip_debug ? "on" : "off");
     numeric("render_scale", values.render_scale);
     numeric("grass_density", values.grass_density);
     numeric("grass_fade_start_m", values.grass_fade_start_m);
@@ -1883,7 +1901,8 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
                 const auto text = ReadFormControlValue(target, "");
                 if (edit.key == "ui_blur") {
                     edit.value = text;
-                } else if (edit.key == "grass_enabled" || edit.key == "terrain_near_refinement") {
+                } else if (edit.key == "grass_enabled" || edit.key == "terrain_near_refinement" ||
+                           edit.key == "texture_overlay" || edit.key == "mip_debug") {
                     if (text != "on" && text != "off")
                         return;
                     edit.value = text == "on";

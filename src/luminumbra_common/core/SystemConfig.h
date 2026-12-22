@@ -72,7 +72,8 @@ struct UserSettings {
     std::string resolution;                 // "" = native/default; else "WxH"
     std::string window_mode = "borderless"; // windowed | borderless | fullscreen
     bool vsync = true;                      // Saved user choices override this default.
-    int frame_cap = 0;                      // 0 = unlimited; choices in kFrameCaps.
+    bool lod_crossfade_all = false;
+    int frame_cap = 0; // 0 = unlimited; choices in kFrameCaps.
     float fov = 45.0f;
     float render_scale = 1.0f; // Compatibility mirror on load; graphics owns persistence.
     float text_scale = 1.0f;
@@ -131,7 +132,8 @@ struct SimulationIdentityValues {
     // Revision 23 adds prop container state hashing and replication.
     // Revision 24 (20 without active regions) adds SDF cave floor, wall and
     // roof contacts. Both hosts simulate these contacts, including after edits.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 24;
+    // Revision 25 binds destructible props, rubble and terrain carves to authority.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 25;
     // Every revision 18, 19, 21 and 23 rule is gated on active regions; sessions without
     // them advance and hash exactly as under revision 17, except that revision 18
     // adds indexed plant persistence in both region modes. Revision 22 water

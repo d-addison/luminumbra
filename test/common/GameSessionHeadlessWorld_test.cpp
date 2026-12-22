@@ -2040,7 +2040,7 @@ TEST_P(SavedWorldPresetTest, UnmarkedLegacySaveUsesFrozenPresetAndEmbedsItOnResa
     WriteSavedPresetTestJson(save / "world_info.json",
                              {{"container_version", 2},
                               {"terrainGenerationRevision", 1},
-                              {"authorityRulesRevision", 24},
+                              {"authorityRulesRevision", 25},
                               {"worldType", "default"}});
     ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(save, [] { return true; }));
     const auto before = SavedPresetTestDiskBytes(Root().path());
@@ -4319,7 +4319,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
         {"terrainMesherRevision", 1},
         {"renderCalendar", WorldClock(0, Luminumbra::world::WorldCalendar{}).calendar_metadata()},
         {"terrainGenerationRevision", 1},
-        {"authorityRulesRevision", 24},
+        {"authorityRulesRevision", 25},
         {"presetFormat", 1},
         {"presetIdentity",
          P::StableChecksum(
@@ -8851,6 +8851,37 @@ TEST(GameSessionHeadlessWorldTest, RefusedGroundSpawnsCountRejectionsAndConsumeN
     EXPECT_EQ(SpawnGround(session, 5200, -1500), 1u);
 }
 
+TEST(GameSessionHeadlessWorldTest, CultureRefusesForeignGroundItemsBeforeIdAllocation) {
+    const HeadlessRoot root;
+    const auto common = root.path() / "data/common";
+    fs::create_directories(common / "items");
+    fs::copy_file(fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/items/items.json",
+                  common / "items/items.json");
+    std::ofstream(common / "local.json") << R"({
+        "biomes":[{"name":"fields","id":42,"surface":{}}]
+    })";
+    std::ofstream(common / "cultures.json") << R"({
+        "schema":"luminumbra.culture_table.v1",
+        "cultures":[{"key":"farm","structures":{},"props":[],"items":["farming-seed"]}],
+        "bindings":[{"biome":"fields","culture":"farm"}]
+    })";
+    auto preset = nlohmann::json::parse(ReadClockTestFile(SourcePresetPath()));
+    auto& biomes = preset["generation_params"]["biomes"];
+    biomes["table"] = "common/local.json";
+    biomes["culture_table"] = "common/cultures.json";
+    const auto text = preset.dump();
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+    EnableSnapshotSession(session, root, jobs);
+    ASSERT_TRUE(session.CreateWorld("Local items", "1337", "default", &text))
+        << session.GetWorldOpenError();
+    EXPECT_EQ(SpawnGround(session, 5200, -1500), 0u);
+    EXPECT_EQ(session.GetRegionInputRejections().ground_spawns, 1u);
+    constexpr auto allowed = luminumbra::game::ItemTypeId("farming-seed");
+    EXPECT_EQ(session.SpawnGroundObject(allowed, 5200, 0, -1500, 0, 0), 1u);
+}
+
 TEST(GameSessionHeadlessWorldTest, GroundSpawnRegionAdmissionRetainsSaveableLedger) {
     using Luminumbra::world::ActiveRegionLedger;
     const HeadlessRoot root;
@@ -10335,7 +10366,7 @@ void WriteSessionFieldInput(const GameSession& session,
     ledger.mark_edited(kFieldOwner, session.GetWorldClock());
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 24}};
+                               {"authorityRulesRevision", 25}};
     session.GetWorldClock().write_metadata(metadata);
     // Field pages are indexed-envelope members, so the fixture is committed through a transaction.
     P::WorldSaveService::SaveFactsScope facts(directory);
@@ -10735,7 +10766,7 @@ void LoadScheduledFieldFixture(GameSession& session,
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 24}};
+                               {"authorityRulesRevision", 25}};
     WorldClock(ledger.tick()).write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(input);
@@ -14915,7 +14946,7 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 24}};
+                               {"authorityRulesRevision", 25}};
     WorldClock(31).write_metadata(metadata);
     ASSERT_TRUE(
         P::WorldSaveService::write_file_durably(input / "world_info.json", metadata.dump()));
@@ -19587,7 +19618,7 @@ void CheckPlantOnlyHistoryLoad(
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 24}};
+                               {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {
@@ -19736,7 +19767,7 @@ void CheckStampedHistoryLoad(StampEvidence evidence) {
     // Saves without the terrain generation marker are refused as obsolete.
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 24}};
+                               {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     const auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {

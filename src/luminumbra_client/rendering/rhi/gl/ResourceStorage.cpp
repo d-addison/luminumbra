@@ -106,6 +106,8 @@ Rhi::TextureHandle RenderResourceRegistry::create_texture(std::string_view name,
         : desc.layers > 1 ? Rhi::ViewDimension::Array2D
                           : Rhi::ViewDimension::Image2D);
     m_owned_textures.emplace(key, owned);
+    if (desc.lifetime == ResourceLifetime::History)
+        ++m_history_allocations;
     return owned.handle;
 }
 
@@ -151,6 +153,14 @@ bool RenderResourceRegistry::attach_fbo(OwnedFbo& fbo_entry) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_entry.gl_id);
     for (const FboAttachment& attachment : fbo_entry.desc.attachments) {
         // Resolve owned textures first, then owned renderbuffers.
+        if (m_borrowed_motion && attachment.texture_name == "gbuffer_motion") {
+            glFramebufferTexture2D(GL_FRAMEBUFFER,
+                                   attachment.attachment_point,
+                                   GL_TEXTURE_2D,
+                                   m_borrowed_motion->gl_id,
+                                   0);
+            continue;
+        }
         const auto tex_it = m_owned_textures.find(attachment.texture_name);
         if (tex_it != m_owned_textures.end()) {
             const OwnedTexture& tex = tex_it->second;
@@ -218,26 +228,31 @@ Rhi::TargetHandle RenderResourceRegistry::create_fbo(std::string_view name, cons
     return m_owned_fbos.emplace(key, std::move(owned)).first->second.handle;
 }
 
-bool RenderResourceRegistry::resize_texture(std::string_view name, u32 new_width, u32 new_height) {
-    const auto it = m_owned_textures.find(std::string(name));
-    if (it == m_owned_textures.end()) {
-        return false;
-    }
-    OwnedTexture& owned = it->second;
+bool RenderResourceRegistry::redefine_texture(OwnedTexture& owned, u32 new_width, u32 new_height) {
     auto replacement_desc = owned.desc;
     replacement_desc.width = new_width;
     replacement_desc.height = new_height;
-    // Recreate storage in place (same GL name — attachments referencing the id
-    // still need re-attachment because glTexImage respecifies the storage, and
-    // completeness must be re-verified at the new size).
-    if (!allocate_texture_storage(owned.gl_id, replacement_desc)) {
-        LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: resize storage failed for '{}'", it->first);
+    // Keep the GL name attached. The caller handles FBO publication.
+    if (!allocate_texture_storage(owned.gl_id, replacement_desc))
         return false;
-    }
     m_imports->retire_aliases(owned.handle, owned.gl_id);
     m_table->replace(owned.handle, owned.gl_id);
     owned.desc = replacement_desc;
+    if (owned.desc.lifetime == ResourceLifetime::History)
+        ++m_history_allocations;
     owned.allocation_bytes = texture_allocation_bytes(owned.desc);
+    return true;
+}
+
+bool RenderResourceRegistry::resize_texture(std::string_view name, u32 new_width, u32 new_height) {
+    const auto it = m_owned_textures.find(name);
+    if (it == m_owned_textures.end()) {
+        return false;
+    }
+    if (!redefine_texture(it->second, new_width, new_height)) {
+        LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: resize storage failed for '{}'", it->first);
+        return false;
+    }
     bool ok = true;
     for (auto& [fbo_name, fbo_entry] : m_owned_fbos) {
         for (const FboAttachment& attachment : fbo_entry.desc.attachments) {
@@ -298,7 +313,56 @@ void RenderResourceRegistry::destroy_owned(std::string_view name,
     }
 }
 
+bool RenderResourceRegistry::reserve_palette_history(u32 instance_cap) {
+    const auto bytes = kHistoryPaletteBytes * instance_cap;
+    if (bytes == m_palette_bytes)
+        return true;
+    // Configure once per device lifetime. A frame can only overwrite existing slots.
+    if (m_palette_buffer || bytes > static_cast<u64>(std::numeric_limits<GLsizeiptr>::max()))
+        return false;
+    GLint64 limit = 0;
+    glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &limit);
+    if (limit <= 0 || bytes > static_cast<u64>(limit))
+        return false;
+    m_palette_slots.reserve(instance_cap);
+    GLuint buffer = 0;
+    glCreateBuffers(1, &buffer);
+    if (!buffer)
+        return false;
+    glNamedBufferStorage(buffer, static_cast<GLsizeiptr>(bytes), nullptr, GL_DYNAMIC_STORAGE_BIT);
+    GLint64 allocated = 0;
+    glGetNamedBufferParameteri64v(buffer, GL_BUFFER_SIZE, &allocated);
+    if (allocated != static_cast<GLint64>(bytes)) {
+        glDeleteBuffers(1, &buffer);
+        return false;
+    }
+    Rhi::Gl::label_gl_object(GL_BUFFER, buffer, "skinned_mesh.palette_history");
+    m_palette_buffer = buffer;
+    m_palette_bytes = static_cast<std::size_t>(allocated);
+    ++m_history_allocations;
+    return true;
+}
+
+bool RenderResourceRegistry::store_palette(u32 entity, std::span<const float> matrices) {
+    if (!m_palette_buffer)
+        return false;
+    const auto offset = m_palette_slots.append(entity, matrices);
+    if (!offset)
+        return false;
+    glNamedBufferSubData(m_palette_buffer,
+                         static_cast<GLintptr>(*offset),
+                         static_cast<GLsizeiptr>(matrices.size_bytes()),
+                         matrices.data());
+    return true;
+}
+
 void RenderResourceRegistry::destroy_all_owned() {
+    if (m_palette_buffer) {
+        glDeleteBuffers(1, &m_palette_buffer);
+        m_palette_buffer = 0;
+        m_palette_bytes = 0;
+        clear_palette_history();
+    }
     for (auto& [name, fbo_entry] : m_owned_fbos) {
         (void)name;
         m_imports->retire_aliases(fbo_entry.handle, fbo_entry.gl_id);
@@ -323,6 +387,27 @@ void RenderResourceRegistry::destroy_all_owned() {
 }
 
 namespace Rhi::Gl {
+u32 available_video_memory_kib() {
+    // GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, queried once at startup.
+    GLint kib = 0;
+    glGetIntegerv(0x9049, &kib);
+    return glGetError() == GL_NO_ERROR && kib > 0 ? static_cast<u32>(kib) : 0;
+}
+
+void clear_array_level(int level, u32 format) {
+    // Redefining a mutable base does not retire levels above the new 1x1 tail.
+    glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                 level,
+                 static_cast<GLint>(format),
+                 0,
+                 0,
+                 0,
+                 0,
+                 GL_RGBA,
+                 GL_UNSIGNED_BYTE,
+                 nullptr);
+}
+
 float query_max_texture_anisotropy(float cap) {
     GLfloat anisotropy = 1.0f;
     glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &anisotropy);

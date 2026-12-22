@@ -18,6 +18,7 @@ Each entry identifies how the build obtains the dependency:
 | Project | Use | License |
 | --- | --- | --- |
 | [FastNoise2](https://github.com/Auburn/FastNoise2) | Coherent noise for terrain generation | MIT |
+| [cgltf](https://github.com/jkuhlmann/cgltf) | Single-header glTF 2.0 / GLB parser | MIT |
 | [RenderDoc](https://github.com/baldurk/renderdoc) (`renderdoc_app.h` only) | In-application graphics capture API | MIT |
 | fdlibm | Binary64 script trigonometric kernels and constants | Sun permissive notice (below) |
 
@@ -69,6 +70,7 @@ is preserved.
 | [GoogleTest](https://github.com/google/googletest) | Unit and integration test framework | BSD-3-Clause |
 | [LZ4](https://github.com/lz4/lz4) | Fast compression | BSD-2-Clause |
 | [Tracy](https://github.com/wolfpld/tracy) | On-demand profiling (optional, `LUMINUMBRA_ENABLE_TRACY`) | BSD-3-Clause |
+| [DiligentCore](https://github.com/DiligentGraphics/DiligentCore) | Optional RHI device bring-up pilot (`LUMINUMBRA_ENABLE_DILIGENT`, test-only) | Apache-2.0 |
 
 The [Basis Universal manifest](vendor/basisu/basisu-v1_60-source.json) records
 the Git pin and file hashes. The [local patch](cmake/patches/basisu-v1_60.patch)

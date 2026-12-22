@@ -8,7 +8,6 @@
 
 #include "core/ScenarioRunnerImpl.h"
 
-#include "core/FoliageDirectory.h"
 #include "core/Log.h"
 #include "core/PresentationClock.h"
 #include "core/scenarios/ScenarioCommon.h"
@@ -477,12 +476,12 @@ bool ScenarioRunnerImpl::onPreRenderFoliage() {
     auto* world_system = gameSession->GetWorldSystem();
     if (foliage != nullptr && foliage_camera_initialized) {
         if (!foliage_scatter_loaded) {
-            foliage_scatter_loaded = foliage->load_scatter_set(
-                ResolveFoliageDirectory(root_dir) / "scatter_set.json",
-                world_system->biomes_enabled() ? &world_system->biome_table() : nullptr,
-                world_system->get_seed(),
-                glm::vec2(gameSession->GetMetadata().spawnPoint.x,
-                          gameSession->GetMetadata().spawnPoint.z));
+            foliage_scatter_loaded =
+                Rendering::LoadWorldFoliage(*foliage,
+                                            root_dir / "data",
+                                            *world_system,
+                                            glm::vec2(gameSession->GetMetadata().spawnPoint.x,
+                                                      gameSession->GetMetadata().spawnPoint.z));
         }
         foliage->set_fade_distances(FoliageVisualProfile::fade_start_m,
                                     FoliageVisualProfile::fade_end_m);

@@ -65,7 +65,7 @@ public:
 };
 
 // The caller owns binding and pixel-unpack state.
-inline void UploadStaticTexture(const StaticTexture& texture) {
+inline void UploadStaticTexture(const StaticTexture& texture, unsigned first = 0) {
     const bool srgb = texture.encoding == StaticEncoding::Srgb;
     const GLenum format = texture.storage == StaticStorage::Bc1   ? kBc1Srgb
                           : texture.storage == StaticStorage::Bc5 ? GL_COMPRESSED_RG_RGTC2
@@ -74,9 +74,9 @@ inline void UploadStaticTexture(const StaticTexture& texture) {
                               ? GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT
                           : srgb ? GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM
                                  : GL_COMPRESSED_RGBA_BPTC_UNORM;
-    for (std::size_t i = 0; i < texture.mips.size(); ++i) {
+    for (std::size_t i = first; i < texture.mips.size(); ++i) {
         const auto& mip = texture.mips[i];
-        const auto level = static_cast<GLint>(i);
+        const auto level = static_cast<GLint>(i - first);
         const auto w = static_cast<GLsizei>(mip.width);
         const auto h = static_cast<GLsizei>(mip.height);
         if (texture.storage == StaticStorage::Rgba16f)
@@ -110,6 +110,6 @@ inline void UploadStaticTexture(const StaticTexture& texture) {
                                    mip.rgba8.data());
     }
     glTexParameteri(
-        GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(texture.mips.size() - 1));
+        GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(texture.mips.size() - first - 1));
 }
 } // namespace Luminumbra::Rendering::Rhi::Gl

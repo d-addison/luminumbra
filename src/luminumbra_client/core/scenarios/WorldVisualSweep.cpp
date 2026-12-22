@@ -4,7 +4,6 @@
 
 #include <glad/glad.h>
 
-#include "core/FoliageDirectory.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioHarness.h"
 #include "core/scenarios/ScenarioCommon.h"
@@ -249,10 +248,10 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
     FoliagePass* foliage = pipeline->foliage();
     if (foliage != nullptr) {
         foliage->set_enabled(true);
-        foliage_ready = foliage->load_scatter_set(
-            ResolveFoliageDirectory(deps.root_dir) / "scatter_set.json",
-            world_system->biomes_enabled() ? &world_system->biome_table() : nullptr,
-            world_system->get_seed(),
+        foliage_ready = Luminumbra::Rendering::LoadWorldFoliage(
+            *foliage,
+            deps.root_dir / "data",
+            *world_system,
             glm::vec2(game_session->GetMetadata().spawnPoint.x,
                       game_session->GetMetadata().spawnPoint.z));
         //  (defect 1): tighten the fade so foliage is a

@@ -33,7 +33,8 @@
 #include "StaticModelTex.h"         // StaticModelTex hoisted to namespace scope
 #include "SurfaceWeatherFrame.h"
 #include "TerrainStreamRing.h"
-#include "TerrainSubmit.h"       // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TerrainSubmit.h" // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TexturePool.h"
 #include "TransientTargetPool.h" // transient render-target plan + diagnostic
 #include "UploadBudget.h"
 #include "core/AssetManager.h"
@@ -291,6 +292,10 @@ public:
         // Skinned (animated) meshes drawn in the G-buffer pass.
         size_t skinned_draws = 0;
         size_t skinned_indices_drawn = 0;
+        // Camera submissions, including atlas quads and runtime glass.
+        size_t static_prop_draws = 0;
+        size_t static_prop_glass_draws = 0; // Forward subset of static_prop_draws.
+        std::uint64_t static_prop_triangles = 0;
         size_t authored_draws = 0;
         size_t authored_indices_drawn = 0;
         std::array<size_t, ShadowMap::CASCADE_COUNT> shadow_cascade_visible_chunks{};
@@ -377,9 +382,10 @@ public:
         double cpu_far_pump_ms = 0.0;
         double cpu_far_submit_ms = 0.0; // inside G-buffer
         std::size_t far_mdi_commands = 0, far_mdi_indices = 0;
-        double cpu_prepare_ms = 0.0;     // snapshots + GPU resource mgmt + culling + farlod
-        double cpu_shadow_ms = 0.0;      // shadow pass CPU submit
-        double cpu_gbuffer_ms = 0.0;     // g-buffer pass CPU submit (chunks + props + geo)
+        double cpu_prepare_ms = 0.0; // snapshots + GPU resource mgmt + culling + farlod
+        double cpu_shadow_ms = 0.0;  // shadow pass CPU submit
+        double cpu_gbuffer_ms = 0.0; // g-buffer pass CPU submit (chunks + props + geo)
+        InstanceSubmissionStats instances{};
         double cpu_static_prop_ms = 0.0; // static-mesh submit within the g-buffer pass
         double cpu_post_ms = 0.0;        // ssao + lighting + skybox + water + particles + final
     };
@@ -416,6 +422,7 @@ public:
         size_t static_model_texture_bytes = 0;
         size_t tree_impostor_texture_bytes = 0;
         size_t estimated_vram_bytes = 0;
+        TexturePoolMeter texture_pool{};
         bool started = false;
         bool geometry_shader_ok = false;
         bool lighting_shader_ok = false;
@@ -500,8 +507,8 @@ public:
     void set_snow_cover(float cover01) {
         m_snowCover = std::clamp(cover01, 0.0f, 1.0f);
     }
-    // Reallocates ALL screen-sized render targets (G-buffer, SSAO, lighting/post
-    // chain) to the new framebuffer size, preserving formats; the far-LOD path
+    // Resize scene and output targets, retaining the motion and history names
+    // and preserving formats. The far-LOD path
     // and passes consume the new sizes through the shared state. A no-op when the
     // size is unchanged or degenerate (0). Each real reallocation bumps
     // resize_generation so callers (the WindowModeStress gate) can assert
@@ -528,6 +535,8 @@ public:
     bool apply_graphics(const luminumbra::core::ResolvedGraphics& resolved);
     // Narrow const diagnostic of the values the passes actually receive.
     GraphicsRuntimeConfig graphics_runtime_config() const;
+    void set_texture_memory(std::uint64_t capacity, bool nvx);
+    TexturePoolMeter texture_pool_meter() const;
     LodView lod_view(const Camera& camera) const;
     // Select the presented body for this view. A null frame clears the selection.
     void
@@ -601,9 +610,25 @@ public:
     const FarReplayCamera* capture_camera() const {
         return m_frame_prepared.valid ? &m_frame_prepared.replay_camera : nullptr;
     }
+    void set_lod_crossfade_all(bool enabled) {
+        m_lod_crossfade_all = enabled;
+    }
+    bool lod_crossfade_all() const {
+        return m_lod_crossfade_all;
+    }
     void set_taau_enabled(bool e);
     bool taau_enabled() const {
         return m_taau_enabled;
+    }
+    // Opt in before startup. The camera-only skinned shader needs no retained poses.
+    bool set_palette_history_cap(u32 cap) {
+        if (m_started)
+            return false;
+        m_palette_history_cap = cap;
+        return true;
+    }
+    HistoryStorage history_storage() const {
+        return m_render_registry.history_storage();
     }
     bool taau_history_valid() const; // render.taau (client wires from SystemConfig)
     //  route sky-view LUT (init + refresh) through GPU compute. render.sky_lut_gpu, enabled by
@@ -1626,7 +1651,9 @@ private:
     // graphics configures the scale; at 1.0 m_internal_* == m_screen_*.
     bool resize_graphics_targets(float scale, u32 shadow_resolution);
     float m_render_scale = 1.0f;
+    u32 m_palette_history_cap = 0;
     LodPolicy m_lod_policy{};
+    bool m_lod_crossfade_all = false;
     luminumbra::core::UiBlurQuality m_ui_blur = luminumbra::core::UiBlurQuality::Full;
     u32 m_internal_width = 0;
     u32 m_internal_height = 0;
@@ -1917,6 +1944,11 @@ private:
     // compute programs and volumes and reads this value through RenderContext.
     int m_volumetric_quality = kDefaultVolumetricQuality;
 
+    std::uint64_t m_texture_capacity = 0;
+    std::uint64_t m_texture_available = 0;
+    int m_texture_pool_mib = 0;
+    TexturePoolConfig m_texture_pool;
+    unsigned m_terrain_first_mip = 0;
     u32 m_terrainTextureArray = 0;
     // Per-material triplanar normal-map array. Same layer order as the
     // albedo array; layer indices come from the material LUT normal_layer

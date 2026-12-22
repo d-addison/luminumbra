@@ -1010,6 +1010,7 @@ class PathGateTests(unittest.TestCase):
     def test_pr_classification_and_mixed_changes(self):
         for paths, expected in (
             (["docs/development.md"], (False, True)),
+            (["docs/lighting-adr.md"], (True, True)),
             (["tools/audio/bank_validate.py"], (True, True)),
             (["tools/ci/check_docs.py"], (True, True)),
             (["src/main.cpp"], (True, True)),
@@ -1045,7 +1046,8 @@ class PathGateTests(unittest.TestCase):
     def test_workflow_bootstrap_uses_base_and_fails_open_without_executing_head(self):
         for name in ("ci", "asan", "performance", "ucrt-attribution"):
             workflow = (ROOT / f".github/workflows/{name}.yml").read_text(encoding="utf-8")
-            script = run_block(workflow, "Classify merge-base diff (all lanes for non-PR events)")
+            script = run_block(workflow, "Classify PR or merge group diff" if name in ("ci", "performance")
+                               else "Classify merge-base diff (all lanes for non-PR events)")
             for sensitive, missing, failed in ((False, False, False), (True, False, False),
                                                (False, True, False), (False, False, True)):
                 with self.subTest(workflow=name, sensitive=sensitive, missing=missing, failed=failed), tempfile.TemporaryDirectory() as directory:
@@ -1565,6 +1567,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
             "test/rendering/test_upload_budget_wiring.py",
             "test/rendering/test_cave_flourish_world_reset_contract.py",
             "test/rendering/test_gl_name_scan_wiring.py",
+            "test/rendering/test_lighting_adr.py",
             "test/tools/test_runtime_config_contract.py", "test/tools/check_profiler_contract.py",
             "test/tools/check_audio_shutdown_contract.py", "tools/ci/test_audio_propagation_metrics.py",
             "tools/ci/test_jolt_startup.py", "tools/gates/test_common_library_isa.py",

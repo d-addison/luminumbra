@@ -169,66 +169,52 @@ are transient across a save and restore.
 
 ### Terrain carve {#destruction-carve}
 
-When an object breaks, each carve sphere is handed once to an injected `CarveHook`.
-The server can wire it to the existing terrain edit path as follows.
+On each fixed tick, `GameSession` advances its destruction system. When a prop
+breaks, the session's `CarveHook` converts each sphere from millimetres to metres.
+`PrepareTerrainVoxelEdit` restores or generates the affected chunks.
+`EditTerrainVoxel` digs the sphere and updates collision. A successful edit calls
+`NotifyGroundObjectEdit` to mark the region edited. A failed preparation or a
+zero-change edit causes a retry up to the runtime limit.
 
-```cpp
-system.set_carve_hook([&](const Systems::CarveRequest& request) {
-    const glm::dvec3 centre = ToWorld(request.center_mm);
-    const double radius = request.radius_mm * 0.001;
-    if (!world.PrepareTerrainVoxelEdit(centre, radius)) {
-        return false;
-    }
-    world.EditTerrainVoxel(centre, radius, /*fill=*/false, &physics);
-    session.NotifyGroundObjectEdit(centre);
-    return true;
-});
-```
-
-A false return retries on later ticks up to the retry limit, then the carve is
-refused and an event says so. The carve itself persists through the terrain edit path;
-the component saves only the applied mask, so a carve is never applied twice.
+The chunk save contains the edited terrain. The prop saves the carve state, retry
+count and applied sphere mask so a reload skips completed edits.
 
 ## Persistence and replication {#destruction-persistence}
 
-Save record: one versioned JSON object per destructible (`encode_destructible`,
-strict `decode_destructible`). Settled and rubble state round-trips exactly. In-flight
-fragments restore as awake bodies at their saved pose and velocity, which is a sensible
-continuation rather than a bit-exact one. Decode refuses unknown versions, a digest
-that does not match the registered fracture set, out-of-range numbers and records whose
-stage disagrees with their fragments, without touching the output.
+Register a validated `KitProp::fractureSet` with
+`session.GetDestructionSystem().register_fracture` before creating the component.
+Give each prop a unique stable ID. The session writes the records in ID order to
+the optional `destructibles` array in `world_info.json`. The whole file remains
+subject to the metadata size limit. Each record uses `encode_destructible`.
 
-Replication uses two small binary records under a byte budget
-(`encode_replication`):
+World preparation checks each record with `decode_destructible` before replacing
+any live components. A fresh host resolves unknown fracture digests from installed
+kits under `build/parts-library` using the reviewed member pins in `parts-library`.
+Missing sets, duplicate IDs and invalid records refuse the load. The host restores
+stage, damage and quantised rubble exactly. In-flight debris resumes from saved
+poses and velocities with newly built bodies.
 
-- `StageDelta` (about 85 bytes): stage, damage, ticks, hit, cut-link bits and carve
-  state. A client can rebuild the collapse cosmetically and start staged audio from it.
-- `RubbleSnapshot` (49 bytes per live fragment): authoritative states and quantised
-  poses. Clients snap to it.
-
-Deltas go first, snapshots fill what is left, and anything that does not fit is
-deferred to the next call and never dropped. At least one record is always sent so a
-tiny budget cannot starve a peer.
+The server sends each peer a reliable ordered stream with a default budget of
+1200 bytes per tick including framing. A new peer starts with an empty cursor.
+Stage deltas carry damage, ticks, hit, cut links and carve status. Rubble snapshots
+carry the authoritative fragment states and quantised poses. Deltas have priority.
+Large snapshots span frames and remain invisible until complete. A complete stage
+delta can overtake an unfinished snapshot. The client applies `apply_stage_delta`
+and `apply_snapshot` to its mirror keyed by stable ID.
 
 ### Revision bump {#destruction-revision}
 
-This slice changes no saved authority and wires nothing into a save, so it needs no
-`kAuthorityRulesRevision` bump. The bump belongs to the change that stores
-`DestructibleComponent` records in a world save or the replication stream.
+Regional authority revision 25 adds the sorted destruction state to the composite
+world hash. Empty rosters contribute no bytes. The plant envelope stays at its
+independent revision.
 
 ## Known gaps {#destruction-gaps}
 
-- `GameSession` still needs to supply avatar snapshots and terrain heights, consume
-  avatar pushes and damage, and connect the carve hook, world save and replication
-  stream. The runtime and codecs work independently of that integration.
-- The exchange covers supplied kinematic capsules. Other main-world bodies need
-  explicit proxies. A heightfield represents one surface per column and cannot
+- Avatar snapshots, terrain height samples and avatar responses still require a
+  host adapter. A heightfield represents one surface per column and cannot
   describe overhangs or stacked cave floors.
-- The sidecar hash is checked against the GLB bytes but is not yet pinned in the kit
-  manifest; the manifest owner decides whether it sits beside the `glbs` map or in a
-  new key.
-- Clients rebuild the collapse cosmetically from the delta and snap to the snapshot; the
-  client renderer for fragments is not part of this slice.
+- The mirror supplies dynamic state for placed props. Fragment rendering and
+  playback of staged audio remain client responsibilities.
 
 ## Tests {#destruction-tests}
 

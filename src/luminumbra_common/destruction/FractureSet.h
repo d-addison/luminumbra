@@ -10,13 +10,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "components/DestructionComponents.h"
+#include "../components/DestructionComponents.h"
 
 namespace Luminumbra::Destruction {
 
@@ -72,6 +73,8 @@ struct FractureSet {
     // Strength of link (a, b), 0 when absent.
     std::uint16_t link_strength(std::uint32_t a, std::uint32_t b) const;
 };
+
+using FractureLibrary = std::map<std::uint64_t, std::shared_ptr<const FractureSet>>;
 
 struct FractureLoadResult {
     std::shared_ptr<const FractureSet> set;

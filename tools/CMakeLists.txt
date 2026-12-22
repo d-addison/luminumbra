@@ -102,9 +102,10 @@ luminumbra_pin_fp_determinism(lod_deviation)
 
 add_library(kit_lod STATIC kit/KitLod.cpp kit/KitLodManifest.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_client/app/WorldContentKit.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/destruction/FractureSet.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/authoring/VariationSet.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp")
-target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
+target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src/luminumbra_common" "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
 target_link_libraries(kit_lod PRIVATE lod_deviation glm meshoptimizer nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(kit_lod)
 luminumbra_pin_fp_determinism(kit_lod)
@@ -193,7 +194,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTI
     add_dependencies(kit_turntable asset_processor)
     target_include_directories(kit_turntable PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common ../include)
     if(TARGET luminumbra_render_static)
-        target_sources(kit_turntable PRIVATE ../src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp)
+        target_sources(kit_turntable PRIVATE
+            ../src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp
+            ../src/luminumbra_common/animation/MorphMesh.cpp
+            ../src/luminumbra_common/core/FilesystemPath.cpp)
         target_compile_definitions(kit_turntable PRIVATE LUMINUMBRA_TURNTABLE_STANDALONE)
         target_link_libraries(kit_turntable PRIVATE luminumbra_render_static glad glm spdlog entt nlohmann_json)
     else()
@@ -362,6 +366,10 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py")
     set_tests_properties(SoakDriftCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
     add_test(
+        NAME V1SoakBarContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_v1_soak_bar.py")
+    set_tests_properties(V1SoakBarContract PROPERTIES LABELS "perf;tools" TIMEOUT 30)
+    add_test(
         NAME QualificationPlanPython
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_plan_qualification.py")
@@ -434,6 +442,24 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_validate_public_tree.py")
     set_tests_properties(PublicTreeValidatorContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME SecuritySbomAuditContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/security/test_audit_sbom.py")
+    set_tests_properties(SecuritySbomAuditContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME AudioHygieneContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_check_audio_hygiene.py")
+    set_tests_properties(AudioHygieneContract
+        PROPERTIES LABELS "audio;hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME AudioPackValidatorContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_validate_audio_pack.py")
+    set_tests_properties(AudioPackValidatorContract
+        PROPERTIES LABELS "audio;tools" TIMEOUT 30)
     add_test(
         NAME RepeatQualificationContract
         COMMAND "${Python3_EXECUTABLE}"
@@ -2110,6 +2136,12 @@ if(BUILD_TESTING)
     set_tests_properties(DocumentationLinkValidatorContract
         PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
     add_test(
+        NAME SupportFlowContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_support_flow_contract.py")
+    set_tests_properties(SupportFlowContract
+        PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
+    add_test(
         NAME ClientHiddenWindowLintContract
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_client_hidden_window.py")
@@ -2462,6 +2494,12 @@ if(BUILD_TESTING)
     set_tests_properties(ReleaseGatesProtectionContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME V1MilestoneGateContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_v1_milestone_gate.py")
+    set_tests_properties(V1MilestoneGateContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 30)
+    add_test(
         NAME CTestHeadroomContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_headroom.py")
     set_tests_properties(CTestHeadroomContract
@@ -2630,9 +2668,20 @@ if(BUILD_TESTING)
     set_tests_properties(SlowestTestsScriptContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
+        NAME AcousticMaterialsContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_validate_acoustic_materials.py")
+    set_tests_properties(AcousticMaterialsContract
+        PROPERTIES LABELS "audio;tools" TIMEOUT 30)
+    add_test(
         NAME UiLayoutSourceContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ui_layout_contract.py")
     set_tests_properties(UiLayoutSourceContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME L10nA11yContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ui/test_l10n_a11y.py")
+    set_tests_properties(L10nA11yContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     include("${CMAKE_CURRENT_SOURCE_DIR}/ci/local_check_contracts.cmake")
     add_test(
@@ -2675,12 +2724,13 @@ endif()
 if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
     add_executable(kit_loader kit/main.cpp kit/KitLoader.cpp kit/Piece.cpp
         ../src/luminumbra_client/app/WorldContentKit.cpp
+        ../src/luminumbra_common/destruction/FractureSet.cpp
         ../src/luminumbra_common/authoring/VariationSet.cpp
         morph_asset_processor.cpp
         ../src/luminumbra_common/animation/MorphMesh.cpp
         ../src/luminumbra_common/core/FilesystemPath.cpp
         ../src/luminumbra_common/authoring/PrefabDigest.cpp)
-    target_include_directories(kit_loader PRIVATE ../src ../include)
+    target_include_directories(kit_loader PRIVATE ../src ../src/luminumbra_common ../include)
     target_include_directories(kit_loader SYSTEM PRIVATE ../vendor/cgltf)
     target_link_libraries(kit_loader PRIVATE nlohmann_json kit_mesh_codec)
     luminumbra_configure_first_party_target(kit_loader)

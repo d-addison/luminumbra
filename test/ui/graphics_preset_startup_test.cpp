@@ -164,6 +164,29 @@ TEST_F(GraphicsPresetStartup, NormalStartPreservesSavedRevisionOverridesAndDetec
     }
 }
 
+TEST_F(GraphicsPresetStartup, TexturePoolOverridesRoundTripAndRejectInvalidSizes) {
+    auto config = Load();
+    ASSERT_NO_FATAL_FAILURE(Start(config));
+    auto& graphics = config.user().graphics;
+    graphics.overrides = {
+        {"texture_pool_mib", 256.0}, {"texture_overlay", true}, {"mip_debug", true}};
+    ASSERT_TRUE(config.SaveUserOverlay(overlay.Path()));
+    auto reloaded = Load();
+    ASSERT_NO_FATAL_FAILURE(Start(reloaded));
+    ExpectSameGraphics(reloaded.user().graphics, graphics);
+    ResolvedGraphics resolved;
+    std::string error;
+    ASSERT_TRUE(ResolveGraphics(reloaded.user().graphics, {}, resolved, error));
+    EXPECT_EQ(resolved.values.texture_pool_mib, 256);
+    EXPECT_TRUE(resolved.values.texture_overlay);
+    EXPECT_TRUE(resolved.values.mip_debug);
+    for (double invalid : {-1.0, 32.0, 64.5, 32768.0}) {
+        graphics.overrides["texture_pool_mib"] = invalid;
+        EXPECT_FALSE(ResolveGraphics(graphics, {}, resolved, error));
+        EXPECT_EQ(resolved.values.texture_pool_mib, 256);
+    }
+}
+
 TEST_F(GraphicsPresetStartup, LegacySelectionMigratesWithoutAutomaticRedetection) {
     const std::string legacy = R"({"user":{"video":{"render_scale":0.8}}})";
     ASSERT_NO_FATAL_FAILURE(Write(overlay.Path(), legacy));

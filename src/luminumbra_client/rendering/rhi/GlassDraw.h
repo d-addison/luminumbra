@@ -64,6 +64,8 @@ struct GlassPaneBindings {
 // The visible instance streams may be restored by replay before accumulation.
 // Keep the selected transforms and material together until the next G-buffer pass.
 struct RuntimeGlassBatch {
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
     GeometryHandle geometry;
     u32 indices;
     Authoring::LMeshMaterial material;
@@ -72,6 +74,7 @@ struct RuntimeGlassBatch {
     std::string mesh_path;
     std::string generated_mesh;
     u32 lod;
+    int fade = 0;
 };
 
 struct GlassMeshes {
@@ -84,6 +87,8 @@ struct GlassMeshes {
 };
 
 struct GlassAccum {
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
     const RenderResourceRegistry& resources;
     TargetHandle targets;
     DepthHandle depth;
@@ -102,6 +107,8 @@ struct GlassAccum {
 };
 
 struct GlassResolve {
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
     const RenderResourceRegistry& resources;
     TargetHandle targets;
     TargetHandle destination;

@@ -7,6 +7,7 @@
 #include "RegionWriteWatch.h"
 #include "ReplacementOutputFile.h"
 #include "SimulationPendingState.h"
+#include "TraceFieldPersistence.h"
 #include "WorldSaveEncoding.h"
 #include "ai/CreaturePersistence.h"
 #include "containers/ContainerPersistence.h"
@@ -4222,6 +4223,7 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
             entry_path == WorldSaveService::plant_identities_path(save_dir) ||
             entry_path == save_dir / luminumbra::ai::kCreaturePath ||
             entry_path == save_dir / Luminumbra::Containers::kContainerStatePath ||
+            entry_path == save_dir / Luminumbra::Persistence::kTraceFieldStatePath ||
             entry_path == save_dir / SimulationPendingState::kMember ||
             entry_path == WorldSaveService::ground_objects_path(save_dir) ||
             entry_path == WorldSaveService::field_pages_path(save_dir) ||
@@ -4969,6 +4971,7 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
                                               "chunks/region/ground-objects.json",
                                               luminumbra::ai::kCreaturePath,
                                               Luminumbra::Containers::kContainerStatePath,
+                                              Luminumbra::Persistence::kTraceFieldStatePath,
                                               "chunks/region/field-pages.fpg",
                                               "chunks/region/active-regions.arl"};
     std::set<std::string> listed;
@@ -6662,30 +6665,36 @@ std::uint64_t HashRegionDigestChunks(const std::vector<std::shared_ptr<Chunk>>& 
 
 namespace {
 
-// Process-local view of the container state bytes, registered under the container
-// contributor id so the composite hash folds them through the shared registry suffix.
-class RuntimeContainerContributor final : public IAuthorityStateContributor {
+// Borrow the immutable state for the duration of the composite capture.
+class RuntimeContributor final : public IAuthorityStateContributor {
 public:
-    explicit RuntimeContainerContributor(std::string_view state)
-        : m_state(state) {}
+    RuntimeContributor(std::string_view id, std::string_view state)
+        : m_id(id)
+        , m_state(state) {}
     [[nodiscard]] std::string_view contributor_id() const noexcept override {
-        return Containers::ContainerAuthorityContributor::kId;
+        return m_id;
     }
     [[nodiscard]] std::string_view canonical_state() const noexcept override {
         return m_state;
     }
 
 private:
+    std::string_view m_id;
     std::string_view m_state;
 };
 
-// Empty container state reproduces the seven-slot legacy composite byte for byte.
+// Empty contributor state reproduces the seven-slot legacy composite byte for byte.
 std::string ComposeCompositeWorldHash(const std::string& chunk,
                                       const AuthorityRuntimeHashes& runtime) {
-    const RuntimeContainerContributor containers(runtime.containers);
+    const RuntimeContributor containers(Containers::ContainerAuthorityContributor::kId,
+                                        runtime.containers);
+    const RuntimeContributor destruction("destruction", runtime.destruction);
+    const RuntimeContributor trace_fields(TraceFieldAuthorityContributor::kId,
+                                          runtime.trace_fields);
     AuthorityContributorRegistry contributors;
-    if (!contributors.Register(containers)) {
-        throw std::logic_error("container authority contributor registration refused");
+    if (!contributors.Register(containers) || !contributors.Register(destruction) ||
+        !contributors.Register(trace_fields)) {
+        throw std::logic_error("authority contributor registration refused");
     }
     return ComposeWorldHash(chunk,
                             runtime.wind,
@@ -8494,6 +8503,8 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             maximum = luminumbra::ai::kMaxStampedCreatureBytes;
         else if (relative == Luminumbra::Containers::kContainerStatePath)
             maximum = Luminumbra::Containers::kMaxPersistedBytes;
+        else if (relative == Luminumbra::Persistence::kTraceFieldStatePath)
+            maximum = Luminumbra::Persistence::kMaxTraceFieldBytes;
         else if (relative == "chunks/region/ground-objects.json")
             maximum = world::GroundObjectStore::kMaxFileBytes;
         else if (relative == world::FieldPageState::kRelativePath)
@@ -8579,6 +8590,9 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             // Framing only: records are validated against the session's definition and item
             // tables when the world is opened, which the index digest cannot see.
             if (!Luminumbra::Containers::ValidateContainerMemberFraming(member_bytes, error))
+                return false;
+        } else if (relative == Luminumbra::Persistence::kTraceFieldStatePath) {
+            if (!Luminumbra::Persistence::ValidateTraceFieldMemberFraming(member_bytes, error))
                 return false;
         } else if (relative == "chunks/region/ground-objects.json") {
             world::GroundObjectStore objects;
@@ -10570,6 +10584,26 @@ bool WorldSaveService::validate_plant_commit(const std::filesystem::path& save_d
     return true;
 }
 
+bool ValidateTraceFieldMember(const std::filesystem::path& save_dir,
+                              const std::stop_token& stop,
+                              std::string& error) {
+    const SavedInputFile trace_input(save_dir / kTraceFieldStatePath);
+    if (trace_input.missing())
+        return true;
+    std::string trace_bytes;
+    if (!trace_input.read(trace_bytes, kMaxTraceFieldBytes, stop)) {
+        error = stop.stop_requested() ? "Saved-world validation cancelled."
+                                      : "Corrupt trace field: unreadable or oversized member.";
+        return false;
+    }
+    std::string trace_error;
+    if (!ValidateTraceFieldMemberFraming(trace_bytes, trace_error)) {
+        error = "Corrupt trace field: " + trace_error;
+        return false;
+    }
+    return true;
+}
+
 bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        const std::filesystem::path& save_dir,
                                        std::vector<std::string>& errors,
@@ -10897,6 +10931,9 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                 !validate_field_pages(save_dir, ledger, &errors, stop) ||
                 !ValidateRegionalEnergy(save_dir, ledger, &errors, stop))
                 return reject("");
+            std::string trace_error;
+            if (!ValidateTraceFieldMember(save_dir, stop, trace_error))
+                return reject(trace_error);
             const SavedInputFile creature_input(save_dir / luminumbra::ai::kCreaturePath);
             const SavedInputFile container_input(save_dir / Containers::kContainerStatePath);
             // Only a regional world draws container ids from the ledger's allocator.

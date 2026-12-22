@@ -8,12 +8,15 @@
 // sun, terrain arrays, gbuffer handles, frustum_planes, taau jitter, prev view-
 // proj, isolation) travels through RenderContext. These structs carry the rest.
 
+#include "DrawHistory.h"
 #include "FarWorldSelection.h"
 #include "GBufferInstanceData.h"
 #include "HeldItemBudget.h"
+#include "InstanceSubmissionStats.h"
 #include "ModelDetail.h"
-#include "StaticModelTex.h"        // namespace-scope StaticModelTex (the lookup return)
-#include "TerrainSubmit.h"         // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "StaticModelTex.h" // namespace-scope StaticModelTex (the lookup return)
+#include "TerrainSubmit.h"  // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TexturePool.h"
 #include "luminumbra/core/Types.h" // u32
 
 #include <cstddef>     // std::size_t
@@ -46,6 +49,7 @@ struct GBufferPassInput {
     std::shared_ptr<const StaticDrawSnapshot> authored_draws;
     const RenderView* authored_view = nullptr;
     bool authored_temporal_enabled = false;
+    TexturePoolConfig texture_pool{};
     // Live-terrain submit seam: wraps CullHierarchical + draw_chunks_mdi and
     // returns counts (NOT mutated inside the seam). The pass copies
     // ctx.frustum_planes into a local glm::vec4 fp[6] before calling this
@@ -81,6 +85,8 @@ struct GBufferPassInput {
     // The primary pair above is variant zero. Additional pairs follow manifest order.
     std::span<const Rhi::ImpostorImages> tree_variant_images{};
     int tree_impostor_grid = 0;
+    bool gpu_instances = true;
+    bool capture_instance_counts = false; // synchronous diagnostic capture only
     float tree_impostor_radius = 0.0f;
     glm::vec3 tree_impostor_center{0.0f};
 };
@@ -100,9 +106,12 @@ struct GBufferDrawStats {
     std::size_t skinned_draws = 0;          // call site: '+=' (skinned_draws)
     std::size_t skinned_indices = 0;        // call site: '+=' (skinned_indices_drawn)
     std::uint64_t far_water_indices = 0;    // actual combined G-buffer submission
+    std::size_t static_prop_draws = 0;
+    std::uint64_t static_prop_triangles = 0;
     std::size_t authored_draws = 0;
     std::size_t authored_indices = 0;
     HeldItemStats held_items{};
+    InstanceSubmissionStats instances{};
     ModelDetailStats model_detail;
 };
 
@@ -114,6 +123,8 @@ struct GBufferDrawStats {
 // m_water_render_data; it iterates draw_items IN VECTOR ORDER, which reproduces
 // the current renderable_chunks iteration order (so draw order is byte-stable).
 struct WaterDrawItem {
+    static constexpr HistoryClass history_class = HistoryClass::Water;
+
     glm::mat4 model = glm::mat4(1.0f); // translate(chunk.coords * CHUNK_SIZE_{X,Y,Z})
     u32 vao_id = 0;                    // WaterRenderData::vao_id
     u32 element_count = 0; // WaterRenderData::element_count (GL_UNSIGNED_INT count, > 0)
@@ -154,6 +165,8 @@ struct WaterDrawStats {
 // one translucent occluder for the shadow TINT cascade —
 // a unit quad under `model` carrying the GlassTintModel unit-thickness tint.
 struct GlassPaneItem {
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
     glm::mat4 model{1.0f};
     glm::vec3 tint{1.0f};
     float thickness = 1.0f;

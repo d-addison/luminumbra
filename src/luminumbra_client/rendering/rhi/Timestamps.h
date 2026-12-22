@@ -20,6 +20,7 @@ struct Timestamps {
     static void destroy(const Query* queries, std::size_t count);
     static void label(Query query, const std::string& name);
     static void stamp(Query query);
+    static void flush();
     static bool available(Query query);
     // Both stamps resolved. Polls only `later`: same-queue timestamps resolve
     // in order, so `earlier` is read without its own availability poll.

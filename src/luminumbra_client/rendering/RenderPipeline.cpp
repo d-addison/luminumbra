@@ -114,12 +114,6 @@ constexpr size_t kMaxFreeChunkRenderSlots = 2048;
 constexpr size_t kMaxFreeWaterRenderSlots = 1024;
 constexpr int kTerrainFallbackTileSize = 32;
 
-// Match startup's pixel rounding on every resize path. Promoting only the
-// runtime product to double can move a half pixel just below the tie.
-u32 scaled_extent(u32 extent, float scale) {
-    return static_cast<u32>(std::llround(static_cast<float>(extent) * scale));
-}
-
 void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {
     shadow_map.cascade_splits.resize(ShadowMap::CASCADE_COUNT + 1);
     shadow_map.cascade_splits[0] = 0.1f;
@@ -274,6 +268,8 @@ RenderPipeline::RenderPipeline()
     m_render_registry.track_backing_allocation("terrain_pool",
                                                m_chunk_geometry_pool.storage_bytes());
     m_render_registry.track_backing_allocation("legacy_far", m_legacy_far_resident_bytes);
+    m_render_registry.track_backing_allocation("authored_textures",
+                                               m_gbuffer_pass->texture_residency().bytes);
     const auto track_texture = [this](const char* name,
                                       const u32& id,
                                       u32 width,
@@ -288,27 +284,6 @@ RenderPipeline::RenderPipeline()
         desc.internal_format = format;
         m_render_registry.track_texture_allocation(name, id, desc, levels);
     };
-    track_texture("terrain_albedo",
-                  m_terrainTextureArray,
-                  kTerrainTextureResolution,
-                  kTerrainTextureResolution,
-                  5,
-                  GL_SRGB8_ALPHA8,
-                  11);
-    track_texture("terrain_normal",
-                  m_terrainNormalArray,
-                  kTerrainTextureResolution,
-                  kTerrainTextureResolution,
-                  5,
-                  GL_RGBA8,
-                  11);
-    track_texture("terrain_roughness",
-                  m_terrainRoughnessArray,
-                  kTerrainTextureResolution,
-                  kTerrainTextureResolution,
-                  5,
-                  GL_RGBA8,
-                  11);
     track_texture("skinned_array",
                   m_skinnedTextureArray,
                   kSkinnedTextureResolution,
@@ -454,8 +429,8 @@ bool RenderPipeline::startup(u32 screen_width,
         if (Core::ParseNumber(*value, scale) && scale > 0.0f)
             m_render_scale = std::clamp(scale, 0.5f, 1.0f);
     }
-    m_internal_width = scaled_extent(m_screen_width, m_render_scale);
-    m_internal_height = scaled_extent(m_screen_height, m_render_scale);
+    m_internal_width = HistoryRenderExtent(m_screen_width, m_render_scale);
+    m_internal_height = HistoryRenderExtent(m_screen_height, m_render_scale);
     // log the resolved scale so the active render resolution is observable (which of
     // resolved graphics / LUMIN_RENDER_SCALE won, and the internal extent the scene renders at).
     LUMINUMBRA_CORE_INFO(" render_scale {} -> internal {}x{} (output {}x{})",
@@ -572,6 +547,11 @@ bool RenderPipeline::startup(u32 screen_width,
 
         m_gbuffer_pass->init_instanced_static_mesh(m_root_path);
         m_gbuffer_pass->init_skinned_mesh(m_root_path);
+        if (!m_render_registry.reserve_palette_history(m_palette_history_cap)) {
+            LUMINUMBRA_CORE_ERROR("Could not reserve skinned palette history");
+            cleanup_gpu_resources();
+            return false;
+        }
 
         refresh_render_pass_metadata();
         m_started = true;
@@ -1608,6 +1588,9 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
                                    m_taau_jitter_ndc);
+    ctx.temporal_resolve = m_taau_enabled;
+    ctx.lod_crossfade_all = m_lod_crossfade_all;
+    ctx.frame_index = m_far_world_frame;
     ctx.lod_view = LodView::FromProjection(static_cast<float>(m_screen_height),
                                            m_frame_prepared.projection[1][1],
                                            m_lod_policy,
@@ -2009,6 +1992,7 @@ RenderPipeline::RuntimeRenderStats RenderPipeline::get_runtime_render_stats() co
         }
     }
     stats.estimated_vram_bytes = m_render_registry.allocated_bytes();
+    stats.texture_pool = texture_pool_meter();
 
     stats.geometry_shader_ok =
         m_gbuffer_pass->geometry_shader() && m_gbuffer_pass->geometry_shader()->IsValid();
@@ -2200,6 +2184,8 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.textures += count(m_ssao_pass->ssao().noiseTexture);
     stats.textures += count(m_terrainTextureArray);
     stats.textures += count(m_terrainNormalArray);
+    stats.textures += count(m_terrainRoughnessArray);
+    stats.textures += m_gbuffer_pass->texture_residency().textures;
     stats.textures += count(m_skinnedTextureArray);
     stats.textures += count(m_staticModelTextureArray);
     stats.textures += count(m_staticModelNormalArray);
@@ -2231,6 +2217,9 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.buffers += m_skybox_pass->mesh().vertices ? 1u : 0u;
     stats.buffers += count(m_gbuffer_pass->instance_matrix_vbo());
     stats.buffers += count(m_gbuffer_pass->joint_palette_ssbo());
+    const auto history = history_storage();
+    stats.buffers += history.palette_bytes != 0 ? 1u : 0u;
+    stats.textures += static_cast<std::size_t>(history.targets);
     stats.vertex_arrays += count(m_screen_quad_vao);
     stats.vertex_arrays += m_skybox_pass->mesh().geometry ? 1u : 0u;
     //  particle pass VAO + persistent-mapped instance ring buffers.
@@ -2449,6 +2438,8 @@ void RenderPipeline::refresh_render_pass_metadata() {
         m_gbuffer_pass->gbuffer().authored_texture != 0,
         {m_last_render_pass_stats.shadow_draws,
          m_last_render_pass_stats.terrain_draws + m_last_render_pass_stats.far_region_draws +
+             m_last_render_pass_stats.static_prop_draws -
+             m_last_render_pass_stats.static_prop_glass_draws +
              m_last_render_pass_stats.skinned_draws + m_last_render_pass_stats.authored_draws,
          m_last_render_pass_stats.ssao_draws,
          m_last_render_pass_stats.ssao_blur_draws,
@@ -3901,6 +3892,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         RenderContext gbuffer_ctx = make_gbuffer_context(camera, frustum_planes);
         gbuffer_ctx.frozen_replay = m_far_world_paired;
         GBufferPassInput gbuffer_input;
+        gbuffer_input.texture_pool = texture_pool_meter().config;
         if (m_farlod) {
             auto& live = m_farlod->submitted_live_terrain();
             live.clear();
@@ -3980,6 +3972,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
                 m_last_render_pass_stats.far_mdi_indices = result.mdi_indices;
                 return result;
             };
+        gbuffer_input.gpu_instances = !m_far_world_paired;
         gbuffer_input.root_path = m_root_path;
         gbuffer_input.static_model_texture_array = static_model_texture_array();
         gbuffer_input.static_model_normal_array = static_model_normal_array();
@@ -3999,6 +3992,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         if (gstats.refusal != FarWorldRefusal::None)
             m_frame_far_selection.refusal = gstats.refusal;
         // Held totals already include every scheduled depth layer.
+        m_last_render_pass_stats.instances = gstats.instances;
         m_last_render_pass_stats.held_items = gstats.held_items;
         m_last_render_pass_stats.model_detail.gbuffer.merge(gstats.model_detail);
         m_last_render_pass_stats.terrain_visible_chunks = gstats.terrain_visible_chunks;
@@ -4008,6 +4002,8 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         m_last_render_pass_stats.far_indices_drawn += gstats.far_indices;
         m_last_render_pass_stats.skinned_draws += gstats.skinned_draws;
         m_last_render_pass_stats.skinned_indices_drawn += gstats.skinned_indices;
+        m_last_render_pass_stats.static_prop_draws += gstats.static_prop_draws;
+        m_last_render_pass_stats.static_prop_triangles += gstats.static_prop_triangles;
         m_last_render_pass_stats.authored_draws += gstats.authored_draws;
         m_last_render_pass_stats.authored_indices_drawn += gstats.authored_indices;
     }
@@ -4431,6 +4427,9 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
         reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
     if (m_glass_oit_pass->accumulated()) {
+        m_last_render_pass_stats.static_prop_draws += m_gbuffer_pass->prop_glass_draws();
+        m_last_render_pass_stats.static_prop_glass_draws += m_gbuffer_pass->prop_glass_draws();
+        m_last_render_pass_stats.static_prop_triangles += m_gbuffer_pass->prop_glass_triangles();
         m_last_render_pass_stats.model_detail.glass.merge(m_gbuffer_pass->glass_detail());
         m_last_render_pass_stats.held_items.main_triangles +=
             m_gbuffer_pass->held_glass_triangles();
@@ -4545,6 +4544,10 @@ void RenderPipeline::prewarm_lazy_programs() {
         {"lightning_overlay",
          [](RenderPipeline& pipeline, const RenderContext& context) {
              pipeline.m_lighting_pass->prewarm_lightning_overlay(context);
+         }},
+        {"instance_cull,hiz_pyramid",
+         [](RenderPipeline& pipeline, const RenderContext&) {
+             pipeline.m_gbuffer_pass->prewarm_instance_culling(pipeline.m_root_path);
          }},
         {"luminance_reduce",
          [](RenderPipeline& pipeline, const RenderContext& context) {
@@ -4855,10 +4858,20 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     if (m_debug_view_pass && DebugViewPass::controls().enabled) {
         m_debug_view_pass->invalidate();
     }
+    const auto width = HistoryRenderExtent(new_width, m_render_scale);
+    const auto height = HistoryRenderExtent(new_height, m_render_scale);
+    auto& gbuffer = m_gbuffer_pass->gbuffer();
+    if (auto* capture = GBufferDiagnosticCapture::Current())
+        capture->before_destroy(gbuffer);
+    if (!Rhi::resize_gbuffer(gbuffer, m_render_registry, {width, height})) {
+        LUMINUMBRA_CORE_ERROR("Could not resize G-buffer");
+        return;
+    }
+    m_render_registry.clear_palette_history();
     m_screen_width = new_width;
     m_screen_height = new_height;
-    m_internal_width = scaled_extent(m_screen_width, m_render_scale);
-    m_internal_height = scaled_extent(m_screen_height, m_render_scale);
+    m_internal_width = width;
+    m_internal_height = height;
     // Reallocate the screen-sized targets, preserving formats (each init_*
     // rebuilds with the same internal formats it used at startup). The shadow
     // map is a fixed-resolution cascade array and the water caustics texture is
@@ -4871,15 +4884,10 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     m_glass_oit_pass->destroy_targets();
     m_lighting_pass->destroy_lighting_fbo(m_render_registry);
     m_lighting_pass->init_lighting_fbo(m_render_registry, m_internal_width, m_internal_height);
-    m_gbuffer_pass->destroy_gbuffer(m_render_registry);
-    m_gbuffer_pass->init_gbuffer(m_render_registry, m_internal_width, m_internal_height);
     m_ssao_pass->destroy_ssao(m_render_registry);
     m_ssao_pass->init_ssao(m_render_registry, m_internal_width, m_internal_height);
-    m_taau_pass->destroy(m_render_registry);
-    m_taau_pass->init(m_render_registry,
-                      new_width,
-                      new_height); // OUTPUT res: TAAU history invalidated on resize, stays output
-    init_halfres_cloud();          // re-size the reduced-res sky-dome target (no-op at quality 0)
+    m_taau_pass->resize(m_render_registry, new_width, new_height);
+    init_halfres_cloud();
     ++m_resize_generation;
     LUMINUMBRA_CORE_INFO("RenderPipeline resized targets to {}x{} (resize generation {})",
                          new_width,
@@ -4918,8 +4926,8 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_screen_width == 0 || m_screen_height == 0 || m_screen_width > max_extent ||
                 m_screen_height > max_extent)
                 return false;
-            const auto width = scaled_extent(m_screen_width, clamped);
-            const auto height = scaled_extent(m_screen_height, clamped);
+            const auto width = HistoryRenderExtent(m_screen_width, clamped);
+            const auto height = HistoryRenderExtent(m_screen_height, clamped);
             const u32 half_width = std::max(1u, width / 2u);
             const u32 half_height = std::max(1u, height / 2u);
             using Extent = RenderResourceRegistry::TargetExtent;
@@ -4962,29 +4970,7 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             }
             // Publish cached handles before any pass can run. Noise/kernel and shaders
             // are independent of the extent and retain their exact previous contents.
-            gbuffer.target = m_render_registry.fbo("gbuffer_fbo");
-            gbuffer.images = {m_render_registry.texture("gbuffer_position"),
-                              m_render_registry.texture("gbuffer_normal"),
-                              m_render_registry.texture("gbuffer_albedo"),
-                              m_render_registry.texture("gbuffer_material"),
-                              m_render_registry.texture("gbuffer_motion"),
-                              m_render_registry.texture("gbuffer_depth"),
-                              gbuffer.authored_texture
-                                  ? m_render_registry.texture("gbuffer_authored")
-                                  : Rhi::TextureHandle{}};
-            gbuffer.fbo_id = GlResources::target_name(m_render_registry, "gbuffer_fbo");
-            gbuffer.position_texture =
-                GlResources::texture_name(m_render_registry, "gbuffer_position");
-            gbuffer.normal_texture = GlResources::texture_name(m_render_registry, "gbuffer_normal");
-            gbuffer.albedo_texture = GlResources::texture_name(m_render_registry, "gbuffer_albedo");
-            gbuffer.material_texture =
-                GlResources::texture_name(m_render_registry, "gbuffer_material");
-            gbuffer.motion_vector_texture =
-                GlResources::texture_name(m_render_registry, "gbuffer_motion");
-            gbuffer.depth_texture = GlResources::texture_name(m_render_registry, "gbuffer_depth");
-            if (gbuffer.authored_texture)
-                gbuffer.authored_texture =
-                    GlResources::texture_name(m_render_registry, "gbuffer_authored");
+            Rhi::refresh_gbuffer(gbuffer, m_render_registry);
             auto& lighting = m_lighting_pass->lighting_fbo();
             lighting.fbo_id = GlResources::target_name(m_render_registry, "lighting_fbo");
             lighting.color_texture = GlResources::texture_name(m_render_registry, "lighting_color");
@@ -5014,6 +5000,7 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_debug_view_pass && DebugViewPass::controls().enabled) {
                 m_debug_view_pass->invalidate();
             }
+            m_render_registry.clear_palette_history();
             m_taau_pass->invalidate_history();
             ++m_resize_generation;
             LUMINUMBRA_CORE_INFO("RenderPipeline render_scale -> {} (internal {}x{})",
@@ -5036,6 +5023,21 @@ LodView RenderPipeline::lod_view(const Camera& camera) const {
                                    projection[1][1],
                                    m_lod_policy,
                                    m_gbuffer_pass->aiming_down_sights());
+}
+
+void RenderPipeline::set_texture_memory(std::uint64_t capacity, bool nvx) {
+    m_texture_capacity = capacity;
+    m_texture_available = nvx ? 1024ull * Rhi::Gl::available_video_memory_kib() : 0;
+}
+
+TexturePoolMeter RenderPipeline::texture_pool_meter() const {
+    TexturePoolMeter meter{m_texture_pool, m_gbuffer_pass->texture_residency()};
+    meter.config.pinned = m_render_registry.tracked_texture_bytes();
+    if (m_terrainTextureArray && m_terrain_first_mip) {
+        meter.resident.dropped = std::max(meter.resident.dropped, m_terrain_first_mip);
+        meter.resident.loading_stopped = true;
+    }
+    return meter;
 }
 
 bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& resolved) {
@@ -5063,6 +5065,31 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     m_gbuffer_pass->set_specular_antialiasing(
         {.variance = config.specular_aa_variance, .threshold = config.specular_aa_threshold});
     m_ui_blur = config.ui_blur;
+    m_texture_pool_mib = config.texture_pool_mib;
+    m_texture_pool = TexturePoolFor(
+        m_texture_capacity, m_texture_available, m_texture_pool_mib, config.mip_debug);
+    // Reserve space for the three model arrays and skins alongside terrain.
+    // Only reload on crossing the threshold, never during per-frame sampling.
+    const auto array_bytes = [](u32 side, u32 layers) {
+        TextureDesc desc;
+        desc.width = desc.height = side;
+        desc.layers = layers;
+        desc.internal_format = GL_RGBA8;
+        return RenderResourceRegistry::texture_allocation_bytes(desc, 32);
+    };
+    const auto model_bytes =
+        m_staticModelContentEnabled
+            ? 3 * array_bytes(kStaticModelTextureResolution, kStaticModelTextureLayers)
+            : 0;
+    constexpr auto layers = static_cast<u32>(kTerrainLayers.size());
+    const auto full = 3 * array_bytes(static_cast<u32>(kTerrainTextureResolution), layers) +
+                      model_bytes + array_bytes(kSkinnedTextureResolution, 2) + 256 * 4 * 4;
+    const unsigned first = full >= m_texture_pool.budget * 9 / 10 ? 1u : 0u;
+    if (first != m_terrain_first_mip) {
+        m_terrain_first_mip = first;
+        if (m_started)
+            init_terrain_textures();
+    }
     if (m_near_terrain_refinement.set_enabled(resolved.values.terrain_near_refinement)) {
         m_taau_pass->invalidate_history();
     }
@@ -5086,6 +5113,8 @@ GraphicsRuntimeConfig RenderPipeline::graphics_runtime_config() const {
             .bloom_quality = m_bloom_quality,
             .specular_aa_variance = m_gbuffer_pass->specular_antialiasing().variance,
             .specular_aa_threshold = m_gbuffer_pass->specular_antialiasing().threshold,
+            .texture_pool_mib = m_texture_pool_mib,
+            .mip_debug = m_texture_pool.debug,
             .grass_enabled = m_foliage_pass->enabled(),
             .ui_blur = m_ui_blur};
 }
@@ -5461,7 +5490,7 @@ RenderContext RenderPipeline::make_taau_context() {
         adopt_texture(GlResources::texture_name(m_render_registry, "lighting_color"));
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     ctx.motion_vectors = GlResources::legacy_texture(
-        m_render_registry, "motion_vectors", m_gbuffer_pass->gbuffer().motion_vector_texture);
+        m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
     ctx.gbuffer_depth = GlResources::legacy_texture(
         m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     return ctx;
@@ -6376,48 +6405,45 @@ void RenderPipeline::unload_chunk_resources(ChunkID chunk_id) {
 
 // --- HELPERS ---
 void RenderPipeline::init_terrain_textures() {
-    // triplanar terrain fidelity. Two GL_TEXTURE_2D_ARRAY objects keyed
-    // by the material-LUT layer indices (documented design/): an sRGB albedo array
-    // and a linear tangent-space (OpenGL convention) normal-map array. The
-    // committed 256x256.ltex plates carry their own box-filtered mip chains, so
-    // the whole terrain set stays far inside the 96 MB residency budget. Texture
-    // arrays (not bindless) per documented design.
-    //
     const auto& assets = kTerrainLayers;
-    const int res = kTerrainTextureResolution;
+    const int res =
+        static_cast<int>(static_cast<unsigned>(kTerrainTextureResolution) >> m_terrain_first_mip);
+    const bool shrink = m_terrainTextureArray && m_terrain_first_mip;
     const int layer_count = static_cast<int>(assets.size());
     m_terrain_texture_fallback_layers = 0;
     m_material_texture_lut.terrain_layer_count = layer_count;
 
-    // Uploads a.ltex (or a checker fallback) into one layer of a bound array,
-    // mip level by mip level. Returns true if the.ltex loaded cleanly.
+    // The authored plates carry the complete box-filtered chain. Upload
+    // only the selected base, then generate its tail in the array as usual.
+    const auto load_plate = [&](const std::filesystem::path& rel, LtexCpuImage& img) {
+        return load_ltex_cpu_image(m_root_path / rel, img) &&
+               img.width == static_cast<uint32_t>(kTerrainTextureResolution) &&
+               img.height == static_cast<uint32_t>(kTerrainTextureResolution) &&
+               img.channels == 4 && static_cast<unsigned>(img.mip_count) > m_terrain_first_mip;
+    };
+    constexpr int top_bytes = kTerrainTextureResolution * kTerrainTextureResolution * 4;
+    const auto offset = m_terrain_first_mip ? top_bytes : 0;
     auto upload_layer = [&](const std::filesystem::path& rel, int layer, bool is_normal) -> bool {
         LtexCpuImage img;
-        if (load_ltex_cpu_image(m_root_path / rel, img) &&
-            img.width == static_cast<uint32_t>(res) && img.height == static_cast<uint32_t>(res) &&
-            img.channels == 4u) {
-            // Upload mip 0 only; the array is allocated with glTexImage3D (which
-            // reserves level 0) and glGenerateMipmap below rebuilds the chain.
-            // (The.ltex carries pre-built mips, but uploading them to an array
-            // that only has level 0 storage is a GL error, and generated mips
-            // are equivalent here.)
+        if (load_plate(rel, img)) {
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
                             0,
                             0,
                             0,
                             layer,
-                            static_cast<GLsizei>(img.width),
-                            static_cast<GLsizei>(img.height),
+                            res,
+                            res,
                             1,
                             GL_RGBA,
                             GL_UNSIGNED_BYTE,
-                            img.bytes.data());
+                            img.bytes.data() + offset);
             return true;
         }
         // Fallback: magenta checker (albedo) or flat up-normal (normal map).
         if (is_normal) {
-            std::vector<unsigned char> flat(static_cast<size_t>(res) * res * 4u);
-            for (size_t p = 0; p < static_cast<size_t>(res) * res; ++p) {
+            std::vector<unsigned char> flat(static_cast<size_t>(res) * static_cast<size_t>(res) *
+                                            4u);
+            for (size_t p = 0; p < static_cast<size_t>(res) * static_cast<size_t>(res); ++p) {
                 flat[p * 4 + 0] = 128;
                 flat[p * 4 + 1] = 128;
                 flat[p * 4 + 2] = 255;
@@ -6467,9 +6493,12 @@ void RenderPipeline::init_terrain_textures() {
     }
 
     // --- Albedo array (sRGB) ---
-    glGenTextures(1, &m_terrainTextureArray);
+    if (!m_terrainTextureArray)
+        glGenTextures(1, &m_terrainTextureArray);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainTextureArray);
+    if (shrink)
+        Rhi::Gl::clear_array_level(10, GL_SRGB8_ALPHA8);
     label_gl_object(GL_TEXTURE, m_terrainTextureArray, "terrain.texture_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
@@ -6495,9 +6524,12 @@ void RenderPipeline::init_terrain_textures() {
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY); // build full mip chain from level 0
 
     // --- Normal-map array (linear RGBA8, tangent space) ---
-    glGenTextures(1, &m_terrainNormalArray);
+    if (!m_terrainNormalArray)
+        glGenTextures(1, &m_terrainNormalArray);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainNormalArray);
+    if (shrink)
+        Rhi::Gl::clear_array_level(10, GL_RGBA8);
     label_gl_object(GL_TEXTURE, m_terrainNormalArray, "terrain.normal_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
@@ -6528,9 +6560,12 @@ void RenderPipeline::init_terrain_textures() {
     // order matches albedo/normal. A missing layer falls back to flat 0.85
     // (the design roughness default) and clears m_terrainRoughnessValid so the
     // shader keeps the per-material scalar rather than a wrong constant.
-    glGenTextures(1, &m_terrainRoughnessArray);
+    if (!m_terrainRoughnessArray)
+        glGenTextures(1, &m_terrainRoughnessArray);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainRoughnessArray);
+    if (shrink)
+        Rhi::Gl::clear_array_level(10, GL_RGBA8);
     label_gl_object(GL_TEXTURE, m_terrainRoughnessArray, "terrain.roughness_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
@@ -6545,22 +6580,21 @@ void RenderPipeline::init_terrain_textures() {
     int roughness_fallbacks = 0;
     for (int i = 0; i < layer_count; ++i) {
         LtexCpuImage img;
-        if (load_ltex_cpu_image(m_root_path / assets[static_cast<size_t>(i)].roughness, img) &&
-            img.width == static_cast<uint32_t>(res) && img.height == static_cast<uint32_t>(res) &&
-            img.channels == 4u) {
+        if (load_plate(assets[static_cast<size_t>(i)].roughness, img)) {
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
                             0,
                             0,
                             0,
                             i,
-                            static_cast<GLsizei>(img.width),
-                            static_cast<GLsizei>(img.height),
+                            res,
+                            res,
                             1,
                             GL_RGBA,
                             GL_UNSIGNED_BYTE,
-                            img.bytes.data());
+                            img.bytes.data() + offset);
         } else {
-            std::vector<unsigned char> flat(static_cast<size_t>(res) * res * 4u, 217u); // ~0.85
+            std::vector<unsigned char> flat(
+                static_cast<size_t>(res) * static_cast<size_t>(res) * 4u, 217u); // ~0.85
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
                             0,
                             0,
@@ -6589,6 +6623,15 @@ void RenderPipeline::init_terrain_textures() {
     m_terrainRoughnessValid = (roughness_fallbacks == 0) ? 1 : 0;
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    TextureDesc desc;
+    desc.width = desc.height = static_cast<u32>(res);
+    desc.layers = static_cast<u32>(layer_count);
+    desc.internal_format = GL_SRGB8_ALPHA8;
+    m_render_registry.track_texture_allocation("terrain_albedo", m_terrainTextureArray, desc, 11);
+    desc.internal_format = GL_RGBA8;
+    m_render_registry.track_texture_allocation("terrain_normal", m_terrainNormalArray, desc, 11);
+    m_render_registry.track_texture_allocation(
+        "terrain_roughness", m_terrainRoughnessArray, desc, 11);
 
     LUMINUMBRA_CORE_INFO("Terrain texture arrays loaded ({} albedo + {} normal + {} roughness "
                          "layers, {}x{}; roughness_valid={}).",

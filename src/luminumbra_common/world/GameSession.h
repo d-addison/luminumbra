@@ -17,10 +17,12 @@
 #include "../core/SimulationClock.h"
 #include "../core/SystemConfig.h"
 #include "../fields/FieldPageState.h"
+#include "../fields/SimulatedTraceField.h"
 #include "../game/KitItemPlacement.h" // pinned kit part -> game item join for ground placement
 #include "../persistence/SaveWorkCounts.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "../simulation/SimulationEventBus.h"
+#include "../systems/DestructionSystem.h"
 #include "../systems/PollinationSystem.h"
 #include "ActiveRegionLedger.h"
 #include "GroundObjectStore.h"
@@ -40,6 +42,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Containers {
@@ -274,6 +277,7 @@ public:
         bool owner_water_smoke = false;
         // Definition and item tables the container member is validated against.
         std::shared_ptr<const Containers::ContainerTables> container_tables;
+        Destruction::FractureLibrary fractures{};
     };
     struct WorldPreparation;
     WorldPreparationOptions CaptureWorldPreparationOptions() const;
@@ -555,6 +559,12 @@ public:
     // Stable-ID ordered v2 plant state and the shared allocator cursor.
     [[nodiscard]] std::string ComputePlantSubHash() const;
 
+    Systems::DestructionSystem& GetDestructionSystem() {
+        return m_destruction;
+    }
+    const Systems::DestructionSystem& GetDestructionSystem() const {
+        return m_destruction;
+    }
     const entt::registry& GetRegistry() const {
         return m_registry;
     }
@@ -750,6 +760,28 @@ public:
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
+    // Authoritative simulated ground trace field (trample/paths, burn scorch, spills/blood).
+    // Empty by default: worlds without traces write no member and add no hash bytes.
+    [[nodiscard]] SimulatedTraceField& GetTraceField() {
+        return m_traceField;
+    }
+    [[nodiscard]] const SimulatedTraceField& GetTraceField() const {
+        return m_traceField;
+    }
+    void SetSimulatedTracesEnabled(bool enabled) {
+        m_simulatedTracesEnabled = enabled;
+    }
+    [[nodiscard]] bool SimulatedTracesEnabled() const {
+        return m_simulatedTracesEnabled;
+    }
+    // Convenience server-side trace recording bound to the session simulation tick.
+    bool RecordTraceStep(Vec3 at, Vec3 travel_dir, TraceActorKind actor = TraceActorKind::Player);
+    bool RecordTraceBurn(Vec3 at, std::uint64_t duration_ticks = 0);
+    bool RecordTraceSpill(Vec3 at,
+                          Vec3 travel_dir = Vec3{0.0f},
+                          TraceActorKind actor = TraceActorKind::Blood);
+    // Observes active registry fire/creature events and supplied mover positions into m_traceField.
+    void ObserveSimulatedTraces(std::span<const std::pair<std::uint64_t, Vec3>> movers = {});
     // Const diagnostic of the persisted ambient sampling position.
     [[nodiscard]] const Vec3& GetAmbientFieldAnchor() const {
         return m_ambientFieldAnchor;
@@ -1053,6 +1085,7 @@ private:
     std::uint64_t m_farWorldBindingEpoch = 0;
     bool m_farWorldSourceNeedsRefresh = false;
     luminumbra::simulation::SimBudgetTelemetry m_simBudgetTelemetry;
+    Systems::DestructionSystem m_destruction;
     entt::registry m_registry;
     struct FoliageStep;
     std::unique_ptr<FoliageStep> m_foliageStep;
@@ -1174,6 +1207,11 @@ private:
                               const Ecs::EntityRegistrySnapshot& plants,
                               std::string& bytes,
                               bool& remove);
+    bool PrepareTraceFieldSave(const std::filesystem::path& save_dir,
+                               std::string& bytes,
+                               bool& remove) const;
+    void ClearTraceObserverState();
+    void AdvanceSimulatedTraces(std::uint64_t tick);
     bool PrepareCreatureSave(const std::filesystem::path& save_dir,
                              const Ecs::EntityRegistrySnapshot& plants,
                              std::string& bytes,
@@ -1189,6 +1227,11 @@ private:
     GroundObjectStore m_groundObjects;
     // Authoritative field state, staged with the other saved-world members.
     FieldPageState m_fieldPages;
+    SimulatedTraceField m_traceField;
+    bool m_simulatedTracesEnabled = false;
+    std::map<std::uint64_t, Vec3> m_traceMoverPrevious;
+    std::map<std::uint64_t, std::uint8_t> m_traceFireStates;
+    std::set<std::uint64_t> m_traceCaughtEntities;
     std::uint64_t m_groundObjectAdvanceCount = 0;
     std::optional<RegionSchedulerFault> m_regionFault;
     struct BodyViewSession;

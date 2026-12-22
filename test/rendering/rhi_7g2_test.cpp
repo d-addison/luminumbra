@@ -269,6 +269,32 @@ TEST(GBufferDraw, SkinLodSwitchesGeometryAndUploadsOnlyRetainedMatrices) {
     }
 }
 
+TEST(LodCrossfade, SkinnedLodsCountBothLevelsUntilOptOut) {
+    luminumbra_shieldrt::HiddenGlContext context("skin-fade");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                         luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(output, true);
+    scene.resize(1);
+    scene.select(FarWorldMode::Legacy);
+    scene.camera.Position = glm::vec3(0.0f);
+    scene.ctx.skinned_textures = {scene.skin};
+    scene.ctx.temporal_resolve = true;
+    scene.ctx.lod_crossfade_all = true;
+    const auto render = [&](float depth, unsigned draws, unsigned indices) {
+        scene.entities.get<Components::TransformComponent>(scene.visible).position.z = -depth;
+        const auto stats = scene.pass.execute_external(scene.ctx, scene.entities, scene.input);
+        EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+        EXPECT_EQ(stats.skinned_draws, draws);
+        EXPECT_EQ(stats.skinned_indices, indices);
+    };
+    render(3, 1, 6);
+    render(14, 2, 9);
+    scene.ctx.lod_crossfade_all = false;
+    render(14, 1, 3);
+    render(3, 1, 6);
+}
+
 TEST(GBufferDraw, RefusesInvalidSkinsBeforeWritingOrJoining) {
     luminumbra_shieldrt::HiddenGlContext context("skinned-validation");
     ASSERT_TRUE(context.ready()) << context.error();

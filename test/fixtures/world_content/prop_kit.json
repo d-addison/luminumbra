@@ -6,7 +6,10 @@
   "glbs": {
     "near.glb": "a66396d1225fb5591a20b07809f17209d584954c2791b112deb2b4731c4f4873",
     "far.glb": "12d00eecd66f60d22a8cad9fc3f1e3eb5b0fc343b7b671ed6a7db10d0be09cf0",
-    "readback.glb": "ba3506fc2d1efc44259f706bb06dc7c850e2e03192a6b4fd9119bb35616d29bb"
+    "synthetic_wall.glb": "c02dc611b9bffd8f2fcc2eafb5816491d1ebb1daeeea6d9d54c34971dface9bf"
+  },
+  "fracture_sidecars": {
+    "synthetic_wall.fracture.json": "c84b90b10a64e6f3ff4c07d6b5e122b32bafdb6f3c657a323d355196a4749915"
   },
   "parts": [
     {
@@ -30,7 +33,7 @@
         "sockets": [
           {"name": "grip", "origin": [0.06, 0.05, 0], "axes": [[0, 0, -1], [0, 1, 0], [1, 0, 0]]}
         ],
-        "fracture": "readback.glb",
+        "fracture": "synthetic_wall.glb",
         "container": {"reserved": true}
       }
     }

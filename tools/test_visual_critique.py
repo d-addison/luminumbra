@@ -570,6 +570,26 @@ def check_chunk_edges():
 
 check_chunk_edges()
 
+# --- TINT_REGRESSION & NIGHT_READABILITY_FLOOR (issue #2459) ---
+base_neutral = frame((112.0, 114.0, 116.0))
+check("tint_regression_baseline_clean", base_neutral, {"baseline_rgb": base_neutral},
+      expect_absent=["TINT_REGRESSION"])
+shifted_tint = np.clip(base_neutral + np.array((14.0, -5.0, -9.0), dtype=np.float32), 0, 255)
+check("tint_regression_seeded_shift", shifted_tint, {"baseline_rgb": base_neutral},
+      expect_present=["TINT_REGRESSION"])
+check("tint_regression_approved_exempt", shifted_tint,
+      {"baseline_rgb": base_neutral, "approved_tint_scene": True},
+      expect_absent=["TINT_REGRESSION"])
+
+readable_night = frame((18.0, 21.0, 28.0))
+readable_night[20:65, 30:90] = (34.0, 38.0, 48.0)
+readable_night[38:46, 56:64] = (180.0, 145.0, 90.0)
+check("night_readability_baseline_ok", readable_night, {"require_night_readability": True},
+      expect_absent=["NIGHT_READABILITY_FLOOR"])
+darkened_night = np.clip(readable_night * 0.25, 0, 255)
+check("night_readability_darkened_fail", darkened_night, {"require_night_readability": True},
+      expect_present=["NIGHT_READABILITY_FLOOR"])
+
 # --- the blocking-flag registry must cover every flag these fixtures raise ---
 raised = {"PLANT_OVERSATURATED", "DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WASHED_OUT", "GREEN_SKY_SPECKLE",
           "CLOUDS_FLAT_NO_STRUCTURE", "AURORA_AT_DUSK", "FOLIAGE_SPARSE",
@@ -580,6 +600,7 @@ raised = {"PLANT_OVERSATURATED", "DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WAS
 raised.update({"MOON_DISC_MISSING", "NIGHT_HORIZON_BAND", "AURORA_STRAIGHT_EDGE",
                "STORM_FOG_TINT", "SHRUB_DISC"})
 raised.update({"LUMA_TILE_REPEAT", "SKY_SILHOUETTE_REPEAT", "PATCH_REPEAT"})
+raised.update({"TINT_REGRESSION", "NIGHT_READABILITY_FLOOR"})
 raised.add(detail_flag)
 assert raised == vc.HARD_FLAGS
 missing = raised - vc.HARD_FLAGS
