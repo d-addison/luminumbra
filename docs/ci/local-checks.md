@@ -115,13 +115,14 @@ googletest lz4_upstream
 
 The default `all` profile also includes DiligentCore, Tracy and
 GameNetworkingSockets. Use the same profile for snapshot, verify and stage.
-The snapshot carries a separate Git object pack for RmlUi, with a digest
-in the resolved lock.
+The snapshot carries separate Git object packs for RmlUi and Basis Universal.
+The resolved lock records a digest for each pack.
 
-RmlUi is delivered separately by `cmake/rmlui_source.cmake`, using the pinned
-manifest and patch through `tools/ci/rmlui_source.py`. Never supply `FETCHCONTENT_SOURCE_DIR_RMLUI` or a
-dependency provider. Each build root needs its own owned source and valid ready
-receipt. A shared FetchContent base directory cannot supply that ownership.
+`tools/ci/dependency_source.py` verifies each pinned manifest and patch.
+The compatibility command `tools/ci/rmlui_source.py init` enrolls both sources.
+Never supply `FETCHCONTENT_SOURCE_DIR_RMLUI`, `FETCHCONTENT_SOURCE_DIR_BASISU`
+or a dependency provider. Each build root needs its own owner and two ready
+receipts. A shared FetchContent base directory cannot supply that ownership.
 
 A vendor revision or dependency-set change requires a new snapshot and lock.
 Never fill in a digest by guessing, or mark an unresolved lock resolved by
@@ -136,7 +137,7 @@ unit's dependency closure consumes it. Sources included only by unconfigured
 translation units also fail.
 
 Once the snapshot is verified, the owner can provision both build roots
-offline using the cached RmlUi pack.
+offline using the two cached packs.
 
 ```bash
 set -euo pipefail
@@ -147,6 +148,9 @@ for build_root in scratch/local-gcc scratch/local-tidy; do
   nice -n 10 python3 -I -B tools/ci/rmlui_source.py init --root "$build_root"
   nice -n 10 python3 -I -B tools/ci/rmlui_source.py download --root "$build_root" --pack "$LUMINUMBRA_DEPS_CACHE/rmlui.pack"
   nice -n 10 python3 -I -B tools/ci/rmlui_source.py verify --root "$build_root"
+  nice -n 10 python3 -I -B tools/ci/dependency_source.py download --dependency basisu \
+    --root "$build_root" --pack "$LUMINUMBRA_DEPS_CACHE/basisu.pack"
+  nice -n 10 python3 -I -B tools/ci/dependency_source.py verify --dependency basisu --root "$build_root"
 done
 ```
 
@@ -155,9 +159,9 @@ creating only `scratch/tmp` and `scratch/ccache`. Absent build roots remain
 absent, so `init` can enroll them afterwards. `init` refuses every preexisting
 build root, even an empty one; do not create those directories manually. An
 unknown, interrupted, nonempty or unowned root requires a fresh root, never
-adoption. Reuse only roots whose existing owner and readiness receipt verify
-with the unchanged helper, manifest and patch. On reuse, omit `init` and
-`download` and run `verify` for both roots. Keep both roots exclusive to this
+adoption. Reuse only roots whose existing owner and both receipts verify
+with the unchanged helper, manifests and patches. On reuse, omit `init` and
+`download` and run both `verify` commands for each root. Keep both roots exclusive to this
 checkout. The worker checks below perform no download or network operation.
 
 ## Worker recipe
@@ -200,6 +204,8 @@ export GIT_OPTIONAL_LOCKS=0
 
 for build_root in scratch/local-gcc scratch/local-tidy; do
   nice -n 10 python3 -I -B tools/ci/rmlui_source.py preflight \
+    --root "$build_root" --fully-disconnected
+  nice -n 10 python3 -I -B tools/ci/dependency_source.py preflight --dependency basisu \
     --root "$build_root" --fully-disconnected
 done
 
@@ -487,7 +493,7 @@ for its generated headers. It does not link engine/test targets or run CTest.
 
 The two configurations restore an exact `sources-v1-Linux-core` snapshot keyed by
 the vendor declarations, dependency lock template, RmlUi manifest, verifier and
-Jolt overlay inputs. A miss fetches the 16 core dependencies and RmlUi pack
+Jolt overlay inputs. A miss fetches the 16 core dependencies and both packs
 once with `offline_deps.py snapshot`; the committed lock remains unchanged.
 The resolved lock travels with the cache. Each `stage --build-local` verifies
 declarations, resolved Git revisions, submodules and SHA-256 source digests,
@@ -495,9 +501,9 @@ then copies sources into separate GCC and Clang scratch directories. No build
 tree, generated headers, Git administration for staged sources or compiler
 objects are restored. FetchContent builds remain local to each build root.
 `GLAD_REPRODUCIBLE=ON` uses the verified bundled registry and platform header
-instead of downloading `gl.xml`. RmlUi retains its fresh owned delivery and
-complete manifest and patch verification in each build root using the staged
-pack. Fully disconnected mode is not enabled by this stage.
+instead of downloading `gl.xml`. Each build root verifies both
+owned sources against their manifests and patches using the staged packs.
+Fully disconnected mode is not enabled by this stage.
 
 Only main/devel pushes save the verified snapshot, before configure can modify
 any sources. The uncompressed bundle, including Git metadata and resolved lock,

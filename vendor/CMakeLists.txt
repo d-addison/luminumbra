@@ -284,5 +284,6 @@ foreach(_common_dependency IN ITEMS
   endif()
 endforeach()
 
-# Kit KTX2 encoder and transcoder (pinned source; see vendor/basisu/CMakeLists.txt).
+# Keep the reviewed source identity in the CI source cache key.
+set(_basisu_identity "2c65ed48a0b2f61991a62fe393e7c2aac7dfbce8f1b8253b2a1eee4178e13e4f")
 add_subdirectory(basisu)

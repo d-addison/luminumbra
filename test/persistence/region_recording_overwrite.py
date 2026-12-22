@@ -5,8 +5,12 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 def main():
@@ -33,7 +37,7 @@ def main():
             start = time.monotonic()
             result = subprocess.run(command, cwd=root, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    timeout=45)
+                                    timeout=HANG_GUARD_SECONDS)
             print(result.stdout, flush=True)
             print(f"Subprocess {options[0]}: {time.monotonic() - start:.2f}s", flush=True)
             if failure:

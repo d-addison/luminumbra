@@ -56,7 +56,11 @@ OPTIONAL = {
     "diligent": ("cmake/diligent.cmake",),
     "gns": ("cmake/tracy.cmake", "src/luminumbra_common/CMakeLists.txt"),
 }
-RMLUI_MANIFEST = "vendor/rmlui/rmlui-6.1-source.json"
+_SOURCE_SPEC = importlib.util.spec_from_file_location(
+    "_dependency_source", ROOT / "tools/ci/dependency_source.py")
+_SOURCE = importlib.util.module_from_spec(_SOURCE_SPEC)
+_SOURCE_SPEC.loader.exec_module(_SOURCE)
+PINS = _SOURCE.PINS
 
 
 def declarations(root: Path, profile="all") -> dict:
@@ -355,7 +359,8 @@ def git(source: Path, *args: str, cache: Path, network=False) -> str:
               "protocol.ext.allow=never",
               "protocol.http.allow=never",
               "protocol.https.allow=" + ("always" if network else "never"),
-              "init.templateDir=", "core.pager=cat", "core.useReplaceRefs=false")
+              "init.templateDir=", "core.pager=cat", "core.useReplaceRefs=false",
+              "gc.auto=0", "maintenance.auto=false")
     options = [option for value in config for option in ("-c", value)]
     # Preserve NUL-framed tree records and trailing whitespace in paths.
     return subprocess.check_output(
@@ -405,32 +410,35 @@ def glad_inputs(source: Path) -> None:
             raise DependencyError(f"missing bundled GLAD input: {name}")
 
 
-def rmlui_digest(cache: Path) -> str:
-    path = cache / "rmlui.pack"
+def pack_digest(cache: Path, name: str) -> str:
+    path = cache / f"{name}.pack"
     contained(path, cache)
-    if path.is_symlink() or not path.is_file() or not 32 < path.stat().st_size <= 128 * 1024 * 1024:
-        raise DependencyError("missing or invalid RmlUi pack")
+    if path.is_symlink() or not path.is_file() or not 32 < path.stat().st_size <= _SOURCE.STORAGE_BYTES:
+        raise DependencyError(f"missing or invalid {name} pack")
     with path.open("rb") as stream:
         if stream.read(4) != b"PACK":
-            raise DependencyError("invalid RmlUi pack header")
+            raise DependencyError(f"invalid {name} pack header")
         digest = hashlib.sha256(b"PACK")
         for block in iter(lambda: stream.read(1 << 20), b""):
             digest.update(block)
         return digest.hexdigest()
 
 
-def snapshot_rmlui(root: Path, cache: Path) -> str:
+def snapshot_pack(root: Path, cache: Path, name: str) -> str:
     # Cache only the object pack. Each build still gets a fresh Git directory,
     # verified commit, patched source, ownership record and receipt.
-    revision = json.loads((root / RMLUI_MANIFEST).read_bytes())["revision"]
+    pin = PINS[name]
+    revision = json.loads((root / pin.manifest).read_bytes())["revision"]
+    if revision != pin.revision:
+        raise DependencyError(f"unexpected {name} manifest revision")
     with tempfile.TemporaryDirectory(dir=cache) as directory:
         source = Path(directory)
         git(source, "init", "--quiet", cache=cache)
         git(source, "-c", "fetch.unpackLimit=1", "fetch", "--depth=1", "--no-tags",
-            "https://github.com/mikke89/RmlUi.git", revision, cache=cache, network=True)
+            pin.upstream, revision, cache=cache, network=True)
         pack, = (source / ".git/objects/pack").glob("*.pack")
-        shutil.copyfile(pack, cache / "rmlui.pack")
-    return rmlui_digest(cache)
+        shutil.copyfile(pack, cache / f"{name}.pack")
+    return pack_digest(cache, name)
 
 
 def verify(root: Path, cache: Path, lock_path: Path, profile="all") -> dict:
@@ -468,8 +476,11 @@ def verify(root: Path, cache: Path, lock_path: Path, profile="all") -> dict:
             raise DependencyError(f"wrong submodule revisions: {name}")
         if name == "glad":
             glad_inputs(source)
-    if (root / RMLUI_MANIFEST).is_file() and lock.get("rmlui_pack") != rmlui_digest(cache):
-        raise DependencyError("RmlUi pack digest mismatch")
+    for name, pin in PINS.items():
+        key = f"{name}_pack"
+        if key in lock or (root / pin.manifest).is_file():
+            if lock.get(key) != pack_digest(cache, name):
+                raise DependencyError(f"{name} pack digest mismatch")
     return lock
 
 
@@ -495,8 +506,10 @@ def snapshot(root: Path, cache: Path, lock_path: Path, profile="all") -> None:
         if name == "glad":
             glad_inputs(source)
         entry["sha256"] = source_digest(source)
-    if (root / RMLUI_MANIFEST).is_file():
-        lock["rmlui_pack"] = snapshot_rmlui(root, cache)
+    # Comparison jobs can snapshot an older checkout with fewer owned sources.
+    for name, pin in PINS.items():
+        if (root / pin.manifest).is_file():
+            lock[f"{name}_pack"] = snapshot_pack(root, cache, name)
     lock["status"] = "resolved"
     # Verify a temporary lock before atomically replacing the published lock.
     scratch = root / "scratch"
@@ -613,12 +626,15 @@ def stage(root: Path, cache: Path, lock_path: Path, dest: Path, init: Path,
                 raise DependencyError(f"source changed during copy: {name}")
             lines.append(f'set(FETCHCONTENT_SOURCE_DIR_{name.upper()} '
                          f'{cmake_string(str(target))} CACHE PATH "" FORCE)')
-        if "rmlui_pack" in lock:
-            pack = dest / "rmlui.pack"
-            shutil.copyfile(cache / "rmlui.pack", pack)
-            if rmlui_digest(dest) != lock["rmlui_pack"]:
-                raise DependencyError("RmlUi pack changed during staging")
-            lines.append(f'set(LUMINUMBRA_RMLUI_PACK {cmake_string(pack.as_posix())} CACHE FILEPATH "" FORCE)')
+        for name in PINS:
+            if f"{name}_pack" not in lock:
+                continue
+            pack = dest / f"{name}.pack"
+            shutil.copyfile(cache / pack.name, pack)
+            if pack_digest(dest, name) != lock[f"{name}_pack"]:
+                raise DependencyError(f"{name} pack changed during staging")
+            lines.append(f'set(LUMINUMBRA_{name.upper()}_PACK '
+                         f'{cmake_string(pack.as_posix())} CACHE FILEPATH "" FORCE)')
         if not build_local:
             lines += [f'set(FETCHCONTENT_BASE_DIR {cmake_string(str(dest / "_deps"))} CACHE PATH "" FORCE)',
                       'set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)']

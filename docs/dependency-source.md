@@ -10,15 +10,35 @@ renames constructor parameters and their bound uses and moves the unchanged
 Top, Right, Bottom and Left aliases after OriginY. Public names, types, enum
 values, layouts, defaults and executable operations are preserved.
 
-Before the first configure, explicitly enroll a **fresh build root**:
+Basis Universal v1_60 uses the upstream source pin
+`323239a6a5ffa57d6570cfc403be99156e33a8b0`.
+The manifest in `vendor/basisu/basisu-v1_60-source.json` covers the complete
+Git tree, including executable modes. The patch in `cmake/patches/basisu-v1_60.patch`
+forwards the BC5 channel selectors for glTF normals and disambiguates two LP64
+assertions. The kit builds only the encoder, transcoder and bundled Zstandard
+sources selected in `vendor/basisu/CMakeLists.txt`.
+
+Before the first configure, enroll a **fresh build root** once for both sources.
 
 ```sh
 python3 -I -B tools/ci/rmlui_source.py init --root build/release
 cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')"
 ```
 
-Configure passes the bootstrap interpreter explicitly to CMake. Preflight,
-download and verification use that interpreter; root spellings remain exact.
+The existing `rmlui_source.py` command calls `tools/ci/dependency_source.py`.
+Both entry points enroll all pins on `init`. Other operations default to RmlUi.
+Pass `--dependency basisu` to select Basis Universal. CMake uses the bootstrap
+interpreter for both, with the same exact build root spelling. Each dependency
+has its own admission, staging directory and readiness receipt. The shared owner
+record binds both manifests and patches, the helper and its compatibility wrapper.
+
+For offline configuration, stage a verified snapshot with
+`offline_deps.py stage --build-local` and pass its initial cache to CMake with
+`-C`. The cache supplies `LUMINUMBRA_RMLUI_PACK` and `LUMINUMBRA_BASISU_PACK`.
+Each pack replaces only the network fetch. Without a pack, the helper fetches
+the pinned revision on first use. An invalid pack fails delivery. For fully
+disconnected mode, provision both sources first using the
+[local recipe](ci/local-checks.md).
 
 For another preset or `cmake -B` directory, pass that exact directory to `init`.
 Initialization refuses an existing file or directory. Use a new directory when
@@ -42,7 +62,7 @@ policy. CMake verifies the completed source before evaluating upstream CMake.
 A completed source with matching ownership and receipt can be verified repeatedly
 without writes. Partial, mixed, unexpected or ambiguous inputs refuse and require
 a new root. The global update-disconnected policy remains in force. Fully
-disconnected configuration requires an already completed exact source; it never
+disconnected configuration requires both completed sources and never
 fetches a replacement. Source overrides, shared Git administration, symlinks,
 reparse paths, path escapes and Windows short-name aliases are ineligible.
 

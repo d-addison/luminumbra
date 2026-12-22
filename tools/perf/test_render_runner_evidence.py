@@ -418,7 +418,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
                     self.process_exception = error
                     self.process_exception_attributes = (error.cmd, error.timeout)
                     raise
-        return self.original_run(child_command, **dict(kwargs, timeout=5))
+        return self.original_run(child_command, **dict(kwargs, timeout=HANG_GUARD_SECONDS))
 
     def run_ready_child(self, command, ready, **kwargs):
         ready.unlink(missing_ok=True)

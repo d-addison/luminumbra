@@ -2504,6 +2504,12 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_headroom.py")
     set_tests_properties(CTestHeadroomContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME DependencySourceContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_dependency_source.py" --configured)
+    set_tests_properties(DependencySourceContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
     # Every borrowed-input consumer shares custody; recovery cases have separate
     # entries so real Git publication stays inside the existing deadlines.
     add_test(

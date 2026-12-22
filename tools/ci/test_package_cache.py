@@ -266,18 +266,21 @@ class DependencyTests(unittest.TestCase):
         self.assertIn("external dependency outage (git), not a code failure", self.summary.read_text(encoding="utf-8"))
 
     def test_pack_validation_rejects_links_and_non_pack_data(self):
-        pack = self.root / "rmlui.pack"
-        pack.write_bytes(b"BAD!" + b"a" * 40)
-        with self.assertRaises(offline_deps.DependencyError):
-            offline_deps.rmlui_digest(self.root)
-        data = b"PACK" + b"a" * 40
-        pack.write_bytes(data)
-        self.assertEqual(offline_deps.rmlui_digest(self.root), hashlib.sha256(data).hexdigest())
-        if os.name != "nt":
-            pack.rename(self.root / "other")
-            pack.symlink_to("other")
-            with self.assertRaises(offline_deps.DependencyError):
-                offline_deps.rmlui_digest(self.root)
+        for name in ("rmlui", "basisu"):
+            with self.subTest(name=name):
+                pack = self.root / f"{name}.pack"
+                pack.write_bytes(b"BAD!" + b"a" * 40)
+                with self.assertRaises(offline_deps.DependencyError):
+                    offline_deps.pack_digest(self.root, name)
+                data = b"PACK" + name.encode() * 10
+                pack.write_bytes(data)
+                self.assertEqual(offline_deps.pack_digest(self.root, name),
+                                 hashlib.sha256(data).hexdigest())
+                if os.name != "nt":
+                    pack.rename(self.root / name)
+                    pack.symlink_to(name)
+                    with self.assertRaises(offline_deps.DependencyError):
+                        offline_deps.pack_digest(self.root, name)
 
     def test_pacman_curl_diagnostic_and_log_scanner_agree(self):
         diagnostic = "curl: (6) Could not resolve host: mirror\nerror: failed retrieving file archive"

@@ -1,0 +1,17 @@
+diff --git a/transcoder/basisu_containers.h b/transcoder/basisu_containers.h
+index 03fae33974e5756d0a676ad61de8b1d88340ca20..df359cf6ca2f5389e271be199ae9538db38622bb 100644
+--- a/transcoder/basisu_containers.h
++++ b/transcoder/basisu_containers.h
+@@ -3352 +3352 @@ namespace basisu
+-			assert((safe_shift_left(1ULL, (SIZE_T_BITS - m_hash_shift))) == m_values.size());
++			assert((safe_shift_left(uint64_t(1), (SIZE_T_BITS - m_hash_shift))) == m_values.size());
+@@ -3436 +3436 @@ namespace basisu
+-			assert(new_hash_size == safe_shift_left(1ULL, SIZE_T_BITS - new_map.m_hash_shift));
++			assert(new_hash_size == safe_shift_left(uint64_t(1), SIZE_T_BITS - new_map.m_hash_shift));
+diff --git a/transcoder/basisu_transcoder.cpp b/transcoder/basisu_transcoder.cpp
+index 0f7ca1565f47db342baa7b9917c6a9184113024d..4559ba7cbba69ae2c283759f7eec8a11e4f16d16 100644
+--- a/transcoder/basisu_transcoder.cpp
++++ b/transcoder/basisu_transcoder.cpp
+@@ -10430 +10430 @@ namespace basist
+-				0, 3, decode_flags);
++				channel0, channel1, decode_flags); // Forward explicit RG selectors for glTF normals.
