@@ -25,6 +25,7 @@ add_library(luminumbra_render_static SHARED
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/StaticDraw.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/GlassDraw.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/AtlasBake.cpp"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/Atmosphere.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/FoliageDraw.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/Compute.cpp"

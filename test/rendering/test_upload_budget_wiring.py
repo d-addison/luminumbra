@@ -3612,17 +3612,18 @@ class SkyLutContinuity(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.source = read(RENDERING / "SkyAtmosphereLut.ipp")
+        cls.adapter = read(RENDERING / "rhi/gl/Atmosphere.cpp")
 
     def test_deferred_readback_has_one_zero_timeout_check_and_no_early_publication(self):
-        submit = body(self.source, "bool SkyAtmosphereLut::submit_deferred_sky_view(")
-        adopt = body(self.source, "SkyAtmosphereLut::DeferredResult SkyAtmosphereLut::adopt_deferred_sky_view(")
-        dispatch = body(self.source, "bool SkyAtmosphereLut::dispatch_sky_view_gpu(")
+        submit = body(self.adapter, "bool Atmosphere::submit_deferred_sky_view(")
+        adopt = body(self.adapter, "Atmosphere::DeferredResult Atmosphere::adopt_deferred_sky_view(")
+        dispatch = body(self.adapter, "bool Atmosphere::dispatch_sky_view_gpu(")
         refresh = body(self.source, "bool SkyAtmosphereLut::refresh_sky_view(")
         self.assertIn("glCopyBufferSubData(", submit)
         self.assertIn("glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)", submit)
         self.assertNotIn("glClientWaitSync", submit)
         self.assertEqual(adopt.count("glClientWaitSync("), 1)
-        self.assertIn("glClientWaitSync(m_deferred_fence, 0, 0)", adopt)
+        self.assertIn("glClientWaitSync(m_deferred->fence, 0, 0)", adopt)
         for entry in (submit, adopt, dispatch):
             self.assertNotRegex(entry, r"\b(?:while|for)\s*\(")
             self.assertNotIn("std::this_thread", entry)
@@ -3634,18 +3635,26 @@ class SkyLutContinuity(unittest.TestCase):
         timeout = adopt.index("if (status == GL_TIMEOUT_EXPIRED)")
         failure = adopt.index("if (status != GL_ALREADY_SIGNALED")
         copy = adopt.index("std::memcpy(")
-        gpu_upload_call = "upload_sky_view_from_gpu(m_skyview_ssbo, m_skyview_tex);"
-        self.assertIn(gpu_upload_call, adopt)
-        upload = adopt.index(gpu_upload_call)
-        gpu_upload = compact(body(self.source, "void upload_sky_view_from_gpu("))
+        upload = adopt.index("upload_sky_view_from_gpu()")
+        self.assertIn("readback_pending()", dispatch)
+        self.assertIn("m_deferred->source = m_output.handle();", submit)
+        self.assertIn("m_deferred->source != m_output.handle()", adopt[:timeout])
+        self.assertIn("upload_from_gpu(m_output.handle(), sky_view_texture(), kSkyView)",
+                      body(self.adapter, "bool Atmosphere::upload_sky_view_from_gpu("))
+        gpu_upload = compact(body(self.adapter, "bool upload_from_gpu("))
+        self.assertIn("glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT);", gpu_upload)
         self.assertIn("glBindBuffer(GL_PIXEL_UNPACK_BUFFER, ssbo);", gpu_upload)
-        self.assertIn("GL_RGB, GL_FLOAT, nullptr);", gpu_upload)
+        self.assertIn("write_texture(texture, shape, nullptr);", gpu_upload)
+        self.assertIn("GL_RGB, GL_FLOAT, pixels);", body(self.adapter, "void write_texture("))
         self.assertIn("glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);", gpu_upload)
-        reduce = adopt.index("reduce_sky_view_ambient(m_deferred_sun)")
         self.assertLess(timeout, failure)
         self.assertLess(failure, copy)
         self.assertLess(copy, upload)
-        self.assertLess(upload, reduce)
+        self.assertLess(upload, adopt.index("return DeferredResult::Adopted;"))
+        self.assertLess(refresh.index("m_atmosphere.adopt_deferred_sky_view("),
+                        refresh.index("if (result == DeferredResult::Adopted)"))
+        self.assertIn("reduce_sky_view_ambient(m_deferred_sun)",
+                      body(refresh, "if (result == DeferredResult::Adopted)"))
         self.assertIn("return DeferredResult::Pending;", adopt[timeout:failure])
         self.assertIn("return false;", body(refresh, "if (result == DeferredResult::Pending)"))
         self.assertIn("sun = m_deferred_sun;", refresh)
@@ -3796,10 +3805,15 @@ class SkyLutContinuity(unittest.TestCase):
         settings = body(pipeline, "bool RenderPipeline::apply_graphics(")
         self.assertLess(settings.index("return false;"),
                         settings.index("m_sky_lut.discard_pending_readback();"))
-        release = body(self.source, "void SkyAtmosphereLut::release_deferred_readback(")
-        self.assertNotIn("glClientWaitSync", release)
-        self.assertNotIn("glFinish", release)
-        self.assertIn("release_deferred_readback();", body(self.source, "void SkyAtmosphereLut::destroy("))
+        release = body(self.adapter, "void Atmosphere::release_deferred_readback(")
+        self.assertIn("m_deferred.reset();", release)
+        cleanup = body(self.adapter, "~DeferredCopy()")
+        self.assertIn("glDeleteSync(fence);", cleanup)
+        self.assertIn("glDeleteBuffers(1, &buffer);", cleanup)
+        self.assertNotIn("glClientWaitSync", release + cleanup)
+        self.assertNotIn("glFinish", release + cleanup)
+        self.assertIn("release_deferred_readback();", body(self.adapter, "void Atmosphere::reset("))
+        self.assertIn("m_atmosphere.reset();", body(self.source, "void SkyAtmosphereLut::destroy("))
         native = read(ROOT / "test/rendering/SkyAtmosphereLutGl_test.cpp")
         self.assertIn("TEST_F(SkyAtmosphereLutGl, "
                       "DeferredCancellationAndReinitializationDiscardPendingInput)", native)
@@ -3846,18 +3860,21 @@ class SkyLutContinuity(unittest.TestCase):
                                ("refresh_sky_view", "if (!gpu_done)")):
             entry = body(self.source, "bool SkyAtmosphereLut::" + method + "(")
             self.assertIn("build_sky_view_cpu(", body(entry, branch))
-        gpu = body(self.source, "bool SkyAtmosphereLut::build_sky_view_gpu(")
-        failure = body(gpu, "if (!readback_ok)")
-        self.assertIn("return false;", failure)
-        self.assertIn("mapped_bytes >= skyview_bytes", gpu)
-        self.assertIn("std::chrono::steady_clock::now() >= readback_deadline", gpu)
+        gpu = body(self.adapter, "bool Atmosphere::build_sky_view_gpu(")
+        self.assertIn("if (!mapped || mapped_bytes != kSkyViewBytes)", gpu)
+        self.assertIn("std::chrono::steady_clock::now() < readback_deadline", gpu)
+        self.assertIn("std::chrono::milliseconds(250)", gpu)
+        self.assertTrue(gpu.strip().endswith("return false;"))
         # A timed-out request leaves its slot in flight: only this request's tagged result counts.
         self.assertIn("m_skyview_readback.submit(request_tag);", gpu)
         self.assertIn("m_skyview_readback.consume(&mapped, &mapped_bytes, &result_tag)", gpu)
-        self.assertIn("result_tag == request_tag", gpu)
+        self.assertIn("std::memcpy(sky.data(), mapped, kSkyViewBytes);",
+                      body(gpu, "result_tag == request_tag"))
         # The CPU fallback reuses textures GPU initialization already allocated.
-        self.assertIn("if (tex == 0)\n        glGenTextures(1, &tex);",
-                      body(self.source, "void SkyAtmosphereLut::upload_texture("))
+        ensure = compact(body(self.adapter, "bool Atmosphere::ensure_textures("))
+        self.assertLess(ensure.index("if (ready()) return true;"), ensure.index("allocate_texture("))
+        for entry in ("upload_textures", "build_sky_lut_gpu_init"):
+            self.assertIn("!ensure_textures()", body(self.adapter, "bool Atmosphere::" + entry + "("))
         # Resize/quality never changes the fixed LUT geometry or clears its CPU
         # storage; a subsequent refresh still enters the same guarded builder.
         pipeline = read(RENDERING / "RenderPipeline.cpp")
@@ -3952,9 +3969,12 @@ class SkyLutContinuity(unittest.TestCase):
                 if name == "kSkyViewComputeSrc":
                     self.assertIn("sampleLutLinear(u_multiscatter, vec2(msU, msV))", shader)
         # Linear filtering is required in both CPU-upload and GPU-allocation paths.
-        for signature in ("void SkyAtmosphereLut::upload_texture(", "void allocate_empty_lut_texture("):
-            self.assertIn("GL_TEXTURE_MIN_FILTER, GL_LINEAR", body(self.source, signature))
-            self.assertIn("GL_TEXTURE_MAG_FILTER, GL_LINEAR", body(self.source, signature))
+        allocation = body(self.adapter, "TextureHandle allocate_texture(")
+        self.assertIn(".min_filter = GL_LINEAR", allocation)
+        self.assertIn(".mag_filter = GL_LINEAR", allocation)
+        storage = body(read(RENDERING / "rhi/gl/ResourceStorage.cpp"), "bool allocate_texture_storage(")
+        for field in ("min_filter", "mag_filter"):
+            self.assertIn(f"GL_TEXTURE_{field.upper()}, static_cast<GLint>(desc.{field})", storage)
 
     def test_production_bilinear_mapping_centres_edges_and_every_old_cell_boundary(self):
         # These are the two bounded LUT dimensions, not a per-frame allocation.
