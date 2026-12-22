@@ -492,9 +492,13 @@ class RegionAuthorityWiring(unittest.TestCase):
         tail = tick[tick.index("const auto deliver_events"):]
         idle = function(tail, "if (!foliage_step)")
         self.assertEqual(idle, "deliver_events();")
-        active = function(tail, "if (foliage_step)")
-        self.assertLess(active.index("foliage_step->Commit(*this);"),
-                        active.index("deliver_events();"))
+        publication = function(tail, "schedule.Run(schedule.publication,")
+        active = function(publication, "if (foliage_step)")
+        self.assertEqual(active, "foliage_step->Commit(*this);")
+        after_commit = tail[tail.index("foliage_step->Commit(*this);"):]
+        self.assertIn("deliver_events();", function(after_commit, "if (foliage_step)"))
+        self.assertIn("schedule.Boundary(foliage_step ? schedule.late_events : "
+                      "schedule.early_events,", function(tail, "const auto deliver_events"))
         idle_ticks = function(session, "void CompleteIdleTicks(")
         self.assertEqual(function(idle_ticks, "if (blocked)"),
                          "RestoreUnpublishedTicks(session);")
@@ -509,9 +513,12 @@ class RegionAuthorityWiring(unittest.TestCase):
         for before, after in zip(ordered, ordered[1:]):
             self.assertLess(tail.index(before), tail.index(after))
         self.assertIn("if (m_regionFault) { return i + 1; } "
-                      "MeasureTickSlotIf(RegionalWaterEnabled(), timing, "
-                      "&SimulationTickTiming::water_ms, "
-                      "[&] { UpdateRegionalWaterFromSimulation(); });", tail)
+                      "schedule.Run(schedule.completion,", tail)
+        completion = function(tail, "schedule.Run(schedule.completion,")
+        self.assertEqual(function(completion, 'if (id == "water.regional")'),
+                         "MeasureTickSlotIf(RegionalWaterEnabled(), timing, "
+                         "&SimulationTickTiming::water_ms, "
+                         "[&] { UpdateRegionalWaterFromSimulation(); });")
         self.assertEqual(tail.count("PublishRegionCompletedWork("), 1)
         consumers = function(session, "void GameSession::PublishRegionConsumers(")
         legacy = function(consumers, "if (!RegionalWaterEnabled())")
@@ -802,29 +809,35 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("m_activeRegionsEnabled && m_authorityProfile.elapsed_consumers", tick)
         self.assertLess(tick.index("m_foliageStep->CaptureWindows(*this);"),
                         tick.index("CaptureCreatureTickAdmission("))
-        dispatch = function(session, "struct GameSession::EcologySchedule {")
-        self.assertIn("m_ecologySchedule->RunPlantEcology(", tick)
-        self.assertIn("EcologySchedule::SpreadFire(", tick)
+        dispatch = function(session, "struct GameSession::SimulationSchedule {")
+        growth = function(session, "void GameSession::RunGrowthStages(")
+        ecology = function(session, "void GameSession::RunEcologyStages(")
+        wildlife = function(session, "void GameSession::RunWildlifeStages(")
+        self.assertLess(tick.index("RunGrowthStages("), tick.index("RunEcologyStages("))
+        self.assertLess(tick.index("RunEcologyStages("), tick.index("RunWildlifeStages("))
+        self.assertIn('chain("Ecology", {"ecology.pollination", "ecology.disease", '
+                      '"ecology.crops"}, {"plants.growth"})', dispatch)
+        self.assertIn("schedule.Run(schedule.ecology,", ecology)
         crop = function(session, "static void RunCropLifecycle(GameSession& session,")
         self.assertIn("fol::RunCropLifecycleRegional(", crop)
-        self.assertLess(tick.index("m_ecologySchedule->RunPlantEcology("),
-                        tick.index("FoliageStep::RunCropLifecycle("))
-        self.assertLess(tick.index("EcologySchedule::SpreadFire("),
-                        tick.index("RunWildlifeFoliageOnTick<true>("))
+        self.assertLess(ecology.index("RunPollinationRegional("),
+                        ecology.index("FoliageStep::RunCropLifecycle("))
+        self.assertLess(wildlife.index("SimulationSchedule::SpreadFire("),
+                        wildlife.index("RunWildlifeFoliageOnTick<true>("))
         for consumer in ("RunRegionalPlantGrowthOnTick", "RunPollinationRegional",
                          "RunPlantDiseaseRegional", "RunCropLifecycleRegional",
                          "RunFireSpreadOnTick<false, true>", "RunWildlifeFoliageOnTick<true>",
                          "RunLifespanOnTick<true>", "RunHerdAlarmOnTick",
                          "RunDecompositionStage", "RunCircadianOnTick", "RunTerritoryOnTick",
                          "RunPredatorPackOnTick", "RunMigrationOnTick"):
-            self.assertIn(consumer, tick + dispatch + crop)
+            self.assertIn(consumer, growth + ecology + wildlife + dispatch + crop)
         for consumer in ("RunHerdAlarmOnTick", "RunDecompositionStage"):
-            self.assertRegex(tick, rf"(?s){consumer}\([^;]*,\s*elapsed_consumers\);")
+            self.assertRegex(wildlife, rf"(?s){consumer}\([^;]*,\s*elapsed_consumers\);")
         for consumer in ("RunCircadianOnTick", "RunTerritoryOnTick",
                          "RunPredatorPackOnTick", "RunMigrationOnTick"):
-            self.assertRegex(tick, rf"(?s){consumer}\([^;]*,\s*elapsed_gate\);")
-        self.assertIn("auto& assignment_registry = elapsed_consumers ? living_registry : m_registry;", tick)
-        self.assertIn("const auto* elapsed_gate = elapsed_consumers ? &foliage_gate : nullptr;", tick)
+            self.assertRegex(wildlife, rf"(?s){consumer}\([^;]*,\s*elapsed_gate\);")
+        self.assertIn("auto& assignment_registry = elapsed_consumers ? living_registry : m_registry;", wildlife)
+        self.assertIn("const auto* elapsed_gate = elapsed_consumers ? &foliage_gate : nullptr;", wildlife)
         self.assertLess(tick.index("foliage_step->Commit(*this);"),
                         tick.index("deliver_events();", tick.index("foliage_step->Commit(*this);")))
 
@@ -1061,7 +1074,7 @@ class SimulationCollisionWiring(unittest.TestCase):
          "bool NetSessionApplyStep(", "physics_system->update("),
         ("src/luminumbra_client/main_client.cpp", None, "physics->update("),
         ("src/luminumbra_common/world/GameSession.cpp",
-         "std::uint32_t GameSession::TickSimulation(", "StepCreaturePhysicsAvatars("),
+         "std::uint32_t GameSession::TickSimulation(", "RunCreatureStages("),
     )
 
     def assert_barrier(self, source, name, step):
@@ -1078,6 +1091,9 @@ class SimulationCollisionWiring(unittest.TestCase):
             self.assertIn("break;", body[prepare:body.index(step)])
         elif "GameSession" in name:
             self.assertIn("return i;", body[prepare:body.index(step)])
+            creatures = function(source, "void GameSession::RunCreatureStages(")
+            self.assertIn("StepCreaturePhysicsAvatars(creature_admission);",
+                          function(creatures, 'if (id == "creatures.physics")'))
             self.assertIn("StepCreatureAvatars(m_registry,",
                           function(source, "void GameSession::StepCreaturePhysicsAvatars("))
             self.assertLess(prepare, body.index("m_worldClock.set_tick("))
