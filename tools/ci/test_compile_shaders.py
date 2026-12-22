@@ -72,7 +72,7 @@ class ShaderInventoryTests(unittest.TestCase):
     def test_repository_inventory_and_every_runtime_permutation(self):
         manifest = shaders.MANIFEST
         sources = shaders.inventory(ROOT / "res/shaders")
-        self.assertEqual(len(sources), 76)
+        self.assertEqual(len(sources), 78)
         units = shaders.compile_units(sources)
         self.assertEqual(len(units), 116)
         self.assertEqual({unit.name for unit in units}, sources.keys() - shaders.INCLUDES - shaders.EXCLUDED)
@@ -791,7 +791,7 @@ class ShaderLinkTests(unittest.TestCase):
         names = {program.name for program in programs}
         self.assertEqual(names, {name for name, _ in shaders.registry_entries(registry)} |
                          {unit.name[:-5] for unit in units if unit.stage == "comp"})
-        self.assertEqual(len(programs), 75)
+        self.assertEqual(len(programs), 76)
         # Ladder (3 programs), IDs, surface and their combined forms; one IDs variant for each
         # forward/material program, plus the capture-only ID, shadow, lighting and view variants.
         self.assertEqual(sum(bool(program.variant) for program in programs), 30)
@@ -1057,7 +1057,7 @@ class ShaderManifestTests(unittest.TestCase):
 
     def test_repository_manifest_loads_and_mirrors_the_registry(self):
         manifest = shaders.load_manifest()
-        self.assertEqual(len(manifest.programs), 45)
+        self.assertEqual(len(manifest.programs), 46)
         registry = shaders.read_source(ROOT / "test/rendering/render_smoke_test.cpp")
         self.assertEqual({program.name: program.stages for program in manifest.programs if program.registered},
                          dict(shaders.registry_entries(registry)))

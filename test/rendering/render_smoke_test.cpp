@@ -2116,7 +2116,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 75u);
+    EXPECT_EQ(linked, 76u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
