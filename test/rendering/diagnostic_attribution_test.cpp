@@ -4190,7 +4190,10 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(draw, ".shader_variant = \"glass_oit\"");
     Contains(draw, ".generated_mesh = \"glass/unit-pane\"");
     EXPECT_EQ(Count(draw, "Submit(glDrawArrays,"), 1u);
-    Contains(shader, "float alpha = 0.85;"); // Every depth-passing pane contributes.
+    Contains(shader, "uniform float u_opacity = 0.85;");
+    Contains(panes, "glUniform1f(pane_loc[kPaneOpacity], pane.opacity);");
+    Before(shader, "if (alpha <= 0.0) discard;", "outDivergence = glassDivergence(uv);");
+    Before(shader, "outDivergence = glassDivergence(uv);", "gDiagnosticIds =");
     EXPECT_LT(shader.find("outReveal ="), shader.find("gDiagnosticIds ="));
     Contains(shader,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
@@ -4209,12 +4212,12 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(instances, ".generated_mesh = batch.generated_mesh");
     Contains(instances, ".lod = batch.lod");
     Contains(instances, ".pass = DiagnosticPass::Forward");
-    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0x47090843099cc75full);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x6f54e3989398d42cull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0x148ae08d7efe0601ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x1c3a913ac348334full);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
                          Body(adapter, "bool Gl::resolve_glass(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0x614fe76a828d9778ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0x0c5c7f7758de38edull);
 }
 
 namespace {
@@ -4602,9 +4605,9 @@ TEST(DiagnosticAttribution, WeatherOverlayCaptureOffBytesAndCaptureProgramRestor
     const auto source = Read("src/luminumbra_client/rendering/passes/SkyboxPass.cpp");
     const auto draw = Body(source, "const glm::mat4& projection)");
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_weather_shader")),
-              0xfbf65d507c978fcbull);
+              0xc06804815adcd561ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/weather_system.frag"), 3)),
-              0xf5c096c426706274ull);
+              0x387d1011e7d575c7ull);
     Contains(draw, "WeatherProgramRestore diagnostic_program;");
     Contains(draw, "diagnostic_program.shader = m_weather_shader.get();");
     const auto restore = Body(source, "~WeatherProgramRestore()");

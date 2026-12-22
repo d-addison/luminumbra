@@ -69,6 +69,7 @@ struct Resolve {
     TextureHandle output;
     TargetHandle copy_to;
     Extent copy_extent;
+    TextureHandle disocclusion{};
 };
 struct Deferred {
     static constexpr HistoryClass history_class = HistoryClass::Other;
@@ -134,6 +135,7 @@ struct Draw {
     std::span<const SampledTexture> textures;
     std::span<const Parameter> parameters{};
     ParameterWriter write{};
+    TransparencyMasks transparency{};
 
     HistoryClass history_class() const {
         return std::visit(

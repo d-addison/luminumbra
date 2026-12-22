@@ -98,6 +98,7 @@ void AerialPass::execute(const RenderContext& ctx) {
         .binding_exit = Rhi::BindingExit::Keep,
         .textures = inputs,
         .parameters = parameters,
+        .transparency = ctx.transparency,
     });
 }
 
