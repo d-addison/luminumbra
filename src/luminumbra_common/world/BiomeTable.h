@@ -97,12 +97,15 @@ struct BiomeSurfacePalette {
 // per-biome environmental-audio reverb. Consumed by the client
 // EnvironmentalAudioSystem to set the listener's reverb profile by biome. The
 // preset name is game-authored (the engine treats it as an opaque label); the
-// numeric wet/dry/decay drive the audio environment directly.
+// numeric wet/dry/decay drive the audio environment directly. When
+// override_estimate is true, these authored values win over the acoustic
+// environment estimator to preserve a stylised biome sound.
 struct BiomeReverb {
     std::string preset = "open_field";
     float wet = 0.2f;
     float dry = 0.8f;
     float decay = 1.0f;
+    bool override_estimate = false;
 };
 
 // Per-biome vegetation and cover, consumed by the render-side foliage scatter

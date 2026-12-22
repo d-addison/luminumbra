@@ -2879,6 +2879,28 @@ target_link_libraries(acoustic_occlusion_test PRIVATE
 )
 luminumbra_configure_first_party_target(acoustic_occlusion_test)
 
+# Bounded ray-probe acoustic environment estimator (synthetic room ordering,
+# material-table absorption, amortised per-frame ray budget, hysteresis,
+# authored biome/zone overrides, and Jolt PhysicsSystem probe integration).
+add_executable(acoustic_environment_estimator_test
+    audio/acoustic_environment_estimator_test.cpp
+    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
+)
+target_compile_definitions(acoustic_environment_estimator_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(acoustic_environment_estimator_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include
+)
+target_link_libraries(acoustic_environment_estimator_test PRIVATE
+    gtest_main
+    luminumbra_common
+)
+luminumbra_configure_first_party_target(acoustic_environment_estimator_test)
+
 # Metrics regressions exercise the production propagation API without an audio device.
 add_executable(audio_propagation_metrics_test
     audio/audio_propagation_metrics_test.cpp
@@ -3782,6 +3804,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     surface_query_test
     audio_occlusion_test
     acoustic_occlusion_test
+    acoustic_environment_estimator_test
     audio_propagation_metrics_test
     audio_prune_guard_test
     client_policy_test
@@ -3921,6 +3944,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES LABELS "audio" TIMEOUT 30)
+    elseif(_lum_gtest_target STREQUAL acoustic_environment_estimator_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES TIMEOUT 30)
     elseif(_lum_gtest_target IN_LIST LUMINUMBRA_GL_GTEST_TARGETS)
         # GL tests read attached shader sources and inject link failures, which a
         # program binary cache hit skips, and must not write the user's cache

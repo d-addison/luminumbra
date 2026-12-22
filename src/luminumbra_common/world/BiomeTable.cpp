@@ -287,9 +287,16 @@ BiomeTable BiomeTable::LoadImpl(const std::filesystem::path& table_path,
             biome.reverb.wet = std::clamp(reverb.value("wet", biome.reverb.wet), 0.0f, 1.0f);
             biome.reverb.dry = std::clamp(reverb.value("dry", biome.reverb.dry), 0.0f, 1.0f);
             biome.reverb.decay = std::max(0.0f, reverb.value("decay", biome.reverb.decay));
+            if (reverb.contains("override")) {
+                if (reverb["override"].is_boolean()) {
+                    biome.reverb.override_estimate = reverb["override"].get<bool>();
+                } else {
+                    table.m_errors.push_back("reverb.override requires a boolean");
+                }
+            }
             WarnUnknownKeys(reverb,
                             "biomes[" + std::to_string(raw_id) + "].reverb",
-                            {"preset", "wet", "dry", "decay"},
+                            {"preset", "wet", "dry", "decay", "override"},
                             table_path,
                             table.m_warnings);
         }
