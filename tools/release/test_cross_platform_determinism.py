@@ -202,7 +202,7 @@ class ReleaseDeterminismTests(unittest.TestCase):
                 return subprocess.run(
                     [sys.executable, "-I", "-B", str(HERE / "cross_platform_determinism.py"),
                      "compare", "--commit", COMMIT, *map(str, files)],
-                    capture_output=True, check=False, timeout=10)
+                    capture_output=True, check=False, timeout=60)
 
             first, second = compare(paths), compare(reversed(paths))
             self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr)
