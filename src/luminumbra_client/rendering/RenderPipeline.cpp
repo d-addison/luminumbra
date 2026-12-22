@@ -10,7 +10,7 @@
 #include "FroxelGrid.h" // froxel volume extent for the transient target plan
 #include "GBufferTargets.h"
 #include "GraphicsRuntimeConfig.h"
-#include "ImpostorBake.h"  //  far-field tree impostor atlas (opt-in)
+#include "ImpostorBake.h"
 #include "InProcessFlip.h" // Deterministic in-process FLIP image comparison.
 #include "Mesh.h"
 #include "PassShaderLayouts.h"
@@ -23,6 +23,7 @@
 #include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
 #include "TerrainLayers.h"
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
+#include "TreeAtlasBake.h"
 #include "UploadBudget.h"
 #include "WeatherOverlayModel.h"
 #include "core/EngineVersion.h"
@@ -388,6 +389,8 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
             trees.begin(), trees.end(), [&](const auto& tree) { return tree.part == part; });
         if (match == trees.end())
             throw std::invalid_argument("missing canopy part " + part);
+        if (!ordered.empty() && ordered.front()->impostorRange != match->impostorRange)
+            throw std::invalid_argument("inconsistent species impostor range " + anchor);
         ordered.push_back(std::make_shared<const Canopy>(std::move(*match)));
     }
     m_canopies = std::move(ordered);
@@ -406,6 +409,73 @@ float RenderPipeline::tree_height_bound() const {
 
 CanopySource RenderPipeline::canopy_source(const glm::vec3& camera) const {
     return m_gbuffer_pass->canopy_source(camera, tree_impostor_enabled());
+}
+
+void RenderPipeline::refresh_tree_atlases(TexturePoolConfig pool, bool shared) {
+    const auto tier = TreeAtlasFor(pool);
+    const auto count = std::max(std::size_t{1}, m_canopies.size());
+    const auto plan = PlanTreeAtlases(pool, count, shared);
+    if (m_treeImpostorsEnabled && plan.sets == m_treeAtlasPlan.sets &&
+        plan.side == m_treeAtlasPlan.side && tier.grid.gridResolution == m_treeImpostorGrid) {
+        m_treeAtlasPlan = plan;
+        return;
+    }
+
+    // Stage a complete replacement before retiring the old generations. Pool
+    // changes reuse the packed chain, and sharing releases the unused copies.
+    auto bakes = m_treeBakes;
+    if (!bakes.empty() && bakes.front()->grid != tier.grid.gridResolution)
+        bakes.clear();
+    bakes.resize(plan.sets);
+    std::vector<Rhi::ImpostorImages> extra(plan.sets ? plan.sets - 1 : 0);
+    Rhi::ImpostorImages primary;
+    try {
+        for (std::size_t i = 0; i < plan.sets; ++i) {
+            const auto* tree = m_canopies.empty() ? nullptr : m_canopies[i].get();
+            if (!bakes[i]) {
+                bakes[i] = std::make_shared<TreeAtlasBake>(
+                    BakeRuntimeTreeAtlas(m_root_path.string(), TreeMaterials(*this), tier, tree));
+            }
+            auto part = i ? tree->part : std::string{};
+            if (m_treeAtlasAlternate)
+                part = "alternate." + part;
+            auto ia = bakes[i]->upload(plan.first);
+            if (ia.drawable()) {
+                auto& images = i ? extra[i - 1] : primary;
+                images = ia.adopt(m_render_registry, plan.side, part);
+            } else {
+                if (tree || m_treeImpostorsEnabled)
+                    throw std::runtime_error("tree atlas refused " + part + ": " + ia.error);
+                m_treeImpostorCoverage = ia.alpha_coverage;
+                LUMINUMBRA_CORE_WARN("Tree impostor bake failed: {}", ia.error);
+                return;
+            }
+        }
+    } catch (...) {
+        primary.retire(m_render_registry);
+        for (auto& images : extra)
+            images.retire(m_render_registry);
+        throw;
+    }
+    m_treeImpostorImages.retire(m_render_registry);
+    for (auto& images : m_treeVariantImages)
+        images.retire(m_render_registry);
+    m_treeImpostorImages = primary;
+    m_treeVariantImages = std::move(extra);
+    m_treeBakes = std::move(bakes);
+    m_treeAtlasAlternate = !m_treeAtlasAlternate;
+    m_treeAtlasPlan = plan;
+    m_treeImpostorsEnabled = !m_treeBakes.empty();
+    if (m_treeImpostorsEnabled) {
+        const auto& first = *m_treeBakes.front();
+        m_treeImpostorCoverage = first.coverage;
+        m_treeImpostorGrid = first.grid;
+        m_treeImpostorRadius = first.radius;
+        m_treeImpostorCenter = glm::vec3(first.center.x, first.center.y, first.center.z);
+        m_treeImpostorRange = m_canopies.empty()
+                                  ? tier.range
+                                  : std::min(tier.range, m_canopies.front()->impostorRange);
+    }
 }
 
 bool RenderPipeline::startup(u32 screen_width,
@@ -491,54 +561,27 @@ bool RenderPipeline::startup(u32 screen_width,
         init_skinned_texture_array();
         if (m_staticModelContentEnabled)
             register_static_model_textures(); // Tree-part bark and leaf textures.
-        //  far-field tree impostors: DEFAULT ON (set LUMIN_TREE_IMPOSTORS=0 to disable for
-        // an A/B). Perf-validated win (render-benchmark forest_dense), scales with far tree count.
-        // Bake the atlas now that the tree textures are loaded; the GBuffer LOD3 path samples it.
+        init_material_lut();
         const bool requested =
             TreeImpostorsRequested(Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS"));
-        if (m_staticModelContentEnabled && (requested || !m_canopies.empty())) {
-            const auto count = std::max(std::size_t{1}, m_canopies.size());
-            m_treeVariantImages.reserve(count - 1);
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto* tree = m_canopies.empty() ? nullptr : m_canopies[i].get();
-                const auto g = tree ? tree->grid : OctaImpostorGrid{12, 384};
-                auto ia = tree ? BakeCanopyAtlas(*tree, TreeMaterials(*this))
-                               : BakeTreeImpostorAtlasToTextures(m_root_path.string(), *this, g);
-                if (tree && !ia.drawable()) {
-                    ia.discard();
+        if (m_staticModelContentEnabled) {
+            // Qualify every authored mesh chain against its pinned cameras,
+            // even when only one representative will be resident.
+            for (const auto& tree : m_canopies) {
+                auto ia = BakeCanopyAtlas(*tree, TreeMaterials(*this));
+                const bool valid = ia.drawable();
+                ia.discard();
+                if (!valid)
                     throw std::runtime_error("canopy refused " + tree->part + ": " + ia.error);
-                }
-                if (!requested) {
-                    ia.discard();
-                } else if (ia.drawable()) {
-                    const int side = g.gridResolution * g.tileResolution;
-                    if (i == 0) {
-                        m_treeImpostorGrid = ia.grid;
-                        m_treeImpostorAtlasSize = side;
-                        m_treeImpostorImages = ia.adopt(m_render_registry, static_cast<u32>(side));
-                        m_treeImpostorRadius = ia.radius;
-                        m_treeImpostorCenter = glm::vec3(ia.center.x, ia.center.y, ia.center.z);
-                        m_treeImpostorsEnabled = true;
-                    } else {
-                        m_treeVariantImages.push_back(
-                            ia.adopt(m_render_registry, static_cast<u32>(side), tree->part));
-                    }
-                    LUMINUMBRA_CORE_INFO(
-                        "Tree impostors ON: atlas baked ({}x{} grid, {}px tiles, radius {:.1f})",
-                        ia.grid,
-                        ia.grid,
-                        g.tileResolution,
-                        ia.radius);
-                } else if (!ia.alpha_coverage.refused()) {
-                    LUMINUMBRA_CORE_WARN("Tree impostor bake failed: {}", ia.error);
-                }
-                if (requested && i == 0)
-                    m_treeImpostorCoverage = ia.alpha_coverage;
+            }
+            if (requested) {
+                auto pool = m_texture_pool;
+                pool.pinned = m_render_registry.tracked_texture_bytes();
+                refresh_tree_atlases(pool, m_sharedTreeImpostors);
             }
             if (!m_canopies.empty())
                 m_gbuffer_pass->bind_canopies(m_canopies);
         }
-        init_material_lut();
         m_water_pass->init_water_fallback_textures(m_render_registry);
         init_gpu_pass_timers();
         // Menu/preview and direct world entry can render without PrepareHorizon.
@@ -1392,6 +1435,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
             auto_exposure, -m_sun.direction.y, m_moonIllumination, m_moonUpFactor));
     ctx.emissive_lut_scale = kEmissiveLutScale;
     ctx.point_lights = &m_point_lights_this_frame;
+    ctx.strike_light_count = m_last_render_pass_stats.strike_lights;
     ctx.cloud_state = m_cloud_state;
     ctx.lightning_state = &m_lightning_state;
 
@@ -1445,6 +1489,7 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     ctx.moon_direction = m_moonDirection;
     ctx.moon_illumination = m_moonIllumination;
     ctx.sky_day_factor = m_skyDayFactor;
+    ctx.biome_tint = biome_tint();
     ctx.sky_lut_ready = m_sky_lut.ready();
     ctx.cloud_state = m_cloud_state;
     ctx.weather_state = &m_weather_state;
@@ -1998,25 +2043,7 @@ RenderPipeline::RuntimeRenderStats RenderPipeline::get_runtime_render_stats() co
                 RenderResourceRegistry::texture_allocation_bytes(model_array, 10);
         }
     }
-    TextureDesc atlas;
-    atlas.width = static_cast<u32>(m_treeImpostorAtlasSize);
-    atlas.height = atlas.width;
-    atlas.internal_format = GL_RGBA8;
-    for (const auto texture : {m_treeImpostorImages.albedo, m_treeImpostorImages.normal}) {
-        if (m_render_registry.valid(texture))
-            stats.tree_impostor_texture_bytes +=
-                RenderResourceRegistry::texture_allocation_bytes(atlas);
-    }
-    for (std::size_t i = 0; i < m_treeVariantImages.size(); ++i) {
-        const auto& grid = m_canopies.at(i + 1)->grid;
-        atlas.width = atlas.height = static_cast<u32>(grid.gridResolution * grid.tileResolution);
-        const auto& images = m_treeVariantImages[i];
-        for (const auto texture : {images.albedo, images.normal}) {
-            if (m_render_registry.valid(texture))
-                stats.tree_impostor_texture_bytes +=
-                    RenderResourceRegistry::texture_allocation_bytes(atlas);
-        }
-    }
+    stats.tree_impostor_texture_bytes = m_treeAtlasPlan.bytes();
     stats.estimated_vram_bytes = m_render_registry.allocated_bytes();
     stats.texture_pool = texture_pool_meter();
 
@@ -3003,8 +3030,7 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
     }
 }
 
-void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
-    m_point_lights_this_frame.clear();
+std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
     m_landmarks.clear();
     if (m_authored_draws)
         OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos);
@@ -3012,10 +3038,6 @@ void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& ca
         registry
             .view<const Components::TransformComponent, const Components::PointLightComponent>();
 
-    // Gather ALL candidate lights with squared distance to the camera, then keep the
-    // NEAREST MAX_POINT_LIGHTS. Fixes the gap where the old code took the first 32 in
-    // arbitrary ECS order — so a cave full of crystals lights the ones AROUND the player,
-    // not random distant ones. Render-only (never touches world_hash).
     auto& cands = m_light_candidate_scratch;
     cands.clear();
     for (auto entity : view) {
@@ -3038,20 +3060,15 @@ void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& ca
         const auto delta = landmark.light.position - camera_pos;
         cands.push_back({landmark.light, glm::dot(delta, delta)});
     }
-    if (static_cast<int>(cands.size()) > MAX_POINT_LIGHTS) {
-        std::nth_element(
-            cands.begin(),
-            cands.begin() + MAX_POINT_LIGHTS,
-            cands.end(),
-            [](const LightCandidate& a, const LightCandidate& b) { return a.d2 < b.d2; });
-        cands.resize(static_cast<std::size_t>(MAX_POINT_LIGHTS));
-    }
-    if (m_point_lights_this_frame.capacity() < cands.size()) {
-        m_point_lights_this_frame.reserve(cands.size());
+    if (m_point_lights_this_frame.capacity() < kLegacyUniformLightLimit) {
+        m_point_lights_this_frame.reserve(kLegacyUniformLightLimit);
         ++m_preparation_scratch_allocations;
     }
-    for (const auto& c : cands)
-        m_point_lights_this_frame.push_back(c.light);
+    const bool enabled =
+        m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Lightning);
+    const LightningRenderState quiet;
+    return GatherFramePointLights(
+        cands, enabled ? m_lightning_state : quiet, m_point_lights_this_frame);
 }
 
 void RenderPipeline::build_chunk_snapshots(const std::vector<Chunk*>& renderable_chunks) {
@@ -3469,7 +3486,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
             m_metered_valid = true;
         }
     }
-    gather_lights(registry, camera.Position);
+    const auto strike_lights = gather_lights(registry, camera.Position);
     // Underwater is a water-volume membership query, not a global height cutoff.
     // Dry caves below sea/lake level retain their air lighting.
     m_underwater_factor = world_system.IsUnderwater(camera.Position) ? 1.0f : 0.0f;
@@ -3483,6 +3500,8 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
     m_last_mesh_upload_stats.snapshot_count = renderable_chunk_snapshots.size();
     m_last_render_pass_stats = {};
+    m_last_render_pass_stats.point_lights = m_point_lights_this_frame.size();
+    m_last_render_pass_stats.strike_lights = strike_lights;
     m_last_render_pass_stats.snapshot_count = renderable_chunk_snapshots.size();
     //  carry the sky-LUT precompute (startup one-shot) + this frame's
     // sky-view refresh cost (set by update_time_of_day above, before this reset).
@@ -4022,6 +4041,8 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         gbuffer_input.tree_impostor_enabled = tree_impostor_enabled();
         gbuffer_input.tree_impostor_images = m_treeImpostorImages;
         gbuffer_input.tree_variant_images = m_treeVariantImages;
+        gbuffer_input.shared_tree_impostors = m_sharedTreeImpostors;
+        gbuffer_input.tree_impostor_range = m_treeImpostorRange;
         gbuffer_input.tree_impostor_grid = tree_impostor_grid();
         gbuffer_input.tree_impostor_radius = tree_impostor_radius();
         gbuffer_input.tree_impostor_center = tree_impostor_center();
@@ -5068,14 +5089,24 @@ LodView RenderPipeline::lod_view(const Camera& camera) const {
                                    m_gbuffer_pass->aiming_down_sights());
 }
 
-void RenderPipeline::set_texture_memory(std::uint64_t capacity, bool nvx) {
+void RenderPipeline::set_texture_memory(std::uint64_t capacity, bool nvx, bool low_model) {
     m_texture_capacity = capacity;
     m_texture_available = nvx ? 1024ull * Rhi::Gl::available_video_memory_kib() : 0;
+    m_texture_pool =
+        TexturePoolFor(capacity, m_texture_available, m_texture_pool_mib, m_texture_pool.debug);
+    // A known low-tier model can lack the capacity query. Preserve the
+    // automatic pool fallback without inventing a dedicated memory size.
+    if (!capacity && low_model)
+        m_texture_pool.small_gpu = true;
 }
 
 TexturePoolMeter RenderPipeline::texture_pool_meter() const {
     TexturePoolMeter meter{m_texture_pool, m_gbuffer_pass->texture_residency()};
-    meter.config.pinned = m_render_registry.tracked_texture_bytes();
+    meter.config.pinned = m_render_registry.tracked_texture_bytes() + m_treeAtlasPlan.bytes();
+    if (m_treeAtlasPlan.first) {
+        meter.resident.dropped = std::max(meter.resident.dropped, m_treeAtlasPlan.first);
+        meter.resident.loading_stopped = true;
+    }
     if (m_terrainTextureArray && m_terrain_first_mip) {
         meter.resident.dropped = std::max(meter.resident.dropped, m_terrain_first_mip);
         meter.resident.loading_stopped = true;
@@ -5108,9 +5139,9 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     m_gbuffer_pass->set_specular_antialiasing(
         {.variance = config.specular_aa_variance, .threshold = config.specular_aa_threshold});
     m_ui_blur = config.ui_blur;
-    m_texture_pool_mib = config.texture_pool_mib;
-    m_texture_pool = TexturePoolFor(
-        m_texture_capacity, m_texture_available, m_texture_pool_mib, config.mip_debug);
+    auto pool = TexturePoolFor(
+        m_texture_capacity, m_texture_available, config.texture_pool_mib, config.mip_debug);
+    pool.small_gpu = m_texture_pool.small_gpu;
     // Reserve space for the three model arrays and skins alongside terrain.
     // Only reload on crossing the threshold, never during per-frame sampling.
     const auto array_bytes = [](u32 side, u32 layers) {
@@ -5127,7 +5158,21 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     constexpr auto layers = static_cast<u32>(kTerrainLayers.size());
     const auto full = 3 * array_bytes(static_cast<u32>(kTerrainTextureResolution), layers) +
                       model_bytes + array_bytes(kSkinnedTextureResolution, 2) + 256 * 4 * 4;
-    const unsigned first = full >= m_texture_pool.budget * 9 / 10 ? 1u : 0u;
+    const unsigned first = full >= pool.budget * 9 / 10 ? 1u : 0u;
+    if (m_started && (m_treeImpostorsEnabled || m_treeAtlasPlan.first)) {
+        const auto terrain = static_cast<u32>(kTerrainTextureResolution);
+        pool.pinned =
+            full - 3 * array_bytes(terrain, layers) + 3 * array_bytes(terrain >> first, layers);
+        try {
+            refresh_tree_atlases(pool, config.shared_tree_impostors);
+        } catch (const std::exception& e) {
+            LUMINUMBRA_CORE_ERROR("Tree atlas resize failed: {}", e.what());
+            return false;
+        }
+    }
+    m_texture_pool_mib = config.texture_pool_mib;
+    m_texture_pool = pool;
+    m_sharedTreeImpostors = config.shared_tree_impostors;
     if (first != m_terrain_first_mip) {
         m_terrain_first_mip = first;
         if (m_started)
@@ -5160,6 +5205,7 @@ GraphicsRuntimeConfig RenderPipeline::graphics_runtime_config() const {
             .specular_aa_threshold = m_gbuffer_pass->specular_antialiasing().threshold,
             .texture_pool_mib = m_texture_pool_mib,
             .mip_debug = m_texture_pool.debug,
+            .shared_tree_impostors = m_sharedTreeImpostors,
             .grass_enabled = m_foliage_pass->enabled(),
             .ui_blur = m_ui_blur};
 }
@@ -5669,7 +5715,10 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_treeImpostorsEnabled = false;
     m_treeImpostorCoverage = {};
     m_treeImpostorGrid = 0;
-    m_treeImpostorAtlasSize = 0;
+    m_treeBakes.clear();
+    m_treeAtlasPlan = {};
+    m_treeAtlasAlternate = false;
+    m_treeImpostorRange = 0;
     m_treeImpostorRadius = 0.0f;
     if (m_skinnedTextureArray) {
         glDeleteTextures(1, &m_skinnedTextureArray);
@@ -7468,11 +7517,14 @@ void RenderPipeline::update_time_of_day(float deltaTime,
 
     const auto skyIrradiance =
         m_sky_lut.ready() ? std::optional{m_skyScatterAmbient} : std::nullopt;
+    const auto tint = biome_tint();
+    m_sun.color *= tint;
     m_skyAmbientColor = ComputeSkyAmbient(skyIrradiance,
                                           NightAmbientColor(m_moonIllumination, m_moonUpFactor),
                                           m_seasonPaletteTint,
                                           m_sun.intensity,
-                                          sun_up_factor);
+                                          sun_up_factor) *
+                        tint;
 
     // Deterministic time-of-day exposure fallback. GPU metering and manual
     // photo EV override it when enabled. The shared day anchor keeps toggling

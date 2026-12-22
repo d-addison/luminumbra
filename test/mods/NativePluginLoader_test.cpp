@@ -8,6 +8,7 @@
 #include <luminumbra/abi/body_feature.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -34,6 +35,36 @@ static_assert(std::is_standard_layout_v<LumHostApi> && std::is_trivial_v<LumHost
 static_assert(std::is_standard_layout_v<LumPluginInfo> && std::is_trivial_v<LumPluginInfo>);
 static_assert(std::is_standard_layout_v<LumSlice> && std::is_trivial_v<LumSlice>);
 static_assert(std::is_standard_layout_v<LumStrView> && std::is_trivial_v<LumStrView>);
+
+TEST(NativeAbi, PublishedEntryPointsAndX64Prefixes) {
+    EXPECT_TRUE((std::is_same_v<decltype(&luminumbra_plugin_query), LumPluginQueryFn>));
+    EXPECT_TRUE((std::is_same_v<decltype(&luminumbra_plugin_init), LumPluginInitFn>));
+    EXPECT_TRUE((std::is_same_v<decltype(&luminumbra_plugin_shutdown), LumPluginShutdownFn>));
+    if constexpr (sizeof(void*) == 8) {
+        EXPECT_EQ(sizeof(LumSlice), 16u);
+        EXPECT_EQ(offsetof(LumSlice, len), 8u);
+        EXPECT_EQ(sizeof(LumStrView), 16u);
+        EXPECT_EQ(offsetof(LumStrView, len), 8u);
+        EXPECT_EQ(alignof(LumHostApi), 8u);
+        EXPECT_GE(sizeof(LumHostApi), 24u);
+        EXPECT_EQ(offsetof(LumHostApi, struct_size), 0u);
+        EXPECT_EQ(offsetof(LumHostApi, abi_major), 4u);
+        EXPECT_EQ(offsetof(LumHostApi, abi_minor), 8u);
+        EXPECT_EQ(offsetof(LumHostApi, get_proc_address), 16u);
+        EXPECT_EQ(alignof(LumPluginInfo), 8u);
+        EXPECT_GE(sizeof(LumPluginInfo), 40u);
+        EXPECT_EQ(offsetof(LumPluginInfo, struct_size), 0u);
+        EXPECT_EQ(offsetof(LumPluginInfo, required_abi_major), 4u);
+        EXPECT_EQ(offsetof(LumPluginInfo, min_abi_minor), 8u);
+        EXPECT_EQ(offsetof(LumPluginInfo, rules_revision), 12u);
+        EXPECT_EQ(offsetof(LumPluginInfo, residency), 16u);
+        EXPECT_EQ(offsetof(LumPluginInfo, mod_id), 24u);
+        EXPECT_EQ(offsetof(LumPluginInfo, version), 32u);
+        EXPECT_GE(sizeof(LumBodyFeatureTable), 96u);
+        EXPECT_EQ(offsetof(LumBodyFeatureTable, validate), 48u);
+        EXPECT_EQ(offsetof(LumBodyFeatureTable, restore), 88u);
+    }
+}
 
 struct Events {
     int initialized = 0;

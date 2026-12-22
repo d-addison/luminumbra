@@ -341,7 +341,13 @@ For each delivery the producer supplies the following inputs.
   square of side twice the given radius, and the declared centre. Each
   mesh bake must match every corresponding reference silhouette at IoU
   0.90 or higher. Lum also checks adjacent masks in both directions for
-  overlap and projected displacement. Only the level 0 bake is retained.
+  overlap and projected displacement. The reference grid qualifies the
+  meshes independently of the player's hardware. Runtime atlases use level 0
+  and the [hardware tier](engine-guide.md). The 12 × 12 layout leaves eight
+  clear pixels along the top and right edges of the 2048 px image.
+- Optionally set `atlas.max_distance_m` to a positive distance in metres
+  (default 3000). Use the same value for every variant of the species. The
+  shorter of this distance and the hardware tier limit applies to the quad.
 - Supply a tree rustle recording, its bank event and the matching pinned
   part sound binding. One site keeps the same loop through all four levels.
 

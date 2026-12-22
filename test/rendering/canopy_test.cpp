@@ -99,6 +99,12 @@ TEST(Canopy, PinsRolesSoundAndViews) {
     mutate("/wind/root_m", .1, "root");
     mutate("/atlas/grid", 17, "grid");
     mutate("/levels/1/mesh_sha256", "wrong", "mesh digest");
+    document.at("atlas")["max_distance_m"] = 1200;
+    const auto text = document.dump();
+    const auto digest = Luminumbra::Authoring::Detail::Sha256(
+        {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
+    EXPECT_FLOAT_EQ(Load(text, digest).impostorRange, 1200.f);
+    mutate("/atlas/max_distance_m", 0, "impostor range");
 }
 
 TEST(Canopy, ProjectedOutlierFailsEvenWithHighIoU) {

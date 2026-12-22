@@ -7,6 +7,7 @@
 #include "core/Log.h"
 #include "core/RuntimeScenarioHarness.h"
 #include "core/scenarios/ScenarioCommon.h"
+#include "core/scenarios/StormCapture.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h" //  species base_color -> creature tint
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
@@ -469,8 +470,7 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
             lstate.bolt_glow_ndc = 0.034f;
             const glm::vec3 strike_xz = glm::vec3(anchor) + glm::vec3(150.0f, 0.0f, 0.0f);
             const float ground_y = world_system->GetTerrainHeightAt(strike_xz.x, strike_xz.z);
-            const auto bolt =
-                BuildLightningBolt(strike_xz.x, ground_y, strike_xz.z, 0.9f, 0x5A5A1357ull);
+            const auto bolt = BuildCaptureBolt(strike_xz, ground_y);
             const int proj_w = std::max(1, fb_w);
             const int proj_h = std::max(1, fb_h);
             const glm::mat4 viewproj =

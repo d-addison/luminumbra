@@ -2033,7 +2033,9 @@ void UploadImpostorParameters(Shader& impostor_program,
     impostor_program.setMat4("u_prev_view_proj", ctx.prev_view_proj);
     impostor_program.setVec2("u_jitter_ndc",
                              ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
-    impostor_program.setVec2("u_quadExtent", canopy ? canopy->quadExtent : glm::vec2(1));
+    // A producer crop only covers its own reference directions.
+    const bool sameViews = canopy && canopy->grid.gridResolution == grid;
+    impostor_program.setVec2("u_quadExtent", sameViews ? canopy->quadExtent : glm::vec2(1));
     impostor_program.setVec3("u_cameraPos", camera_pos);
     impostor_program.setFloat("u_radius", canopy ? canopy->radius : input.tree_impostor_radius);
     impostor_program.setVec3("u_center", canopy ? canopy->center : input.tree_impostor_center);
@@ -2139,9 +2141,10 @@ bool ImpostorLeafVisible(const CachedProp& cp,
     if (!cp.impostorLeaf) {
         return false;
     }
-    const auto center = cp.canopy ? cp.canopy->center : input.tree_impostor_center;
+    const auto* tree = input.shared_tree_impostors ? nullptr : cp.canopy;
+    const auto center = tree ? tree->center : input.tree_impostor_center;
     const glm::vec3 c(cp.model * glm::vec4(center, 1.0f));
-    const float r = (cp.canopy ? cp.canopy->radius : input.tree_impostor_radius) * cp.maxScale;
+    const float r = (tree ? tree->radius : input.tree_impostor_radius) * cp.maxScale;
     return !sphere_culled_by_frustum(c, r, frustum_planes);
 }
 
@@ -2552,10 +2555,12 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         }
         // An outgoing atlas must still have terrain support at this camera.
         const bool treeAtlas = authoredTree && cp.impostorTree;
+        if (treeAtlas && impostorsOn && lod == 3 && dist > input.tree_impostor_range)
+            continue;
         const bool leavingAtlas =
             ctx.temporal_resolve && treeAtlas &&
             (cp.fade.target == 3 || (cp.fade.source == 3 && cp.fade.target == lod));
-        bool impostor_candidate = impostorsOn && leavingAtlas;
+        bool impostor_candidate = impostorsOn && leavingAtlas && dist <= input.tree_impostor_range;
         if (impostorsOn && authoredTree && lod == 3 && cp.impostorTree) {
             impostor_candidate = true; // a tree part -> impostor replaces it at LOD3
         }
@@ -2608,7 +2613,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             if (atlasAvailable && lod == 3) {
                 // A single leaf representative draws the entire tree.
                 if (ImpostorLeafVisible(cp, input, frustum_planes)) {
-                    const auto slot = cp.variant * static_cast<std::size_t>(LodFade::steps) +
+                    const auto variant = input.shared_tree_impostors ? 0u : cp.variant;
+                    const auto slot = variant * static_cast<std::size_t>(LodFade::steps) +
                                       static_cast<std::size_t>(mask);
                     auto& atlas = m_impostorBatches[slot];
                     atlas.fade = mask;
@@ -2819,7 +2825,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 return;
             }
             const auto* canopy = m_canopies.empty() ? nullptr : m_canopies[i].get();
-            const auto grid = canopy ? canopy->grid.gridResolution : input.tree_impostor_grid;
+            const auto grid = input.tree_impostor_grid;
             const auto images = i ? input.tree_variant_images[i - 1] : input.tree_impostor_images;
             const auto parameters = [&](Rhi::ProgramHandle) {
                 impostor_program->setInt("u_lodFade", atlas.fade);

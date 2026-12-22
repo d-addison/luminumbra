@@ -7,12 +7,15 @@
 #include "Canopy.h"
 #include "Mesh.h"
 #include "RenderPipeline.h"
+#include "TreeAtlasBake.h"
 #include "TreeLod.h"
+#include "kit/KitTexture.h"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <fstream>
+#include <stdexcept>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -129,8 +132,8 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
             const Vec3f d3 = OctaTileDirection(i, j, grid);
             glm::vec3 dir(d3.x, d3.y, d3.z);
             const glm::vec3 eye = unionC + dir * D;
-            const glm::vec3 up =
-                (std::fabs(dir.y) > 0.99f) ? glm::vec3(0, 0, 1) : glm::vec3(0, 1, 0);
+            const auto basis = OctaTileUp(d3);
+            const glm::vec3 up(basis.x, basis.y, basis.z);
             views[count++] = glm::orthoRH_ZO(-hr, hr, -hr, hr, D + unionR * 2.0f, 0.01f) *
                              glm::lookAt(eye, unionC, up);
         }
@@ -163,6 +166,29 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
 
 } // namespace
 
+TreeAtlasBake BakeRuntimeTreeAtlas(const std::string& root,
+                                   const TreeBakeMaterials& materials,
+                                   TreeAtlasTier tier,
+                                   const Canopy* tree) {
+    Rhi::ScopedDebugGroup group("impostor_bake");
+    TreeAtlasBake result;
+    auto atlas = RenderAtlas(root, materials, tier.grid, tree);
+    result.coverage = atlas.alpha_coverage;
+    if (!atlas.ok) {
+        result.error = atlas.err;
+        return result;
+    }
+    result.grid = tier.grid.gridResolution;
+    result.center = {atlas.center.x, atlas.center.y, atlas.center.z};
+    result.radius = atlas.radius;
+    const auto width = static_cast<unsigned>(atlas.size);
+    result.albedo = Kit::EncodeAtlas(atlas.rgba, width, tier.side);
+    if (!atlas.textures.read_normal_rgb(atlas.rgba, true))
+        throw std::runtime_error("failed to read impostor surface");
+    result.normal = Kit::EncodeAtlas(atlas.rgba, width, tier.side);
+    return result;
+}
+
 ImpostorBakeResult BakeTreeImpostorAtlas(const std::string& outPpmPath,
                                          const std::string& rootDir,
                                          const RenderPipeline& rp,
@@ -176,22 +202,34 @@ ImpostorBakeResult BakeTreeImpostorAtlas(const std::string& outPpmPath,
         return out;
     }
 
-    const int atlas = ra.size;
+    const bool padded = grid.gridResolution == kLargeTreeAtlas.grid.gridResolution &&
+                        grid.tileResolution == kLargeTreeAtlas.grid.tileResolution;
+    const int atlas = padded ? static_cast<int>(kLargeTreeAtlas.side) : ra.size;
+    out.atlas_size = atlas;
     const int n = std::max(1, grid.gridResolution);
     const int tile = std::max(1, grid.tileResolution);
     const auto& rgba = ra.rgba;
-    const auto pixels = rgba.size() / 4u;
+    const auto pixels = static_cast<std::size_t>(atlas) * static_cast<std::size_t>(atlas);
     // Export buffers share the validated atlas bound: at most 8192^2 RGB texels each.
     std::vector<unsigned char> rgb(pixels * 3u);
     std::vector<unsigned char> nrm(pixels * 3u);
-    if (!ra.textures.read_normal_rgb(nrm)) {
+    const auto sourcePixels = rgba.size() / 4u;
+    if (!ra.textures.read_normal_rgb(std::span(nrm).first(sourcePixels * 3))) {
         out.error = "failed to read atlas normals";
         return out;
     }
-    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
+    // Expand backwards so the diagnostic normal image can be padded in place.
+    const auto width = static_cast<std::size_t>(ra.size);
+    const auto stride = static_cast<std::size_t>(atlas);
+    for (std::size_t pixel = pixels; pixel-- > 0;) {
+        const auto x = pixel % stride, y = pixel / stride;
+        const bool inside = x < width && y < width;
+        const auto src = y * width + x;
         for (std::size_t channel = 0; channel < 3; ++channel) {
-            rgb[pixel * 3 + channel] = rgba[pixel * 4 + 3] >= 128 ? rgba[pixel * 4 + channel]
-                                                                  : kPreviewBackground[channel];
+            rgb[pixel * 3 + channel] = inside && rgba[src * 4 + 3] >= 128
+                                           ? rgba[src * 4 + channel]
+                                           : kPreviewBackground[channel];
+            nrm[pixel * 3 + channel] = inside ? nrm[src * 3 + channel] : 0;
         }
     }
     out.min_coverage = static_cast<float>(ra.alpha_coverage.min_cell);
@@ -249,8 +287,8 @@ ImpostorAtlasTextures BakeCanopyAtlas(const Canopy& tree, const TreeBakeMaterial
         out.error = "missing canopy materials";
         return out;
     }
-    // Check coarser meshes first. Keep only the full-detail bake, which is
-    // also the exact alpha sampled by the two-triangle impostor.
+    // Check coarser meshes first, retaining the full-detail reference bake
+    // for diagnostics. Runtime views use the selected hardware grid.
     double worst = 1;
     std::array<std::vector<std::uint8_t>, 3> masks;
     for (std::size_t level : {2u, 1u, 0u}) {

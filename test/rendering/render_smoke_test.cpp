@@ -47,6 +47,7 @@
 #include "luminumbra_client/rendering/SkyTwilightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
 #include "luminumbra_client/rendering/TreeLod.h"
+#include "luminumbra_client/rendering/WeatherRenderBridge.h"
 #include "luminumbra_client/rendering/passes/AerialPass.h"
 #include "luminumbra_client/rendering/passes/DebugViewPass.h"
 #include "luminumbra_client/rendering/passes/FarWorldPassUniforms.h"
@@ -76,6 +77,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/WorldgenDependencySnapshot.h"
 #include "gtest/gtest.h"
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -16469,6 +16471,7 @@ struct ControlledSkyCapture {
     Camera camera;
     Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
     WeatherRenderState weather;
+    Luminumbra::World::BiomeAtmosphere biome;
     float moon_illumination = 1.0f;
     std::size_t draws = 0;
     GLuint framebuffer = 0, target = 0, bright_lut = 0;
@@ -16529,6 +16532,7 @@ struct ControlledSkyCapture {
         ctx.sun.direction = sun.direction;
         ctx.sun.intensity = sun.sunIntensity;
         ctx.sky_day_factor = sun.skyDomeDayFactor;
+        ctx.biome_tint = biome.tint(ctx.sky_day_factor);
         ctx.moon_direction = -sun.direction;
         ctx.moon_illumination = moon_illumination;
         ctx.sky_lut_ready = use_lut;
@@ -16617,6 +16621,94 @@ AnalyzeControlledSky(const std::vector<unsigned char>& bytes, double sun_x = 0, 
 }
 
 } // namespace
+
+TEST(BiomeEnvironment, CapturedDomeAndGroundChangeOnlyOnAuthoredSide) {
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::World;
+    const auto table = BiomeTable::Load("pair.json", [](const auto&, std::string& bytes) {
+        bytes = R"({
+            "schema":"luminumbra.biome_table.v1","blend_width_m":8,
+            "biomes":[
+                {"id":3,"climate":{"temperature":[-1,0]},"surface":{},
+                 "environment":{"day_tint":[0.25,1,1],"wetness_bias":0.75}},
+                {"id":7,"surface":{}}
+            ]
+        })";
+        return true;
+    });
+    ASSERT_TRUE(table.ok());
+    auto dependencies = std::make_shared<WorldgenDependencySnapshot>();
+    dependencies->biome_table = table;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.biomes_enabled = true;
+    params.temperature_frequency = .01f;
+    params.worldgen_dependencies = dependencies;
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+    ASSERT_TRUE(world.biomes_enabled());
+    // Select the two camera sites by biome ID alone, outside the transition.
+    const auto site = [&](int id) -> std::optional<glm::vec2> {
+        for (int z = -128; z <= 128; z += 8) {
+            for (int x = -128; x <= 128; x += 8) {
+                const glm::vec2 p(x, z);
+                const auto blend = world.BiomeBlendAt(p.x, p.y);
+                if (blend.primary == id && blend.neighbor_weight == 0)
+                    return p;
+            }
+        }
+        return std::nullopt;
+    };
+    const auto basin = site(3);
+    const auto plain = site(7);
+    ASSERT_TRUE(basin && plain);
+    if (!basin || !plain)
+        return;
+    const auto wet = world.BiomeAtmosphereAt(basin->x, basin->y);
+    const auto dry = world.BiomeAtmosphereAt(plain->x, plain->y);
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    {
+        ControlledSkyCapture sky;
+        sky.Init(false);
+        ASSERT_FALSE(HasFatalFailure());
+        const auto base = sky.Draw(.04f, 0, 0);
+        sky.biome = wet;
+        const auto tinted = sky.Draw(.04f, 0, 0);
+        sky.biome = dry;
+        const auto unchanged = sky.Draw(.04f, 0, 0);
+        ASSERT_EQ(base.size(), ControlledSkyCapture::channels);
+        ASSERT_EQ(tinted.size(), base.size());
+        EXPECT_TRUE(unchanged == base);
+        const auto before = AnalyzeControlledSky(base);
+        const auto after = AnalyzeControlledSky(tinted);
+        EXPECT_LT(after.sky_half_mean_red.front(), before.sky_half_mean_red.front() - 5);
+    }
+    const auto vertex = (SourceRoot() / "res/shaders/ssao.vert").string();
+    const auto fragment = (SourceRoot() / "res/shaders/weather_system.frag").string();
+    Shader shader(vertex.c_str(), fragment.c_str());
+    ASSERT_TRUE(shader.IsValid());
+    FullscreenFloatProbe ground;
+    shader.use();
+    shader.setInt("u_sceneColor", 0);
+    shader.setInt("u_sceneDepth", 1);
+    shader.setInt("gNormal", 2);
+    shader.setMat4("u_inverseProjection", glm::mat4(1));
+    shader.setMat4("u_inverseView", glm::mat4(1));
+    shader.setVec3("u_sunDirection", glm::vec3(0, -1, 0));
+    ground.texture(0, {glm::vec4(.5f)});
+    ground.texture(1, {glm::vec4(.5f)});
+    ground.texture(2, {glm::vec4(.5f, 1.f, 0, 0)});
+    const auto base = ground.draw();
+    const auto draw = [&](const BiomeAtmosphere& biome) {
+        const auto state = WeatherBridge::BuildWeatherRenderState({}, nullptr, biome);
+        shader.setFloat("u_wetness", state.wetness);
+        return ground.draw();
+    };
+    const auto darkened = draw(wet);
+    const auto unchanged = draw(dry);
+    EXPECT_EQ(std::memcmp(unchanged.data(), base.data(), sizeof(base)), 0);
+    EXPECT_NEAR(base.front().r, .5f, .0001f);
+    EXPECT_NEAR(darkened.front().r, .5f * (1 - .35f * .75f * .75f), .0001f);
+}
 
 TEST(RenderSmokeTest, SkyClearDayBlueAndSunsetAzimuthFalloff) {
     HiddenGlContext context;

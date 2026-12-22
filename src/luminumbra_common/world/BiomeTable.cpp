@@ -120,6 +120,102 @@ ParseRange(const nlohmann::json& climate, const char* key, std::vector<std::stri
     return {};
 }
 
+bool HasEnvironment(const BiomeDefinition& row) {
+    return row.atmosphere != BiomeAtmosphere{} || !row.ambient_sounds.empty();
+}
+
+void ParseEnvironment(const nlohmann::json& env,
+                      BiomeDefinition& row,
+                      const std::filesystem::path& path,
+                      std::vector<std::string>& warnings,
+                      std::vector<std::string>& errors) {
+    const std::string scope = "biomes[" + std::to_string(row.id) + "].environment";
+    if (!env.is_object()) {
+        errors.push_back(scope + " requires an object");
+        return;
+    }
+    WarnUnknownKeys(env,
+                    scope,
+                    {"wetness_bias",
+                     "wind_strength",
+                     "gust_scale",
+                     "weather_weights",
+                     "day_tint",
+                     "night_tint",
+                     "ambient_sounds"},
+                    path,
+                    warnings);
+    const auto number =
+        [&](const nlohmann::json& value, const std::string& key, float& target, bool bias = false) {
+            const double lower = bias ? -1 : 0;
+            const double upper = bias ? 1 : 2;
+            if (!value.is_number() || !(value >= lower && value <= upper)) {
+                errors.push_back(scope + "." + key + " requires a number in " +
+                                 (bias ? "[-1,1]" : "[0,2]"));
+                return;
+            }
+            const auto parsed = value.get<float>();
+            target = parsed == 0 ? 0.f : parsed; // Canonicalize signed zero for hashing.
+        };
+    auto& a = row.atmosphere;
+    if (env.contains("wetness_bias"))
+        number(env.at("wetness_bias"), "wetness_bias", a.wetness_bias, true);
+    if (env.contains("wind_strength"))
+        number(env.at("wind_strength"), "wind_strength", a.wind_strength);
+    if (env.contains("gust_scale"))
+        number(env.at("gust_scale"), "gust_scale", a.gust_scale);
+    const auto tint = [&](const char* key, Vec3& rgb) {
+        if (!env.contains(key))
+            return;
+        const auto& channels = env.at(key);
+        if (!channels.is_array() || channels.size() != 3) {
+            errors.push_back(scope + "." + key + " requires three RGB channels");
+            return;
+        }
+        number(channels.at(0), key, rgb.r);
+        number(channels.at(1), key, rgb.g);
+        number(channels.at(2), key, rgb.b);
+    };
+    tint("day_tint", a.day_tint);
+    tint("night_tint", a.night_tint);
+
+    if (env.contains("weather_weights")) {
+        const auto& weights = env.at("weather_weights");
+        if (!weights.is_object()) {
+            errors.push_back(scope + ".weather_weights requires an object");
+            return;
+        }
+        constexpr std::array names{"clear", "overcast", "rain", "snow", "fog"};
+        for (const auto& [key, value] : weights.items()) {
+            const auto it = std::find(names.begin(), names.end(), key);
+            if (it == names.end()) {
+                errors.push_back(scope + ".weather_weights has unknown category " + key);
+                continue;
+            }
+            number(value,
+                   "weather_weights." + key,
+                   a.weather_weights[static_cast<std::size_t>(it - names.begin())]);
+        }
+    }
+    if (env.contains("ambient_sounds")) {
+        const auto& ids = env.at("ambient_sounds");
+        if (!ids.is_array() || ids.size() > 8) {
+            errors.push_back(scope + ".ambient_sounds requires an array of at most eight ids");
+            return;
+        }
+        for (const auto& value : ids) {
+            const auto id = value.is_string() ? value.get<std::string>() : std::string{};
+            if (id.empty() || id.size() > 64 || id.front() < 'a' || id.front() > 'z' ||
+                id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") !=
+                    std::string::npos ||
+                !row.ambient_sounds.insert(id).second) {
+                errors.push_back(scope +
+                                 ".ambient_sounds requires unique ids [a-z][a-z0-9_]{0,63}");
+            }
+        }
+    }
+}
+
 } // namespace
 
 BiomeTable BiomeTable::Load(const std::filesystem::path& table_path,
@@ -301,9 +397,20 @@ BiomeTable BiomeTable::LoadImpl(const std::filesystem::path& table_path,
                             table.m_warnings);
         }
 
+        if (entry.contains("environment")) {
+            ParseEnvironment(
+                entry.at("environment"), biome, table_path, table.m_warnings, table.m_errors);
+        }
         WarnUnknownKeys(entry,
                         "biomes[" + std::to_string(raw_id) + "]",
-                        {"id", "name", "description", "climate", "surface", "vegetation", "reverb"},
+                        {"id",
+                         "name",
+                         "description",
+                         "climate",
+                         "surface",
+                         "vegetation",
+                         "reverb",
+                         "environment"},
                         table_path,
                         table.m_warnings);
 
@@ -318,6 +425,8 @@ BiomeTable BiomeTable::LoadImpl(const std::filesystem::path& table_path,
     }
 
     table.rebuild_index();
+    table.m_has_environment =
+        std::any_of(table.m_biomes.begin(), table.m_biomes.end(), HasEnvironment);
     table.m_content_hash = table.compute_content_hash();
     table.m_ok = true;
     return table;
@@ -418,6 +527,47 @@ BiomeBlend BiomeTable::blend(const BiomeClimateSample& climate) const {
     return result;
 }
 
+const BiomeDefinition* BiomeTable::definition(u8 id) const {
+    const auto index = m_id_to_index[id];
+    return index < m_biomes.size() ? &m_biomes[index] : nullptr;
+}
+
+BiomeAtmosphere BiomeTable::atmosphere(const BiomeBlend& sample) const {
+    const auto* primary = definition(sample.primary);
+    if (!primary)
+        return {};
+    auto result = primary->atmosphere;
+    const auto* neighbor = definition(sample.neighbor);
+    const float t = sample.neighbor_weight;
+    if (!neighbor || t == 0)
+        return result;
+    const auto& other = neighbor->atmosphere;
+    result.wetness_bias = std::lerp(result.wetness_bias, other.wetness_bias, t);
+    result.wind_strength = std::lerp(result.wind_strength, other.wind_strength, t);
+    result.gust_scale = std::lerp(result.gust_scale, other.gust_scale, t);
+    for (std::size_t i = 0; i < result.weather_weights.size(); ++i) {
+        auto& weight = result.weather_weights[i];
+        weight = std::lerp(weight, other.weather_weights[i], t);
+    }
+    result.day_tint = glm::mix(result.day_tint, other.day_tint, t);
+    result.night_tint = glm::mix(result.night_tint, other.night_tint, t);
+    return result;
+}
+
+std::map<std::string, float> BiomeTable::ambient_mix(const BiomeBlend& sample) const {
+    std::map<std::string, float> gains;
+    const auto add = [&](u8 id, float weight) {
+        const auto* row = definition(id);
+        if (row && weight > 0) {
+            for (const auto& sound : row->ambient_sounds)
+                gains[sound] += weight;
+        }
+    };
+    add(sample.primary, 1 - sample.neighbor_weight);
+    add(sample.neighbor, sample.neighbor_weight);
+    return gains;
+}
+
 u8 BiomeTable::surface_biome(const BiomeBlend& sample, int seed, float x, float z) const {
     if (sample.neighbor_weight == 0) {
         return sample.primary;
@@ -495,6 +645,25 @@ u64 BiomeTable::compute_content_hash() const {
         FnvMixValue(hash, biome.palette.filler);
         FnvMixValue(hash, biome.palette.depth);
         FnvMixValue(hash, biome.palette.underwater);
+        // Preserve the legacy byte stream for tables with neutral environments.
+        if (m_has_environment) {
+            const auto& a = biome.atmosphere;
+            FnvMixValue(hash, a.wetness_bias);
+            FnvMixValue(hash, a.wind_strength);
+            FnvMixValue(hash, a.gust_scale);
+            for (const float weight : a.weather_weights)
+                FnvMixValue(hash, weight);
+            for (const auto& tint : {a.day_tint, a.night_tint}) {
+                FnvMixValue(hash, tint.r);
+                FnvMixValue(hash, tint.g);
+                FnvMixValue(hash, tint.b);
+            }
+            FnvMixValue(hash, static_cast<u8>(biome.ambient_sounds.size()));
+            for (const auto& id : biome.ambient_sounds) {
+                FnvMixValue(hash, static_cast<u8>(id.size()));
+                FnvMix(hash, id.data(), id.size());
+            }
+        }
         // Preserve historical bytes without bindings. Include the resolved selection
         // per row so renaming or swapping rows also invalidates cached terrain.
         if (has_cultures()) {

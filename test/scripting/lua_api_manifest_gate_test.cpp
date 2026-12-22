@@ -29,6 +29,22 @@ TEST(LuaApiManifest, DescribesOnlyTheInstalledSamplerAndAlias) {
     }
 }
 
+TEST(LuaApiManifest, PublishesCompleteDeprecationNoticesOnly) {
+    auto manifest = GetLuaApiManifest();
+    ASSERT_FALSE(manifest.entries.empty());
+    EXPECT_EQ(SerializeLuaApiManifestJson(manifest).find("deprecated_since"), std::string::npos);
+    auto& alias = manifest.entries.front();
+    alias.deprecated_since = manifest.manifest_version;
+    EXPECT_FALSE(LuaApiManifestMeetsBaseline(manifest));
+    alias.replacement = "world.sample_energy_field";
+    alias.removal_version = "2.0.0";
+    ASSERT_TRUE(LuaApiManifestMeetsBaseline(manifest));
+    const auto json = SerializeLuaApiManifestJson(manifest);
+    EXPECT_NE(json.find("\"deprecated_since\": \"1.1.0\""), std::string::npos);
+    EXPECT_NE(json.find("\"replacement\": \"world.sample_energy_field\""), std::string::npos);
+    EXPECT_NE(json.find("\"removal_version\": \"2.0.0\""), std::string::npos);
+}
+
 TEST(LuaApiManifest, RejectsMissingDuplicatedUnimplementedAndMalformedEntries) {
     auto manifest = GetLuaApiManifest();
     manifest.entries.pop_back();

@@ -87,6 +87,7 @@ struct GraphicsValues {
     int texture_pool_mib = 0; // Zero follows the startup driver budget.
     bool texture_overlay = false;
     bool mip_debug = false;
+    bool shared_tree_impostors = false;
     bool terrain_near_refinement = false;
 };
 

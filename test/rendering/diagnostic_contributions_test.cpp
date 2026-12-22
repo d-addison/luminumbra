@@ -974,8 +974,8 @@ TEST_F(DiagnosticContributionsGl, FroxelShadowSkipPreservesBoundedInscatterAcros
 TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte) {
     const auto lighting = Source("res/shaders/lighting_pass.frag");
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
-    // Includes studio reflections, smooth subsurface lobes and local snow coverage.
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x2203abaac558c6a7ULL);
+    // Includes studio reflections, smooth subsurface lobes, local snow coverage and storm lighting.
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x47a605b4c7cb8fe1ULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap, specular AA, per-instance variation and story finishes.
@@ -1017,6 +1017,48 @@ TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSampling
 }
 
 template<typename Draw>
+void CheckStormContributions(Shader& shader, bool& point_case, const Draw& draw) {
+    // The fixture has a fixed lunar key and a receiver facing the point source.
+    // Isolate the local contribution by subtracting the identical unlit control.
+    shader.use();
+    shader.setInt("u_strikeLightCount", 1);
+    const auto glint = [&](bool matte) {
+        point_case = false;
+        const auto base = draw(shader, Pass::Specular, GL_COLOR_ATTACHMENT1, matte);
+        point_case = true;
+        const auto flash = draw(shader, Pass::Specular, GL_COLOR_ATTACHMENT1, matte);
+        return flash[0] - base[0];
+    };
+    const float smooth = glint(false);
+    const float matte = glint(true);
+    EXPECT_GT(matte, 0.0f);
+    EXPECT_GT(smooth, matte);
+
+    const auto open = draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1);
+    shader.setInt("u_cloudShadowEnabled", 1);
+    shader.setVec3("u_cloudSunDir", glm::vec3(0, 1, 0));
+    shader.setFloat("u_cloudCoverageAmount", 1.0f);
+    shader.setFloat("u_cloudShadowStrength", 1.0f);
+    float darkest = open[0];
+    for (int step = 0; step < 12; ++step) {
+        shader.setVec2("u_cloudScrollOffset", 600.0f * static_cast<float>(step), 0.0f);
+        const auto covered = draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1);
+        darkest = std::min(darkest, covered[0]);
+        shader.setInt("u_strikeLightCount", 0);
+        EXPECT_EQ(draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1), open);
+        shader.setInt("u_strikeLightCount", 1);
+    }
+    EXPECT_LT(darkest, open[0] - 0.01f);
+    EXPECT_GT(darkest, 0.65f * open[0]);
+    shader.setInt("u_strikeLightCount", 0);
+    shader.setInt("u_cloudShadowEnabled", 0);
+    shader.setVec3("u_cloudSunDir", glm::vec3(0, -1, 0));
+    shader.setFloat("u_cloudCoverageAmount", 0.45f);
+    shader.setFloat("u_cloudShadowStrength", 0.0f);
+    shader.setVec2("u_cloudScrollOffset", 0.0f, 0.0f);
+}
+
+template<typename Draw>
 void CheckLightingContributionTerms(const std::array<GLuint, 9>& textures,
                                     const std::array<std::array<float, 4>, 7>& data,
                                     Shader& normal,
@@ -1054,7 +1096,8 @@ void CheckLightingContributionTerms(const std::array<GLuint, 9>& textures,
     }
     // Incoming light is independent of albedo; the direct BRDF view changes.
     const auto original_sun = draw(diagnostic, Pass::DirectSun, GL_COLOR_ATTACHMENT1);
-    const std::array<float, 4> changed_albedo = {0.8f, 0.1f, 0.7f, 0.4f};
+    // Match the matte control's red channel so only roughness changes its glint.
+    const std::array<float, 4> changed_albedo = {data[6][0], 0.1f, 0.7f, 0.4f};
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, textures[2]);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, changed_albedo.data());
@@ -1104,6 +1147,7 @@ void CheckLightingContributionTerms(const std::array<GLuint, 9>& textures,
         EXPECT_NEAR(point_irradiance[channel], 0.136f + 1.0f / pi, 0.000001f);
         EXPECT_GT(combined_specular[channel], lunar_specular[channel]);
     }
+    CheckStormContributions(diagnostic, point_case, draw);
 }
 
 template<typename Draw>
@@ -1337,8 +1381,11 @@ TEST_F(DiagnosticContributionsGl,
     bool ladder_comparison = false;
     bool point_case = false;
     bool rotated_case = false;
-    const auto draw = [&](Shader& shader, int mode, GLenum attachment) {
+    const auto draw = [&](Shader& shader, int mode, GLenum attachment, bool matte = false) {
         configure(shader);
+        // Unit six has roughness 1 in alpha. The regular material has roughness 0.4.
+        if (matte)
+            shader.setInt("gAlbedoRoughness", 6);
         shader.setInt("u_contributionMode", mode);
         if (rotated_case) {
             glm::mat4 rotation(1);
