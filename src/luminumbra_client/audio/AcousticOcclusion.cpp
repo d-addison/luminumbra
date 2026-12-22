@@ -317,7 +317,7 @@ void AcousticOcclusionSolver::PrepareDiffractionProbes(Common::AudioEventHandle 
         const float jitter_right = (rng.next_unit() * 2.0f - 1.0f) * 0.08f;
         const float jitter_up = (rng.next_unit() * 2.0f - 1.0f) * 0.08f;
         const auto [offset_right, offset_up] = kProbeBaseOffsets[i];
-        trace.probe_waypoints[i] = trace.first_hit_point +
+        trace.probe_waypoints[i] = trace.first_hit_point + trace.first_hit_normal * 0.05f +
                                    right_axis * (offset_right + jitter_right) +
                                    up_axis * (offset_up + jitter_up);
     }

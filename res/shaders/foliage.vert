@@ -49,6 +49,7 @@ uniform vec3  u_cameraPos;
 uniform float u_time;
 uniform float u_prevTime = 0.0;
 uniform mat4  u_prev_view_proj = mat4(0.0);
+uniform mat4  u_unjittered_view_proj = mat4(0.0);
 uniform vec2  u_jitter_ndc = vec2(0.0);
 uniform int   u_swayMotionEnabled = 1;
 uniform float u_swayAmplitude; // global sway strength multiplier
@@ -156,9 +157,14 @@ void main() {
     }
 
     vec4 clip = u_projection * (u_view * vec4(worldPos, 1.0));
-    // Remove subpixel NDC jitter from the current clip position (RH perspective
-    // projection[2].xy += jitter shifts clip.xy/w by -jitter).
-    vs_out.currClip = vec4(clip.xy + u_jitter_ndc * clip.w, clip.zw);
+    // Use the CPU-composed unjittered view-projection matrix when supplied so
+    // stationary blades match u_prev_view_proj bit-for-bit across Halton jitter.
+    bool hasUnjitVp = (u_unjittered_view_proj[2][3] != 0.0) || (u_unjittered_view_proj[3][3] != 0.0);
+    if (hasUnjitVp) {
+        vs_out.currClip = u_unjittered_view_proj * vec4(worldPos, 1.0);
+    } else {
+        vs_out.currClip = vec4(clip.xy + u_jitter_ndc * clip.w, clip.zw);
+    }
     vs_out.prevClip = u_prev_view_proj * vec4(prevWorldPos, 1.0);
 
     vs_out.texCoord = vec2(cornerX * 0.5 + 0.5, cornerY);

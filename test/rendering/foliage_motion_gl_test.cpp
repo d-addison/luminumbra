@@ -769,7 +769,7 @@ TEST(FoliageMotionGl, RhiFoliageDrawRejectsInvalidMotionAttachmentsBeforeBinding
     const auto wrong_format = Rhi::create_color(rig.registry,
                                                 "foliage_bad_format",
                                                 {64, 48},
-                                                Rhi::ColorFormat::RGBA8,
+                                                Rhi::ColorFormat::RGBA16,
                                                 Rhi::Sampling::Nearest,
                                                 "test.bad_format");
     const auto wrong_size = Rhi::create_color(rig.registry,

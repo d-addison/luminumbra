@@ -190,7 +190,8 @@ void RegisterComparisonSources(AcousticOcclusionSolver& solver) {
     solver.UpsertSource(ComparisonHandles::kTwoStone, {12.0f, 1.5f, 0.0f});
 }
 
-bool SatisfiesMonotoneAndMaterialOrder(const AcousticOcclusionSolver& solver) {
+::testing::AssertionResult
+SatisfiesMonotoneAndMaterialOrder(const AcousticOcclusionSolver& solver) {
     const auto open = solver.GetSourceState(ComparisonHandles::kOpen);
     const auto cloth = solver.GetSourceState(ComparisonHandles::kOneCloth);
     const auto wood1 = solver.GetSourceState(ComparisonHandles::kOneWood);
@@ -198,7 +199,7 @@ bool SatisfiesMonotoneAndMaterialOrder(const AcousticOcclusionSolver& solver) {
     const auto stone1 = solver.GetSourceState(ComparisonHandles::kOneStone);
     const auto stone2 = solver.GetSourceState(ComparisonHandles::kTwoStone);
     if (!open || !cloth || !wood1 || !wood2 || !stone1 || !stone2) {
-        return false;
+        return ::testing::AssertionFailure() << "missing source state";
     }
     const bool level_ordered =
         open->level_gain > cloth->level_gain && cloth->level_gain > wood1->level_gain &&
@@ -212,7 +213,19 @@ bool SatisfiesMonotoneAndMaterialOrder(const AcousticOcclusionSolver& solver) {
         open->occlusion < cloth->occlusion && cloth->occlusion < wood1->occlusion &&
         wood1->occlusion < stone1->occlusion && stone1->occlusion < stone2->occlusion &&
         wood1->occlusion < wood2->occlusion;
-    return level_ordered && lpf_ordered && occ_ordered;
+    if (level_ordered && lpf_ordered && occ_ordered) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "level_ordered=" << level_ordered << " lpf_ordered=" << lpf_ordered
+           << " occ_ordered=" << occ_ordered << " open=(" << open->level_gain << ","
+           << open->low_pass_hz << "," << open->occlusion << ") cloth=(" << cloth->level_gain << ","
+           << cloth->low_pass_hz << "," << cloth->occlusion << ") wood1=(" << wood1->level_gain
+           << "," << wood1->low_pass_hz << "," << wood1->occlusion << ") wood2=("
+           << wood2->level_gain << "," << wood2->low_pass_hz << "," << wood2->occlusion
+           << ") stone1=(" << stone1->level_gain << "," << stone1->low_pass_hz << ","
+           << stone1->occlusion << ") stone2=(" << stone2->level_gain << "," << stone2->low_pass_hz
+           << "," << stone2->occlusion << ")";
 }
 
 std::shared_ptr<Chunk> MakeFlatFloorChunk(const IVec3& coords, float floor_y) {

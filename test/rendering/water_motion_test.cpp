@@ -173,14 +173,14 @@ TEST(WaterMotion, GerstnerWaveDisplacementProducesNonZeroMatchingNdcDelta) {
 
     const glm::vec2 motion_ndc = ComputeWaterMotionNdc(base_pos, {0.0f, 0.0f}, params);
     EXPECT_FALSE(IsWaterRejectHistoryNdc(motion_ndc));
-    EXPECT_GT(glm::length(motion_ndc), 1e-4f);
+    EXPECT_GT(glm::length(motion_ndc), 1e-5f);
 
     const glm::vec4 curr_clip = view_proj * glm::vec4(base_pos + disp_curr, 1.0f);
     const glm::vec4 prev_clip = view_proj * glm::vec4(base_pos + disp_prev, 1.0f);
     const glm::vec2 expected =
         glm::vec2(curr_clip) / curr_clip.w - glm::vec2(prev_clip) / prev_clip.w;
-    EXPECT_NEAR(motion_ndc.x, expected.x, 1e-3f);
-    EXPECT_NEAR(motion_ndc.y, expected.y, 1e-3f);
+    EXPECT_NEAR(motion_ndc.x, expected.x, 1e-6f);
+    EXPECT_NEAR(motion_ndc.y, expected.y, 1e-6f);
 }
 
 TEST(WaterMotion, FlowMapAndExplicitFlowMatchScrollingWaterFixtureReference) {

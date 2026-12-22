@@ -117,7 +117,9 @@ public:
     void setMat4(std::string_view name, const glm::mat4& mat) const;
 
 private:
-    Shader(const char* vertexPath,
+    struct GeometryTag {};
+    Shader(GeometryTag,
+           const char* vertexPath,
            const char* geometryPath,
            const char* fragmentPath,
            std::vector<std::string> defines);

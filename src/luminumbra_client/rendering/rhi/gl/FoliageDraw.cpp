@@ -78,6 +78,7 @@ struct Bindings {
         int time = -1;
         int prev_time = -1;
         int prev_view_proj = -1;
+        int unjittered_view_proj = -1;
         int jitter_ndc = -1;
         int sway_motion_enabled = -1;
         int season_phase = -1;
@@ -128,6 +129,7 @@ struct Bindings {
             .time = glGetUniformLocation(program, "u_time"),
             .prev_time = glGetUniformLocation(program, "u_prevTime"),
             .prev_view_proj = glGetUniformLocation(program, "u_prev_view_proj"),
+            .unjittered_view_proj = glGetUniformLocation(program, "u_unjittered_view_proj"),
             .jitter_ndc = glGetUniformLocation(program, "u_jitter_ndc"),
             .sway_motion_enabled = glGetUniformLocation(program, "u_swayMotionEnabled"),
             .season_phase = glGetUniformLocation(program, "u_seasonPhase"),
@@ -174,6 +176,12 @@ struct Bindings {
         glUniform1f(m_draw_uniforms.prev_time, draw.prev_time);
         glUniformMatrix4fv(
             m_draw_uniforms.prev_view_proj, 1, GL_FALSE, glm::value_ptr(draw.prev_view_proj));
+        glm::mat4 unjit_proj = draw.projection;
+        unjit_proj[2][0] -= draw.jitter_ndc.x;
+        unjit_proj[2][1] -= draw.jitter_ndc.y;
+        const glm::mat4 unjit_vp = unjit_proj * draw.view;
+        glUniformMatrix4fv(
+            m_draw_uniforms.unjittered_view_proj, 1, GL_FALSE, glm::value_ptr(unjit_vp));
         glUniform2fv(m_draw_uniforms.jitter_ndc, 1, glm::value_ptr(draw.jitter_ndc));
         glUniform1i(m_draw_uniforms.sway_motion_enabled, draw.sway_motion_enabled ? 1 : 0);
         glUniform1f(m_draw_uniforms.season_phase, draw.season_phase);

@@ -148,7 +148,8 @@ Shader::Shader(const char* vertexPath,
     }
 }
 
-Shader::Shader(const char* vertexPath,
+Shader::Shader(GeometryTag,
+               const char* vertexPath,
                const char* geometryPath,
                const char* fragmentPath,
                std::vector<std::string> defines)
@@ -170,7 +171,7 @@ std::unique_ptr<Shader> Shader::WithGeometry(const char* vertexPath,
                                              const char* fragmentPath,
                                              std::vector<std::string> defines) {
     return std::unique_ptr<Shader>(
-        new Shader(vertexPath, geometryPath, fragmentPath, std::move(defines)));
+        new Shader(GeometryTag{}, vertexPath, geometryPath, fragmentPath, std::move(defines)));
 }
 
 Shader::~Shader() = default;
