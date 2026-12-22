@@ -9,13 +9,18 @@ import hmac
 import io
 import json
 import os
+from pathlib import Path
 import queue
 import struct
 import subprocess
+import sys
 import threading
 import time
 
 import protocol as wire
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/ci'))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 CASES = (
@@ -165,7 +170,7 @@ class Session:
         self.process.stdin.close()
         wire.require(self.process.wait(timeout=65) == code and not self.expired.is_set(),
                      'Expected native host exit code without timeout')
-        self.reader.join(timeout=5)
+        self.reader.join(timeout=HANG_GUARD_SECONDS)
         wire.require(not self.reader.is_alive() and self.eof and not self.read_errors,
                      'Native host response stream ends cleanly')
         wire.require(self.responses.empty(), 'No frame accepted after the invalid request or stop')
@@ -176,10 +181,10 @@ class Session:
         if self.process:
             if self.process.poll() is None:
                 self.process.kill()
-            self.process.wait(timeout=5)
+            self.process.wait(timeout=HANG_GUARD_SECONDS)
             for worker in (self.reader, self.writer):
                 if worker and worker.ident is not None:
-                    worker.join(timeout=2)
+                    worker.join(timeout=HANG_GUARD_SECONDS)
             self.process.stdin.close()
             self.process.stdout.close()
         if self.log:

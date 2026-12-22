@@ -1033,7 +1033,8 @@ class CTestShardTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, "-I", "-B", str(Path(__file__).with_name("ctest_shards.py")), "plan",
                  "--directory", str(self.root), "--profile", "asan", "--shard", str(shard),
-                 "--timings", str(timing_path)], capture_output=True, text=True, timeout=60)
+                 "--timings", str(timing_path)],
+                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             outputs[shard] = result.stdout
             manifest = shards.read_json(self.root / "ctest.partition.json")
@@ -1046,7 +1047,7 @@ class CTestShardTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(Path(__file__).with_name("ctest_shards.py")), "plan",
              "--directory", str(self.root / "gcc"), "--profile", "gcc", "--shard", "1"],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
         self.assertEqual((result.returncode, result.stdout), (0, ""))
         self.assertTrue(gcc["partitions"])
 
