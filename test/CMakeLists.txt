@@ -952,6 +952,7 @@ luminumbra_configure_first_party_target(rendering_defaults_test)
 
 # Render-owned history and reconstruction contracts need no client or graphics device.
 add_executable(motion_history_test
+    support/AllocationScope.cpp
     rendering/render_history_test.cpp
     rendering/motion_vectors_test.cpp
     rendering/motion_fixtures_test.cpp
@@ -960,8 +961,10 @@ add_executable(motion_history_test
     ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
 target_include_directories(motion_history_test PRIVATE ../src)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
+target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(motion_history_test)
+add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
 add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_motion_thresholds.py")
 
@@ -1452,6 +1455,7 @@ endif()
 # default-OFF, so a headless flip is vacuous — this is the non-vacuous proof).
 add_executable(pass_context_test
     rendering/pass_context_test.cpp
+    rendering/draw_history_test.cpp
     rendering/rhi_fullscreen_test.cpp
     rendering/rhi_compute_test.cpp
     rendering/rhi_draw_test.cpp
@@ -2602,10 +2606,14 @@ add_custom_command(
     DEPENDS "${fracture_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
             "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
     VERBATIM)
-add_executable(destruction_test
-    destruction/destruction_test.cpp
+add_custom_target(fracture_fixture DEPENDS
     "${fracture_fixture_dir}/synthetic_wall.glb" "${fracture_fixture_dir}/synthetic_wall.fracture.json")
+add_dependencies(world_content_kit_test fracture_fixture)
+target_compile_definitions(world_content_kit_test PRIVATE FRACTURE_FIXTURE_DIR="${fracture_fixture_dir}")
+add_executable(destruction_test destruction/destruction_test.cpp)
+add_dependencies(destruction_test fracture_fixture)
 target_compile_definitions(destruction_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
     FRACTURE_FIXTURE_DIR="${fracture_fixture_dir}")
 target_include_directories(destruction_test PRIVATE
 ../src

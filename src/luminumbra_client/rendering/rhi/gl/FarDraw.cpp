@@ -776,9 +776,9 @@ FarRegionPass::~FarRegionPass() {
     set_uniform(program_, "u_farPreviewInnerRadius", 0.0f);
 }
 
-void FarRegionPass::draw(const FarRegionMesh& mesh, u32 count, ParameterWriter identity) const {
+void FarRegionPass::draw(const FarRegionMesh& mesh, u32 count, FarRegionDraw command) const {
     bind_far_region(mesh);
-    identity(program_);
+    command.identity(program_);
     AttributedGl::Submit(glDrawElements,
                          GLenum{GL_TRIANGLES},
                          static_cast<GLsizei>(count),

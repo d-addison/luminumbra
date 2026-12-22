@@ -114,12 +114,6 @@ constexpr size_t kMaxFreeChunkRenderSlots = 2048;
 constexpr size_t kMaxFreeWaterRenderSlots = 1024;
 constexpr int kTerrainFallbackTileSize = 32;
 
-// Match startup's pixel rounding on every resize path. Promoting only the
-// runtime product to double can move a half pixel just below the tie.
-u32 scaled_extent(u32 extent, float scale) {
-    return static_cast<u32>(std::llround(static_cast<float>(extent) * scale));
-}
-
 void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {
     shadow_map.cascade_splits.resize(ShadowMap::CASCADE_COUNT + 1);
     shadow_map.cascade_splits[0] = 0.1f;
@@ -454,8 +448,8 @@ bool RenderPipeline::startup(u32 screen_width,
         if (Core::ParseNumber(*value, scale) && scale > 0.0f)
             m_render_scale = std::clamp(scale, 0.5f, 1.0f);
     }
-    m_internal_width = scaled_extent(m_screen_width, m_render_scale);
-    m_internal_height = scaled_extent(m_screen_height, m_render_scale);
+    m_internal_width = HistoryRenderExtent(m_screen_width, m_render_scale);
+    m_internal_height = HistoryRenderExtent(m_screen_height, m_render_scale);
     // log the resolved scale so the active render resolution is observable (which of
     // resolved graphics / LUMIN_RENDER_SCALE won, and the internal extent the scene renders at).
     LUMINUMBRA_CORE_INFO(" render_scale {} -> internal {}x{} (output {}x{})",
@@ -572,6 +566,11 @@ bool RenderPipeline::startup(u32 screen_width,
 
         m_gbuffer_pass->init_instanced_static_mesh(m_root_path);
         m_gbuffer_pass->init_skinned_mesh(m_root_path);
+        if (!m_render_registry.reserve_palette_history(m_palette_history_cap)) {
+            LUMINUMBRA_CORE_ERROR("Could not reserve skinned palette history");
+            cleanup_gpu_resources();
+            return false;
+        }
 
         refresh_render_pass_metadata();
         m_started = true;
@@ -2231,6 +2230,9 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.buffers += m_skybox_pass->mesh().vertices ? 1u : 0u;
     stats.buffers += count(m_gbuffer_pass->instance_matrix_vbo());
     stats.buffers += count(m_gbuffer_pass->joint_palette_ssbo());
+    const auto history = history_storage();
+    stats.buffers += history.palette_bytes != 0 ? 1u : 0u;
+    stats.textures += static_cast<std::size_t>(history.targets);
     stats.vertex_arrays += count(m_screen_quad_vao);
     stats.vertex_arrays += m_skybox_pass->mesh().geometry ? 1u : 0u;
     //  particle pass VAO + persistent-mapped instance ring buffers.
@@ -4855,10 +4857,20 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     if (m_debug_view_pass && DebugViewPass::controls().enabled) {
         m_debug_view_pass->invalidate();
     }
+    const auto width = HistoryRenderExtent(new_width, m_render_scale);
+    const auto height = HistoryRenderExtent(new_height, m_render_scale);
+    auto& gbuffer = m_gbuffer_pass->gbuffer();
+    if (auto* capture = GBufferDiagnosticCapture::Current())
+        capture->before_destroy(gbuffer);
+    if (!Rhi::resize_gbuffer(gbuffer, m_render_registry, {width, height})) {
+        LUMINUMBRA_CORE_ERROR("Could not resize G-buffer");
+        return;
+    }
+    m_render_registry.clear_palette_history();
     m_screen_width = new_width;
     m_screen_height = new_height;
-    m_internal_width = scaled_extent(m_screen_width, m_render_scale);
-    m_internal_height = scaled_extent(m_screen_height, m_render_scale);
+    m_internal_width = width;
+    m_internal_height = height;
     // Reallocate the screen-sized targets, preserving formats (each init_*
     // rebuilds with the same internal formats it used at startup). The shadow
     // map is a fixed-resolution cascade array and the water caustics texture is
@@ -4871,15 +4883,10 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     m_glass_oit_pass->destroy_targets();
     m_lighting_pass->destroy_lighting_fbo(m_render_registry);
     m_lighting_pass->init_lighting_fbo(m_render_registry, m_internal_width, m_internal_height);
-    m_gbuffer_pass->destroy_gbuffer(m_render_registry);
-    m_gbuffer_pass->init_gbuffer(m_render_registry, m_internal_width, m_internal_height);
     m_ssao_pass->destroy_ssao(m_render_registry);
     m_ssao_pass->init_ssao(m_render_registry, m_internal_width, m_internal_height);
-    m_taau_pass->destroy(m_render_registry);
-    m_taau_pass->init(m_render_registry,
-                      new_width,
-                      new_height); // OUTPUT res: TAAU history invalidated on resize, stays output
-    init_halfres_cloud();          // re-size the reduced-res sky-dome target (no-op at quality 0)
+    m_taau_pass->resize(m_render_registry, new_width, new_height);
+    init_halfres_cloud();
     ++m_resize_generation;
     LUMINUMBRA_CORE_INFO("RenderPipeline resized targets to {}x{} (resize generation {})",
                          new_width,
@@ -4918,8 +4925,8 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_screen_width == 0 || m_screen_height == 0 || m_screen_width > max_extent ||
                 m_screen_height > max_extent)
                 return false;
-            const auto width = scaled_extent(m_screen_width, clamped);
-            const auto height = scaled_extent(m_screen_height, clamped);
+            const auto width = HistoryRenderExtent(m_screen_width, clamped);
+            const auto height = HistoryRenderExtent(m_screen_height, clamped);
             const u32 half_width = std::max(1u, width / 2u);
             const u32 half_height = std::max(1u, height / 2u);
             using Extent = RenderResourceRegistry::TargetExtent;
@@ -4962,29 +4969,7 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             }
             // Publish cached handles before any pass can run. Noise/kernel and shaders
             // are independent of the extent and retain their exact previous contents.
-            gbuffer.target = m_render_registry.fbo("gbuffer_fbo");
-            gbuffer.images = {m_render_registry.texture("gbuffer_position"),
-                              m_render_registry.texture("gbuffer_normal"),
-                              m_render_registry.texture("gbuffer_albedo"),
-                              m_render_registry.texture("gbuffer_material"),
-                              m_render_registry.texture("gbuffer_motion"),
-                              m_render_registry.texture("gbuffer_depth"),
-                              gbuffer.authored_texture
-                                  ? m_render_registry.texture("gbuffer_authored")
-                                  : Rhi::TextureHandle{}};
-            gbuffer.fbo_id = GlResources::target_name(m_render_registry, "gbuffer_fbo");
-            gbuffer.position_texture =
-                GlResources::texture_name(m_render_registry, "gbuffer_position");
-            gbuffer.normal_texture = GlResources::texture_name(m_render_registry, "gbuffer_normal");
-            gbuffer.albedo_texture = GlResources::texture_name(m_render_registry, "gbuffer_albedo");
-            gbuffer.material_texture =
-                GlResources::texture_name(m_render_registry, "gbuffer_material");
-            gbuffer.motion_vector_texture =
-                GlResources::texture_name(m_render_registry, "gbuffer_motion");
-            gbuffer.depth_texture = GlResources::texture_name(m_render_registry, "gbuffer_depth");
-            if (gbuffer.authored_texture)
-                gbuffer.authored_texture =
-                    GlResources::texture_name(m_render_registry, "gbuffer_authored");
+            Rhi::refresh_gbuffer(gbuffer, m_render_registry);
             auto& lighting = m_lighting_pass->lighting_fbo();
             lighting.fbo_id = GlResources::target_name(m_render_registry, "lighting_fbo");
             lighting.color_texture = GlResources::texture_name(m_render_registry, "lighting_color");
@@ -5014,6 +4999,7 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_debug_view_pass && DebugViewPass::controls().enabled) {
                 m_debug_view_pass->invalidate();
             }
+            m_render_registry.clear_palette_history();
             m_taau_pass->invalidate_history();
             ++m_resize_generation;
             LUMINUMBRA_CORE_INFO("RenderPipeline render_scale -> {} (internal {}x{})",
@@ -5461,7 +5447,7 @@ RenderContext RenderPipeline::make_taau_context() {
         adopt_texture(GlResources::texture_name(m_render_registry, "lighting_color"));
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     ctx.motion_vectors = GlResources::legacy_texture(
-        m_render_registry, "motion_vectors", m_gbuffer_pass->gbuffer().motion_vector_texture);
+        m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
     ctx.gbuffer_depth = GlResources::legacy_texture(
         m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     return ctx;

@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "e4b2b54acb41138a039f8975881b33c89483e4b3ac9aaf3fe282f841d07a9486", "reason": "Integration batch (#2582, #2447, #2450) touches shared rendering and session headers (626 dependent compiler-unit pairs); full strict diagnostics run across the 30 CI shards."}

@@ -102,9 +102,10 @@ luminumbra_pin_fp_determinism(lod_deviation)
 
 add_library(kit_lod STATIC kit/KitLod.cpp kit/KitLodManifest.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_client/app/WorldContentKit.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/destruction/FractureSet.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/authoring/VariationSet.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp")
-target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
+target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src/luminumbra_common" "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
 target_link_libraries(kit_lod PRIVATE lod_deviation glm meshoptimizer nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(kit_lod)
 luminumbra_pin_fp_determinism(kit_lod)
@@ -2669,12 +2670,13 @@ endif()
 if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
     add_executable(kit_loader kit/main.cpp kit/KitLoader.cpp kit/Piece.cpp
         ../src/luminumbra_client/app/WorldContentKit.cpp
+        ../src/luminumbra_common/destruction/FractureSet.cpp
         ../src/luminumbra_common/authoring/VariationSet.cpp
         morph_asset_processor.cpp
         ../src/luminumbra_common/animation/MorphMesh.cpp
         ../src/luminumbra_common/core/FilesystemPath.cpp
         ../src/luminumbra_common/authoring/PrefabDigest.cpp)
-    target_include_directories(kit_loader PRIVATE ../src ../include)
+    target_include_directories(kit_loader PRIVATE ../src ../src/luminumbra_common ../include)
     target_include_directories(kit_loader SYSTEM PRIVATE ../vendor/cgltf)
     target_link_libraries(kit_loader PRIVATE nlohmann_json kit_mesh_codec)
     luminumbra_configure_first_party_target(kit_loader)

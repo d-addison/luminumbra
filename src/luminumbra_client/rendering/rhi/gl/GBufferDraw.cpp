@@ -224,6 +224,8 @@ void create_gbuffer(GBuffer& gbuffer,
         desc.type = image.type;
         desc.min_filter = desc.mag_filter = GL_NEAREST;
         desc.debug_label = image.label;
+        if (image.alias == &GBuffer::motion_vector_texture)
+            desc.lifetime = ResourceLifetime::History;
         if (image.point == GL_DEPTH_ATTACHMENT) {
             desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_BORDER;
             desc.has_border_color = true; // cleared sky depth, zero border
@@ -245,6 +247,31 @@ void create_gbuffer(GBuffer& gbuffer,
         return;
     }
     gbuffer = pending;
+}
+
+void refresh_gbuffer(GBuffer& gbuffer, RenderResourceRegistry& registry) {
+    gbuffer.target = registry.fbo("gbuffer_fbo");
+    gbuffer.fbo_id = Resources::name(registry, gbuffer.target);
+    for (std::size_t i = 0; i < attachments.size(); ++i) {
+        const auto& image = attachments[i];
+        if (!registry.owns_texture(image.key))
+            continue;
+        gbuffer.images[i] = registry.texture(image.key);
+        publish_texture(registry, gbuffer.images[i], gbuffer.*image.alias);
+    }
+}
+
+bool resize_gbuffer(GBuffer& gbuffer, RenderResourceRegistry& registry, Extent extent) {
+    if (gbuffer.owner != &registry || !registry.valid(gbuffer.target))
+        return false;
+    std::array<RenderResourceRegistry::TargetExtent, attachments.size()> extents{};
+    const auto count = gbuffer.authored_texture ? attachments.size() : attachments.size() - 1;
+    for (std::size_t i = 0; i < count; ++i)
+        extents[i] = {attachments[i].key, extent.width, extent.height};
+    if (!registry.replace_targets(std::span(extents).first(count)))
+        return false;
+    refresh_gbuffer(gbuffer, registry);
+    return true;
 }
 
 void destroy_gbuffer(GBuffer& gbuffer, RenderResourceRegistry& registry) {

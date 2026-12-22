@@ -500,8 +500,8 @@ public:
     void set_snow_cover(float cover01) {
         m_snowCover = std::clamp(cover01, 0.0f, 1.0f);
     }
-    // Reallocates ALL screen-sized render targets (G-buffer, SSAO, lighting/post
-    // chain) to the new framebuffer size, preserving formats; the far-LOD path
+    // Resize scene and output targets, retaining the motion and history names
+    // and preserving formats. The far-LOD path
     // and passes consume the new sizes through the shared state. A no-op when the
     // size is unchanged or degenerate (0). Each real reallocation bumps
     // resize_generation so callers (the WindowModeStress gate) can assert
@@ -604,6 +604,16 @@ public:
     void set_taau_enabled(bool e);
     bool taau_enabled() const {
         return m_taau_enabled;
+    }
+    // Opt in before startup. The camera-only skinned shader needs no retained poses.
+    bool set_palette_history_cap(u32 cap) {
+        if (m_started)
+            return false;
+        m_palette_history_cap = cap;
+        return true;
+    }
+    HistoryStorage history_storage() const {
+        return m_render_registry.history_storage();
     }
     bool taau_history_valid() const; // render.taau (client wires from SystemConfig)
     //  route sky-view LUT (init + refresh) through GPU compute. render.sky_lut_gpu, enabled by
@@ -1626,6 +1636,7 @@ private:
     // graphics configures the scale; at 1.0 m_internal_* == m_screen_*.
     bool resize_graphics_targets(float scale, u32 shadow_resolution);
     float m_render_scale = 1.0f;
+    u32 m_palette_history_cap = 0;
     LodPolicy m_lod_policy{};
     luminumbra::core::UiBlurQuality m_ui_blur = luminumbra::core::UiBlurQuality::Full;
     u32 m_internal_width = 0;

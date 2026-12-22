@@ -49,6 +49,8 @@ private:
 };
 
 struct ParticleDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Particles;
+
     const RenderResourceRegistry& resources;
     TargetHandle target;
     Extent extent;

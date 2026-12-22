@@ -6316,4 +6316,231 @@ TEST(PassContext, ReloadReportAndHealthShowLayoutRejectedShaders) {
     EXPECT_TRUE(rejected_health("glass_oit").empty());
 }
 
+struct HistoryStorageExtent {
+    Luminumbra::u32 width, height;
+    float scale;
+    Luminumbra::u32 render_width, render_height, redefinitions;
+};
+
+std::array<GLuint, 4> HistoryResourceIds(const Luminumbra::Rendering::RenderPipeline& pipeline) {
+    std::array<GLuint, 4> ids{};
+    for (const auto& record : pipeline.allocation_ledger()) {
+        if (record.name == "gbuffer_motion") {
+            ids[0] = record.gl_id;
+        } else if (record.name == "taau_history_0") {
+            ids[1] = record.gl_id;
+        } else if (record.name == "taau_history_1") {
+            ids[2] = record.gl_id;
+        } else if (record.name == "palette_history") {
+            ids[3] = record.gl_id;
+        }
+    }
+    return ids;
+}
+
+void VerifyHistoryStorageExtent(Luminumbra::Rendering::RenderPipeline& pipeline,
+                                entt::registry& entities,
+                                Luminumbra::Systems::SHIELD_WorldSystem& world,
+                                Luminumbra::Rendering::Camera& camera,
+                                const std::array<GLuint, 4>& original,
+                                Luminumbra::u32 cap,
+                                const HistoryStorageExtent& size) {
+    using namespace Luminumbra::Rendering;
+    SCOPED_TRACE(size.width);
+    SCOPED_TRACE(size.scale);
+    const auto before = pipeline.history_storage();
+    const auto previous_motion = pipeline.gbuffer().images[4];
+    const auto generation = pipeline.resize_generation();
+    pipeline.on_resize(size.width, size.height);
+    pipeline.set_render_scale(size.scale);
+    ASSERT_EQ(pipeline.internal_width(), size.render_width);
+    ASSERT_EQ(pipeline.internal_height(), size.render_height);
+    ASSERT_FALSE(pipeline.taau_history_valid());
+    ASSERT_EQ(HistoryResourceIds(pipeline), original);
+    if (generation != pipeline.resize_generation()) {
+        EXPECT_FALSE(pipeline.gbuffer().owner->valid(previous_motion));
+    }
+    const auto bound = HistoryStorageBound(size.width, size.height, size.scale, cap);
+    ASSERT_TRUE(bound);
+    if (!bound) {
+        return;
+    }
+    const auto live = pipeline.history_storage();
+    EXPECT_EQ(live.targets, 3u);
+    EXPECT_EQ(live.allocations, before.allocations + size.redefinitions);
+    EXPECT_EQ(live.texture_bytes, bound->texture_bytes);
+    EXPECT_EQ(live.palette_bytes, bound->palette_bytes);
+    EXPECT_TRUE(live.within(*bound));
+    for (auto image : {original[0], original[1], original[2]}) {
+        const bool motion = image == original[0];
+        GLint width = 0, height = 0, format = 0;
+        glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
+        glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_HEIGHT, &height);
+        glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+        EXPECT_EQ(width, static_cast<GLint>(motion ? size.render_width : size.width));
+        EXPECT_EQ(height, static_cast<GLint>(motion ? size.render_height : size.height));
+        EXPECT_EQ(format, motion ? GL_RG16F : GL_RGBA16F);
+    }
+    if (cap) {
+        GLint64 bytes = 0;
+        glGetNamedBufferParameteri64v(original[3], GL_BUFFER_SIZE, &bytes);
+        EXPECT_EQ(bytes, static_cast<GLint64>(cap * 16384u));
+    }
+    for (int frame = 0; frame < 4; ++frame) {
+        pipeline.on_resize(size.width, size.height);
+        pipeline.set_render_scale(size.scale);
+        const auto jitter = pipeline.taau_jitter_ndc();
+        pipeline.render_frame(entities, world, camera, 1.0f / 30.0f);
+        ASSERT_TRUE(pipeline.taau_history_valid());
+        EXPECT_NE(pipeline.taau_jitter_ndc(), jitter);
+        EXPECT_EQ(pipeline.history_storage(), live);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+}
 } // namespace
+
+TEST(HistoryStorageGl, PipelineReusesTargetsAndStaysFlatAcrossResolvedFrames) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+    ScopedEnv pinned_scale("LUMIN_RENDER_SCALE", "1.0");
+    Systems::TerrainGenParams params;
+    params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    entt::registry entities;
+    Camera camera({8, 80, 8}, {0, 1, 0}, -90, 0);
+
+    constexpr auto sizes = std::to_array<HistoryStorageExtent>({
+        {64, 48, 1.0f, 64, 48, 0},
+        {64, 48, 0.5f, 32, 24, 1},
+        {64, 48, 0.501f, 32, 24, 0},
+        {65, 49, 0.501f, 33, 25, 3},
+        {65, 49, 0.75f, 49, 37, 1},
+        {80, 60, 0.75f, 60, 45, 3},
+        {64, 48, 1.0f, 64, 48, 4},
+    });
+    for (const auto cap : {0u, 3u}) {
+        SCOPED_TRACE(cap);
+        RenderPipeline pipeline;
+        pipeline.enable_static_model_content(false);
+        ASSERT_TRUE(pipeline.set_palette_history_cap(cap));
+        ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
+        EXPECT_FALSE(pipeline.set_palette_history_cap(cap + 1));
+        pipeline.set_far_lod_enabled(false);
+        pipeline.set_taau_enabled(true);
+        const auto original = HistoryResourceIds(pipeline);
+        ASSERT_NE(original[0], 0u);
+        ASSERT_NE(original[1], 0u);
+        ASSERT_NE(original[2], 0u);
+        ASSERT_NE(original[1], original[2]);
+        ASSERT_EQ(original[3] != 0, cap != 0);
+        EXPECT_EQ(pipeline.history_storage().allocations, cap ? 4u : 3u);
+        for (const auto& size : sizes) {
+            VerifyHistoryStorageExtent(pipeline, entities, world, camera, original, cap, size);
+        }
+        pipeline.shutdown();
+        EXPECT_EQ(pipeline.history_storage().targets, 0u);
+        EXPECT_EQ(pipeline.history_storage().texture_bytes, 0u);
+        EXPECT_EQ(pipeline.history_storage().palette_bytes, 0u);
+    }
+}
+
+TEST(HistoryStorageGl, PaletteWritesStopAtCapAndTransientAllocationsRemainObservable) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry registry;
+    ASSERT_TRUE(registry.reserve_palette_history(2));
+    const auto ledger = registry.allocation_ledger();
+    ASSERT_EQ(ledger.size(), 1u);
+    const auto buffer = ledger.front().gl_id;
+    ASSERT_TRUE(glIsBuffer(buffer));
+    TextureDesc image;
+    image.width = 8;
+    image.height = 6;
+    image.lifetime = ResourceLifetime::History;
+    image.internal_format = GL_RGBA16F;
+    image.format = GL_RGBA;
+    image.type = GL_FLOAT;
+    ASSERT_TRUE(registry.create_texture("first", image));
+    ASSERT_TRUE(registry.create_texture("second", image));
+    image.internal_format = GL_RG16F;
+    image.format = GL_RG;
+    ASSERT_TRUE(registry.create_texture("velocity", image));
+    const auto bound = HistoryStorageBound(8, 6, 1.0f, 2);
+    ASSERT_TRUE(bound);
+    if (!bound) {
+        return;
+    }
+    const auto baseline = registry.history_storage();
+    ASSERT_EQ(baseline.allocations, 4u);
+    ASSERT_TRUE(baseline.within(*bound));
+    ASSERT_EQ(registry.allocated_bytes(), bound->bytes());
+    std::array<float, 256 * 16> pose{};
+    for (unsigned frame = 1; frame <= 8; ++frame) {
+        registry.clear_palette_history();
+        ASSERT_TRUE(registry.reserve_palette_history(2));
+        EXPECT_FALSE(registry.reserve_palette_history(3));
+        pose.back() = static_cast<float>(frame);
+        ASSERT_TRUE(registry.store_palette(12, pose));
+        pose.back() += 10;
+        ASSERT_TRUE(registry.store_palette(13, pose));
+        EXPECT_FALSE(registry.store_palette(14, pose));
+        ASSERT_EQ(registry.palette_slots().size(), 2u);
+        EXPECT_EQ(registry.palette_slots().back().entity, 13u);
+        EXPECT_EQ(registry.history_storage(), baseline);
+    }
+    float last = 0;
+    glGetNamedBufferSubData(buffer, 16384 - 4, sizeof(last), &last);
+    EXPECT_EQ(last, 8.0f);
+    glGetNamedBufferSubData(buffer, 32768 - 4, sizeof(last), &last);
+    EXPECT_EQ(last, 18.0f);
+
+    // Inject a real extra allocation, then free it before the frame-end sample.
+    ASSERT_TRUE(registry.create_texture("unexpected", image));
+    EXPECT_FALSE(registry.history_storage().within(*bound));
+    EXPECT_GT(registry.history_storage().texture_bytes, bound->texture_bytes);
+    registry.destroy_owned("unexpected");
+    const auto after = registry.history_storage();
+    EXPECT_EQ(after.texture_bytes, baseline.texture_bytes);
+    EXPECT_TRUE(after.within(*bound));
+    EXPECT_NE(after, baseline);
+    EXPECT_EQ(after.allocations, baseline.allocations + 1);
+    ASSERT_TRUE(registry.resize_texture("velocity", image.width, image.height));
+    EXPECT_EQ(registry.history_storage().allocations, after.allocations + 1);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(HistoryStorageGl, IncompleteResizeLeavesTheOriginalMotionAttachmentLive) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry registry;
+    GBuffer gbuffer;
+    Rhi::create_gbuffer(gbuffer, registry, {16, 12}, false);
+    ASSERT_TRUE(registry.valid(gbuffer.target));
+    const auto original = registry.history_storage();
+    ASSERT_EQ(original.texture_bytes, 16u * 12u * 4u);
+    const auto incomplete = std::to_array<RenderResourceRegistry::TargetExtent>({
+        {"gbuffer_motion", 8, 6},
+        {"gbuffer_position", 8, 6},
+    });
+    EXPECT_FALSE(registry.replace_targets(incomplete));
+    EXPECT_EQ(registry.history_storage(), original);
+    EXPECT_TRUE(registry.valid(gbuffer.target));
+    EXPECT_TRUE(registry.valid(gbuffer.images[4]));
+    GLint width = 0;
+    glGetTextureLevelParameteriv(gbuffer.motion_vector_texture, 0, GL_TEXTURE_WIDTH, &width);
+    EXPECT_EQ(width, 16);
+
+    auto stale = gbuffer;
+    ASSERT_TRUE(Rhi::resize_gbuffer(gbuffer, registry, {16, 12}));
+    Rhi::destroy_gbuffer(stale, registry);
+    EXPECT_TRUE(registry.valid(gbuffer.target));
+    EXPECT_TRUE(registry.valid(gbuffer.images[4]));
+    EXPECT_EQ(registry.history_storage(), original);
+    Rhi::destroy_gbuffer(gbuffer, registry);
+    EXPECT_EQ(registry.history_storage().texture_bytes, 0u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}

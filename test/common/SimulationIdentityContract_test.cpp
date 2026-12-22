@@ -72,21 +72,21 @@ void ExpectPreviousAuthorityRulesRefused(const std::string& identity, const std:
 
 TEST(SimulationIdentityContract, AuthorityRulesChangeAdmissionInBothRegionModes) {
     using Values = luminumbra::core::SimulationIdentityValues;
-    EXPECT_EQ(Values::kAuthorityRulesRevision, 24u);
+    EXPECT_EQ(Values::kAuthorityRulesRevision, 25u);
     EXPECT_EQ(Values::kNonRegionalAuthorityRulesRevision, 20u);
     EXPECT_EQ(Values::kRegionalActivationAuthorityRulesRevision, 9u);
     for (const bool regions : {false, true}) {
         Luminumbra::world::GameSession current;
         current.SetActiveRegionsEnabled(regions);
         const auto identity = current.SystemConfigIdentity();
-        ASSERT_EQ(identity, regions ? "51ac3566060bf9a8" : "777187cfc7a26889");
+        ASSERT_EQ(identity, regions ? "8beb22a82a91d65d" : "777187cfc7a26889");
         // Source-inclusive activity and layered cave contacts change both profiles. Plant
         // persistence is revision 20 in both modes (18 without active regions); the creature
         // tier rules in revision 21 and the container rules in revision 23 are regional-only.
         ExpectPreviousAuthorityRulesRefused(identity,
-                                            regions ? "0a43814eb2168d0b" : "b796dfbcb733780a");
+                                            regions ? "51ac3566060bf9a8" : "b796dfbcb733780a");
         EXPECT_EQ(current.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(),
-                  regions ? 24u : 20u);
+                  regions ? 25u : 20u);
         if (regions)
             for (const std::string previous : {"76ed4b4f10779f45",
                                                "c77b015c7d1db61a",
@@ -125,7 +125,7 @@ TEST(SimulationIdentityContract, PlantRulesChangeOffIdentityAndPreserveHistorica
         SystemConfig::FromJsonString(R"({"sim":{"active_regions":{"enabled":false}}})"));
     EXPECT_EQ(configured.SystemConfigIdentity(), session.SystemConfigIdentity());
     session.SetActiveRegionsEnabled(true);
-    EXPECT_EQ(session.SystemConfigIdentity(), "51ac3566060bf9a8");
+    EXPECT_EQ(session.SystemConfigIdentity(), "8beb22a82a91d65d");
     session.SetActiveRegionsEnabled(false);
     EXPECT_EQ(session.SystemConfigIdentity(), "777187cfc7a26889");
 }

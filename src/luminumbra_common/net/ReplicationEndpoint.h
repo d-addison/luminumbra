@@ -38,6 +38,7 @@
 
 #include "../containers/ContainerReplication.h"
 #include "../fields/TraceFieldReplication.h"
+#include "../persistence/DestructionPersistence.h"
 #include "BodyCommands.h"     // body command envelope, inbox, sender
 #include "LockstepSession.h"  // ILockstepTransport
 #include "ReplicationDelta.h" // MakeSnapshotDelta / ApplySnapshotDelta
@@ -156,6 +157,12 @@ public:
     // Saturation retains messages and closing links for later calls. Usercmd
     // is newest-wins and Ack is monotonic. Non-blocking.
     void PumpInbound();
+
+    // Per-peer reliable stream. The byte limit includes framing and bounds even
+    // the first mandatory record of the destruction codec.
+    std::size_t
+    BroadcastDestruction(const entt::registry& registry,
+                         std::size_t budget = Persistence::kDefaultReplicationBudgetBytes);
 
     // Prop container replication (separate frame kinds; the entity snapshot path is untouched).
     // For every connected client, sends the containers whose revision differs from what that
@@ -294,6 +301,10 @@ private:
         Containers::AckedRevisions container_acked;
         // Trace cell revisions this client has acked (bounded by kMaxAckedTraceCells).
         world::TraceAckedRevisions trace_acked;
+        Persistence::ReplicationCursor destruction_cursor;
+        std::vector<std::uint8_t> destruction_pending;
+        std::size_t destruction_offset = 0;
+        bool destruction_has_stages = false;
         //  per-client FULL (post-AOI) snapshots we have sent, keyed by seq,
         // so a delta can be computed against whichever one the client last ACKed.
         // Pruned below the acked seq (older baselines can never be referenced again).
@@ -433,6 +444,10 @@ public:
         return m_player_id;
     }
 
+    [[nodiscard]] const Persistence::DestructionRoster& destruction_mirror() const {
+        return m_destruction_mirror;
+    }
+
     // Client-side mirror of the containers the server has replicated to us, keyed by identity
     // id. Updated by PumpInbound; stale (older server tick) container frames are ignored.
     [[nodiscard]] const std::map<std::uint64_t, Containers::ContainerReplState>&
@@ -448,6 +463,9 @@ public:
 
 private:
     void DrainInbound(FrameReceiveBudget& work);
+    void ApplyDestructionFrame(const std::vector<std::uint8_t>& frame);
+    Persistence::DestructionRoster m_destruction_mirror;
+    std::vector<std::uint8_t> m_destruction_partial;
     void ApplyContainerFrame(const std::vector<std::uint8_t>& frame);
     void SendContainerAck();
     void ApplyTraceFrame(const std::vector<std::uint8_t>& frame);

@@ -114,6 +114,7 @@ struct AuthorityRuntimeHashes {
     // Canonical simulated trace field bytes; empty when no traces are stamped, keeping
     // legacy composite hashes byte-identical.
     std::string trace_fields;
+    std::string destruction{};
 };
 
 // Each legacy consumer selects its own quantity from the same immutable observation.

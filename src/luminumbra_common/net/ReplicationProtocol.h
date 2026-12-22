@@ -48,8 +48,10 @@ enum class ReplMessageType : std::uint8_t {
     TraceDelta = 0x06, // server -> client: trace cells changed/removed since the client's acks
     TraceAck = 0x07,   // client -> server: trace cell revisions the client now holds
 
+    Destruction = 0x06, // reliable, ordered stage deltas and rubble snapshots
+
     // Body protocol tags. They are fresh: none shares a byte with a lockstep message
-    // (0x01..0x04) or a replication message (0x01..0x05), so the legacy
+    // (0x01..0x04) or a replication message (0x01..0x06), so the legacy
     // nineteen byte length rule never has to disambiguate them. A peer that did not
     // negotiate the body protocol never sends or accepts them.
     BodyHello = 0x10,      // joiner -> host, reliable: body identity and pins
@@ -185,6 +187,17 @@ std::vector<std::uint8_t> EncodeContainerFrame(ReplMessageType type,
 inline constexpr std::size_t kMaxTraceFramePayloadBytes = 1u << 20;
 std::vector<std::uint8_t> EncodeTraceFrame(ReplMessageType type,
                                            const std::vector<std::uint8_t>& payload);
+
+// A large rubble record can span several reliable frames. The last byte of the
+// header distinguishes a complete packet from an ordered series of slices.
+inline constexpr std::size_t kDestructionHeaderBytes = 6;
+inline constexpr std::size_t kMaxDestructionPacketBytes = 4096;
+std::vector<std::uint8_t> EncodeDestructionFrame(const std::vector<std::uint8_t>& packet,
+                                                 std::size_t offset,
+                                                 std::size_t limit);
+bool DecodeDestructionFrame(const std::vector<std::uint8_t>& frame,
+                            std::vector<std::uint8_t>& partial,
+                            std::vector<std::uint8_t>& packet);
 
 // --- Decode: false on a short/garbled frame (truncation-robust). ---
 bool PeekReplMessageType(const std::vector<std::uint8_t>& frame, ReplMessageType& out_type);

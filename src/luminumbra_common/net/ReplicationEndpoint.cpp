@@ -646,6 +646,57 @@ const UsercmdMsg* ReplicationServer::LatestUsercmd(std::uint32_t client_id) cons
     return &it->second.inbound.latest();
 }
 
+std::size_t ReplicationServer::BroadcastDestruction(const entt::registry& registry,
+                                                    std::size_t budget) {
+    if (m_clients.empty() || budget <= kDestructionHeaderBytes)
+        return 0;
+    const auto objects = Persistence::sorted_destructibles(registry);
+    std::size_t sent = 0;
+    for (auto& entry : m_clients) {
+        auto& link = entry.second;
+        if (!link.transport || link.close_pending || link.closed)
+            continue;
+        const auto limit = std::min(budget, link.transport->MaxFramePayloadBytes());
+        if (limit <= kDestructionHeaderBytes)
+            continue;
+        const auto capacity = std::min(limit - kDestructionHeaderBytes, kMaxDestructionPacketBytes);
+        auto& pending = link.destruction_pending;
+        auto& offset = link.destruction_offset;
+        if (pending.empty()) {
+            // The cursor advances into a retained queue. A refused send leaves the
+            // exact same bytes at the front for the next broadcast.
+            auto packet =
+                Persistence::encode_replication(objects, link.destruction_cursor, capacity);
+            link.destruction_has_stages = packet.has_stages;
+            pending = std::move(packet.bytes);
+            if (pending.empty())
+                continue;
+        } else if (!link.destruction_has_stages && capacity >= Persistence::kStageDeltaBytes) {
+            // Complete stage frames may overtake an unfinished rubble snapshot.
+            auto next = link.destruction_cursor;
+            const auto stages = Persistence::encode_replication(objects, next, capacity, true);
+            if (!stages.bytes.empty()) {
+                const auto frame = EncodeDestructionFrame(stages.bytes, 0, limit);
+                if (link.transport->SendFrame(frame, FrameDelivery::Reliable)) {
+                    link.destruction_cursor = std::move(next);
+                    ++sent;
+                }
+                continue;
+            }
+        }
+        const auto frame = EncodeDestructionFrame(pending, offset, limit);
+        if (frame.empty() || !link.transport->SendFrame(frame, FrameDelivery::Reliable))
+            continue;
+        ++sent;
+        offset += frame.size() - kDestructionHeaderBytes;
+        if (offset == pending.size()) {
+            pending.clear();
+            offset = 0;
+        }
+    }
+    return sent;
+}
+
 std::size_t
 ReplicationServer::BroadcastContainerDeltas(std::uint64_t server_tick,
                                             const entt::registry& registry,
@@ -1046,6 +1097,10 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
                     m_recon_history.erase(m_recon_history.begin());
                 }
             }
+        } else if (type == ReplMessageType::Destruction) {
+            if (delivery == FrameDelivery::Reliable &&
+                frame.size() <= m_transport->MaxReceiveFramePayloadBytes())
+                ApplyDestructionFrame(frame);
         } else if (type == ReplMessageType::ContainerDelta) {
             if (frame.size() <=
                 std::min(kMaxFramePayloadBytes, m_transport->MaxReceiveFramePayloadBytes()))
@@ -1090,6 +1145,40 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
             }
         }
         // Usercmd/Ack are client->server only; ignore if echoed back.
+    }
+}
+
+void ReplicationClient::ApplyDestructionFrame(const std::vector<std::uint8_t>& frame) {
+    std::vector<std::uint8_t> bytes;
+    Persistence::DecodedReplication decoded;
+    if (!DecodeDestructionFrame(frame, m_destruction_partial, bytes) ||
+        !Persistence::decode_replication(bytes, decoded))
+        return;
+    std::set<std::uint64_t> stages;
+    for (const auto& delta : decoded.deltas) {
+        if (!stages.insert(delta.stable_id).second)
+            return;
+    }
+    for (const auto& snapshot : decoded.snapshots)
+        if (!stages.contains(snapshot.stable_id) &&
+            !m_destruction_mirror.contains(snapshot.stable_id))
+            return;
+    const auto added = std::count_if(stages.begin(), stages.end(), [this](auto id) {
+        return !m_destruction_mirror.contains(id);
+    });
+    constexpr std::size_t max_mirrored_destructibles = 8192;
+    if (m_destruction_mirror.size() + static_cast<std::size_t>(added) > max_mirrored_destructibles)
+        return;
+    for (const auto& delta : decoded.deltas) {
+        auto& object = m_destruction_mirror[delta.stable_id];
+        object.stable_id = delta.stable_id;
+        Persistence::apply_stage_delta(object, delta);
+    }
+    // The mirror has no physics bodies. An omitted suffix means attached fragments.
+    for (const auto& snapshot : decoded.snapshots) {
+        auto& object = m_destruction_mirror.at(snapshot.stable_id);
+        object.fragments = {};
+        Persistence::apply_snapshot(object, snapshot);
     }
 }
 

@@ -32,6 +32,8 @@ struct PlantScale {
 // Only the current upload can supply a draw range.
 class PlantDraw {
 public:
+    static constexpr HistoryClass history_class = HistoryClass::Foliage;
+
     PlantDraw();
     ~PlantDraw();
     void init_buffers();
