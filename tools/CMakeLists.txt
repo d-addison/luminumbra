@@ -263,9 +263,17 @@ if(BUILD_TESTING)
 
     # The staging module needs CMake 3.21+ on Windows; 3.20 builds stay networking-free.
     if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
+        # Launchers are CMake lists. Keep arguments and generator expressions intact
+        # across CTest and both script-mode invocations.
+        set(_network_launchers "${CMAKE_CURRENT_BINARY_DIR}/networking-launchers.cmake")
+        file(CONFIGURE OUTPUT "${_network_launchers}" CONTENT [=[
+set(CMAKE_CXX_COMPILER_LAUNCHER [==[@CMAKE_CXX_COMPILER_LAUNCHER@]==] CACHE STRING "")
+set(CMAKE_CXX_LINKER_LAUNCHER [==[@CMAKE_CXX_LINKER_LAUNCHER@]==] CACHE STRING "")
+]=] @ONLY)
         add_test(
             NAME NetworkingRuntimeBuildIntegration
             COMMAND "${CMAKE_COMMAND}"
+                    -DNETWORK_TEST_MODE=integration
                     "-DNETWORK_TEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/networking-runtime-integration"
                     "-DNETWORK_TEST_GENERATOR=${CMAKE_GENERATOR}"
                     "-DNETWORK_TEST_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
@@ -273,12 +281,14 @@ if(BUILD_TESTING)
                     "-DNETWORK_TEST_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
                     "-DNETWORK_TEST_COMPILER=${CMAKE_CXX_COMPILER}"
                     "-DNETWORK_TEST_COMPILER_INFO=${CMAKE_PLATFORM_INFO_DIR}/CMakeCXXCompiler.cmake"
+                    "-DNETWORK_TEST_LAUNCHERS=${_network_launchers}"
+                    "-DNETWORK_TEST_RC_COMPILER=${CMAKE_RC_COMPILER}"
                     "-DNETWORK_TEST_OBJDUMP=${CMAKE_OBJDUMP}"
                     "-DNETWORK_TEST_DUMPBIN=${CMAKE_DUMPBIN}"
                     "-DNETWORK_TEST_NM=${CMAKE_NM}"
-                    -P "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_networking_runtime_integration.cmake")
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_networking_runtime.cmake")
         set_tests_properties(NetworkingRuntimeBuildIntegration
-            PROPERTIES LABELS "ci;tools;net" TIMEOUT 90)
+            PROPERTIES LABELS "ci;tools;net" PROCESSORS 4 TIMEOUT 30)
     endif()
 
     # Acceptance fixture code is linked only by its CLI and tests, never the engine targets.
