@@ -6,7 +6,7 @@
 // renders deterministic 48 kHz stereo audio with zero audio device, zero
 // miniaudio runtime, and zero GL context.
 //
-// Signal chain per rendered scenario (matches MiniaudioManager's graph order):
+// Historical reference signal chain (keeps the reviewed loudness fixture reproducible):
 //   ambient stems -> environment low-pass -> ambient bus gain * MixerDucker
 //                 -> feedback delay-line ReverbNode (StepReverbProxySample)
 //                 -> (+) <- thunder event stem (ThunderCueGain) * events bus
@@ -20,6 +20,7 @@
 //   - band_high_db:      2nd-order Butterworth high-pass (> 4000 Hz) energy (dBFS).
 //   - sample_peak_dbfs:  max absolute sample across stereo output (dBFS).
 
+#include "LegacyReverbProxy.h"
 #include "audio/EnvironmentalAudioModel.h"
 #include "audio/MixerModel.h"
 
@@ -47,7 +48,7 @@ inline constexpr float kReverbDecayBoost = 0.60f;
 inline constexpr float kSpeedOfSoundMps = 343.0f;
 inline constexpr float kThunderRefDistanceM = 600.0f;
 
-// Reverb delay-line length matching MiniaudioManager::ReverbNode.
+// Original delay length used to record the fixture.
 inline constexpr std::size_t kReverbDelayFrames = static_cast<std::size_t>(
     AudioModel::kReverbProxyDelayMs * static_cast<float>(kSampleRate) / 1000.0f);
 

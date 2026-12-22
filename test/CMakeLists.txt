@@ -760,6 +760,7 @@ target_include_directories(audio_manager_test_support PUBLIC
     ../src/luminumbra_common
     ../include)
 target_link_libraries(audio_manager_test_support PUBLIC
+    luminumbra_reverb
     luminumbra_common
     miniaudio
     nlohmann_json
@@ -1232,6 +1233,14 @@ target_compile_definitions(soundscape_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMA
 target_include_directories(soundscape_test PRIVATE ../include ../src)
 target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
+
+add_executable(diffuse_reverb_test audio/diffuse_reverb_test.cpp)
+target_include_directories(diffuse_reverb_test PRIVATE ../src)
+target_compile_definitions(diffuse_reverb_test PRIVATE
+    LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts/audio")
+target_link_libraries(diffuse_reverb_test PRIVATE gtest_main luminumbra_reverb)
+luminumbra_configure_first_party_target(diffuse_reverb_test)
+luminumbra_pin_fp_determinism(diffuse_reverb_test)
 
 # Offline loudness and per-band spectral regression on rendered stereo audio.
 # Pure C++20 DSP + EnvironmentalAudioModel + MixerModel (no audio device, no GL).
@@ -3160,6 +3169,11 @@ target_link_libraries(audio_determinism_hygiene_test PRIVATE
 )
 luminumbra_configure_first_party_target(audio_determinism_hygiene_test)
 luminumbra_pin_fp_determinism(audio_determinism_hygiene_test)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(audio_determinism_hygiene_test PRIVATE LUMINUMBRA_WRAP_PTHREAD)
+    target_link_options(audio_determinism_hygiene_test PRIVATE
+        "LINKER:--wrap=pthread_mutex_lock" "LINKER:--wrap=pthread_mutex_trylock")
+endif()
 
 # Exercise the smoke's manifest reader without linking a renderer or creating a window.
 add_executable(far_horizon_stations_test client/FarHorizonStations_test.cpp
@@ -3684,6 +3698,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     # day/night soundscape + reverb mapping math
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
+    diffuse_reverb_test
     soundscape_test
     audio_loudness_spectral_regression_test
     sample_field_effect_test

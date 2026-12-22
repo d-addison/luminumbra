@@ -33,6 +33,9 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#ifdef LUMINUMBRA_WRAP_PTHREAD
+#include <pthread.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -62,6 +65,25 @@ void RecordLockAcquisition() noexcept {
     }
 }
 
+#ifdef LUMINUMBRA_WRAP_PTHREAD
+} // namespace
+
+// Observe direct pthread calls from linked objects, including ordinary
+// std::mutex use in the DSP, in addition to the portable tracked double.
+extern "C" int __real_pthread_mutex_lock(pthread_mutex_t*);
+extern "C" int __real_pthread_mutex_trylock(pthread_mutex_t*);
+extern "C" int __wrap_pthread_mutex_lock(pthread_mutex_t* mutex) {
+    RecordLockAcquisition();
+    return __real_pthread_mutex_lock(mutex);
+}
+extern "C" int __wrap_pthread_mutex_trylock(pthread_mutex_t* mutex) {
+    RecordLockAcquisition();
+    return __real_pthread_mutex_trylock(mutex);
+}
+
+namespace {
+#endif
+
 class LockProbeScope {
 public:
     LockProbeScope() noexcept {
@@ -82,15 +104,27 @@ public:
 class TrackedMutex {
 public:
     void lock() {
+#ifdef LUMINUMBRA_WRAP_PTHREAD
+        pthread_mutex_lock(mutex_.native_handle());
+#else
         RecordLockAcquisition();
         mutex_.lock();
+#endif
     }
     bool try_lock() {
+#ifdef LUMINUMBRA_WRAP_PTHREAD
+        return pthread_mutex_trylock(mutex_.native_handle()) == 0;
+#else
         RecordLockAcquisition();
         return mutex_.try_lock();
+#endif
     }
     void unlock() {
+#ifdef LUMINUMBRA_WRAP_PTHREAD
+        pthread_mutex_unlock(mutex_.native_handle());
+#else
         mutex_.unlock();
+#endif
     }
 
 private:
@@ -453,6 +487,38 @@ TEST_F(NullBackendAudioFixture, SteadyStateMixAndDspCallbacksHaveZeroAllocations
     EXPECT_GT(accumulated_gain, 0.0f);
     EXPECT_EQ(math_counts.allocations, 0u);
     EXPECT_EQ(math_counts.lock_acquisitions, 0u);
+}
+
+TEST_F(NullBackendAudioFixture, DiffuseRoomSweepRunsOneMinuteWithoutAllocationsOrLocks) {
+    manager_.PlayAmbientLoop("ambient_bed", glm::vec3(1.0f, 0.0f, -1.0f), 16.0f);
+    constexpr unsigned blocks = 60u * kSampleRate / kPeriodFrames;
+    static_assert(blocks * kPeriodFrames == 60u * kSampleRate);
+    double energy = 0.0;
+    for (unsigned block = 0; block < blocks; ++block) {
+        const float t = static_cast<float>(block % 200u) / 199.0f;
+        const float seconds = 0.3f + 3.7f * t;
+        manager_.SetGlobalReverb({.wet = t,
+                                  .dry = 1.0f - t,
+                                  .size = t,
+                                  .damping = 1.0f - t,
+                                  .rt60 = {seconds, 4.3f - seconds, seconds},
+                                  .bypass = block % 500u < 10u});
+        const auto result = RenderCallback(false, false);
+        ASSERT_EQ(result.hygiene.allocations, 0u) << block;
+        ASSERT_EQ(result.hygiene.lock_acquisitions, 0u) << block;
+        energy += StereoEnergy(result.samples);
+    }
+    EXPECT_GT(energy, 0.0);
+
+    // Silence the source while fully wet. A disconnected or bypassed effect
+    // cannot supply the residual energy after the input buffers have drained.
+    manager_.SetGlobalReverb(1.0f, 0.0f, 2.0f);
+    for (int i = 0; i < 50; ++i)
+        RenderCallback(false, false);
+    manager_.StopAmbientLoop("ambient_bed");
+    for (int i = 0; i < 4; ++i)
+        RenderCallback(false, false);
+    EXPECT_GT(StereoEnergy(RenderCallback(false, false).samples), 1.0e-10f);
 }
 
 TEST_F(NullBackendAudioFixture, ProbeFailsRedAgainstAllocatingCallbackTestDouble) {
