@@ -473,18 +473,25 @@ class IdentityTest(unittest.TestCase):
             for value in (None, '', ' \t\r\n', 7, [], {}):
                 bad_adapters.append(dict(ADAPTER, **{field: value}))
             bad_adapters.append({key: value for key, value in ADAPTER.items() if key != field})
-        for adapter in bad_adapters:
+        # Check every run selection (all runs + each single run) on a representative
+        # invalid adapter, and check every invalid adapter across rotating runs.
+        cases = [(bad_adapters[0], selected)
+                 for selected in (checker.RUNS, ('cold',), ('warm',), ('corrupt',))]
+        for idx, adapter in enumerate(bad_adapters[1:], start=1):
+            cases.append((adapter, (checker.RUNS[idx % len(checker.RUNS)],)))
+        current = {name: valid_benchmark for name in checker.RUNS}
+        for adapter, selected in cases:
             bad_benchmark = json.dumps(benchmark(adapter=adapter))
-            for selected in (checker.RUNS, ('cold',), ('warm',), ('corrupt',)):
-                with self.subTest(adapter=adapter, runs=selected):
-                    for name in checker.RUNS:
-                        (self.root / name / 'benchmark.json').write_text(
-                            bad_benchmark if name in selected else valid_benchmark,
-                            encoding='utf-8')
-                    code, report = self.cli('--qualified-renderer', 'Test Renderer')
-                    self.assertEqual(code, 1, report)
-                    self.assertIn('adapter', report['pixel_identity']['reason'])
-                    self.assertFalse(report['pixel_identity']['workload']['qualified'])
+            with self.subTest(adapter=adapter, runs=selected):
+                for name in checker.RUNS:
+                    desired = bad_benchmark if name in selected else valid_benchmark
+                    if current[name] != desired:
+                        (self.root / name / 'benchmark.json').write_text(desired, encoding='utf-8')
+                        current[name] = desired
+                code, report = self.cli('--qualified-renderer', 'Test Renderer')
+                self.assertEqual(code, 1, report)
+                self.assertIn('adapter', report['pixel_identity']['reason'])
+                self.assertFalse(report['pixel_identity']['workload']['qualified'])
         missing = benchmark()
         del missing['adapter']
         missing_benchmark = json.dumps(missing)

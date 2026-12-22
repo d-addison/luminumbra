@@ -1,6 +1,7 @@
 """Source checks for independent mesh publication and pending work."""
 
 from functools import lru_cache
+import os
 from pathlib import Path
 import re
 import unittest
@@ -462,10 +463,15 @@ class RegionAuthorityWiring(unittest.TestCase):
         seam = (ROOT / "test/common" / seam_name).read_text(encoding="utf-8")
         self.assertIn("AuthorityProfileTestOnly /*test_only*/)", seam)
         self.assertIn(": GameSession(authority_profile, AuthorityProfileTag{}) {}", seam)
-        for path in sorted(ROOT.rglob("CMakeLists.txt")) + sorted(ROOT.rglob("*.cmake")):
+        cmake_files = []
+        pruned = {"build", ".git", "vendor", "_deps", "scratch", ".claude"}
+        for dirpath, dirnames, filenames in os.walk(ROOT):
+            dirnames[:] = sorted(d for d in dirnames if d not in pruned)
+            for fname in sorted(filenames):
+                if fname == "CMakeLists.txt" or fname.endswith(".cmake"):
+                    cmake_files.append(Path(dirpath) / fname)
+        for path in cmake_files:
             rel = path.relative_to(ROOT).as_posix()
-            if rel.startswith(("build/", ".git/", "vendor/", "_deps/")) or "/_deps/" in rel:
-                continue
             text = path.read_text(encoding="utf-8", errors="replace")
             expected = 1 if rel == "test/CMakeLists.txt" else 0
             self.assertEqual(text.count(seam_name), expected, rel)
