@@ -1667,6 +1667,7 @@ add_executable(pass_context_test
     rendering/rhi_8u_test.cpp
     rendering/rhi_8f_test.cpp
     rendering/rhi_8j_test.cpp
+    rendering/rhi_loading_test.cpp
     rendering/synthetic_mesh_fixture.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
