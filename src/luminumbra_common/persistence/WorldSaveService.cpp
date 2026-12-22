@@ -750,7 +750,10 @@ std::recursive_mutex& LiveSaveMutex() {
     return mutex;
 }
 
-thread_local unsigned detached_writer_depth = 0;
+unsigned& DetachedWriterDepth() {
+    thread_local unsigned depth = 0;
+    return depth;
+}
 
 std::atomic<std::size_t>& WaitingSaveWriters() {
     static std::atomic<std::size_t> waiting{0};
@@ -5223,11 +5226,11 @@ WorldSaveService::LiveSaveOwnership::LiveSaveOwnership()
 }
 
 WorldSaveService::DetachedWriterScope::DetachedWriterScope() {
-    ++detached_writer_depth;
+    ++DetachedWriterDepth();
 }
 
 WorldSaveService::DetachedWriterScope::~DetachedWriterScope() {
-    --detached_writer_depth;
+    --DetachedWriterDepth();
 }
 
 WorldSaveService::SaveOwnership::SaveOwnership()
@@ -5236,7 +5239,7 @@ WorldSaveService::SaveOwnership::SaveOwnership()
         const WorldSaveService::WriterWait waiting;
         m_lock.lock();
     }
-    if (detached_writer_depth == 0)
+    if (DetachedWriterDepth() == 0)
         m_live.emplace();
 }
 
