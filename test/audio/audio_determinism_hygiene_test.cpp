@@ -12,6 +12,7 @@
 #include "../support/AllocationScope.h"
 #include "../support/UniqueTempPath.h"
 
+#include "audio/EnvironmentalAudioSystem.h"
 #include "audio/MiniaudioManager.h"
 #include "audio/MixerModel.h"
 #include "audio/NullAudioManager.h"
@@ -342,6 +343,37 @@ protected:
         return result;
     }
 
+    // Preserve the shipping bank gains. Constant stereo markers isolate each bed's
+    // envelope, including callback boundaries and wraps of the short synthetic clips.
+    void LoadWeatherBank() {
+        std::ifstream input(fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/audio/sfx_main.bank.json");
+        ASSERT_TRUE(input);
+        const auto manifest = nlohmann::json::parse(input);
+        nlohmann::json weather;
+        const auto root = bank_file_.Path().parent_path();
+        for (std::size_t channel = 0; channel < 2; ++channel) {
+            const std::string id = channel == 0 ? "ambient_wind" : "ambient_rain";
+            const auto filename = id + ".wav";
+            auto& event = weather["events"][id];
+            event = manifest.at("events").at(id);
+            event["files"] = {filename};
+            auto format =
+                ma_encoder_config_init(ma_encoding_format_wav, ma_format_s16, 2, kSampleRate);
+            ma_encoder encoder{};
+            const auto path = (root / filename).string();
+            ASSERT_EQ(ma_encoder_init_file(path.c_str(), &format, &encoder), MA_SUCCESS);
+            std::array<ma_int16, 9600> samples{};
+            for (auto i = channel; i < samples.size(); i += 2)
+                samples[i] = 8192;
+            const auto written =
+                ma_encoder_write_pcm_frames(&encoder, samples.data(), samples.size() / 2, nullptr);
+            ma_encoder_uninit(&encoder);
+            ASSERT_EQ(written, MA_SUCCESS);
+        }
+        std::ofstream(root / "weather.bank.json") << weather;
+        ASSERT_TRUE(manager_.LoadBank("weather.bank.json"));
+    }
+
     void RunDeterministicSimulation(Luminumbra::Client::IAudioManager* audio,
                                     bool render_enabled_mix,
                                     bool inject_authority_mutation,
@@ -355,6 +387,8 @@ protected:
             audio->PlayAmbientLoop("ambient_bed", glm::vec3(256.0f, 0.0f, 255.0f), 32.0f);
         }
 
+        Luminumbra::Client::EnvironmentalAudioSystem environment(
+            dynamic_cast<Luminumbra::Client::MiniaudioManager*>(audio));
         constexpr std::size_t kTicks = 12u;
         for (std::size_t tick = 0; tick < kTicks; ++tick) {
             const glm::vec3 listener(256.0f + static_cast<float>(tick), 0.0f, 256.0f);
@@ -365,6 +399,8 @@ protected:
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
 
             if (audio != nullptr) {
+                environment.Update(listener, 1.f / 30.f);
+                environment.UpdateAtmosphere({6, 0, 0}, tick < 6 ? 0.f : .75f, 0.f);
                 audio->SetListenerTransform(
                     listener, glm::vec3(0.0f, 0.0f, -1.0f), glm::vec3(0.0f, 1.0f, 0.0f));
                 audio->SetBusVolume(Luminumbra::Client::BusId::Ambient, 0.85f);
@@ -411,6 +447,20 @@ protected:
         }
     }
 };
+
+// Uses only the original atmosphere API so a disabled rain path fails on actual output.
+TEST_F(NullBackendAudioFixture, StormWithoutLocalPrecipitationRendersRain) {
+    ASSERT_NO_FATAL_FAILURE(LoadWeatherBank());
+    Luminumbra::Client::EnvironmentalAudioSystem weather(&manager_);
+    weather.ApplyBiomeReverb("open", 0.f, 1.f, 0.f);
+    weather.UpdateAtmosphere({}, 0.f, 1.f);
+    weather.Update({}, .1f);
+    ASSERT_TRUE(weather.CurrentAtmosphere().rain.present);
+    for (int block = 0; block < 25; ++block)
+        RenderCallback(false, false);
+    const auto mix = RenderCallback(false, false);
+    EXPECT_GT(mix.samples.back(), .1f);
+}
 
 TEST_F(NullBackendAudioFixture, SteadyStateMixAndDspCallbacksHaveZeroAllocationsAndZeroLocks) {
     manager_.SetGlobalReverb(0.25f, 0.75f, 0.9f);
@@ -507,6 +557,7 @@ TEST_F(NullBackendAudioFixture, SimulationDigestIsBitIdenticalAcrossEnabledDisab
     null_audio.Shutdown();
 
     ASSERT_TRUE(manager_.IsPlaybackEnabled());
+    ASSERT_NO_FATAL_FAILURE(LoadWeatherBank());
     SimulationDigestTrace enabled_trace;
     ASSERT_NO_FATAL_FAILURE(RunDeterministicSimulation(&manager_, true, false, enabled_trace));
 

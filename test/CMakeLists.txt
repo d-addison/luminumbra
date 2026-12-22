@@ -3168,6 +3168,8 @@ target_link_libraries(audio_disabled_test PRIVATE
 # Runs device-free against ma_backend_null with synthetic temporary fixtures.
 add_executable(audio_determinism_hygiene_test
     audio/audio_determinism_hygiene_test.cpp
+    ../src/luminumbra_client/audio/EnvironmentalAudioSystem.cpp
+    ../src/luminumbra_client/audio/Soundscape.cpp
     support/AllocationScope.cpp
 )
 target_compile_definitions(audio_determinism_hygiene_test PRIVATE
