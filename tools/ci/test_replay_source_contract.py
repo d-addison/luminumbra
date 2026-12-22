@@ -2625,7 +2625,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertEqual(source.count("m_far_lod_authority_revision.fetch_add("), 1)
         service = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
         guard = self.function(service, "SaveOwnership", "WorldSaveService::SaveOwnership::")
-        self.assertIn("if (detached_writer_depth == 0)", guard)
+        self.assertIn("if (DetachedWriterDepth() == 0)", guard)
         self.assertIn("m_live.emplace()", guard)
         self.assertEqual(bump.count("LiveSaveOwnership ownership;"), 1)
         self.assertLess(bump.index("LiveSaveOwnership ownership;"),
