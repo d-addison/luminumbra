@@ -13,6 +13,9 @@ from test_powerloss_model import root, file_event, directory_event
 from test_recovery_qualification_runner import fake_command
 import recovery_qualification_runner as runner
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
 
 def index_bytes(data=b"payload"):
     return (json.dumps({"schema": "luminumbra.snapshot.v1", "generation": 1, "tick": 1, "txn_id": 1, "anchors": [], "members": [
@@ -192,15 +195,16 @@ class ValidatorTests(unittest.TestCase):
         for buggy in (False, True):
             with self.subTest(buggy=buggy), tempfile.TemporaryDirectory() as temporary:
                 base = Path(temporary)
-                library, reason = runner.build_shim(base, 20)
+                library, reason = runner.build_shim(base, HANG_GUARD_SECONDS)
                 if library is None:
                     self.assertTrue("Linux" in reason or "missing cc" in reason)
                     self.assertTrue(self.evaluate({})["passed"])
                     continue
                 command, error, _ = runner.worker_command(fake_command(*(["--buggy"] if buggy else [])))
                 self.assertFalse(error)
-                result, _ = runner.run_cell(base / "cell", runner.DEFINITIONS["cleanup_committed_journal"],
-                                            "process_termination", command, library, "process", [], 10)
+                result, _ = runner.run_cell(
+                    base / "cell", runner.DEFINITIONS["cleanup_committed_journal"],
+                    "process_termination", command, library, "process", [], HANG_GUARD_SECONDS)
                 self.assertEqual(result["passed"], not buggy, result)
                 if buggy:
                     self.assert_red(result, "durable_at_completion")

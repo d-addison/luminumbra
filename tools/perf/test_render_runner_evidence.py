@@ -223,6 +223,34 @@ class RenderRunnerVisibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'software GL renderer'):
             runner.contract.validate(data, data['adapter']['renderer'])
 
+    def test_software_fixture_refuses_unresolved_pass_timers(self):
+        case = runner.RenderRunnerTests('test_v4_save_load_success')
+        unresolved = ('final_blit', 'foliage_emit', 'particle', 'taau_resolve')
+        for explicit_diag in (True, False):
+            data = self.hidden_capture(runner.contract.SCHEMA)
+            data['adapter'].update(vendor='Mesa', renderer='llvmpipe')
+            data['gl_renderer'] = dict(data['adapter'], software=True)
+            for row in data['frame_samples']:
+                for name in runner.contract.GPU_STAGES:
+                    row['passes'][name] = {'issued': True, 'ms': 0.01}
+                row['gpu_pass_sum_ms'] += 0.08
+            for name in runner.contract.GPU_STAGES:
+                data['avg_ms'][name] = 0.01
+            contract_fixtures.refresh_pass_statistics(data)
+            row = data['frame_samples'][0]
+            for name in unresolved:
+                row['passes'][name] = {'issued': True, 'ms': None}
+            row['gpu_pass_sum_ms'] = None
+            row['gpu_timer_unavailable'] = (
+                {name: 'unsupported_or_unresolved' for name in unresolved}
+                if explicit_diag else {}
+            )
+            pattern = ('final_blit=unsupported_or_unresolved.*taau_resolve=unsupported_or_unresolved'
+                       if explicit_diag else 'GPU timer diagnostic')
+            with self.subTest(explicit_diag=explicit_diag):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    case.validate_contract_fixture(data)
+
     def test_invalid_visibility_is_not_repaired(self):
         case = runner.RenderRunnerTests('test_traversal_twice')
         for mode, visible in (('headless', False), ('unknown', False), ('windowed', True),
@@ -390,7 +418,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
                     self.process_exception = error
                     self.process_exception_attributes = (error.cmd, error.timeout)
                     raise
-        return self.original_run(child_command, **dict(kwargs, timeout=5))
+        return self.original_run(child_command, **dict(kwargs, timeout=HANG_GUARD_SECONDS))
 
     def run_ready_child(self, command, ready, **kwargs):
         ready.unlink(missing_ok=True)

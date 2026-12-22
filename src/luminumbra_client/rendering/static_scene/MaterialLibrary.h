@@ -2,6 +2,7 @@
 
 #include <luminumbra/rendering/StaticScene.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -18,6 +19,9 @@ public:
         std::shared_ptr<const StaticMaterial> material;
     };
 
+    // Check the pinned layout without loading the maps or allocating the arrays.
+    static std::uint64_t TextureBytes(const std::filesystem::path& directory,
+                                      const std::string& manifest_sha256);
     static MaterialLibrary Load(const std::filesystem::path& directory,
                                 const std::string& manifest_sha256,
                                 const std::filesystem::path& physical_registry);

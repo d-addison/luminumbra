@@ -15,6 +15,10 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
+
 SPEC = importlib.util.spec_from_file_location("ci_paths", ROOT / "tools/ci/ci_paths.py")
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
@@ -754,8 +758,9 @@ class RegistrationTests(unittest.TestCase):
                             environment = dict(os.environ, CI_PYTHON_EXECUTABLE=native,
                                                SELECTED_BASH_PYTHON=converted,
                                                CONVERSION_STATUS=status, LOCAL_CHECK_JUNIT="junit result.xml")
-                            result = policy.run_bash_script(setup + script, env=environment,
-                                                            capture_output=True, text=True, timeout=10)
+                            result = policy.run_bash_script(
+                                setup + script, env=environment, capture_output=True,
+                                text=True, timeout=HANG_GUARD_SECONDS)
                             output = result.stdout.split("\0")[:-1]
                             if status != "0":
                                 self.assertEqual(result.returncode, 91, result.stderr)

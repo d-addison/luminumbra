@@ -1,16 +1,14 @@
-"""Test files in tools/ci must not wait on a short literal wall-clock limit.
+"""Python tests under tools/ and test/ must tolerate a busy host.
 
-A ``communicate``, ``wait``, ``join``, ``acquire`` or ``result`` call with a
-timeout of a few seconds passes on an idle host and fails on a loaded one, although
-the code under test is correct (#1721: two rmlui source tests failed at load
-average 50 on branches that changed no Python). A limit that only guards against a
-hang must be generous; ordering must come from a readiness signal (event, pipe or
-marker file), not from a short limit.
+The floor is ``HANG_GUARD_SECONDS`` for subprocess.run, check_output, check_call,
+communicate and wait. The check applies to all wait methods because it does not
+infer the receiver's type. Join, acquire and result retain the lower
+``MINIMUM_SECONDS`` floor.
 
-The check refuses a literal timeout below ``FLOOR_SECONDS``. It sees:
+The check sees:
 
-* a numeric literal, as the ``timeout=`` keyword or as a positional argument
-  (the second positional argument of ``acquire``, which takes ``blocking`` first);
+* a numeric literal as the ``timeout=`` keyword, or a positional argument on
+  wait methods (the second argument of ``acquire``, which takes ``blocking`` first);
 * a name bound exactly once in the file, at module level, to a numeric value,
   and arithmetic over such values, so a constant cannot hide a short limit.
   Assignments may be annotated, chained name targets, or flat tuple/list
@@ -22,8 +20,8 @@ class-level constants (including attribute access) and names bound in function
 scope are not resolved; a name bound more than once is never a known constant.
 ``acquire(False)`` and ``acquire(blocking=False)`` do not wait and are not timeouts.
 
-A short limit is correct only where the test asserts that something must NOT
-finish (or paces a polling loop). That line, or any line of the same call, carries
+A short limit is correct only where the interval is the behaviour under test
+or paces a polling loop. That line, or any line of the same call, carries
 a comment ``# short-wait: <reason>`` naming why the limit is short. The marker is
 read from real comments only, never from a string. A bare marker without a reason
 does not count.
@@ -34,14 +32,25 @@ import importlib.util
 import io
 import operator
 import re
+import sys
+import tempfile
 import tokenize
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCANNED = "tools/ci/test_*.py"
-FLOOR_SECONDS = 10
-WAIT_CALLS = frozenset({"communicate", "wait", "join", "acquire", "result"})
+sys.path.insert(0, str(ROOT / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS, MINIMUM_SECONDS  # noqa: E402
+
+
+SUBPROCESS_CALLS = frozenset({"run", "check_output", "check_call"})
+WAIT_FLOORS = {
+    "communicate": HANG_GUARD_SECONDS,
+    "wait": HANG_GUARD_SECONDS,
+    "join": MINIMUM_SECONDS,
+    "acquire": MINIMUM_SECONDS,
+    "result": MINIMUM_SECONDS,
+}
 MARKER = re.compile(r"#\s*short-wait:\s*(\S.{7,})")
 OPERATIONS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
               ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv}
@@ -117,14 +126,41 @@ def comments_by_line(source):
     return comments
 
 
-def call_name(call):
-    if isinstance(call.func, ast.Attribute):
-        return call.func.attr
-    return call.func.id if isinstance(call.func, ast.Name) else None
+def subprocess_imports(tree):
+    modules = {"subprocess"}
+    functions = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.asname or alias.name for alias in node.names
+                           if alias.name == "subprocess")
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            functions.update((alias.asname or alias.name, alias.name) for alias in node.names
+                             if alias.name in SUBPROCESS_CALLS)
+    return modules, functions
+
+
+def call_name(call, modules, functions):
+    function = call.func
+    if isinstance(function, ast.Attribute):
+        if (function.attr in SUBPROCESS_CALLS and isinstance(function.value, ast.Name)
+                and function.value.id in modules):
+            return function.attr
+        return function.attr if function.attr in WAIT_FLOORS else None
+    if isinstance(function, ast.Name):
+        if function.id in functions:
+            return functions[function.id]
+        return function.id if function.id in WAIT_FLOORS else None
+    return None
+
+
+def timeout_floor(name):
+    return HANG_GUARD_SECONDS if name in SUBPROCESS_CALLS else WAIT_FLOORS[name]
 
 
 def timeout_arguments(call, name):
     arguments = [keyword.value for keyword in call.keywords if keyword.arg == "timeout"]
+    if name in SUBPROCESS_CALLS:
+        return arguments
     positional = call.args[1:2] if name == "acquire" else call.args
     return arguments + list(positional)
 
@@ -133,18 +169,23 @@ def violations(source):
     """(line, call name, seconds) for each unmarked timeout below the floor."""
     tree = ast.parse(source)
     constants = module_constants(tree)
-    comments = comments_by_line(source)
+    modules, functions = subprocess_imports(tree)
+    comments = None
     found = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or call_name(node) not in WAIT_CALLS:
+        if not isinstance(node, ast.Call):
             continue
-        name = call_name(node)
+        name = call_name(node, modules, functions)
+        if name is None:
+            continue
         seconds = [value for value in (evaluate(argument, constants)
                                        for argument in timeout_arguments(node, name))
                    if value is not None]
-        short = [value for value in seconds if value < FLOOR_SECONDS]
+        short = [value for value in seconds if value < timeout_floor(name)]
         if not short:
             continue
+        if comments is None:
+            comments = comments_by_line(source)
         lines = range(node.lineno, (node.end_lineno or node.lineno) + 1)
         if any(MARKER.search(comments.get(line, "")) for line in lines):
             continue
@@ -152,18 +193,40 @@ def violations(source):
     return sorted(found)
 
 
+def scanned_paths(root):
+    yield from sorted((root / "tools").rglob("test_*.py"))
+    # Standalone integration tests under test/ also run as scripts without a test_ prefix.
+    yield from sorted((root / "test").rglob("*.py"))
+
+
 def scan(root):
     report = []
-    for path in sorted(root.glob(SCANNED)):
+    for path in scanned_paths(root):
         for line, name, seconds in violations(path.read_text(encoding="utf-8")):
-            report.append(f"{path.relative_to(root).as_posix()}:{line}: {name}() waits {seconds:g} s, "
-                          f"below the {FLOOR_SECONDS} s floor")
+            report.append(f"{path.relative_to(root).as_posix()}:{line}: {name}() waits "
+                          f"{seconds:g} s, below the {timeout_floor(name)} s floor")
     return report
 
 
 class WallClockWaitTests(unittest.TestCase):
-    def test_tools_ci_tests_have_no_short_unmarked_waits(self):
-        self.assertGreater(len(list(ROOT.glob(SCANNED))), 20)
+    def test_scan_reports_short_child_waits_in_both_trees(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("tools/nested/test_cli.py", "test/nested/probe.py"):
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_text("subprocess.run(argv, timeout=10)\n", encoding="utf-8")
+            self.assertCountEqual(scan(root), [
+                "tools/nested/test_cli.py:1: run() waits 10 s, below the 60 s floor",
+                "test/nested/probe.py:1: run() waits 10 s, below the 60 s floor",
+            ])
+
+    def test_repository_has_no_short_unmarked_waits(self):
+        paths = set(scanned_paths(ROOT))
+        self.assertGreater(len(paths), 20)
+        self.assertIn(ROOT / "tools/ci/test_asan_shards.py", paths)
+        self.assertIn(ROOT / "tools/release/test_release_cut.py", paths)
+        self.assertIn(ROOT / "test/persistence/region_recording_overwrite.py", paths)
         report = scan(ROOT)
         self.assertEqual(report, [], "short wall-clock waits make tests depend on host load; use a "
                                      "readiness signal or a generous hang guard, or mark the line "
@@ -182,9 +245,40 @@ class WallClockWaitTests(unittest.TestCase):
                          [(1, "communicate"), (2, "wait"), (3, "acquire"), (4, "join"),
                           (5, "join"), (6, "result"), (7, "wait")])
 
+    def test_short_subprocess_timeout_requires_a_reason(self):
+        call = "subprocess.run(argv, timeout=10)"
+        self.assertEqual(violations(call), [(1, "run", 10)])
+        self.assertEqual(violations(call + "  # short-wait: testing timeout handling"), [])
+
+    def test_child_waits_reject_constants_below_the_hang_guard(self):
+        source = ("LIMIT = 60 - 1\n"
+                  "subprocess.run(argv, timeout=LIMIT)\n"
+                  "subprocess.check_output(argv, timeout=LIMIT)\n"
+                  "subprocess.check_call(argv, timeout=LIMIT)\n"
+                  "process.communicate(timeout=LIMIT)\n"
+                  "process.wait(timeout=LIMIT)\n")
+        self.assertEqual(violations(source), [
+            (2, "run", 59), (3, "check_output", 59), (4, "check_call", 59),
+            (5, "communicate", 59), (6, "wait", 59),
+        ])
+
+    def test_subprocess_aliases_only_check_timeout_keywords(self):
+        source = ("import subprocess as sp\n"
+                  "from subprocess import check_output as capture, check_call\n"
+                  "sp.run(argv, timeout=10)\n"
+                  "capture(argv, timeout=10)\n"
+                  "check_call(argv, timeout=10)\n"
+                  "subprocess.run(argv, 0)\n"
+                  "other.run(argv, timeout=10)\n")
+        self.assertEqual(violations(source), [
+            (3, "run", 10), (4, "check_output", 10), (5, "check_call", 10),
+        ])
+
     def test_limits_at_or_above_the_floor_are_accepted(self):
-        source = ("process.communicate(timeout=%d)\nworker.join(%d)\nlock.acquire(timeout=60)\n"
-                  % (FLOOR_SECONDS, FLOOR_SECONDS + 1))
+        source = ("subprocess.run(argv, timeout=HANG_GUARD_SECONDS)\n"
+                  "subprocess.run(argv, timeout=60)\n"
+                  "process.communicate(timeout=60)\nprocess.wait(60)\n"
+                  "worker.join(10)\nlock.acquire(timeout=10)\nfuture.result(10)\n")
         self.assertEqual(violations(source), [])
 
     def test_a_named_constant_cannot_hide_a_short_limit(self):
@@ -257,7 +351,6 @@ class WallClockWaitTests(unittest.TestCase):
 
     def test_only_waits_on_a_literal_timeout_are_in_scope(self):
         source = ("time.sleep(2)\n"
-                  "subprocess.run(argv, timeout=2)\n"
                   "process.wait(timeout)\n"
                   "process.wait(timeout=self.limit)\n"
                   "process.wait()\n"

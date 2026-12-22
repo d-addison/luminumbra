@@ -74,6 +74,7 @@ struct RuntimeGlassBatch {
     std::string mesh_path;
     std::string generated_mesh;
     u32 lod;
+    int fade = 0;
 };
 
 struct GlassMeshes {

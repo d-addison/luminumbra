@@ -2,6 +2,7 @@
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/HizPyramidReference.h"
 #include "luminumbra_client/rendering/passes/HizPyramidPass.h"
+#include "rendering/passes/InstanceCullPass.h"
 #include "rendering/rhi/gl/Compute.h"
 #include "rendering/rhi/gl/Resources.h"
 
@@ -706,6 +707,130 @@ TEST(HizPyramidPassGl, ReversedZSkyAndNearTexelsReduceToTheFarthestInTheGpuChain
     EXPECT_EQ(first_level.back(), 0.0f);
     pass.destroy();
     glDeleteTextures(1, &depth_texture);
+}
+
+TEST(InstanceCulling, RejectsOverlappingHistoryAndInsufficientBinCapacity) {
+    using namespace Luminumbra::Rendering;
+    CullLayout layout;
+    std::array<CullInstance, 2> items{};
+    std::array<CullGroup, 1> groups{};
+    for (auto& level : groups.front().levels)
+        level.indices = 3;
+    std::array bins{CullBin{0, 2}};
+    EXPECT_EQ(layout.command_count(items, groups, bins, 2), 0u);
+    items.back().slot = 1;
+    EXPECT_EQ(layout.command_count(items, groups, bins, 2), 2u);
+    bins.front().capacity = 1;
+    EXPECT_EQ(layout.command_count(items, groups, bins, 2), 0u);
+}
+
+TEST(InstanceCullingGl, CompactedBinsMatchCpuAcrossHistoryZoomAndDisocclusion) {
+    using namespace Luminumbra::Rendering;
+    const HizGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    RenderResourceRegistry registry;
+    InstanceCullPass pass;
+    CullView view;
+    view.planes[0] = {-1, 0, 0, 60};
+    view.current[0][0] = .01f;
+    view.current[1][1] = .01f;
+    view.current[2][2] = .001f;
+    view.current[3][2] = .5f;
+    view.focal = 100;
+    const std::vector<float> wall(17 * 9, .6f);
+    const std::vector<float> clear(wall.size(), 0.f);
+    const auto wallCpu = Hiz::BuildReference(wall, 17, 9);
+    const auto skyCpu = Hiz::BuildReference(clear, 17, 9);
+    // These two inputs live until teardown of this private context.
+    const auto wallInput = Input(registry, UploadDepth(wall, 17, 9), 17, 9);
+    pass.terrain(view, wallInput, LUMINUMBRA_SOURCE_ROOT, 1);
+    ASSERT_EQ(view.use_hiz, 0u);
+    pass.terrain(view, wallInput, LUMINUMBRA_SOURCE_ROOT, 2);
+    ASSERT_EQ(view.use_hiz, 1u);
+
+    constexpr auto distances = std::to_array<float>({9, 10, 11, 12, 20, 40, 80, 160, 320});
+    constexpr auto n = distances.size();
+    std::array<CullInstance, n> items{};
+    std::array<int, n> history{-1, -1, 0, 0, 2, 1, 3, 4, -1};
+    for (std::size_t i = 0; i < n; ++i) {
+        items[i].slot = static_cast<Luminumbra::u32>(i);
+        items[i].model[3].z = distances[i];
+    }
+    items[6].model[3].x = 80;
+    items[7].scale = 2;
+    CullGroup group;
+    group.radius = 1;
+    std::array<CullBin, kStaticPropLodCount> bins{};
+    for (Luminumbra::u32 i = 0; i < bins.size(); ++i) {
+        group.levels[i] = {{0, 0, 0, 1}, .2f * static_cast<float>(i), 0, 30 - 3 * i, i};
+        bins[i] = {static_cast<Luminumbra::u32>(i * n), n};
+    }
+    const auto compare = [&](bool seed, const Hiz::Pyramid& current) {
+        ASSERT_TRUE(pass.dispatch(LUMINUMBRA_SOURCE_ROOT,
+                                  view,
+                                  items,
+                                  std::span(&group, 1),
+                                  bins,
+                                  seed ? std::span<const int>(history) : std::span<const int>{},
+                                  pass.prior_depth(),
+                                  pass.current_depth()));
+        std::array<Luminumbra::u32, 4 + kStaticPropLodCount> counts{};
+        std::array<Rhi::IndexedRange, n * kStaticPropLodCount> commands{};
+        ASSERT_TRUE(pass.readback(counts, commands));
+        std::array<int, n> actual{};
+        actual.fill(-1);
+        for (std::size_t i = 0; i < bins.size(); ++i) {
+            ASSERT_LE(counts[4 + i], n);
+            for (std::size_t j = 0; j < n; ++j) {
+                const auto& cmd = commands[i * n + j];
+                if (j >= counts[4 + i]) {
+                    EXPECT_EQ(cmd.count, 0u);
+                    continue;
+                }
+                ASSERT_LT(cmd.base_instance, n);
+                EXPECT_EQ(actual[cmd.base_instance], -1);
+                actual[cmd.base_instance] = static_cast<int>(i);
+                EXPECT_EQ(cmd.count, group.levels[i].indices);
+                EXPECT_EQ(cmd.instances, 1u);
+                EXPECT_EQ(cmd.first_index, 0u);
+                EXPECT_EQ(cmd.base_vertex, 0);
+            }
+        }
+        CullCounters cpu;
+        for (std::size_t i = 0; i < n; ++i) {
+            auto& previous = history[items[i].slot];
+            auto choice = CullInstanceCpu(view, group, items[i], previous, cpu, &wallCpu, &current);
+            EXPECT_EQ(actual[i], choice.level) << i;
+            previous = choice.history;
+        }
+        std::array<int, n> gpu{};
+        ASSERT_TRUE(pass.history(gpu));
+        EXPECT_EQ(gpu, history);
+        EXPECT_EQ(counts[0], cpu.visible);
+        EXPECT_EQ(counts[1], cpu.frustum);
+        EXPECT_EQ(counts[2], cpu.tested);
+        EXPECT_EQ(counts[3], cpu.occluded);
+        EXPECT_EQ(cpu.frustum, 1u);
+        EXPECT_EQ(cpu.tested, n - 1);
+        EXPECT_EQ(cpu.occluded, &current == &wallCpu ? 6u : 0u);
+    };
+    ASSERT_NO_FATAL_FAILURE(compare(true, wallCpu));
+    const auto sky = Input(registry, UploadDepth(clear, 17, 9), 17, 9);
+    pass.terrain(view, sky, LUMINUMBRA_SOURCE_ROOT, 3);
+    ASSERT_NO_FATAL_FAILURE(compare(false, skyCpu));
+    EXPECT_EQ(history[1], 1);
+    EXPECT_EQ(history[2], 0); // outward equality stays in the old band
+    EXPECT_EQ(history[3], 1);
+    std::reverse(items.begin(), items.end());
+    view.focal = 200;
+    view.bias = 1.3f;
+    group.hero = 1;
+    view.coarse_heroes = 1;
+    group.levels[3].deviation = 0;
+    ASSERT_NO_FATAL_FAILURE(compare(false, skyCpu));
+
+    pass.terrain(view, sky, LUMINUMBRA_SOURCE_ROOT, 5);
+    EXPECT_EQ(view.use_hiz, 0u); // missed frame invalidates history
 }
 
 } // namespace

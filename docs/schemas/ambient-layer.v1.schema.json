@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra ambient layer",
+  "description": "Client-cosmetic ambient bed or zone layer bound to a known client mix bus.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "tier",
+    "bus",
+    "asset",
+    "gain",
+    "loop",
+    "fade_in_seconds",
+    "fade_out_seconds"
+  ],
+  "properties": {
+    "schema": {"const": "luminumbra.ambient_layer.v1"},
+    "id": {"$ref": "#/$defs/id"},
+    "tier": {"const": "client_cosmetic"},
+    "description": {"type": "string", "minLength": 1, "maxLength": 512},
+    "bus": {"$ref": "#/$defs/bus"},
+    "asset": {"$ref": "#/$defs/relative_path"},
+    "gain": {"type": "number", "minimum": 0, "maximum": 2},
+    "loop": {"type": "boolean"},
+    "fade_in_seconds": {"type": "number", "minimum": 0, "maximum": 60},
+    "fade_out_seconds": {"type": "number", "minimum": 0, "maximum": 60},
+    "spatial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["is_3d"],
+      "properties": {
+        "is_3d": {"type": "boolean"},
+        "min_distance_m": {"type": "number", "minimum": 0, "maximum": 10000},
+        "max_distance_m": {"type": "number", "minimum": 0, "maximum": 10000},
+        "attenuation_model": {"enum": ["linear", "inverse", "exponential"]}
+      }
+    },
+    "day_night_curve": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["day_gain", "night_gain", "twilight_blend_seconds"],
+      "properties": {
+        "day_gain": {"type": "number", "minimum": 0, "maximum": 2},
+        "night_gain": {"type": "number", "minimum": 0, "maximum": 2},
+        "twilight_blend_seconds": {"type": "number", "minimum": 0, "maximum": 60}
+      }
+    },
+    "season_weights": {
+      "description": "Spring, summer, autumn and winter gain multipliers.",
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {"type": "number", "minimum": 0, "maximum": 2}
+    },
+    "acoustic_profile_id": {"$ref": "#/$defs/id"}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "bus": {"enum": ["master", "music", "sfx", "ambient", "events", "ui"]},
+    "relative_path": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[a-z0-9_][a-z0-9_./-]{0,254}$"}
+  }
+}

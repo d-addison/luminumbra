@@ -72,6 +72,18 @@ class LodVisual(unittest.TestCase):
         self.assertEqual([r["triangles"] for r in compiled], [3, 1, 1, 1, 1])
         world = json.loads(first)
         self.assertTrue(world["passed"])
+        kit = self.pin()
+        counts = kit_turntable.measure_lods(kit, self.source, self.manifest, None, self.report.parent)
+        self.assertEqual([lod["triangles"] for lod in counts["tin_cup"]], [3, 1, 1, 1, 1])
+        self.assertEqual([lod["mesh_sha256"] for lod in counts["tin_cup"]],
+                         [row["sha256"] for row in compiled])
+        self.assertEqual(counts["tin_cup"][1]["glb"], "far.glb")
+        self.assertEqual(counts["tin_cup"][2]["glb"], "near.glb")
+        world["asset_kit_sha256"] = "0" * 64
+        self.report.write_text(json.dumps(world), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "stale LOD admission"):
+            kit_turntable.admission_lods(kit, self.manifest, self.report.parent)
+        self.report.write_bytes(first)
         self.assertEqual(world["parts"]["tin_cup"]["levels"][0]["views"][0]["silhouette_px"], 1)
         for role, tier, limit in (("placed", "default", 2), ("held", "default", 1),
                                   ("placed", "hero", 1)):

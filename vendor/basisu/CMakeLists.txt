@@ -1,15 +1,40 @@
-# BinomialLLC/basis_universal v1_60, encoder/, transcoder/, zstd/ (omit
-# zstddeclib.c), LICENSE and LICENSES from the following source archive.
-# https://codeload.github.com/BinomialLLC/basis_universal/tar.gz/refs/tags/v1_60
-# SHA256 64ac9363656dc3eb41c59ee52af7e939abe574a92c85fd0ba27008c4a7ec9f40
-# Local fixes forward BC5 selectors and disambiguate two LP64 debug
-# assertions in basisu_containers.h. Contact addresses and patch links
-# are omitted from comments.
-add_library(basisu_transcoder STATIC transcoder/basisu_transcoder.cpp zstd/zstd.c)
-target_include_directories(basisu_transcoder SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+# Use only the kit libraries. The upstream project also configures applications,
+# install rules and platform options that do not belong to this build.
+set(_basisu_helper "${CMAKE_SOURCE_DIR}/tools/ci/dependency_source.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${_basisu_helper}" "${CMAKE_CURRENT_SOURCE_DIR}/basisu-v1_60-source.json"
+    "${CMAKE_SOURCE_DIR}/cmake/patches/basisu-v1_60.patch")
+if(NOT "${FETCHCONTENT_SOURCE_DIR_BASISU}" STREQUAL "")
+    message(FATAL_ERROR "Basis Universal requires the owned source delivery")
+endif()
+
+# RmlUi already validated the bootstrap interpreter and build-local base.
+set(_basisu_args --dependency basisu --root "${CMAKE_BINARY_DIR}" --source-id "${_basisu_identity}")
+if(FETCHCONTENT_FULLY_DISCONNECTED)
+    list(APPEND _basisu_args --fully-disconnected)
+elseif(LUMINUMBRA_BASISU_PACK)
+    list(APPEND _basisu_args --pack "${LUMINUMBRA_BASISU_PACK}")
+endif()
+# Download runs the ownership preflight even on reuse. Disconnected mode
+# requires a ready receipt and never contacts the upstream repository.
+execute_process(COMMAND "${_rmlui_python}" -I -B "${_basisu_helper}" download ${_basisu_args}
+    COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${_rmlui_python}" -I -B "${_basisu_helper}" verify
+    --dependency basisu --root "${CMAKE_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+set(basisu_SOURCE_DIR "${CMAKE_BINARY_DIR}/_deps/basisu-${_basisu_identity}-src")
+# Reverify the manifest if the implementation used by the kit changes in place.
+file(GLOB_RECURSE _basisu_inputs CONFIGURE_DEPENDS
+    "${basisu_SOURCE_DIR}/encoder/*" "${basisu_SOURCE_DIR}/transcoder/*"
+    "${basisu_SOURCE_DIR}/zstd/*")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_basisu_inputs})
+
+add_library(basisu_transcoder STATIC
+    "${basisu_SOURCE_DIR}/transcoder/basisu_transcoder.cpp"
+    "${basisu_SOURCE_DIR}/zstd/zstd.c")
+target_include_directories(basisu_transcoder SYSTEM PUBLIC "${basisu_SOURCE_DIR}")
 target_compile_definitions(basisu_transcoder PUBLIC BASISU_SUPPORT_SSE=0
     BASISU_SUPPORT_OPENCL=0 BASISD_SUPPORT_KTX2_ZSTD=1)
-add_library(basisu_encoder STATIC
+set(_basisu_encoder_sources
     encoder/basisu_backend.cpp
     encoder/basisu_basis_file.cpp
     encoder/basisu_comp.cpp
@@ -32,6 +57,8 @@ add_library(basisu_encoder STATIC
     encoder/basisu_astc_hdr_common.cpp
     encoder/3rdparty/android_astc_decomp.cpp
     encoder/3rdparty/tinyexr.cpp)
+list(TRANSFORM _basisu_encoder_sources PREPEND "${basisu_SOURCE_DIR}/")
+add_library(basisu_encoder STATIC ${_basisu_encoder_sources})
 find_package(Threads REQUIRED)
 target_link_libraries(basisu_encoder PUBLIC basisu_transcoder PRIVATE Threads::Threads)
 foreach(lib IN ITEMS basisu_transcoder basisu_encoder)

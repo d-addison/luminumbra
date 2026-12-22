@@ -6964,7 +6964,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "1effc0948b2833cfca5cd31a2afe679bee32dd5d121cd41a9fb276d9fb8d2002")
+                         "79adf7b3c78019e7b19184ed94135e9315981390b8b8583a3294055e6abfa3b7")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -9494,11 +9494,12 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
         reporting_thread = threading.get_ident()
         seen = []
         errors = []
-        # Use real owned children with a short controlled timeout; this tests
-        # outcome transport, not the runtime of the workflow grid.
         def launch(case):
-            return subprocess.run(case.command, cwd=case.cwd, env=dict(case.environment),
-                                  capture_output=True, text=True, encoding="utf-8", timeout=.2 if case.parameters == ("2",) else HANG_GUARD_SECONDS)
+            return subprocess.run(
+                case.command, cwd=case.cwd, env=dict(case.environment),
+                capture_output=True, text=True, encoding="utf-8",
+                # short-wait: the sleeping child must raise TimeoutExpired for the reporter
+                timeout=.2 if case.parameters == ("2",) else HANG_GUARD_SECONDS)
         for workers in (1, 2):
             with self.subTest(workers=workers), tempfile.TemporaryDirectory() as directory:
                 cases = [self.route_fixture(directory, 0, "import sys; print('refused'); sys.exit(7)"),

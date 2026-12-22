@@ -216,7 +216,12 @@ struct MeshObject : Residency {
             glDeleteBuffers(1, &wear_vbo);
     }
 };
-struct TextureObject : Residency {
+struct PooledTexture : Residency {
+    TextureDemand demand;
+    unsigned first = 0;
+};
+
+struct TextureObject : PooledTexture {
     GLuint name = 0;
     std::shared_ptr<const StaticTexture> source;
     ~TextureObject() {
@@ -225,7 +230,7 @@ struct TextureObject : Residency {
     }
 };
 
-struct LibraryObject : Residency {
+struct LibraryObject : PooledTexture {
     GLuint base = 0, data = 0;
     std::shared_ptr<const StaticTextureArray> source;
     ~LibraryObject() {
@@ -240,8 +245,38 @@ struct LibraryObject : Residency {
                       GLsizei layers,
                       const std::uint8_t* pixels,
                       const char* label) const {
-        const auto edge = static_cast<GLsizei>(source->edge);
-        const auto levels = static_cast<GLsizei>(std::bit_width(source->edge));
+        const auto edge = static_cast<GLsizei>(source->edge >> first);
+        const auto levels =
+            static_cast<GLsizei>(static_cast<unsigned>(std::bit_width(source->edge)) - first);
+        // The library carries only level zero. Filter the requested base on
+        // the CPU so an over-budget full array never needs staging in VRAM.
+        std::vector<std::uint8_t> reduced;
+        if (first) {
+            const auto stride = 1u << first;
+            const auto width = source->edge;
+            reduced.reserve(static_cast<std::size_t>(layers) * static_cast<std::size_t>(edge) *
+                            static_cast<std::size_t>(edge) * 4u);
+            for (GLsizei layer = 0; layer < layers; ++layer) {
+                for (unsigned y = 0; y < width; y += stride) {
+                    for (unsigned x = 0; x < width; x += stride) {
+                        std::array<unsigned, 4> sum{};
+                        for (unsigned j = y; j < y + stride; ++j) {
+                            for (unsigned i = x; i < x + stride; ++i) {
+                                const auto start =
+                                    ((static_cast<std::size_t>(layer) * width + j) * width + i) *
+                                    4u;
+                                for (unsigned k = 0; k < 4; ++k)
+                                    sum[k] += static_cast<unsigned>(pixels[start + k]);
+                            }
+                        }
+                        for (const auto channel : sum)
+                            reduced.push_back(
+                                static_cast<std::uint8_t>(channel / (stride * stride)));
+                    }
+                }
+            }
+            pixels = reduced.data();
+        }
         glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
         Gl::label_gl_object(GL_TEXTURE, name, label);
         glTextureStorage3D(name, levels, format, edge, edge, layers);
@@ -455,7 +490,7 @@ void upload_texture(TextureObject& result) {
     glGenTextures(1, &result.name);
     glBindTexture(GL_TEXTURE_2D, result.name);
     Gl::label_gl_object(GL_TEXTURE, result.name, "static_draw_pass.texture");
-    Gl::UploadStaticTexture(*texture);
+    Gl::UploadStaticTexture(*texture, result.first);
     Require(glGetError() == GL_NO_ERROR, "Static texture GPU allocation/upload failed");
 }
 
@@ -560,6 +595,9 @@ void submit(const auto& batch,
     if (glass) {
         glass_parameters(program, material);
     } else {
+        const auto first =
+            prepared.library ? prepared.library->first : prepared.bindings.front().texture->first;
+        set_uniform(program, "u_firstMip", static_cast<float>(first));
         set_uniform(program, "u_glowResponse", Value(material.glow_response));
         set_uniform(program, "u_metallicFactor", Value(material.metallic));
         set_uniform(program, "u_roughnessFactor", Value(material.roughness));
@@ -669,6 +707,8 @@ void submit(const auto& batch,
 
 struct StaticResources::Storage {
     TextureObject white;
+    std::vector<TextureDemand*> requests;
+    TextureResidency residency;
     std::map<std::string_view, MeshObject> meshes;
     std::map<std::string_view, TextureObject> textures;
     std::map<std::string_view, LibraryObject> libraries;
@@ -737,6 +777,11 @@ struct StaticResources::Storage {
         auto& result = textures.try_emplace(texture->identity).first->second;
         if (!result.source) {
             validate_texture(*texture);
+            auto& demand = result.demand;
+            const auto& top = texture->mips.front();
+            demand.edge = std::max(top.width, top.height);
+            for (const auto& mip : texture->mips)
+                demand.bytes[demand.levels++] = mip.rgba8.size();
             result.source = texture;
         } else {
             const auto& old = *result.source;
@@ -784,15 +829,64 @@ struct StaticResources::Storage {
         const auto [offset, scale] = material.strip_v;
         Require(offset >= 0 && scale > 0 && offset + scale <= 1, "Invalid material band");
         auto& result = libraries.try_emplace(array->identity).first->second;
-        if (!result.source)
+        if (!result.source) {
             result.source = array;
-        else if (result.source != array)
+            auto& demand = result.demand;
+            demand.edge = array->edge;
+            for (auto edge = array->edge; edge; edge /= 2)
+                demand.bytes[demand.levels++] = 12ull * edge * edge * array->entries;
+        } else if (result.source != array)
             Require(result.source->edge == array->edge &&
                         result.source->base_srgb8_alpha8 == array->base_srgb8_alpha8 &&
                         result.source->data_rgba8 == array->data_rgba8,
                     "Library identity reused for different bytes");
         result.used = true;
         return &result;
+    }
+
+    TextureResidency plan(const StaticBatch& batch, bool changed, TexturePoolConfig pool) {
+        requests.clear();
+        const auto collect = [&](auto& entries) {
+            for (auto& [key, entry] : entries) {
+                if (!changed || entry.used) {
+                    entry.demand.visible = false;
+                    entry.demand.hero_held = false;
+                    requests.push_back(&entry.demand);
+                }
+            }
+        };
+        collect(textures);
+        collect(libraries);
+        if (requests.empty())
+            return {};
+        // Off-screen instances can share a map with visible draws. Accumulate
+        // all consumers before reducing any immutable resource.
+        for (std::size_t i = 0; i < prepared.size(); ++i) {
+            const auto& draw = batch.snapshot->draws[i];
+            const auto& bounds = draw.world_bounds;
+            bool visible = true;
+            for (const auto& plane : batch.view.frustum_planes()) {
+                double distance = plane[3];
+                for (unsigned axis = 0; axis < 3; ++axis)
+                    distance += plane[axis] *
+                                (plane[axis] < 0 ? bounds.minimum[axis] : bounds.maximum[axis]);
+                if (distance < 0) {
+                    visible = false;
+                    break;
+                }
+            }
+            const auto touch = [&](PooledTexture& entry) {
+                entry.demand.visible |= visible;
+                entry.demand.hero_held |= draw.hero_held;
+            };
+            const auto& item = prepared[i];
+            if (item.library)
+                touch(*item.library);
+            else
+                for (const auto& binding : item.bindings)
+                    touch(*binding.texture);
+        }
+        return PlanTexturePool(pool, requests, residency.loading_stopped && residency.dropped);
     }
 
     void prepare(std::span<const StaticDraw> draws) {
@@ -854,6 +948,8 @@ bool Gl::draw_static(const StaticBatch& batch) {
         return false;
     const auto& draws = batch.snapshot->draws;
     const bool changed = storage.generation.lock() != batch.snapshot;
+    const bool replay = batch.caller && batch.caller->replay;
+    Require(!replay || !changed, "Replay requires resident static textures");
     StaticResources::Storage::UploadTransaction uploads{storage, changed};
     if (changed)
         storage.prepare(draws);
@@ -866,22 +962,78 @@ bool Gl::draw_static(const StaticBatch& batch) {
                 upload_mesh(*item.mesh);
                 ++batch.stats.uploaded_meshes;
             }
-            if (item.library) {
-                if (!item.library->base) {
-                    item.library->upload();
-                    batch.stats.uploaded_textures += 2;
-                }
+            if (item.library)
                 continue;
-            }
             for (size_t i = 0; i < item.bindings.size(); ++i) {
                 const auto& binding = item.bindings[i];
-                if (!binding.texture->name) {
-                    upload_texture(*binding.texture);
-                    ++batch.stats.uploaded_textures;
-                }
                 if (!binding.sampler->name)
                     upload_sampler(binding.sampler->name, draws[j].material->textures[i].sampler);
             }
+        }
+    }
+    auto next = storage.residency;
+    // External inspection hosts request the unmodified authored chain.
+    const auto pool = batch.caller ? batch.caller->texture_pool
+                                   : TexturePoolConfig{.budget = std::uint64_t{2048} * kTextureMiB};
+    // Frustum changes cannot affect a full set below the reclamation threshold.
+    const bool replan = changed || pool.small_gpu || next.dropped || next.loading_stopped ||
+                        pool.pinned + next.bytes >= pool.budget / 2;
+    if (!replay && replan) {
+        next = storage.plan(batch, changed, pool);
+        // Shrink existing objects before admitting promotions. A replacement
+        // owns its old names after the swap, also on partial library failure.
+        for (const bool shrink : {true, false}) {
+            for (auto& [key, texture] : storage.textures) {
+                if (changed && !texture.used)
+                    continue;
+                const auto first = texture.demand.first;
+                if (shrink != (texture.name && first > texture.first) ||
+                    (texture.name && first == texture.first))
+                    continue;
+                TextureObject replacement;
+                replacement.source = texture.source;
+                replacement.first = first;
+                upload_texture(replacement);
+                std::swap(texture.name, replacement.name);
+                texture.first = first;
+                ++batch.stats.uploaded_textures;
+            }
+            for (auto& [key, library] : storage.libraries) {
+                if (changed && !library.used)
+                    continue;
+                const auto first = library.demand.first;
+                if (shrink != (library.base && first > library.first) ||
+                    (library.base && first == library.first))
+                    continue;
+                LibraryObject replacement;
+                replacement.source = library.source;
+                replacement.first = first;
+                replacement.upload();
+                std::swap(library.base, replacement.base);
+                std::swap(library.data, replacement.data);
+                library.first = first;
+                batch.stats.uploaded_textures += 2;
+            }
+        }
+        const auto bias = static_cast<float>(next.bias);
+        const bool set_bias =
+            next.bias != storage.residency.bias || changed || batch.stats.uploaded_textures != 0;
+        if (set_bias) {
+            for (const auto& [key, sampler] : storage.samplers)
+                glSamplerParameterf(sampler.name, GL_TEXTURE_LOD_BIAS, bias);
+        }
+        for (const auto& [key, entry] : storage.textures) {
+            if (!changed || entry.used)
+                ++next.textures;
+        }
+        for (const auto& [key, entry] : storage.libraries) {
+            if (changed && !entry.used)
+                continue;
+            if (set_bias) {
+                glTextureParameterf(entry.base, GL_TEXTURE_LOD_BIAS, bias);
+                glTextureParameterf(entry.data, GL_TEXTURE_LOD_BIAS, bias);
+            }
+            next.textures += 2;
         }
     }
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, batch.target.fbo_id);
@@ -899,6 +1051,7 @@ bool Gl::draw_static(const StaticBatch& batch) {
     set_uniform(program, "u_projection", glm::make_mat4(view.projection().data()));
     set_uniform(program, "u_normalView", glm::mat3(glm::make_mat4(view.view().data())));
     const auto specular_aa = batch.caller ? batch.caller->specular_aa : SpecularAntialiasing{};
+    set_uniform(program, "u_mipDebug", batch.caller && batch.caller->texture_pool.debug);
     set_uniform(program, "u_specularAaVariance", specular_aa.variance);
     set_uniform(program, "u_specularAaThreshold", specular_aa.threshold);
     for (size_t i = 0; i < sampler_names.size(); ++i)
@@ -924,6 +1077,8 @@ bool Gl::draw_static(const StaticBatch& batch) {
         batch.stats.indices += draws[i].mesh->indices.size();
     }
     Require(glGetError() == GL_NO_ERROR, "Static production draw failed");
+    storage.residency = next;
+    batch.stats.residency = next;
     storage.generation = batch.snapshot;
     uploads.committed = true;
     if (!storage.blended.empty())

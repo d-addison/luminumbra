@@ -868,6 +868,48 @@ class CTestShardTests(unittest.TestCase):
         for operation in (shards._partition_validated, shards._partition_projected):
             self.assertEqual(operation(rows, names, "asan", timings), parts)
 
+    @staticmethod
+    def render_fixture_rows():
+        gl = ["luminumbra_gl_context"]
+        return [test("Setup", COST=6, FIXTURES_SETUP=["scene"]),
+                test("Small", COST=8, RESOURCE_LOCK=gl, FIXTURES_REQUIRED=["scene"]),
+                test("Large", COST=13, RESOURCE_LOCK=gl),
+                test("Medium", COST=11, RESOURCE_LOCK=gl),
+                test("Other", COST=10, RESOURCE_LOCK=gl)]
+
+    def test_asan_orders_mixed_fixtures_by_serial_cost(self):
+        rows = self.render_fixture_rows()
+        names = [row["name"] for row in rows]
+        # Equal totals put 24 seconds of GL work on one shard. Even spreading
+        # by lock after placing the 14-second fixture first leaves a 23-second chain.
+        summed = [["Setup", "Small", "Other"], ["Large", "Medium"]]
+        self.assertEqual([(row[1], row[4]) for row in shards.asan_forecast(rows, summed)],
+                         [(24, 18), (24, 24)])
+        with patch.dict(shards.SHARD_COUNTS, asan=2):
+            parts = shards.partition(rows, names, "asan")
+        shards.validate_union(names, parts)
+        self.assertEqual(parts, [["Setup", "Small", "Large"], ["Medium", "Other"]])
+        self.assertEqual([(row[2], row[4]) for row in shards.asan_forecast(rows, parts)],
+                         [(21, 21), (21, 21)])
+
+    def test_asan_projected_wall_balances_multiple_locks_and_unlocked_work(self):
+        gl = "luminumbra_gl_context"
+        rows = self.render_fixture_rows() + [
+            test("Prepare", COST=17, FIXTURES_SETUP=["cache"]),
+            test("Upload", COST=2, RESOURCE_LOCK=[gl, "disk"], FIXTURES_REQUIRED=["cache"]),
+            test("Write", COST=15, RESOURCE_LOCK=["disk"])]
+        names = [row["name"] for row in rows]
+        # The cache group has only two seconds on GL, but adding Other would
+        # raise its parallel share to 22 seconds. Medium can take it in 21.
+        parts = shards.partition(rows, names, "asan")
+        shards.validate_union(names, parts)
+        self.assertEqual(parts, [["Prepare", "Upload", "Write"],
+                                 ["Setup", "Small", "Large"], ["Medium", "Other"]])
+        self.assertEqual(shards.asan_forecast(rows, parts),
+                         [(3, 34, 17, "disk", 17), (3, 27, 21, gl, 21), (2, 21, 21, gl, 21)])
+        reversed_parts = shards.partition(rows[::-1], names[::-1], "asan")
+        self.assertEqual(reversed_parts, [part[::-1] for part in parts])
+
     def test_asan_lock_membership_comes_from_the_inventory(self):
         timings = self.LOCKED_CHAIN_TIMINGS
         names = list(timings)
@@ -991,7 +1033,8 @@ class CTestShardTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, "-I", "-B", str(Path(__file__).with_name("ctest_shards.py")), "plan",
                  "--directory", str(self.root), "--profile", "asan", "--shard", str(shard),
-                 "--timings", str(timing_path)], capture_output=True, text=True, timeout=60)
+                 "--timings", str(timing_path)],
+                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             outputs[shard] = result.stdout
             manifest = shards.read_json(self.root / "ctest.partition.json")
@@ -1004,7 +1047,7 @@ class CTestShardTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(Path(__file__).with_name("ctest_shards.py")), "plan",
              "--directory", str(self.root / "gcc"), "--profile", "gcc", "--shard", "1"],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
         self.assertEqual((result.returncode, result.stdout), (0, ""))
         self.assertTrue(gcc["partitions"])
 

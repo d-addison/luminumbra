@@ -191,7 +191,7 @@ Reuse the build directory for incremental builds. Choose the same profile at
 snapshot and stage time. Use `gns` for GameNetworkingSockets and Tracy,
 `diligent` for DiligentCore, or `all` for both. Install the corresponding
 system prerequisites before going offline. The staged CMake file supplies
-RmlUi's pack to its normal ownership and patch checks.
+the RmlUi and Basis Universal packs for ownership and patch verification.
 
 ## Continuous integration
 

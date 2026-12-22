@@ -19,22 +19,71 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import asset_kit
 import parts_library as library
+import kit_basis
 import kit_finish
+import kit_geometry
 import validate_glb
 from luminumbra_author import contracts, prefab, service
 from luminumbra_author.formats import mesh_info
 
 sys.path.insert(0, str(library.ROOT / "tools"))
-from ppm_to_png import write_png
+from ppm_to_png import png_bytes, write_png
 
 VIEWS = [(rig, elevation, azimuth) for rig in ("studio", "dawn")
          for elevation in (15, 45) for azimuth in range(0, 360, 45)]
 MIN_COVERAGE = 0.02
 
 
-def read_source(path):
-    doc, binary = validate_glb.parse_glb_bytes(path.read_bytes(), json_loader=contracts.parse_json)
-    report, status = validate_glb.report_for_validator(validate_glb.Validator(path, doc, binary, "kit"))
+def prefab_images(validator):
+    """Bridge selected KTX2 maps to the static compiler, retaining cutout alpha."""
+    doc = validator.document
+    formats = {kit_finish.DIRECT, kit_finish.BASIS}
+    if not formats.intersection(doc.get("extensionsUsed", [])):
+        return validator.binary
+    bindings, multichannel = kit_basis.bindings(doc)
+    data = bytearray(validator.binary)
+    for index, texture in enumerate(doc.get("textures", [])):
+        extensions = texture.get("extensions", {})
+        if not formats.intersection(extensions):
+            continue
+        direct = kit_finish.DIRECT in extensions
+        selected = extensions[kit_finish.DIRECT if direct else kit_finish.BASIS]
+        decoded = validator.ktx_images.get(index)
+        if decoded is None:
+            # Admission retains only the maps used for finish calculations.
+            kind = bindings[index][0][2]
+            if kind == "mask" and (not direct or selected["source"] in multichannel):
+                kind = "orm"
+            decoded = kit_basis.decode(kit_basis.ktx_source(validator, selected), kind,
+                                       validator.processor, direct=direct)
+        width, height, _, pixels = decoded
+        image = png_bytes(width, height, pixels, alpha=True)
+        data.extend(bytes(-len(data) % 4))
+        if len(data) + len(image) > contracts.MAX_SNAPSHOT:
+            raise ValueError("decoded kit maps exceed the prefab snapshot budget")
+        texture["source"] = len(doc["images"])
+        doc["images"].append(dict(bufferView=len(doc["bufferViews"]), mimeType="image/png"))
+        doc["bufferViews"].append(dict(buffer=0, byteOffset=len(data), byteLength=len(image)))
+        data.extend(image)
+        for name in formats:
+            extensions.pop(name, None)
+        if not extensions:
+            del texture["extensions"]
+    for key in ("extensionsUsed", "extensionsRequired"):
+        if key in doc:
+            doc[key] = [name for name in doc[key] if name not in formats]
+            if not doc[key]:
+                del doc[key]
+    doc["buffers"][0]["byteLength"] = len(data)
+    return bytes(data)
+
+
+def read_source(path, processor=None, *, morph=False):
+    doc, binary = validate_glb.parse_glb_bytes(
+        path.read_bytes(), kit=True, processor=processor, json_loader=contracts.parse_json)
+    validator = validate_glb.Validator(path, doc, binary, "morph" if morph else "kit")
+    validator.processor = processor
+    report, status = validate_glb.report_for_validator(validator)
     if any(f["rule_id"] in ("material.texture", "material.emissive_texture")
            for f in report["findings"]):
         raise ValueError(f"{path.name}: missing texture or invalid map: {report['findings']}")
@@ -42,11 +91,31 @@ def read_source(path):
         raise ValueError(f"{path.name} failed kit admission: {report['findings']}")
     if report["profile"] != "static":
         raise ValueError(f"{path.name}: expected a static kit mesh")
-    return doc, binary
+    return doc, prefab_images(validator)
 
 
-def prepare(doc):
+def prepare(doc, *, morph=False):
     """Assign deterministic prefab correlation IDs without modifying the pin."""
+    # Mirror the importer's mesh-only and implicit-root scene selection.
+    if not doc.get("scenes"):
+        if not doc.get("nodes"):
+            doc["nodes"] = [{"mesh": i} for i in range(len(doc["meshes"]))]
+        children = {i for node in doc["nodes"] for i in node.get("children", [])}
+        doc["scenes"] = [{"nodes": [i for i in range(len(doc["nodes"])) if i not in children]}]
+    for mesh in doc["meshes"]:
+        for primitive in mesh["primitives"]:
+            # Still frames have no wind or response stream. The static shader
+            # derives the tangent frame from the selected UVs.
+            for name in ("_WIND", "COLOR_0", "TANGENT"):
+                primitive["attributes"].pop(name, None)
+            if morph:
+                # The native evaluator supplies the posed vertices from the
+                # original LMOR. Only the material goes through the prefab.
+                primitive.pop("targets")
+                mesh.pop("weights", None)
+    if morph:
+        for node in doc["nodes"]:
+            node.pop("weights", None)
     for collection, key in (("nodes", "object"), ("meshes", "asset")):
         for i, record in enumerate(doc[collection]):
             record["extras"] = {f"luminumbra.{key}_id": f"{key}{i}"}
@@ -99,6 +168,10 @@ def compile_prefab(work, processor, doc, binary):
         return generation, contracts.file_digest(manifest)
 
 
+def finite(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def check_response(material):
     if material["finish"] == "glass":
         transmission = material.get("glass_transmission_rgb")
@@ -111,13 +184,16 @@ def check_response(material):
                 or not 1 / 255 < delta <= 1):
             raise ValueError(f"{material['name']}: missing glass response")
         return
-    peak, off = material["specular_peak"], material["specular_off_axis"]
+    peak, off = material.get("specular_peak"), material.get("specular_off_axis")
     # Even fully rough GGX retains a broad lobe. Glossy metals concentrate
     # considerably more energy at the mirror angle.
-    # The texture can only reduce the roughness factor. If the whole finish
-    # is glossy, a weak broad highlight from the default material must fail.
-    ratio = 4 if material["roughness_factor"] <= .5 else 1.1
-    if not (math.isfinite(peak) and math.isfinite(off) and peak > ratio * off >= 0):
+    # The G-buffer sample also catches smooth patches selected by an ORM map.
+    roughness = material.get("sample_roughness")
+    factor = material.get("roughness_factor")
+    if not all(finite(value) and 0 <= value <= 1 for value in (roughness, factor)):
+        raise ValueError(f"{material['name']}: missing finish roughness")
+    ratio = 4 if min(factor, roughness) <= .5 else 1.1
+    if not (finite(peak) and finite(off) and peak > ratio * off >= 0):
         raise ValueError(f"{material['name']}: missing finish response")
     if material["finish"] == "matte_dielectric" and peak > 0.18:
         raise ValueError(f"{material['name']}: excessive matte highlight")
@@ -149,14 +225,7 @@ def compare_part(source, work, previews, processor, renderer, part, levels):
         if row["generated"]:
             row["draws"] = [{**draw, **bindings[draw["material"]]} for draw in row["draws"]]
             continue
-        doc, binary = validate_glb.parse_glb_bytes(
-            (source / row["material_glb"]).read_bytes(), kit=True, processor=processor,
-            json_loader=contracts.parse_json)
-        # The static prefab profile renders at rest, with no wind or response stream.
-        for mesh in doc["meshes"]:
-            for primitive in mesh["primitives"]:
-                for name in ("_WIND", "COLOR_0", "TANGENT"):
-                    primitive["attributes"].pop(name, None)
+        doc, binary = read_source(source / row["material_glb"], processor)
         original_count = len(doc.get("materials", ()))
         materials = prepare(doc)
         if row["level"] == 0:
@@ -180,13 +249,18 @@ def compare_part(source, work, previews, processor, renderer, part, levels):
     return result
 
 
+def lod_measurements(chain):
+    fields = ("level", "material_glb", "generated", "triangles", "sha256", "max_deviation_m")
+    return [{key: row[key] for key in fields if key in row} for row in chain]
+
+
 def compare_lods(source, work, processor, renderer, compiled, output):
     parts = {}
     failures = []
     for part, levels in sorted(compiled["parts"].items()):
         with tempfile.TemporaryDirectory(dir=work) as previews:
             result = compare_part(source, work, Path(previews), processor, renderer, part, levels)
-        parts[part] = result
+        parts[part] = {**result, "compiled_lods": lod_measurements(levels)}
         for row in result["levels"]:
             if row["passed"] is not True:
                 failures.append(f"{part} LOD{row['level']} view {row['worst_view']}: "
@@ -201,14 +275,72 @@ def compare_lods(source, work, processor, renderer, compiled, output):
         raise ValueError(f"LOD visual regression ({output}): " + ", ".join(failures))
 
 
-def capture(path, output, processor, renderer):
+def check_materials(doc, materials, responses):
+    # Unused materials and authoring meshes outside the selected scene have no draw.
+    _, world = kit_geometry.scene(doc)
+    used = {primitive["material"] for i in world if "mesh" in doc["nodes"][i]
+            for primitive in doc["meshes"][doc["nodes"][i]["mesh"]]["primitives"]}
+    if not used or responses.keys() != {f"material{i}" for i in used}:
+        raise ValueError("missing or unexpected material binding")
+    slots = {i: set() for i in used}
+    for bindings in kit_basis.bindings(doc)[0].values():
+        for index, role, _ in bindings:
+            if index in slots:
+                slots[index].add(role)
+    kinds = {"matte_dielectric": "legacy", "painted_worn_metal": "legacy", "eye": "clearcoat"}
+    result = []
+    for index in sorted(used):
+        key = f"material{index}"
+        material = {**responses[key], **materials[key]}
+        finish = material["finish"]
+        if material.get("draw_finish") != kinds.get(finish, finish):
+            raise ValueError(f"{material['name']}: wrong draw finish for {finish}")
+        roles = material.get("texture_roles")
+        if not isinstance(roles, list) or sorted(roles) != sorted(slots[index]):
+            raise ValueError(f"{material['name']}: missing or unexpected texture binding")
+        check_response(material)
+        result.append(material)
+    return result
+
+
+def check_frames(frames, size):
+    if [(f["rig"], f["elevation"], f["azimuth"]) for f in frames] != VIEWS:
+        raise ValueError("missing or incomparable turntable views")
+    for frame in frames:
+        n = frame["covered_pixels"]
+        if (type(n) is not int or not 0 <= n <= size * size or not finite(frame["coverage"])
+                or frame["coverage"] != n / (size * size)):
+            raise ValueError("invalid frame coverage")
+        if not finite(frame["specular_peak"]) or frame["specular_peak"] < 0:
+            raise ValueError("invalid frame specular peak")
+        for field in ("luminance", "saturation"):
+            stats = frame[field]
+            if not n and stats is None:
+                continue
+            if (not n or not isinstance(stats, dict)
+                    or not all(finite(stats.get(k)) for k in ("min", "mean", "max"))
+                    or not 0 <= stats["min"] <= stats["mean"] <= stats["max"] <= 1
+                    or (field == "luminance" and stats["min"] == 0)):
+                raise ValueError(f"invalid frame {field}")
+    # A single-sided card can legitimately disappear from behind or edge-on.
+    for rig in ("studio", "dawn"):
+        if max(f["coverage"] for f in frames if f["rig"] == rig) < MIN_COVERAGE:
+            raise ValueError(f"insufficient frame coverage in {rig}")
+
+
+def capture(path, output, processor, renderer, *, morph=False):
     try:
-        doc, binary = read_source(path)
-        materials = prepare(doc)
+        doc, binary = read_source(path, processor, morph=morph)
+        materials = prepare(doc, morph=morph)
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
+            if morph:
+                subprocess.run([processor, path, work / "part.lmorph", "--kit"], check=True)
             generation, digest = compile_prefab(work, processor, doc, binary)
-            run_renderer(path.name, [renderer, library.ROOT, work, generation, digest])
+            command = [renderer, library.ROOT, work, generation, digest]
+            if morph:
+                command.append("--morph")
+            run_renderer(path.name, command)
             result = contracts.parse_json((work / "capture.json").read_bytes())
             pixels = (work / "frames.rgb").read_bytes()
     except contracts.Refusal as error:
@@ -218,22 +350,15 @@ def capture(path, output, processor, renderer):
     frames = result["frames"]
     size = result["width"]
     stride = size * size * 3
-    if ([(f["rig"], f["elevation"], f["azimuth"]) for f in frames] != VIEWS
-            or size <= 0 or len(pixels) != stride * len(VIEWS) or "llvmpipe" not in result["renderer"]):
+    if size != 192 or len(pixels) != stride * len(VIEWS) or "llvmpipe" not in result["renderer"]:
         raise ValueError("missing or incomparable turntable views")
-    # A single-sided card can legitimately disappear from behind or edge-on.
-    for rig in ("studio", "dawn"):
-        if max(f["coverage"] for f in frames if f["rig"] == rig) < MIN_COVERAGE:
-            raise ValueError(f"{path.name}: insufficient frame coverage in {rig}")
-    responses = result.pop("responses")
-    result["materials"] = []
-    if not responses or set(responses) - materials.keys():
-        raise ValueError("missing material binding")
-    for key, source in materials.items():
-        if key in responses:
-            material = {**responses[key], **source}
-            check_response(material)
-            result["materials"].append(material)
+    try:
+        check_frames(frames, size)
+        result["materials"] = check_materials(doc, materials, result.pop("responses"))
+    except ValueError as error:
+        raise ValueError(f"{path.name}: {error}") from error
+    if morph:
+        result["pose"] = "default_weights"
     output.mkdir(parents=True, exist_ok=True)
     for index, (frame, (rig, elevation, azimuth)) in enumerate(zip(frames, VIEWS, strict=True)):
         frame["file"] = f"{rig}-{elevation}-{azimuth:03d}.png"
@@ -243,7 +368,10 @@ def capture(path, output, processor, renderer):
     return result
 
 
-def triangle_count(processor, path):
+def triangle_count(processor, path, morph):
+    if morph:
+        doc, _ = read_source(path, processor, morph=True)
+        return kit_geometry.indexed_triangles(doc)
     with tempfile.TemporaryDirectory() as temp:
         output = Path(temp) / "lod.lmesh"
         subprocess.run([processor, path, output, "--kit"], check=True, stdout=subprocess.DEVNULL)
@@ -300,32 +428,81 @@ def contact_sheet(output, rows):
     write_png(output / "contact.png", width, height, sheet)
 
 
-def render_kit(kit, directory, output, processor, renderer):
-    manifest = contracts.parse_json((directory / library.MANIFEST).read_bytes())
-    materials = asset_kit.material_ids(library.ROOT / "data/common/physical_materials.json")
-    asset_kit.load_manifest(manifest, materials=materials)
-    captures, counts, rows = {}, {}, []
-    for part in manifest["parts"]:
-        folder = output / part["id"]
-        lods = []
+def admission_lods(kit, manifest, reports):
+    report = contracts.parse_json((reports / f"{kit.name}.json").read_bytes())
+    if (report["schema"] != "luminumbra.kit_lod_visual.v1" or report["passed"] is not True
+            or report["asset_kit_sha256"] != kit.world_content_sha256
+            or report["kit_id"] != manifest["kit_id"]
+            or report["parts"].keys() != {p["id"] for p in manifest["parts"]}):
+        raise ValueError(f"{kit.name}: stale LOD admission report")
+    return {key: part["compiled_lods"] for key, part in report["parts"].items()}
+
+
+def prop_lods(part, glbs, chain):
+    levels = []
+    if len(chain) != len(library.kit_lods.SWITCH_PIXELS):
+        raise ValueError(f"{part['id']}: incomplete compiled LOD chain")
+    for level, row in enumerate(chain):
+        generated = level >= len(part["lods"])
+        name = part["lods"][0 if generated else level]["glb"]
+        if (row["level"] != level or row["generated"] is not generated or row["material_glb"] != name
+                or type(row["triangles"]) is not int or row["triangles"] <= 0
+                or not contracts.SHA.fullmatch(row["sha256"])):
+            raise ValueError(f"{part['id']}: invalid compiled LOD{level}")
+        lod = dict(level=level, glb=name, sha256=glbs[name], generated=generated,
+                   mesh_sha256=row["sha256"], triangles=row["triangles"])
+        if "max_deviation_m" in row:
+            lod["max_deviation_m"] = row["max_deviation_m"]
+        levels.append(lod)
+    return levels
+
+
+def measure_lods(kit, directory, manifest, processor, reports):
+    """Keep source hashes and compiled mesh hashes distinct for generated levels."""
+    parts = manifest["parts"]
+    if (manifest["schema"] == asset_kit.SCHEMA_V2
+            and all(p["kind"] == "prop" and not p["prop"].get("morph") for p in parts)):
+        if reports is None:
+            with tempfile.TemporaryDirectory() as work:
+                compiled = library.compile_static_lods(kit, directory, manifest, processor, work)
+            chains = compiled["parts"]
+        else:
+            chains = admission_lods(kit, manifest, reports)
+        return {p["id"]: prop_lods(p, manifest["glbs"], chains[p["id"]]) for p in parts}
+    counts, levels = {}, {}
+    for part in parts:
+        lods = levels[part["id"]] = []
         for lod in part["lods"]:
             name = lod["glb"]
             digest = manifest["glbs"][name]
             if digest not in counts:
-                counts[digest] = triangle_count(processor, directory / name)
-            lods.append({**lod, "sha256": digest, "triangles": counts[digest]})
+                counts[digest] = triangle_count(processor, directory / name, name in kit.morphs)
+            lods.append({**lod, "sha256": digest, "generated": False, "triangles": counts[digest]})
+    return levels
+
+
+def render_kit(kit, directory, output, processor, renderer, *, reports=None):
+    manifest = contracts.parse_json((directory / library.MANIFEST).read_bytes())
+    materials = asset_kit.material_ids(library.ROOT / "data/common/physical_materials.json")
+    asset_kit.load_manifest(manifest, materials=materials)
+    levels = measure_lods(kit, directory, manifest, processor, reports)
+    captures, rows = {}, []
+    for part in manifest["parts"]:
+        folder = output / part["id"]
+        lods = levels[part["id"]]
         primary = lods[0]
         key = primary["sha256"]
         if key not in captures:
-            result = capture(directory / primary["glb"], folder, processor, renderer)
-            if result["triangles"] != primary["triangles"]:
-                raise ValueError(f"{part['id']}: compiled vs rendered triangle mismatch")
+            result = capture(directory / primary["glb"], folder, processor, renderer,
+                             morph=primary["glb"] in kit.morphs)
             captures[key] = (folder, result)
         else:
             original, result = captures[key]
             folder.mkdir(parents=True, exist_ok=True)
             for frame in result["frames"]:
                 shutil.copyfile(original / frame["file"], folder / frame["file"])
+        if result["triangles"] != primary["triangles"]:
+            raise ValueError(f"{part['id']}: compiled vs rendered triangle mismatch")
         sidecar = {**result, "schema": "luminumbra.kit_turntable.v1", "id": part["id"],
                    "kit_id": manifest["kit_id"], "bundle": kit.name, "archive_sha256": kit.archive["sha256"],
                    "manifest_sha256": kit.members[library.MANIFEST]["sha256"], "lods": lods}
@@ -345,12 +522,15 @@ def main():
     parser.add_argument("--processor", type=Path, required=True)
     parser.add_argument("--renderer", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--lod-reports", type=Path, help="reuse this run's verified LOD readback")
     args = parser.parse_args()
     kits = library.catalog()
     for key in ([args.bundle] if args.bundle else kits):
         kit = kits[key]
-        directory = library.fetch(kit, args.root, args.cache, offline=args.offline)
-        render_kit(kit, directory, args.output / key, args.processor, args.renderer)
+        directory = library.fetch(kit, args.root, args.cache, offline=args.offline,
+                                  processor=args.processor)
+        render_kit(kit, directory, args.output / key, args.processor, args.renderer,
+                   reports=args.lod_reports)
 
 
 if __name__ == "__main__":

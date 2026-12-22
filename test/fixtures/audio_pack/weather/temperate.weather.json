@@ -1,0 +1,35 @@
+{
+  "schema": "luminumbra.weather_loop_set.v1",
+  "id": "temperate_weather",
+  "tier": "client_cosmetic",
+  "description": "Synthetic wind and rain weather loop set fixture.",
+  "bus": "ambient",
+  "crossfade_seconds": 2.0,
+  "reverb_wet_boost": 0.25,
+  "reverb_decay_boost": 0.6,
+  "loops": [
+    {
+      "id": "wind_light",
+      "kind": "wind",
+      "asset": "samples/tone_wind.wav",
+      "gain": 0.4,
+      "min_intensity": 0.0,
+      "max_intensity": 1.0,
+      "pitch_min": 0.9,
+      "pitch_max": 1.15,
+      "wind_ref_speed_mps": 12.0,
+      "acoustic_profile_id": "clearing"
+    },
+    {
+      "id": "rain_light",
+      "kind": "rain",
+      "asset": "samples/tone_rain.wav",
+      "gain": 0.55,
+      "min_intensity": 0.05,
+      "max_intensity": 1.0,
+      "pitch_min": 0.95,
+      "pitch_max": 1.05,
+      "acoustic_profile_id": "clearing"
+    }
+  ]
+}

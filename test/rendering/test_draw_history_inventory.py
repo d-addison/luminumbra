@@ -88,6 +88,7 @@ PRODUCERS = {
     "passes/TaauPass.cpp": [("draw_fullscreen", "Resolve")],
     "passes/WaterPass.cpp": [("draw_water", "WaterDraw")],
     "passes/WaterfallPass.cpp": [("draw_waterfalls", "WaterfallDraw")],
+    "rhi/diligent/InstanceDraw.h": [("DrawIndexedIndirect", "InstanceDraw")],
     "rhi/gl/Ui.cpp": [("draw_ui", "UiDraw")],
 }
 
@@ -108,6 +109,8 @@ SUBMISSIONS = {
                               ("glDrawArraysIndirect", "FoliageDraw"),
                               ("glDrawArraysInstanced", "FoliageDraw")],
     "rhi/gl/GBufferDraw.cpp": [("glDrawElements", "SkinnedDraw SkinnedCasterDraw"),
+                              ("counted", "InstanceDraw"),
+                              ("glMultiDrawElementsIndirect", "InstanceDraw"),
                               ("glDrawElementsInstanced", "InstanceDraw CasterDraw"),
                               ("glDrawElementsInstancedBaseInstance", "InstanceDraw"),
                               ("glDrawArraysInstanced", "ImpostorDraw")],

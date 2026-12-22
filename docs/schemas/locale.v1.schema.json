@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra UI localization catalog",
+  "description": "Externalized UI string catalog for Luminumbra. Validators additionally enforce cross-field rules not expressible in JSON Schema: duplicate-free strictly sorted keys, balanced {placeholder} format tokens, matching placeholder sets relative to the base en-US locale, pseudo-locale expansion budgets, and font glyph coverage.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "locale", "display_name", "direction", "strings"],
+  "properties": {
+    "schema": {"const": "luminumbra.locale.v1"},
+    "locale": {
+      "type": "string",
+      "pattern": "^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$",
+      "maxLength": 35
+    },
+    "display_name": {"type": "string", "minLength": 1, "maxLength": 64},
+    "direction": {"enum": ["ltr", "rtl"]},
+    "fallback": {
+      "type": ["string", "null"],
+      "pattern": "^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$",
+      "maxLength": 35
+    },
+    "strings": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*$",
+        "maxLength": 96
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      }
+    }
+  }
+}

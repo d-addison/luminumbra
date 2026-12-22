@@ -251,3 +251,42 @@ settings require review before comparison.
    time and resolved settings using the [capture manifest](../visual-regression.md).
    Review the same endpoints for the accepted and candidate packs. Store the
    evidence externally. Native timing belongs to the v0.8.0 profiling work.
+
+## Frozen reference workloads {#atlas-reference-workloads}
+
+Issue #2659 (Refs #2246, v0.8.0) freezes the headless reference workload
+contract in `tools/perf/qualification/reference-workloads.v1.json` (schema
+`docs/schemas/reference-workloads.v1.schema.json`) for all four canonical
+environments: `forest`, `coast`, `falls`, and `cave`.
+
+* **Machine, renderer, and settings pin:** Matches the Windows 11, Ryzen 7
+  9800X3D, NVIDIA GeForce RTX 5070 Ti, driver 595.97, Release OpenGL 4.5 core
+  baseline with `high` graphics preset revision 5, empty overrides, `quality`
+  profile (`render_scale: 1.0`), `1920x1080` framebuffer, full isolation layers,
+  vsync off, and uncapped frames. Hardware OpenGL is mandatory; software GL and
+  Mesa D3D12 translation layers are refused.
+* **Routes, viewpoints, and deterministic seed:** Pins seed `424242` across
+  `forest` (`default`, `ground -> elevated -> ground`), `coast` (`archipelago`,
+  `elevated -> high -> elevated`), `falls` (`mountains`, `waterfall_0`
+  `clear -> rain -> clear`), and `cave` (`default`, `ground -> cave_air -> ground`
+  at night `time_of_day: 0.5`).
+* **Oblique foliage overdraw:** Pins separate `RenderDoc Quad Overdraw (Draw)`
+  captures for `ground_cover` and `instanced_trees` at the oblique `forest`
+  `elevated` viewpoint (and references diagnostic view mode 37), kept separate
+  from native GPU timing runs per [gpu-capture-recipe.md](../gpu-capture-recipe.md).
+* **Source-frame GPU timings:** Pins `luminumbra.render_benchmark.v3` with
+  three alternating pairs of 120 warmup frames and 600 measured frames, exact
+  `frame == gpu_frame` source-frame joins, zero missing samples, companion
+  `--gpu-pass-timing` / `--frame-attribution-csv` pass attribution, and
+  [render-benchmark.md](../render-benchmark.md) validation.
+
+Validate the frozen manifest, verify its canonical UTF-8 SHA-256 digest pin, or
+emit reproducible `--hidden-window --no-audio` capture plans without launching
+the client:
+
+```sh
+python3 -I -B tools/perf/reference_workloads.py validate
+python3 -I -B tools/perf/reference_workloads.py digest
+python3 -I -B tools/perf/reference_workloads.py plan --client <client-path> --out "$EVIDENCE/reference-workloads"
+python3 -I -B -m unittest tools/perf/test_reference_workloads.py
+```

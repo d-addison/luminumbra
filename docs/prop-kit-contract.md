@@ -173,6 +173,33 @@ tracks vegetation away from rivers, 1 takes the greater of vegetation and
 river influence, and 2 tracks exposed ground away from rivers. Unlisted
 biomes stay silent. World replacement clears the timer and histories.
 
+## Biome culture and ownership
+
+Set `generation_params.biomes.culture_table` alongside `biomes.table` in a
+world preset. Both paths and each culture's `kit` path are relative to the
+runtime data directory. See `docs/schemas/culture-table.v1.schema.json`
+and the two-biome example in `test/fixtures/world_content/cultures.json`.
+
+Each binding assigns one culture key to an exact biome row name. Multiple
+biomes can share a key. Unbound rows and unmatched columns are unrestricted.
+The loader rejects ambiguous biome names, repeated bindings, unknown keys
+and unresolved entries. An empty list grants no choices in that category.
+
+* `structures` maps enabled pool names to piece names. The seeded grid stays
+  fixed. Root and socket draws use eligible pieces in pool order. A missing
+  type produces no site. A footprint crossing a culture boundary is skipped
+  in full, including when only a socket attachment crosses.
+* `props` names placed props or scatter parts from the referenced asset kit
+  manifest. A nonempty list requires a kit. The ecotope compiler intersects
+  each variation pool with the local kit and part list, preserving relative
+  weights. Empty intersections emit no sites or influence fields.
+* `items` names entries in `common/items/items.json`. Ground spawns check the
+  local list before allocating an ID. Existing saved objects keep their state.
+
+The preset captures the table, referenced manifests and any required item
+catalogue with its other dependencies. Omit `culture_table` to keep the
+original generation streams, preset identity and save format.
+
 ## Ecotope placement {#prop-kit-ecotopes}
 
 A host opts in by passing JSON or `.luau` rule paths to `EcotopeRules::Load`.
@@ -222,16 +249,19 @@ pack without executing Luau. Placement retains no script or VM.
 ### Placement and identity
 
 The host supplies a frozen sampler for the centre of each 2 m square. Use
-the local `BiomeTable` ID, eight byte weights and a culture ID. An ecotope
-matches the named biome and any listed culture. An empty culture list matches
+the local `BiomeTable` ID and eight byte weights. Pass the world's captured
+biome table to the compiler so it resolves the culture by name. Without a
+culture table the sampler supplies the culture ID. An ecotope matches the
+named biome and any listed culture. An empty culture list matches
 all cultures. Multiply each rule's density by the selected channel divided by
 255. The scheduler assigns ordinals separately per tier in file ID and array
 order. The world seed, file revision, signed cell and ordinal determine each
 candidate. File revisions include the canonical JSON bytes and the ordered
-part IDs and weights of the referenced sets. Canonical JSON sorts object keys,
-preserves list order, omits whitespace and writes integral densities as `0`
-or `1`. Repacking older files whose original bytes differed from this encoding
-changes their revisions and can change generated sites.
+part IDs and weights of the referenced sets, plus any culture-filtered choices.
+Canonical JSON sorts object keys, preserves list order, omits whitespace and
+writes integral densities as `0` or `1`. Repacking older files whose original
+bytes differed from this encoding changes their revisions and can change
+generated sites.
 
 | Pass | Content |
 | --- | --- |
@@ -353,6 +383,29 @@ selects a digit modulo its pool size. The camp in
 is separated by 9 cells on one axis and 13 on the other, over 500 m.
 This spacing applies to the declared pools at a fixed candidate ordinal.
 Ordinary weighted draws have no minimum repeat distance.
+
+### Linked storylines along attract splines
+
+Vignettes can opt into an ordered narrative chain by adding a closed
+`storyline` block to `luminumbra.vignette.v1` with `story_seed`, contiguous
+zero-based `order` (`0..63`), optional explicit `previous` and `next` vignette
+IDs, outgoing `trace_stamps`, and optional shared `story` / `story_jitter`
+channels. Pass the loaded vignettes to `Props::Storyline::Link`, which refuses
+mismatched `kit_id` or `story_seed`, gaps or duplicates in `order`, self-links,
+unknown or out-of-order `previous`/`next` targets, trailing `next` or
+`trace_stamps` on the terminal vignette, and conflicting shared story channel
+values.
+
+`Storyline::plan`, `cosmetics`, `traceStamps`, `place`, and `authority` take an
+ordered attract spline of world XZ points in metres (such as the output of
+`Rendering::LandmarkVolumes::attract`). Linked vignettes are placed at strictly
+increasing arc lengths along the spline, with outgoing `trace_stamps` sampled
+between consecutive vignettes and forwarded to `Client::TraceEvents::apply_storyline_stamps`
+on the client. Shared story channels are sampled once per storyline site so
+every vignette and trace stamp in the chain carries consistent story state
+(for example, a burnt camp links to a burnt wreck). Authority slots remain
+server-placed via transactional prop deltas (`Props::Apply`, `Compact`,
+`Resolve`) while cosmetic slots and trace stamps stay client-local.
 
 ## Static prop LODs {#prop-kit-generated-lods}
 

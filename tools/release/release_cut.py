@@ -80,7 +80,7 @@ def tag_matches_version(tag, version_text) -> str | None:
 def decide(version_text, branch, head_sha, milestones, gates, tags, *,
            main_version_text=None, branches=None, open_prs=None,
            devel_in_main=None, releases=None, devel_version_text=None,
-           resumable_branches=None) -> Decision:
+           resumable_branches=None, weekly_rc=False) -> Decision:
     """Fail closed on incomplete inputs, in the documented decision order.
 
     Every tag is cut on main, because the release validator only qualifies commits
@@ -109,7 +109,7 @@ def decide(version_text, branch, head_sha, milestones, gates, tags, *,
     try:
         return _decide(version_text, branch, head_sha, milestones, gates, tags,
                        main_version_text, branches, open_prs, devel_in_main, releases, devel_version_text,
-                       resumable_branches)
+                       resumable_branches, weekly_rc)
     except Exception:
         # Malformed captured data must never turn a scheduled decision into a cut.
         return _noop("Malformed release input prevents a cut.")
@@ -291,8 +291,8 @@ def _bump_devel(core, head_sha, entries, branches, open_prs, resumable):
                     "devel", following)
 
 
-def _milestone_refusal(entries, core):
-    """Return a NOOP unless the single milestone for core is open, empty and had closed work."""
+def _milestone_refusal(entries, core, *, allow_open_issues=False):
+    """Return a NOOP unless the single milestone for core is open and valid (and empty unless weekly RC)."""
     matches = [milestone for found, milestone in entries if found == core]
     if not matches:
         return _noop(f"VERSION {core} has no milestone (mismatch).")
@@ -304,7 +304,7 @@ def _milestone_refusal(entries, core):
     open_issues = milestone.get("open_issues")
     if type(open_issues) is not int or open_issues < 0:
         return _noop("Milestone has invalid open issues count.")
-    if open_issues != 0:
+    if not allow_open_issues and open_issues != 0:
         return _noop(f"Milestone has {open_issues} open issues.")
     closed_issues = milestone.get("closed_issues")
     if type(closed_issues) is not int or closed_issues < 1:
@@ -314,7 +314,8 @@ def _milestone_refusal(entries, core):
 
 def _decide(version_text, branch, head_sha, milestones, gates, tags,
             main_version_text=None, branches=None, open_prs=None,
-            devel_in_main=None, releases=None, devel_version_text=None, resumable_branches=None):
+            devel_in_main=None, releases=None, devel_version_text=None, resumable_branches=None,
+            weekly_rc=False):
     resumable = resumable_branches if isinstance(resumable_branches, (list, set, tuple, frozenset)) and all(
         isinstance(name, str) for name in resumable_branches) else ()
     version = _version(version_text)
@@ -359,8 +360,12 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
     # A tag already cut at this head is resumed or finalized after the gates, and a
     # resumed release is not gated on the milestone, which cannot undo the cut.
     cut_at_head = (final_tag in tags) if kind == "final" else str(tags.get(rc_tag, "")).lower() == head_sha
+    # Weekly automated RC runs allow promoting devel and cutting main RCs even
+    # while the open milestone still has remaining issues. Finalization
+    # (FINALIZE / CUT-FINAL) always requires open_issues == 0.
+    allow_open_for_weekly = bool(weekly_rc and (branch == "devel" or (branch == "main" and kind == "rc")))
     if not cut_at_head:
-        refusal = _milestone_refusal(entries, core)
+        refusal = _milestone_refusal(entries, core, allow_open_issues=allow_open_for_weekly)
         if refusal:
             return refusal
 
@@ -392,8 +397,12 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
             return refusal
         return _finalize(
             core, rc_tag, head_sha, releases, branches, open_prs, devel_in_main, devel_version_text, resumable)
-    return Decision("CUT-RC", rc_tag, head_sha,
-                    "Milestone is empty and every required gate passed for main.")
+    reason = (
+        "Weekly RC cadence active and every required gate passed for main."
+        if allow_open_for_weekly
+        else "Milestone is empty and every required gate passed for main."
+    )
+    return Decision("CUT-RC", rc_tag, head_sha, reason)
 
 
 def _windows_time(value):
@@ -917,6 +926,7 @@ def main(argv=None):
                      "resumable-branches"):
         decision_parser.add_argument("--" + argument)
     decision_parser.add_argument("--devel-in-main", choices=("true", "false"))
+    decision_parser.add_argument("--weekly-rc", action="store_true")
     check_parser = commands.add_parser("check-tag")
     check_parser.add_argument("--tag", required=True)
     check_parser.add_argument("--version-file", required=True)
@@ -1035,6 +1045,8 @@ def main(argv=None):
             extra["releases"] = json.loads(_read_text(args.releases))
         if args.devel_in_main:
             extra["devel_in_main"] = args.devel_in_main == "true"
+        if args.weekly_rc:
+            extra["weekly_rc"] = True
         decision = decide(version, args.branch, args.head, milestones, gates, tags, **extra)
         if args.promotion_repo_root and (decision.action == "PROMOTE" or
                 decision.action == "RESUME-PR" and args.branch == "devel" and decision.base == "main"):

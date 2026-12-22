@@ -1,11 +1,14 @@
+#include "foliage_rebuild_fixture.h"
+
+#include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
 #include "atlas_fixture.h"
-#include "foliage_rebuild_fixture.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "luminumbra_common/world/Ecotope.h"
 #include "rendering/Camera.h"
 #include "rendering/FoliageGroundWork.h"
+#include "rendering/FoliageSurface.h"
 #include "rendering/LandmarkVolumes.h"
 #include "rendering/LocalPrecipitation.h"
 #include "rendering/RenderContext.h"
@@ -17,6 +20,7 @@
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
@@ -331,6 +335,159 @@ using AtlasTest::ReadAtlasFile;
 using Luminumbra::Rendering::FoliagePlacement;
 using Luminumbra::Rendering::GroundCover;
 using Json = nlohmann::json;
+
+Luminumbra::World::BiomeTable BorderBiomes() {
+    return Luminumbra::World::BiomeTable::Load("border.json", [](const auto&, std::string& bytes) {
+        bytes = R"({"blend_width_m":16,"biomes":[
+            {"id":0,"name":"alpine","climate":{"temperature":[-1,0]},"surface":{},
+             "vegetation":{"density":0.2,"scatter":["lichen"]}},
+            {"id":5,"name":"badlands","surface":{},
+             "vegetation":{"density":0.8,"scatter":["dry_shrub"]}}
+        ]})";
+        return true;
+    });
+}
+
+void SampleBorder(Column& tile, const Luminumbra::World::BiomeTable& table, float edge) {
+    tile.sample_climate(table, [edge](float x, float) {
+        Luminumbra::World::BiomeClimateSample climate;
+        climate.values[3] = (x - edge) / 64;
+        climate.rates[3] = 1.0f / 64;
+        return climate;
+    });
+}
+
+TEST(GroundCoverTable, OneCandidateStreamMixesKitPartsWithoutAChunkDensityStep) {
+    const auto biomes = BorderBiomes();
+    ASSERT_TRUE(biomes.ok());
+    auto doc = Json::parse(ReadAtlasFile(palette));
+    // Only the binding can connect this profile to the authored scatter key.
+    auto& profiles = doc["cover"]["profiles"];
+    profiles["low_cover"] = profiles.at("dry_shrub");
+    profiles.erase("dry_shrub");
+    auto bindings = Luminumbra::Client::App::LoadBiomeScatterBindings(
+        ReadAtlasFile(root / "data/common/atlas_content.json"));
+    const auto table = GroundCover::Compile(doc, &biomes, 17, {}, nullptr, &bindings);
+    bindings.parts.at("dry_shrub") = "fern";
+    EXPECT_THROW(GroundCover::Compile(doc, &biomes, 17, {}, nullptr, &bindings),
+                 std::invalid_argument);
+
+    // Aggregate one-metre strips across signed columns on flat wet ground.
+    // At the seam the mean density is 0.5. Two independent full scatters
+    // would crowd the border even if their counts agreed across the seam.
+    std::array<int, 32> counts{};
+    std::array<int, 32> scrub{};
+    for (int z = -4; z < 4; ++z) {
+        for (int x = 0; x < 2; ++x) {
+            Column tile;
+            tile.chunk_xz = {x, z};
+            tile.origin = {16.0f * static_cast<float>(x), 0, 16.0f * static_cast<float>(z)};
+            tile.extent_m = 16;
+            tile.biome_id = x == 0 ? 0 : 5;
+            SampleBorder(tile, biomes, 16);
+            const FoliagePlacement placement(tile, &table, 1);
+            for (std::uint32_t i = 0; i < placement.count; ++i) {
+                const auto hit = placement.sample(tile, i, [](float, float) {
+                    return Luminumbra::Rendering::FoliageGroundSample{8, 0, 1, true};
+                });
+                if (hit.w == 0) {
+                    continue;
+                }
+                const auto strip = static_cast<std::size_t>(hit.x);
+                const auto& part = table.cards.at(FoliagePlacement::card_index(hit.w)).part;
+                ASSERT_TRUE(part == "scrub" || part == "lichen");
+                ++counts.at(strip);
+                scrub.at(strip) += part == "scrub";
+            }
+        }
+    }
+    ASSERT_GT(counts.front(), 0);
+    ASSERT_GT(counts.back(), 0);
+    EXPECT_LT(counts.front(), counts.back() / 4);
+    EXPECT_NEAR(counts[15], counts[16], 0.15 * counts[16]);
+    EXPECT_NEAR(counts[15] + counts[16], 4096, 400);
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        SCOPED_TRACE(i);
+        ASSERT_GT(counts[i], 0);
+        if (i < 8) {
+            EXPECT_EQ(scrub[i], 0);
+        } else if (i >= 24) {
+            EXPECT_EQ(scrub[i], counts[i]);
+        } else {
+            const double share = (static_cast<double>(i) - 7.5) / 16;
+            EXPECT_NEAR(static_cast<double>(scrub[i]) / counts[i], share, 0.075);
+            EXPECT_GT(scrub[i], 0);
+            EXPECT_LT(scrub[i], counts[i]);
+        }
+    }
+}
+
+TEST_F(GroundCoverTest, BlendedBuffersRespectSpawnClearanceAndInvalidateOnClimateChanges) {
+    auto dependencies = std::make_shared<Luminumbra::World::WorldgenDependencySnapshot>();
+    dependencies->biome_table = BorderBiomes();
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.biomes_enabled = true;
+    params.worldgen_dependencies = dependencies;
+    params.caves_enabled = false;
+    params.base_amplitude = 0;
+    params.peaks_amplitude = 0;
+    params.height_offset = 8;
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 17);
+    ASSERT_TRUE(world.biomes_enabled());
+    const auto& biomes = world.biome_table();
+    std::vector<Column> tiles{Tile(0, 0, 0, 0.2f), Tile(1, 0, 5, 0.8f)};
+    for (const auto& tile : tiles) {
+        const auto column =
+            Luminumbra::Rendering::FoliageScatterColumn(world, {tile.chunk_xz.x, 0, 0});
+        ASSERT_TRUE(column);
+        if (!column) {
+            return;
+        }
+        ASSERT_TRUE(column->climate);
+        const auto seam = column->climate->at(tile.chunk_xz.x == 0 ? 1.0f : 0.0f, 0.5f);
+        EXPECT_FLOAT_EQ(biomes.blend(seam).density, world.BiomeBlendAt(16, 8).density);
+    }
+    ScopedPass cpu, gpu;
+    for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+        ASSERT_NO_FATAL_FAILURE(Initialize(*pass, pass == &gpu.pass()));
+        ASSERT_TRUE(
+            Luminumbra::Rendering::LoadWorldFoliage(*pass, root / "data", world, glm::vec2(16, 8)));
+        pass->use_rendered_ground();
+        pass->set_density_scale(1);
+        for (const auto& tile : tiles) {
+            Flat(*pass, tile);
+        }
+    }
+    const auto rebuild = [&](float edge, std::uint64_t frame) {
+        for (auto& tile : tiles) {
+            SampleBorder(tile, biomes, edge);
+        }
+        for (auto* pass : {&cpu.pass(), &gpu.pass()}) {
+            Rebuild(*pass, tiles, frame);
+        }
+        ExpectSame(cpu.pass().instances(), GpuRecords());
+    };
+    ASSERT_NO_FATAL_FAILURE(rebuild(16, 1));
+    const auto original = cpu.pass().instances();
+    std::array<std::vector<Record>, 2> halves;
+    for (const auto& blade : original) {
+        const float dx = blade.pos[0] - 16;
+        const float dz = blade.pos[2] - 8;
+        ASSERT_FALSE(std::abs(dx) <= 2.5f && std::abs(dz) <= 2.5f);
+        ASSERT_FALSE(std::abs(dx) <= 1 && dz <= 0);
+        if (std::abs(dx) < 8) {
+            halves[dx < 0 ? 0 : 1].push_back(blade);
+        }
+    }
+    const std::set<std::string> both{"lichen", "dry_shrub"};
+    for (const auto& half : halves) {
+        EXPECT_EQ(Keys(cpu.pass(), half), both);
+    }
+    ASSERT_NO_FATAL_FAILURE(rebuild(20, 2));
+    EXPECT_LT(cpu.pass().instances().size(), original.size());
+    ASSERT_NO_FATAL_FAILURE(rebuild(16, 3));
+    ExpectSame(original, cpu.pass().instances());
+}
 
 TEST_F(GroundCoverTest, EcotopeCandidatesMatchCpuAndComputeReadback) {
     using namespace Luminumbra::World;

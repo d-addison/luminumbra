@@ -2047,12 +2047,13 @@ class CachedGitSafetyTests(unittest.TestCase):
         copy_jolt_overlay_inputs(self.root)
         lock = deps.unresolved_lock(self.root)
         lock["status"] = "resolved"
-        manifest = self.root / deps.RMLUI_MANIFEST
-        manifest.parent.mkdir(parents=True)
-        shutil.copyfile(ROOT / deps.RMLUI_MANIFEST, manifest)
-        pack = self.cache / "rmlui.pack"
-        pack.write_bytes(b"PACK" + b"x" * 40)
-        lock["rmlui_pack"] = deps.rmlui_digest(self.cache)
+        for name, pin in deps.PINS.items():
+            manifest = self.root / pin.manifest
+            manifest.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / pin.manifest, manifest)
+            pack = self.cache / f"{name}.pack"
+            pack.write_bytes(b"PACK" + name.encode() * 10)
+            lock[f"{name}_pack"] = deps.pack_digest(self.cache, name)
         for name, entry in lock["dependencies"].items():
             entry.update(commit=deps.head(self.cache / name, self.cache),
                          sha256=deps.source_digest(self.cache / name), submodules={})
@@ -2066,10 +2067,13 @@ class CachedGitSafetyTests(unittest.TestCase):
         self.assertEqual(text.count("set(FETCHCONTENT_SOURCE_DIR_"), 19)
         for name in names:
             self.assertIn(f"FETCHCONTENT_SOURCE_DIR_{name.upper()} ", text)
-        self.assertNotIn("FETCHCONTENT_SOURCE_DIR_RMLUI", text)
-        staged = self.root / "scratch/offline-deps/rmlui.pack"
-        self.assertIn("set(LUMINUMBRA_RMLUI_PACK " + deps.cmake_string(staged.as_posix()), text)
-        self.assertEqual(staged.read_bytes(), pack.read_bytes())
+        for name in ("rmlui", "basisu"):
+            self.assertNotIn(f"FETCHCONTENT_SOURCE_DIR_{name.upper()}", text)
+            staged = self.root / f"scratch/offline-deps/{name}.pack"
+            self.assertIn(f"set(LUMINUMBRA_{name.upper()}_PACK " +
+                          deps.cmake_string(staged.as_posix()), text)
+            self.assertEqual(staged.read_bytes(), (self.cache / staged.name).read_bytes())
+            self.assertFalse(staged.samefile(self.cache / staged.name))
         self.assertEqual(self.cache_state(), before)
         lock["dependencies"]["rmlui"] = dict(lock["dependencies"]["entt"])
         self.lock.write_text(json.dumps(lock), encoding="utf-8")
@@ -2800,7 +2804,8 @@ class CachedGitSafetyTests(unittest.TestCase):
                               f"core.sshCommand={os.devnull}", f"core.askPass={os.devnull}",
                               f"core.attributesFile={os.devnull}", f"core.excludesFile={os.devnull}",
                               "credential.helper=", "credential.interactive=false",
-                              "protocol.allow=never", "submodule.recurse=false"):
+                              "protocol.allow=never", "submodule.recurse=false",
+                              "gc.auto=0", "maintenance.auto=false"):
                     index = command.index(value)
                     self.assertEqual(command[index - 1], "-c")
         # Real Git must also ignore an injected repository and monitor config.

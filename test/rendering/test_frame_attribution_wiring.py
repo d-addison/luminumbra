@@ -15,6 +15,10 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
+
 CLIENT = ROOT / "src/luminumbra_client"
 
 
@@ -1259,6 +1263,14 @@ class GpuStageAttributionWiring(unittest.TestCase):
                         initialize.index('gpu_timestamp_backend_counter_bits'))
         backend = block(read(CLIENT / 'rendering/rhi/Timestamps.h'), 'struct Timestamps')
         self.assertIn('static unsigned counter_bits()', backend)
+        self.assertIn('static void flush()', backend)
+        backend_impl = read(CLIENT / 'rendering/rhi/gl/Timestamps.cpp')
+        flush_impl = block(backend_impl, 'void Timestamps::flush()')
+        self.assertIn('glFlush()', flush_impl)
+        checkpoint = block(block(measurement, 'class GpuQueryRing'), 'void checkpoint_passes()')
+        self.assertIn('kGpuBackendSupportsFlush<Backend>', checkpoint)
+        self.assertIn('ensure_checkpoint_banks()', checkpoint)
+        self.assertIn('wait_until_ready(', resolve)
 
     def test_no_raw_timestamp_subtraction_outside_the_pair_helpers(self):
         raw = re.compile(r'\b(?:end|end_ns|end_ts|stop|stop_ns)\s*-\s*(?:begin|begin_ns|begin_ts|start|start_ns)\b')
@@ -1441,6 +1453,35 @@ class PixCaptureLegWiring(unittest.TestCase):
 
 
 class RenderPassMetadataWiring(unittest.TestCase):
+    def test_lod_fades_use_the_active_temporal_resolve_and_live_video_preference(self):
+        source = read(CLIENT / "rendering/RenderPipeline.cpp")
+        context = block(source, "RenderContext RenderPipeline::make_gbuffer_context(")
+        self.assertIn("ctx.temporal_resolve = m_taau_enabled;", context)
+        self.assertIn("ctx.lod_crossfade_all = m_lod_crossfade_all;", context)
+        main = read(CLIENT / "main_client.cpp")
+        apply = "renderPipeline.set_lod_crossfade_all(g_systemConfig.user().lod_crossfade_all);"
+        command = 'if (name == "render lod-crossfade-all")'
+        self.assertIn(apply, main[:main.index(command)])
+        host = block(main, command)
+        self.assertIn("g_systemConfig.user().lod_crossfade_all = std::get<bool>(args[0]);", host)
+        self.assertIn(apply, host)
+        self.assertIn('{"lod_crossfade_all", pipeline.lod_crossfade_all()}',
+                      read(CLIENT / "rendering/CaptureManifestLive.cpp"))
+
+    def test_lod_mask_is_shared_by_mesh_glass_and_atlas_but_absent_from_shadows(self):
+        for name in ("g_buffer.frag", "glass_oit.frag", "tree_impostor.frag"):
+            fragment = read(ROOT / "res/shaders" / name)
+            self.assertIn('#include "lod_fade.glsl"', fragment)
+            self.assertIn("if (lodMasked()) discard;", fragment)
+        source = read(CLIENT / "rendering/passes/GBufferPass.cpp")
+        props = block(source, "void GBufferPass::geometry_pass_static_meshes(")
+        self.assertIn('shader->setInt("u_lodFade", batch.fade)', props)
+        self.assertIn('impostor_program->setInt("u_lodFade", atlas.fade)', props)
+        glass = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
+        self.assertIn('set_uniform(program, "u_lodFade", batch.fade)', glass)
+        for name in ("shadow_map.frag", "shadow_tint.frag"):
+            self.assertNotIn("lod_fade.glsl", read(ROOT / "res/shaders" / name))
+
     def test_frame_refresh_uses_retained_schema_and_exact_draw_totals(self):
         source = read(CLIENT / "rendering/RenderPipeline.cpp")
         refresh = compact(block(source, "void RenderPipeline::refresh_render_pass_metadata()"))
@@ -1450,6 +1491,8 @@ class RenderPassMetadataWiring(unittest.TestCase):
                 m_gbuffer_pass->gbuffer().authored_texture != 0,
                 {m_last_render_pass_stats.shadow_draws,
                  m_last_render_pass_stats.terrain_draws + m_last_render_pass_stats.far_region_draws +
+                     m_last_render_pass_stats.static_prop_draws -
+                     m_last_render_pass_stats.static_prop_glass_draws +
                      m_last_render_pass_stats.skinned_draws + m_last_render_pass_stats.authored_draws,
                  m_last_render_pass_stats.ssao_draws, m_last_render_pass_stats.ssao_blur_draws,
                  m_last_render_pass_stats.lighting_draws, m_last_render_pass_stats.skybox_draws,
@@ -1541,7 +1584,9 @@ class ProgramCreationCoverage(unittest.TestCase):
         ('rendering/passes/LuminanceMeterPass.cpp', 'LuminanceMeterPass::ensure_reduce_program'):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
         ('rendering/passes/HizPyramidPass.cpp', 'HizPyramidPass::ensure_program'):
-            ("exempt", 'Disabled by default and not yet wired into RenderPipeline; prewarm() builds the program ahead of the first frame once a later slice enables it.'),
+            ("prewarm", 'm_gbuffer_pass->prewarm_instance_culling('),
+        ('rendering/passes/InstanceCullPass.cpp', 'InstanceCullPass::prepare'):
+            ("prewarm", 'm_gbuffer_pass->prewarm_instance_culling('),
         ('rendering/rhi/gl/DiagnosticTargets.cpp', 'GBufferDiagnosticCapture::variant'):
             ("exempt", 'Opt-in diagnostic ids variant; developer diagnostics are off by default.'),
         ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::SurfaceState::variant'):
@@ -2532,6 +2577,7 @@ class FrameAttributionWiring(unittest.TestCase):
         for path, members in (
             ("rendering/Shader.h", ("m_program",)),
             ("rendering/passes/HizPyramidPass.h", ("m_program",)),
+            ("rendering/passes/InstanceCullPass.h", ("m_program",)),
             ("rendering/passes/FoliagePass.h", ("m_compute_prog", "m_prefix_prog")),
             ("rendering/passes/FroxelPass.h", ("m_inject_program", "m_integrate_program")),
             ("rendering/passes/LuminanceMeterPass.h", ("m_reduce_program",)),
@@ -6708,7 +6754,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0x2203abaac558c6a7)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0xfc43a8dedd06806d)
+                         0x0f7921ec948dd851)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -8641,7 +8687,7 @@ class IsolationBackdropCoverageTests(unittest.TestCase):
         process = subprocess.run(
             [sys.executable, "-I", "-B", str(ROOT / "tools/gates/check-isolation-backdrop.py"),
              "greenscreen", str(output), str(expect_geometry).lower(), str(path)],
-            capture_output=True, text=True, check=False, timeout=5)
+            capture_output=True, text=True, check=False, timeout=HANG_GUARD_SECONDS)
         result = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(process.returncode, 0 if result["passed"] else 1, process.stderr)
         return result

@@ -524,6 +524,15 @@ class PathGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Ran 2 tests", result.stderr)
 
+    def test_basisu_inputs_require_python_and_native_lanes(self):
+        for path in ("tools/ci/dependency_source.py", "tools/ci/test_dependency_source.py",
+                     "vendor/basisu/basisu-v1_60-source.json", "vendor/basisu/CMakeLists.txt",
+                     "cmake/patches/basisu-v1_60.patch"):
+            with self.subTest(path=path):
+                self.assertTrue(gate.needs_python(path))
+                self.assertTrue(gate.needs_native(path))
+        self.assertIn(("tools/ci/test_dependency_source.py",), gate.python_test_commands(ROOT))
+
     def test_rmlui_manifest_requires_python_and_native_lanes(self):
         manifest = "vendor/rmlui/rmlui-6.1-source.json"
         for paths in ([manifest], ["docs/dependency-source.md", manifest],
@@ -1001,6 +1010,7 @@ class PathGateTests(unittest.TestCase):
     def test_pr_classification_and_mixed_changes(self):
         for paths, expected in (
             (["docs/development.md"], (False, True)),
+            (["docs/lighting-adr.md"], (True, True)),
             (["tools/audio/bank_validate.py"], (True, True)),
             (["tools/ci/check_docs.py"], (True, True)),
             (["src/main.cpp"], (True, True)),
@@ -1557,6 +1567,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
             "test/rendering/test_upload_budget_wiring.py",
             "test/rendering/test_cave_flourish_world_reset_contract.py",
             "test/rendering/test_gl_name_scan_wiring.py",
+            "test/rendering/test_lighting_adr.py",
             "test/tools/test_runtime_config_contract.py", "test/tools/check_profiler_contract.py",
             "test/tools/check_audio_shutdown_contract.py", "tools/ci/test_audio_propagation_metrics.py",
             "tools/ci/test_jolt_startup.py", "tools/gates/test_common_library_isa.py",
@@ -2091,7 +2102,6 @@ print('{me} saw {other}')
 
     def run_interrupted_lane(self, names, serial_only=(), stubborn=(), jobs=2):
         """Run a fake lane whose first batch is interrupted once the first `jobs` tests are active."""
-        failsafe = 10  # Only bounds a broken run; a working interrupt never waits on it.
         started, processes_by_name, ready = [], {}, {name: threading.Event() for name in names}
         lock = threading.Lock()
 
@@ -2104,14 +2114,14 @@ print('{me} saw {other}')
             processes.register(process)
             try:
                 ready[name].set()
-                process.exited.wait(failsafe)
+                process.exited.wait(HANG_GUARD_SECONDS)
             finally:
                 processes.release(process)
             return -15, "", 0.0
 
         def interrupting_as_completed(futures):
             for name in names[:jobs]:
-                self.assertTrue(ready[name].wait(failsafe), name)
+                self.assertTrue(ready[name].wait(HANG_GUARD_SECONDS), name)
             raise KeyboardInterrupt
             yield  # pragma: no cover - makes this a generator like as_completed
 
