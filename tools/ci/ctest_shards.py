@@ -252,8 +252,8 @@ def asan_forecast_text(all_tests, parts, timings=None, shard=None):
     return "\n".join(lines)
 
 
-def _asan_place(items, count, parallel, cap=math.inf, *, balance_locks=False):
-    """Place whole groups by load or by the chains they extend.
+def _asan_place(items, count, parallel, cap=math.inf, *, priority="load"):
+    """Place whole groups by load, extended lock chain or projected wall time.
 
     Score by worst wall time, then longest lock chain, then largest total.
     Return None when no shard can take some group under the cap.
@@ -261,13 +261,18 @@ def _asan_place(items, count, parallel, cap=math.inf, *, balance_locks=False):
     loads = [0.0] * count
     held = [{} for _ in range(count)]
     owners = []
-    for total, _, chains, _ in items:
+    for total, longest, chains, _ in items:
         if chains:
             candidates = []
             for index, current in enumerate(held):
                 chain = max(current.get(lock, 0.0) + seconds for lock, seconds in chains.items())
                 if chain <= cap:
-                    candidates.append((chain if balance_locks else 0, loads[index], index))
+                    cost = chain if priority == "chain" else 0
+                    if priority == "wall":
+                        # Only the new load and extended chains can raise the
+                        # worst wall time. All other bounds are common to every choice.
+                        cost = _wall_estimate(loads[index] + total, longest, chain, parallel)
+                    candidates.append((cost, loads[index], index))
             if not candidates:
                 return None
             owner = min(candidates)[2]
@@ -287,8 +292,7 @@ def _partition_asan(all_tests, eligible, groups, timings):
     weights = _asan_weights(all_tests, timings)
     locks = _asan_locks(all_tests)
     parallel = PROFILES["asan"][1]
-    # Canonicalize each fixture/suite component once. Work is bounded by the
-    # discovery roster and supplied timing observations, with one sort of groups.
+    # Canonicalize each fixture/suite component once for all placement passes.
     components = {id(groups[name]): groups[name] for name in eligible}
     items = []
     for group in components.values():
@@ -305,7 +309,7 @@ def _partition_asan(all_tests, eligible, groups, timings):
     # Spread each lock's expensive groups before the many short tests can
     # hide an uneven distribution behind equal totals. Prefer this placement
     # on exact ties. Unlocked work always goes to the least loaded shard.
-    best, score = _asan_place(items, count, parallel, balance_locks=True)
+    best, score = _asan_place(items, count, parallel, priority="chain")
     if shape:
         high = max(shape.values())
         low = max(max(chains.values(), default=0.0) for _, _, chains, _ in items)
@@ -324,6 +328,19 @@ def _partition_asan(all_tests, eligible, groups, timings):
             attempt = _asan_place(items, count, parallel, cap)
             if attempt is not None and attempt[1] < score:
                 best, score = attempt
+
+        # A large fixture can contain very little serial work. If there is
+        # room to improve, try the longest predicted groups first, retaining
+        # the total and name ordering on ties.
+        def group_wall(item):
+            total, longest, chains, _ = item
+            return _wall_estimate(total, longest, max(chains.values(), default=0.0), parallel)
+
+        if score[0] > _wall_estimate(average, max(item[1] for item in items), low, parallel):
+            ordered = sorted(items, key=group_wall, reverse=True)
+            placement, projected = _asan_place(ordered, count, parallel, priority="wall")
+            if projected[0] < score[0]:
+                items, best = ordered, placement
     owners = {}
     for owner, (_, _, _, group) in zip(best, items):
         owners.update((name, owner) for name in group)

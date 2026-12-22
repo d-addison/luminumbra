@@ -22,6 +22,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/blender/auth
 import protocol as wire
 from broker import Broker
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/ci'))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
 
 SDK_RUNTIME_DLLS = ('libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll')
 
@@ -376,13 +379,14 @@ def main():
             stop = {'kind': 'stop', 'session': session, 'sequence': len(states) + 1}
             if args.broker:
                 wire.atomic_write(mailbox / 'stop.bin', wire.encode(stop, b'', key))
-                broker_thread.join(timeout=10)
+                broker_thread.join(timeout=HANG_GUARD_SECONDS)
                 check('broker cooperative stop', not broker_thread.is_alive() and not broker_errors and
                       json.loads((mailbox / 'broker-result.json').read_bytes())['status'] == 'stopped')
             else:
                 wire.write_record(process.stdin, wire.encode(stop, b'', key))
                 process.stdin.close()
-            check('authenticated stop completes and reaps host', process.wait(timeout=10) == 0 and not expired.is_set())
+            check('authenticated stop completes and reaps host',
+                  process.wait(timeout=HANG_GUARD_SECONDS) == 0 and not expired.is_set())
             timer.cancel()
             timer = None
             report = json.loads((output / 'host-evidence/session.json').read_bytes())
@@ -453,22 +457,22 @@ def main():
         if process:
             if process.poll() is None:
                 process.kill()
-            process.wait(timeout=5)
+            process.wait(timeout=HANG_GUARD_SECONDS)
             if broker_thread:
-                broker_thread.join(timeout=5)
+                broker_thread.join(timeout=HANG_GUARD_SECONDS)
             if not process.stdin.closed:
                 process.stdin.close()
             process.stdout.close()
             if reader:
-                reader.join(timeout=2)
+                reader.join(timeout=HANG_GUARD_SECONDS)
             receipt.update(exit_code=process.returncode, timed_out=expired.is_set())
         if display and display.poll() is None:
             os.killpg(display.pid, signal.SIGTERM)
             try:
-                display.wait(timeout=5)
+                display.wait(timeout=HANG_GUARD_SECONDS)
             except subprocess.TimeoutExpired:
                 os.killpg(display.pid, signal.SIGKILL)
-                display.wait(timeout=5)
+                display.wait(timeout=HANG_GUARD_SECONDS)
         for name, value in saved_environment.items():
             if value is None:
                 os.environ.pop(name, None)

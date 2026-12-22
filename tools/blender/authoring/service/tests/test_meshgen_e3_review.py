@@ -417,7 +417,10 @@ class LedgerReviewTests(RuleAssertions, unittest.TestCase):
             child = self.child(source, interactive=True)
             try:
                 with self.assertRule(rule):
-                    wait_child_line(child, timeout=.2 if rule == "backend.deadline" else 5)
+                    if rule == "backend.deadline":
+                        wait_child_line(child, timeout=.2)  # short-wait: must time out on stdin
+                    else:
+                        wait_child_line(child)
             finally:
                 reap_child(child)
             self.assertIsNotNone(child.returncode)
