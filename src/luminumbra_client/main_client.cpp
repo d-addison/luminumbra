@@ -25,6 +25,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/FrameAttribution.h"
 #include "app/FrameAudio.h"
 #include "app/GameAssets.h"
+#include "app/GameScreens.h"
 #include "app/GraphicsSessionOverrides.h"
 #include "app/GraphicsStartup.h"
 #include "app/HangWatchdog.h"
@@ -2824,6 +2825,8 @@ int main(int argc, char* argv[]) {
 
     if (!scenario_config.no_ui) {
         g_uiManager = std::make_unique<Luminumbra::Client::Rml_UIManager>(root_path_str);
+        if (!RegisterGameScreens(g_uiManager->Documents()))
+            throw std::runtime_error("Could not register game UI");
         g_uiManager->Init(window, audioManager.get());
         // --ui-fixtures points capture-backed screens at
         // deterministic committed fixture data so --ui-screenshot output is
@@ -4077,32 +4080,34 @@ int main(int argc, char* argv[]) {
         };
         g_uiManager->SetSettingsBridge(std::move(sb));
         // Pause document actions and keyboard/controller Back share the same transition.
-        g_uiManager->SetPauseActionCallback([&](const std::string& act) {
-            if (act == "resume") {
-                SetGamePaused(window, false);
-            } else if (act == "quit") {
-                if (!session_persistence_allowed())
-                    return;
-                if (g_camera)
-                    gameSession->SetSpawnPoint(g_playerController
-                                                   ? g_playerController->SavedSpawnAnchor()
-                                                   : g_camera->Position);
-                // Complete accepted cache writes without dismantling the live world.
-                renderPipeline.wait_for_accepted_far_tile_writes();
-                if (!gameSession->SaveWorld()) {
+        g_uiManager->Actions().Register(
+            Luminumbra::Client::GameUi::kPause, [&](const std::string& act) {
+                if (act == "resume") {
+                    SetGamePaused(window, false);
+                } else if (act == "quit") {
+                    if (!session_persistence_allowed())
+                        return;
+                    if (g_camera)
+                        gameSession->SetSpawnPoint(g_playerController
+                                                       ? g_playerController->SavedSpawnAnchor()
+                                                       : g_camera->Position);
+                    // Complete accepted cache writes without dismantling the live world.
+                    renderPipeline.wait_for_accepted_far_tile_writes();
+                    if (!gameSession->SaveWorld()) {
+                        if (g_uiManager)
+                            g_uiManager->ShowMessage(
+                                "Could not save this world. Check available disk "
+                                "space and permissions before leaving.");
+                        return;
+                    }
+                    prepare_world_entry();
+                    release_player_controller();
+                    SetGamePaused(window, false);
+                    SetGameState(window, gameStateManager, GameState::MAIN_MENU);
                     if (g_uiManager)
-                        g_uiManager->ShowMessage("Could not save this world. Check available disk "
-                                                 "space and permissions before leaving.");
-                    return;
+                        g_uiManager->RequestLoadDocument("main_menu.rml");
                 }
-                prepare_world_entry();
-                release_player_controller();
-                SetGamePaused(window, false);
-                SetGameState(window, gameStateManager, GameState::MAIN_MENU);
-                if (g_uiManager)
-                    g_uiManager->RequestLoadDocument("main_menu.rml");
-            }
-        });
+            });
     }
 
     const bool worldgenGraphAtBoot = HasCommandLineFlag(argc, argv, "--worldgen-graph");
