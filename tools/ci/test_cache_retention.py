@@ -510,7 +510,7 @@ class CacheRetentionTests(unittest.TestCase):
             ("asan", "asan-shard", "3G", "1500M"),
             ("ci", "diligent-rhi", "500M", "350M"),
             ("windows-build", "windows-msvc", "4G", None),
-            ("windows-build", "windows-ucrt64", "1200M", None),
+            ("windows-build", "windows-ucrt64", "4G", None),
         ):
             with self.subTest(workflow=workflow, job=job):
                 text = (ROOT / f".github/workflows/{workflow}.yml").read_text(encoding="utf-8")

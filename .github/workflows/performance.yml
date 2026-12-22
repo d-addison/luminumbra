@@ -4,6 +4,8 @@ name: Performance observations
 run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && format('Qualification capture {0}', inputs.expected_sha) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
 on:
+  merge_group:
+    types: [checks_requested]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     branches: [main, devel]
@@ -39,8 +41,21 @@ concurrency:
   # can resolve them.
   # Main pushes and manual runs (including qualification captures) have isolated
   # groups and never cancel. PR ref grouping/cancellation stays unchanged.
-  group: ${{ github.event_name == 'workflow_dispatch' && format('{0}-manual-{1}', github.workflow, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-{1}-{2}-{3}', github.workflow, github.ref, github.sha, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/devel' && format('{0}-{1}-push', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.ref) }}
-  cancel-in-progress: ${{ github.event_name != 'push' && github.event_name != 'workflow_dispatch' }}
+  # Queue revisions must finish independently even if GitHub reuses the ref.
+  group: >-
+    ${{ github.event_name == 'merge_group' &&
+    format('{0}-queue-{1}', github.workflow, github.sha) ||
+    github.event_name == 'workflow_dispatch' &&
+    format('{0}-manual-{1}', github.workflow, github.run_id) ||
+    github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+    format('{0}-{1}-{2}-{3}', github.workflow, github.ref, github.sha, github.run_id) ||
+    github.event_name == 'push' && github.ref == 'refs/heads/devel' &&
+    format('{0}-{1}-push', github.workflow, github.ref) ||
+    format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: >-
+    ${{ github.event_name != 'merge_group' &&
+    github.event_name != 'push' &&
+    github.event_name != 'workflow_dispatch' }}
 
 env:
   QUALIFICATION_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -69,15 +84,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Classify merge-base diff (all lanes for non-PR events)
+      - name: Classify PR or merge group diff
         id: paths
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_REPOSITORY: ${{ github.repository }}
-          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          CI_BASE_REF: ${{ github.base_ref }}
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_HEAD_REPOSITORY: ${{ github.event_name == 'merge_group' && github.repository || github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.event.merge_group.base_ref == 'refs/heads/devel' && 'devel' || github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           # Use already-fetched base history; never execute the PR's classifier.
           # The explicit guard also handles bases predating the fail-open rules.
@@ -85,7 +100,8 @@ jobs:
             echo 'Classification uncertain or CI inputs changed; running all lanes'
             printf 'needs_cpp=true\nneeds_python=true\nneeds_heavy=true\nheavy_reason=classification_uncertain\n' >> "$GITHUB_OUTPUT"
           }
-          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+          if { [ "$CI_EVENT" != pull_request ] && [ "$CI_EVENT" != merge_group ]; } ||
+             [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
              [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
              [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
             all_lanes
@@ -119,16 +135,17 @@ jobs:
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_REPOSITORY: ${{ github.repository }}
-          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          CI_BASE_REF: ${{ github.base_ref }}
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_HEAD_REPOSITORY: ${{ github.event_name == 'merge_group' && github.repository || github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.event.merge_group.base_ref == 'refs/heads/devel' && 'devel' || github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           # Load policy from the base; old or invalid policy keeps measurements on.
           all_perf() {
             echo 'needs_server_perf=true' >> "$GITHUB_OUTPUT"
           }
-          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+          if { [ "$CI_EVENT" != pull_request ] && [ "$CI_EVENT" != merge_group ]; } ||
+             [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
              [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
              [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
             all_perf

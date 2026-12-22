@@ -36,6 +36,7 @@ jobs:
     uses: ./.github/workflows/windows-build.yml
     with:
       runner: '["self-hosted", "windows", "x64", "lum-windows"]'
+      python_runner: '["windows-2025"]'
       qualification_capture: ${{ inputs.qualification_capture == true }}
       expected_sha: ${{ inputs.expected_sha || '' }}
 

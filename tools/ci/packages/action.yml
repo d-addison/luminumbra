@@ -38,7 +38,7 @@ runs:
         if [[ "$RUNNER_OS" == Windows ]]; then RUNTIME=$(cygpath -u "$RUNTIME"); fi
         "$RUNTIME" -I -B "$GITHUB_ACTION_PATH/../package_cache.py" install "$PACKAGES" --cache "$CACHE_PATH" --key "$CACHE_KEY" --hit "$HIT"
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: success() && steps.restore.outputs.cache-hit != 'true' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel' || startsWith(github.ref, 'refs/tags/v'))
+      if: success() && steps.restore.outputs.cache-hit != 'true' && github.event_name != 'pull_request' && github.event_name != 'merge_group' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel' || startsWith(github.ref, 'refs/tags/v'))
       with:
         path: ${{ steps.plan.outputs.path }}
         key: ${{ steps.plan.outputs.key }}
