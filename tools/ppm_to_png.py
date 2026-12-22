@@ -44,22 +44,28 @@ def read_ppm(path):
     return width, height, raster
 
 
-def write_png(path, width, height, rgb):
+def png_bytes(width, height, pixels, *, alpha=False):
     def chunk(tag, payload):
         return (struct.pack(">I", len(payload)) + tag + payload
                 + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
 
     # Prepend the filter byte (0 = none) to each scanline.
-    stride = width * 3
+    stride = width * (4 if alpha else 3)
+    if len(pixels) != height * stride:
+        raise ValueError("PNG raster size mismatch")
     raw = bytearray()
     for y in range(height):
         raw.append(0)
-        raw.extend(rgb[y * stride:(y + 1) * stride])
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)  # 8-bit RGB
-    png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", ihdr)
-           + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
-           + chunk(b"IEND", b""))
+        raw.extend(pixels[y * stride:(y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6 if alpha else 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b""))
+
+
+def write_png(path, width, height, rgb):
+    png = png_bytes(width, height, rgb)
     with open(path, "wb") as f:
         f.write(png)
 

@@ -242,54 +242,69 @@ missing clips and replay hashes with playback disabled.
 
 ## Kit turntables {#parts-kit-turntable}
 
-On Linux, `WorldContentKitTurntable` fetches each reviewed bundle and writes
-`test-artifacts/kit-turntables/<key>/` in the build tree. Open `contact.png`
-in the Linux GCC test evidence artifact. Each part has four rows in manifest
+On Linux, CTest runs `WorldContentKitAdmission` before `WorldContentKitTurntable`
+on the same shard. The existing Linux GCC test evidence artifact includes
+`test-artifacts/kit-turntables/<key>/` for each reviewed bundle. Open
+`contact.png` to review the kit. Each part has four rows in manifest
 order. The top two show neutral studio light at 15° and 45° elevation. The
 bottom two repeat those views at dawn with the production sky LUT, direct
 sun and sky ambient. Columns start at +Z and orbit toward +X in 45° steps.
 The orthographic frame stays fixed around the transformed LOD0 bounds.
-Backs and edges of single-sided cards can be empty.
+Backs and edges of single-sided cards can be empty. Follow a column down
+to compare lighting on the same faces. Scan across a row to spot a broken
+silhouette, a missing map or a highlight that sticks to the camera.
 
 In the studio, metals reflect a neutral floor, bright ceiling and two fixed
 softboxes. Rougher finishes spread the reflections. The renderer evaluates
 the environment analytically, with no image files or random samples. The
-`studio_reflections` field records which rig uses it. Dawn views and the
-flat specular measurements keep their own lighting.
+`studio_reflections` field records which rig uses it. Dawn uses the production
+`ComputeSkyAmbient` and `SurfaceSkyAmbient` functions at the equinox with
+no lunar key. The flat specular probe uses its own light.
 
 For a closer look, open `<part>/dawn-15-090.png` or another full 192 × 192
 frame beside `<part>/part.json`. Compare matching views and renderer versions
-across deliveries. The sidecar records the archive and manifest pins, GLB
-hash and compiled triangle count for each LOD, LOD0 bounds, material names
-and finish classes, light settings, the GL renderer and each PNG digest.
+across deliveries. The sidecar records the archive and manifest pins, LOD0
+bounds, materials, light settings, GL renderer and each PNG digest.
+For static v2 prop bundles, `lods` includes all five levels from the verified
+compiler readback. A generated level lists its LOD0 material source in
+`glb` and `sha256`. Its own `mesh_sha256` and `triangles` identify the
+simplified mesh. Other bundles list their authored levels. Morph props
+use the engine's default weights. Wind and response streams stay at rest.
 
 | Measurement | Interpretation |
 | --- | --- |
-| `coverage` | Depth-covered pixels divided by frame area. Each rig needs at least one view with 2% coverage. |
+| `coverage` | Fraction of the image covered by depth or visible glass. Glass counts where any channel differs from the empty frame by more than one byte value. Each rig needs at least one view with 2% coverage. |
 | `luminance` | Minimum, mean and maximum Rec. 709 weighted RGB after reversing the lighting pass's 2.2 gamma. |
 | `saturation` | Minimum, mean and maximum HSV saturation in the delivered PNG. Both distributions exclude the background and are null for empty views. |
 | Frame `specular_peak` | Brightest pre-grade specular contribution on the visible mesh. It can be zero for an individual angle. |
-| Material `specular_peak` and `specular_off_axis` | The same finish on a flat sample under unit light at normal incidence and 60° off axis. A peak must exceed the off-axis value by 10%, or exceed four times that value for glossy finishes with roughness factor at most 0.5. A matte dielectric peak above 0.18 also fails. |
+| `finish`, `draw_finish`, `texture_roles` | The declared class, the renderer's material model and the bound maps. Matte and painted finishes share `legacy`. The eye uses `clearcoat`. A missing draw response or map fails the gate. |
+| Material `specular_peak` and `specular_off_axis` | Unit light at normal incidence and 60° off axis on a flat sample. The peak must exceed the off-axis value by 10%. When the factor or measured `sample_roughness` is at most 0.5, the peak must exceed four times that value. A matte dielectric peak above 0.18 also fails. |
+| `glass_transmission_rgb` and `glass_rendered_delta` | Per-channel transmission from two backdrops and the largest visible change through the pane. The change must exceed 1/255. The probe also checks that glass leaves depth intact. |
 
 The gate rejects inverted normals, non-finite inputs or lighting, missing
 maps, magenta fallback pixels and surfaces at the shader's black floor.
-The static compiler and renderer support opaque and cutout materials.
-A BLEND material fails explicitly until static mesh glass can use OIT.
+The static path supports opaque, cutout and blended glass materials.
+Meshopt deliveries use the kit decoder. For embedded KTX2 the static
+compiler builds its mip chain from the selected map's decoded RGBA pixels.
 Material-free fixture geometry gets a neutral matte finish. Repeated GLB
 hashes reuse one capture within a kit.
 
 To reproduce one kit on Linux with Mesa llvmpipe and Xvfb, run
 
 ```sh
-cmake --build --preset release --target kit_turntable --parallel 2
+cmake --build --preset release --target world_content_kit_test --parallel 2
 python3 -I -B tools/assets/kit_turntable.py atlas-fixture-v1 \
   --renderer build/release/bin/kit_turntable --processor build/release/bin/asset_processor \
   --output build/release/test-artifacts/kit-turntables
 ctest --preset release -R '^WorldContentKitTurntable' --no-tests=error --output-on-failure
 ```
 
-Omit the bundle key for every pin. `WorldContentKitTurntableControls` runs
-the renderer twice on the same textured v2 prop and compares every PNG,
+Omit the bundle key for every pin. The standalone command compiles the LOD
+chain itself. CTest reuses the admission report for the same canonical pin.
+Run `python3 -I -B tools/assets/test_kit_turntable.py TurntableMetrics` for
+the Python checks alone. The two rendering tests have the `software-gl` label.
+`WorldContentKitTurntableControls` runs the renderer twice in fresh output
+directories on the same compressed, textured v2 prop and compares every PNG,
 the contact sheet and the sidecar byte for byte. Its `Turntable.test_finish_spheres`
 control generates local spheres and checks the darkest studio view of each
 polished conductor, including gold. It also measures neighbouring pixels at

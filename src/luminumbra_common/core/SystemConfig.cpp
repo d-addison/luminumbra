@@ -379,6 +379,8 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
             user.window_mode = v["window_mode"].get<std::string>();
         if (v.contains("vsync") && v["vsync"].is_boolean())
             user.vsync = v["vsync"].get<bool>();
+        if (v.contains("lod_crossfade_all") && v["lod_crossfade_all"].is_boolean())
+            user.lod_crossfade_all = v["lod_crossfade_all"].get<bool>();
         if (v.contains("frame_cap") && v["frame_cap"].is_number_integer()) {
             // Compare before conversion: oversized JSON integers must not wrap to
             // an accepted cap. Invalid fields keep the current/default value.
@@ -960,6 +962,7 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
         {"resolution", m_user.resolution},
         {"window_mode", m_user.window_mode},
         {"vsync", resolved.frame_pacing.vsync},
+        {"lod_crossfade_all", m_user.lod_crossfade_all},
         {"frame_cap", resolved.frame_pacing.frame_cap},
         {"fov", m_user.fov},
         {"text_scale", m_user.text_scale},

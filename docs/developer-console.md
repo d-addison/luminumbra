@@ -101,9 +101,18 @@ containing spaces. There is no scripting language or arbitrary simulation setter
 | `shader reload [all\|name]`, `shader watch <bool>` | Queue shader work or enable the independent watcher |
 | `render debug <mode>`, `render debug-cycle` | Select or cycle off/albedo/normal/depth/material/position |
 | `render wireframe <bool>`, `render wireframe-toggle` | Set or toggle the rendering effect |
+| `render lod-crossfade-all <bool>` | Extend temporal LOD fades to all mesh levels |
 | `time scale <value>`, `time slower/faster/reset` | Explicit runtime time control |
 | `settings save`, `settings defaults developer` | Retry saving or reset developer preferences only |
 | `log clear`, `log level <level>` | Clear or filter the console display |
+
+With `render.taau` enabled, hero props and trees switching to or from impostors
+share pixel coverage between two levels for up to seven frames. Shadows use a
+single level throughout. Use `render lod-crossfade-all true` to compare that
+behavior on ordinary props, intermediate tree levels and skinned meshes too.
+Use `false` to restore the default. The preference is `user.video.lod_crossfade_all`
+and can be saved with `settings save`. With temporal resolve off, every change
+is immediate.
 
 For example, `widget hide perf.hud`, `bind perf.gpu Ctrl+F3` and `shader reload all`
 use the same operations as UI buttons and shortcuts. Shader reload executes on

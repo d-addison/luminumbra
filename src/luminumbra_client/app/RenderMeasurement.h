@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../rendering/InstanceSubmissionStats.h"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -155,6 +157,8 @@ struct FrameSample {
     std::array<const char*, kPassCount> pass_unavailable{};
     FarFrameSample far_world;
     FarRenderSample far_render;
+    Rendering::InstanceSubmissionStats instances{};
+    double prop_submit_ms = 0;
 };
 
 // One bounded measured window. Refuse overflow instead of dropping a measured frame.

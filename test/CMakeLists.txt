@@ -893,6 +893,9 @@ add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
 add_dependencies(world_content_kit_test asset_processor)
 add_test(NAME WorldContentKitBundles
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_parts_library.py")
+add_test(NAME WorldContentKitTurntableMetrics
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_turntable.py"
+            TurntableMetrics)
 add_test(NAME WorldContentKitMeshopt
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_meshopt_bundle.py"
             --processor "$<TARGET_FILE:asset_processor>")
@@ -920,13 +923,21 @@ if(TARGET kit_turntable)
         LABELS "rendering;software-gl" RESOURCE_LOCK luminumbra_gl_context)
     add_test(NAME WorldContentKitTurntableControls
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_turntable.py"
-                --processor "$<TARGET_FILE:asset_processor>" --renderer "$<TARGET_FILE:kit_turntable>")
-    # The existing Linux GCC test-evidence artifact includes test-artifacts.
+                --processor "$<TARGET_FILE:asset_processor>" --renderer "$<TARGET_FILE:kit_turntable>"
+                Turntable)
+    # Reuse this run's verified LOD counts on the same CI shard. The Linux GCC
+    # test-evidence artifact includes both sets of reports.
+    set_tests_properties(WorldContentKitAdmission PROPERTIES
+        FIXTURES_SETUP kit_admission RESOURCE_LOCK luminumbra_gl_context)
     add_test(NAME WorldContentKitTurntable
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/kit_turntable.py"
-                --root "${CMAKE_BINARY_DIR}/turntable-inputs"
+                --root "${CMAKE_BINARY_DIR}/parts-library"
+                --lod-reports "${CMAKE_BINARY_DIR}/test-artifacts/kit-lod-visual"
                 --output "${CMAKE_BINARY_DIR}/test-artifacts/kit-turntables"
                 --processor "$<TARGET_FILE:asset_processor>" --renderer "$<TARGET_FILE:kit_turntable>")
+    set_tests_properties(WorldContentKitTurntable PROPERTIES FIXTURES_REQUIRED kit_admission)
+    set_tests_properties(WorldContentKitTurntable WorldContentKitTurntableControls
+        PROPERTIES LABELS "rendering;software-gl" RESOURCE_LOCK luminumbra_gl_context)
 endif()
 
 # Tree LOD selection remains independent of content acquisition.
@@ -1495,6 +1506,7 @@ add_executable(pass_context_test
     rendering/foliage_invalidation_test.cpp
     # Hi-Z depth pyramid: CPU reference unit tests and the GPU-vs-CPU bit-exact check.
     rendering/hiz_pyramid_test.cpp
+    rendering/instance_submission_test.cpp
 )
 
 add_dependencies(pass_context_test world_content_fixture canopy_fixture kit_material_fixture)
@@ -1807,8 +1819,9 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts"
     )
     target_include_directories(rhi_pilot_flip_test PRIVATE
-../src
-../src/luminumbra_client
+        ../include
+        ../src
+        ../src/luminumbra_client
         # The GL/Vk engine targets propagate only their own interface/ dirs; the
         # shared public headers (RefCntAutoPtr.hpp etc.) live under Common/Platforms,
         # reached via the FetchContent source dir set by cmake/diligent.cmake.
@@ -1817,6 +1830,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         "${diligentcore_SOURCE_DIR}/Platforms/Basic/interface"
     )
     target_link_libraries(rhi_pilot_flip_test PRIVATE
+        entt
         gtest_main
         glfw
         glad

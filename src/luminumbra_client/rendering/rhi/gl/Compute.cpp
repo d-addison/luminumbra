@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -186,7 +187,7 @@ bool Gl::dispatch(const ComputeDispatch& cmd) {
     const auto& layout = bindings->layout;
     bind_program(cmd.program, cmd.preserve_for_replay);
     for (GLuint i = 0; i < cmd.samples.size(); ++i) {
-        if (cmd.exit == ComputeExit::UnbindImagesAndSamples) {
+        if (cmd.exit == ComputeExit::UnbindImagesAndSamples || cmd.exit == ComputeExit::UnbindAll) {
             glBindTextureUnit(i, resolved.samples[i]);
         } else {
             glActiveTexture(GL_TEXTURE0 + i);
@@ -223,7 +224,7 @@ bool Gl::dispatch(const ComputeDispatch& cmd) {
     // Publish visibility per allocation, only after a successful dispatch and barrier.
     for (std::size_t i = 0; i < cmd.buffers.size(); ++i)
         resolved.allocations[i]->after = cmd.buffers[i].after;
-    if (cmd.exit == ComputeExit::UnbindImagesAndSamples) {
+    if (cmd.exit == ComputeExit::UnbindImagesAndSamples || cmd.exit == ComputeExit::UnbindAll) {
         for (GLuint i = 0; i < cmd.images.size(); ++i)
             glBindImageTexture(
                 i, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, image_format(layout.images[i].format));
@@ -232,7 +233,7 @@ bool Gl::dispatch(const ComputeDispatch& cmd) {
     } else if (!cmd.samples.empty()) {
         glActiveTexture(GL_TEXTURE0);
     }
-    if (cmd.exit == ComputeExit::UnbindBuffers)
+    if (cmd.exit == ComputeExit::UnbindBuffers || cmd.exit == ComputeExit::UnbindAll)
         for (const auto& slot : layout.buffers)
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot.binding, 0);
     AttributedGl::UseProgram(glUseProgram, 0);
@@ -389,6 +390,22 @@ bool StorageBuffer::update(std::size_t offset, std::size_t bytes, const void* da
                     data);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     return true;
+}
+
+bool StorageBuffer::read_capture(std::span<std::byte> bytes) const {
+    const auto* slot = Gl::frame_buffers().find(m_handle);
+    if (!slot || bytes.empty() || bytes.size() > slot->buffer_bytes)
+        return false;
+    const auto index = Gl::frame_buffers().index(*slot);
+    if (index >= allocations().size() || allocations()[index].handle != m_handle ||
+        !uses(allocations()[index].after, NextUse::CopySource))
+        return false;
+    const auto size = static_cast<GLsizeiptr>(bytes.size());
+    const auto* mapped = glMapNamedBufferRange(slot->object, 0, size, GL_MAP_READ_BIT);
+    if (!mapped)
+        return false;
+    std::memcpy(bytes.data(), mapped, bytes.size());
+    return glUnmapNamedBuffer(slot->object) == GL_TRUE;
 }
 
 void StorageBuffer::clear() const {

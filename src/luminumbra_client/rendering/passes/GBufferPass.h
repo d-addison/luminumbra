@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../LodFade.h"
 #include "../StaticPropSpatialIndex.h"
 #include "../UploadBudget.h"
 #include "../rhi/GBufferDraw.h"
@@ -35,6 +36,7 @@ class JobSystem;
 
 namespace Luminumbra::Rendering {
 
+struct CullView;
 class Camera;
 enum class BodyPass;
 struct BodyViewFrame;
@@ -91,6 +93,12 @@ public:
     }
     void plan_held_shadows(std::span<const bool> active, std::span<const glm::mat4> matrices);
     void draw_held_casters(Shader& caster, const ShadowCasterView& view);
+    std::size_t prop_glass_draws() const {
+        return m_propGlassDraws;
+    }
+    std::uint64_t prop_glass_triangles() const {
+        return m_propGlassTriangles;
+    }
     const ModelDetailStats& glass_detail() const {
         return m_glassDetail;
     }
@@ -128,6 +136,7 @@ public:
     GBufferPass();
     ~GBufferPass();
 
+    void prewarm_instance_culling(const std::filesystem::path& root);
     void init_geometry_shader(const std::filesystem::path& root_path);
     void init_instanced_static_mesh(const std::filesystem::path& root_path);
     // non-instanced skinned draw stage (skinned_mesh.vert +
@@ -233,6 +242,10 @@ public:
     // Read-only diagnostic; the pointer remains valid until the next cache rebuild.
     const glm::mat4* cached_static_prop_model(entt::entity entity) const;
 
+    const TextureResidency& texture_residency() const {
+        return m_texture_residency;
+    }
+
     // Graphics settings for every G-buffer program that filters roughness,
     // including the authored static pass.
     void set_specular_antialiasing(const SpecularAntialiasing& settings) {
@@ -278,6 +291,7 @@ private:
         m_skinned_ladder_uniforms;
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
+    TextureResidency m_texture_residency;
     Rhi::StaticGlass m_static_glass;
     std::vector<Rhi::RuntimeGlassBatch> m_runtime_glass;
     SpecularAntialiasing m_specular_aa{};
@@ -290,12 +304,28 @@ private:
     std::map<std::string, std::unique_ptr<Mesh>> m_meshCache;
     std::map<std::string, std::unique_ptr<Mesh>> m_skinnedMeshCache;
     Rhi::InstanceStreams m_instances;
+    struct IndirectProps;
+    std::unique_ptr<IndirectProps> m_indirect;
+    void recover_instance_history();
+    bool prepare_instance_bins(const RenderContext& ctx,
+                               const GBufferPassInput& input,
+                               const Rhi::GBufferBegin& stage,
+                               std::span<const std::size_t> candidates,
+                               CullView view,
+                               InstanceSubmissionStats& stats);
     std::unique_ptr<Shader> m_tree_impostor_shader;
     struct ImpostorBatch {
         std::vector<ImpostorInstance> instances;
         StaticPropStreamSelection selection;
         int material = 0;
+        int fade = 0;
     };
+    struct SkinHistory {
+        const Mesh* mesh = nullptr;
+        LodFade fade;
+    };
+    std::unordered_map<entt::entity, SkinHistory> m_skinFades;
+    std::uint64_t m_lodFrame = 0;
     std::vector<ImpostorBatch> m_impostorBatches{1};
     Rhi::JointPalette m_palette;
     entt::entity m_bodyOwner = entt::null;
@@ -331,6 +361,7 @@ private:
         const Canopy* canopy = nullptr; // Owned by m_canopies for the lifetime of the cache.
         const std::optional<MeshLodChain>* lodChain = nullptr;
         mutable int previousLod = -1;
+        mutable LodFade fade{};
         std::size_t heldSlot = SIZE_MAX;
         bool authoredTree = false;
         bool impostorTree = false;
@@ -351,6 +382,8 @@ private:
     std::vector<HeldItemDraw> m_heldMain;
     std::vector<HeldItemDraw> m_heldShadows;
     HeldItemStats m_heldStats;
+    std::size_t m_propGlassDraws = 0;
+    std::uint64_t m_propGlassTriangles = 0;
     std::uint64_t m_heldGlassTriangles = 0;
     ModelDetailStats m_glassDetail;
     bool m_heldDirty = true;
@@ -366,6 +399,7 @@ private:
     std::uint64_t m_staticPropIndexGeneration = 0;
     // Compare bits so a repeated unknown (NaN) atlas bound does not rebuild every frame.
     std::array<std::uint32_t, 4> m_staticPropImpostorBounds{};
+    bool m_allLodBounds = false;
     // One streamed-chunk lookup per anchor chunk per frame, shared by every prop in
     // it. Chunks without terrain authority resolve to null and skip the SDF read.
     // References are dropped after the prop loop, so no chunk outlives a frame here.
@@ -403,6 +437,7 @@ private:
         float windStrength = 1; // authored material lane, shared with shadows
         int canopyLevel = 0;
         int residentLevel = 0;
+        int fade = 0;
         bool held = false;
     };
     void count_glass(const InstanceBatchCached& batch);
