@@ -16,16 +16,16 @@ namespace {
 
 constexpr float s = CHUNK_SIZE_X * 0.5f;
 static_assert(sizeof(Mat4) == 4 * sizeof(Vec4));
-const std::array<Vec3, 8> vertices{{{-s, -s, -s},
-                                    {s, -s, -s},
-                                    {s, s, -s},
-                                    {-s, s, -s},
-                                    {-s, -s, s},
-                                    {s, -s, s},
-                                    {s, s, s},
-                                    {-s, s, s}}};
-constexpr std::array<GLuint, 24> indices{0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6,
-                                         6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7};
+const auto vertices = std::to_array<Vec3>({{-s, -s, -s},
+                                           {s, -s, -s},
+                                           {s, s, -s},
+                                           {-s, s, -s},
+                                           {-s, -s, s},
+                                           {s, -s, s},
+                                           {s, s, s},
+                                           {-s, s, s}});
+constexpr auto indices =
+    std::to_array<GLuint>({0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7});
 
 bool store(GLuint buffer, std::span<const std::byte> data, GLenum usage) {
     const auto bytes = static_cast<GLsizeiptr>(data.size());

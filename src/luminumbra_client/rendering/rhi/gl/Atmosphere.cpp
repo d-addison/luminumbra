@@ -69,8 +69,8 @@ bool dispatch_lut(const Program& program,
                   LutShape shape,
                   BufferHandle output,
                   const RenderResourceRegistry& textures,
-                  std::span<const SampleView> samples = {},
-                  std::span<const ComputeValue> constants = {}) {
+                  std::span<const SampleView> samples = std::span<const SampleView>(),
+                  std::span<const ComputeValue> constants = std::span<const ComputeValue>()) {
     const std::array buffers{BufferView{output, NextUse::Storage | NextUse::CopySource}};
     return Gl::dispatch({.program = program.handle(),
                          .x = static_cast<u32>((shape.width + 7) / 8),

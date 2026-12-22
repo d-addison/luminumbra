@@ -104,8 +104,8 @@ struct LoadingProbe {
         program = static_cast<GLuint>(state(GL_CURRENT_PROGRAM));
         elements = static_cast<GLuint>(state(GL_ELEMENT_ARRAY_BUFFER_BINDING));
         ASSERT_NE(elements, 0u);
-        constexpr std::array<GLuint, 24> edges{0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6,
-                                               6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7};
+        constexpr auto edges = std::to_array<GLuint>(
+            {0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7});
         std::array<GLuint, 24> indices{};
         glGetNamedBufferSubData(elements, 0, sizeof(indices), indices.data());
         EXPECT_EQ(indices, edges);
