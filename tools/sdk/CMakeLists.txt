@@ -14,7 +14,8 @@ endif()
 get_filename_component(SDK_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(SDK_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/include")
 # Stage only the public contracts, including for build-tree users.
-foreach(header IN ITEMS abi/luminumbra_abi.h abi/body_feature.h body/Feature.h)
+foreach(header IN ITEMS abi/luminumbra_abi.h abi/body_feature.h body/Feature.h
+                        rendering/LightAndEffectSubmissionQueue.h)
     configure_file("${SDK_ROOT}/include/luminumbra/${header}"
         "${SDK_INCLUDE_DIR}/luminumbra/${header}" COPYONLY)
 endforeach()
@@ -109,6 +110,8 @@ install(FILES "${SDK_INCLUDE_DIR}/luminumbra/abi/luminumbra_abi.h"
 # Header-only plugin helper over the body feature table; it adds no ABI.
 install(FILES "${SDK_INCLUDE_DIR}/luminumbra/body/Feature.h"
     DESTINATION include/luminumbra/body COMPONENT SDK)
+install(FILES "${SDK_INCLUDE_DIR}/luminumbra/rendering/LightAndEffectSubmissionQueue.h"
+    DESTINATION include/luminumbra/rendering COMPONENT SDK)
 install(FILES "${SDK_INCLUDE_DIR}/luminumbra/modules/ModuleRegistry.h"
               "${SDK_INCLUDE_DIR}/luminumbra/modules/PhaseScheduler.h"
     DESTINATION include/luminumbra/modules COMPONENT SDK)

@@ -202,7 +202,7 @@ def repository_edges(tree):
 SDK = runpy.run_path(str(ROOT / "test/sdk/test_installed_sdk.py"))
 HOSTS = "test/sdk/runtime_hosts/"
 SYSTEM_HEADERS = frozenset("""
-    algorithm charconv cmath cstddef cstdint deque functional iostream iterator limits
+    algorithm array charconv cmath cstddef cstdint deque functional iostream iterator limits
     map optional set span sstream stdexcept type_traits
     stdbool.h stdint.h string string_view unordered_map unordered_set utility variant vector
 """.split())
