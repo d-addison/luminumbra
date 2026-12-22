@@ -49,6 +49,7 @@ PYTHON_TESTS = (
     "tools/ci/test_shader_module_cache.py",
     "tools/ci/test_ui_layout_contract.py",
     "tools/ci/test_rmlui_source.py",
+    "tools/ci/test_dependency_source.py",
     "tools/ci/test_rmlui_source_cancellation.py",
     "tools/ci/test_local_rmlui_recipe.py",
     "tools/gates/test_station_discovery.py",
@@ -236,7 +237,7 @@ PYTHON_MODULES = {
 
     "tools/ci/compile_shaders.py",
     "tools/ci/reflect_shader.py",
-    "tools/ci/rmlui_source.py",
+    "tools/ci/rmlui_source.py", "tools/ci/dependency_source.py",
     "tools/ci/check_acceptance_matrix.py",
     "tools/ci/check_v03_receipt.py",
     "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/fault_paths.py",
@@ -567,8 +568,9 @@ def needs_python(path: str) -> bool:
             or path == "test/fixtures/world_content/placements.json"
             or path == "tools/rendering/acceptance/world_content_routes.v1.json"
             or path == "tools/rendering/acceptance/lighting_baseline_scenes.json"
-            or path == "vendor/rmlui/rmlui-6.1-source.json"
-            or path == "cmake/rmlui_source.cmake" or path.startswith("cmake/patches/rmlui-"))
+            or path in {"vendor/rmlui/rmlui-6.1-source.json", "cmake/rmlui_source.cmake",
+                        "vendor/basisu/basisu-v1_60-source.json", "vendor/basisu/CMakeLists.txt"}
+            or path.startswith(("cmake/patches/rmlui-", "cmake/patches/basisu-")))
 
 
 def changed_paths(root: Path, base: str, head: str, *, event: str = "pull_request") -> list[str]:

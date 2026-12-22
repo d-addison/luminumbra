@@ -40,8 +40,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS
 
-MODULE_PATH = Path(__file__).with_name("rmlui_source.py")
-LOADER = importlib.util.spec_from_file_location("rmlui_source", MODULE_PATH)
+MODULE_PATH = Path(__file__).with_name("dependency_source.py")
+WRAPPER = MODULE_PATH.with_name("rmlui_source.py")
+SOURCE_INPUTS = (
+    "tools/ci/rmlui_source.py", "tools/ci/dependency_source.py",
+    "vendor/rmlui/rmlui-6.1-source.json", "cmake/patches/rmlui-6.1-shadow.patch",
+    "vendor/basisu/basisu-v1_60-source.json", "cmake/patches/basisu-v1_60.patch",
+)
+LOADER = importlib.util.spec_from_file_location("dependency_source", MODULE_PATH)
 assert LOADER and LOADER.loader
 M = importlib.util.module_from_spec(LOADER)
 LOADER.loader.exec_module(M)
@@ -149,11 +155,11 @@ def install_exact_git(source, spec):
 
     if write_tree(directory) != spec.data["tree"]:
         raise AssertionError("tree identity")
-    if object_file(source, "commit", spec.data["commit"].encode()) != M.REVISION:
+    if object_file(source, "commit", spec.data["commit"].encode()) != spec.pin.revision:
         raise AssertionError("commit identity")
-    (source / ".git/HEAD").write_bytes((M.REVISION + "\n").encode())
-    (source / ".git/shallow").write_bytes((M.REVISION + "\n").encode())
-    M.git(source, "read-tree", M.REVISION)
+    (source / ".git/HEAD").write_bytes((spec.pin.revision + "\n").encode())
+    (source / ".git/shallow").write_bytes((spec.pin.revision + "\n").encode())
+    M.git(source, "read-tree", spec.pin.revision)
     M.verify_git(source, spec)
 
 
@@ -1117,8 +1123,8 @@ class DeliveryRefusals(unittest.TestCase):
             spec = mock.Mock(data={"tree": tree}, files={
                 name: {"mode": "100644", "blob": blob} for name in ("root.txt", "nested/file.txt")})
             M.git(source, "read-tree", commit)
-            with mock.patch.object(M, "REVISION", commit), mock.patch.object(M, "FILE_COUNT", 2):
-                yield source, spec, nested
+            spec.pin = M.RMLUI._replace(revision=commit, file_count=2)
+            yield source, spec, nested
 
     def test_local_pack_supplies_a_fresh_checkout_without_fetch(self):
         with self.small_git_source() as (source, spec, _), tempfile.TemporaryDirectory() as directory:
@@ -1141,7 +1147,7 @@ class DeliveryRefusals(unittest.TestCase):
             self.assertEqual(git.call_count, 3)
             self.assertEqual([call.args[1:] for call in git.call_args_list], [
                 ("rev-parse", "HEAD", "HEAD:"), ("ls-files", "--stage", "-v", "-z"),
-                ("ls-tree", "-rz", M.REVISION)])
+                ("ls-tree", "-rz", spec.pin.revision)])
             original = (source / ".git/index").read_bytes()
             for flag in ("--assume-unchanged", "--skip-worktree", "--chmod=+x"):
                 try:
@@ -1153,9 +1159,9 @@ class DeliveryRefusals(unittest.TestCase):
 
     def test_combined_revision_query_refuses_partial_or_extra_results(self):
         with self.small_git_source() as (source, spec, nested):
-            for result in (b"", M.REVISION.encode() + b"\n", b"partial\n" + spec.data["tree"].encode(),
-                           M.REVISION.encode() + b"\nwrong-tree\n",
-                           (M.REVISION + "\n" + spec.data["tree"] + "\nextra\n").encode()):
+            for result in (b"", spec.pin.revision.encode() + b"\n", b"partial\n" + spec.data["tree"].encode(),
+                           spec.pin.revision.encode() + b"\nwrong-tree\n",
+                           (spec.pin.revision + "\n" + spec.data["tree"] + "\nextra\n").encode()):
                 with self.subTest(result=result), mock.patch.object(M, "git", return_value=result):
                     with self.assertRaises(M.Refusal):
                         M.verify_git(source, spec)
@@ -1170,14 +1176,14 @@ class DeliveryRefusals(unittest.TestCase):
         with mock.patch.object(Path, "open", autospec=True, side_effect=crlf_text_open):
             with self.small_git_source() as (source, spec, nested):
                 self.assertIn(b"\r\n", (source / ".git/config").read_bytes())
-                self.assertEqual((source / ".git/HEAD").read_bytes(), (M.REVISION + "\n").encode("ascii"))
+                self.assertEqual((source / ".git/HEAD").read_bytes(), (spec.pin.revision + "\n").encode("ascii"))
                 for name in ("root.txt", "nested/file.txt"):
                     self.assertEqual((source / name).read_bytes(), b"fixture\n")
                 M.verify_git(source, spec)
 
     def test_root_tree_verification_refuses_noncanonical_head_bytes(self):
         with self.small_git_source() as (source, spec, nested):
-            for content in (b"", M.REVISION.encode("ascii"), (M.REVISION + "\r\n").encode("ascii")):
+            for content in (b"", spec.pin.revision.encode("ascii"), (spec.pin.revision + "\r\n").encode("ascii")):
                 with self.subTest(content=content):
                     (source / ".git/HEAD").write_bytes(content)
                     with self.assertRaisesRegex(M.Refusal, "HEAD is not the detached pin"):
@@ -1198,12 +1204,12 @@ class DeliveryRefusals(unittest.TestCase):
     def test_root_tree_equivalence_oracle_survives_singleton_brace_expansion(self):
         original = M.run_command
         queries = []
-        def native_parent_glob(directory, argv, environment, input_bytes=None, *, cancellation=None):
+        def native_parent_glob(directory, argv, environment, input_bytes=None, **kwargs):
             converted = [re.sub(r"\{([^,{}]*)\}", r"\1", arg)
                          if '"' not in subprocess.list2cmdline([arg]) else arg for arg in argv]
             if "--format=%T" in argv:
                 queries.append(directory)
-            return original(directory, converted, environment, input_bytes, cancellation=cancellation)
+            return original(directory, converted, environment, input_bytes, **kwargs)
         with mock.patch.object(M, "run_command", side_effect=native_parent_glob):
             self.test_root_tree_query_is_equivalent_for_root_and_nested_working_directories()
         self.assertEqual(len(queries), 2)
@@ -1213,13 +1219,13 @@ class DeliveryRefusals(unittest.TestCase):
         with self.small_git_source() as (source, spec, nested):
             original = M.run_command
             queries = []
-            def native_parent_glob(directory, argv, environment, input_bytes=None, *, cancellation=None):
+            def native_parent_glob(directory, argv, environment, input_bytes=None, **kwargs):
                 # Model only unquoted singleton braces at the native/MSYS boundary.
                 # The executable remains real Git; this does not qualify Windows.
                 converted = [re.sub(r"\{([^,{}]*)\}", r"\1", arg)
                              if '"' not in subprocess.list2cmdline([arg]) else arg for arg in argv]
                 queries.append((argv[-1], converted[-1]))
-                return original(directory, converted, environment, input_bytes, cancellation=cancellation)
+                return original(directory, converted, environment, input_bytes, **kwargs)
             self.assertEqual(subprocess.list2cmdline(["HEAD^{tree}"]), "HEAD^{tree}")
             with mock.patch.object(M, "run_command", side_effect=native_parent_glob):
                 with self.assertRaises(M.Refusal):
@@ -1234,7 +1240,7 @@ class DeliveryRefusals(unittest.TestCase):
             with self.assertRaisesRegex(M.Refusal, "wrong Git tree"):
                 M.verify_git(source, spec)
             head = (source / ".git/HEAD").read_bytes()
-            with mock.patch.object(M, "REVISION", "0" * 40):
+            with mock.patch.object(spec, "pin", spec.pin._replace(revision="0" * 40)):
                 with self.assertRaisesRegex(M.Refusal, "HEAD is not the detached pin"):
                     M.verify_git(source, spec)
             self.assertEqual((source / ".git/HEAD").read_bytes(), head)
@@ -1267,7 +1273,7 @@ class DeliveryRefusals(unittest.TestCase):
         original = self.w.owner_path.read_bytes()
         for field in self.spec.delivery:
             value = json.loads(original)
-            value["delivery"][field] = "mismatch"
+            value["delivery"]["rmlui"][field] = "mismatch"
             data = M.encoded(value)
             self.w.owner_path.write_bytes(data)
             with self.assertRaises(M.Refusal):
@@ -1313,7 +1319,7 @@ class DeliveryRefusals(unittest.TestCase):
         release = threading.Event()
         failures = []
 
-        def fake_git(*args):
+        def fake_git(*args, **kwargs):
             entered.set()
             if not release.wait(HANG_GUARD):
                 raise AssertionError("fixture barrier did not release")
@@ -1974,7 +1980,7 @@ class DeliveryRefusals(unittest.TestCase):
         self.w.population.parent.mkdir()
         self.w.population.mkdir()
         self.w.preflight(False)
-        for name in ("CMakeLists.txt", "rmlui-population-only-" + M.SOURCE_ID + "/CMakeLists.txt"):
+        for name in ("CMakeLists.txt", "rmlui-population-only-" + M.RMLUI.source_id + "/CMakeLists.txt"):
             with self.subTest(path=name):
                 file = self.w.population / name
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -2018,14 +2024,14 @@ class DeliveryRefusals(unittest.TestCase):
 
     def test_manifest_metadata_path_matches_helper_cmake_and_lf_checkout(self):
         manifest = "vendor/rmlui/rmlui-6.1-source.json"
-        result = subprocess.run([sys.executable, "-I", "-B", str(MODULE_PATH),
+        result = subprocess.run([sys.executable, "-I", "-B", str(WRAPPER),
                                  "init", "--root", str(self.w.root)],
                                 capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(self.w.owner_path.read_bytes())["delivery"], self.spec.delivery)
+        self.assertEqual(json.loads(self.w.owner_path.read_bytes())["delivery"], self.w.deliveries)
         self.assertEqual(self.spec.manifest_bytes, (ROOT / manifest).read_bytes())
         self.assertFalse((ROOT / "cmake/patches/rmlui-6.1-source.json").exists())
-        self.assertIn('repository / "' + manifest + '"', MODULE_PATH.read_text(encoding="utf-8", errors="strict"))
+        self.assertEqual(M.RMLUI.manifest, manifest)
         self.assertIn('set(_rmlui_manifest "${CMAKE_SOURCE_DIR}/' + manifest + '")',
                       (ROOT / "cmake/rmlui_source.cmake").read_text(encoding="utf-8", errors="strict"))
         result = subprocess.run(["git", "check-attr", "text", "eol", "--", manifest],
@@ -2125,8 +2131,7 @@ class PairedWorkflowInitialization(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name).resolve(strict=True)
         for checkout in ("base", "head"):
-            for name in ("tools/ci/rmlui_source.py", "vendor/rmlui/rmlui-6.1-source.json",
-                         "cmake/patches/rmlui-6.1-shadow.patch"):
+            for name in SOURCE_INPUTS:
                 destination = self.root / checkout / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes((ROOT / name).read_bytes())
@@ -2176,19 +2181,21 @@ class PairedWorkflowInitialization(unittest.TestCase):
     def assert_owner(self, checkout):
         root = self.root / "build" / checkout
         owner = json.loads((root / ".rmlui-owner.json").read_bytes())
-        expected = dict(specification().delivery)
-        expected["helper_sha256"] = M.digest((self.root / checkout / "tools/ci/rmlui_source.py").read_bytes())
+        expected = {key: M.Specification.load(pin).delivery for key, pin in M.PINS.items()}
+        wrapper = self.root / checkout / "tools/ci/rmlui_source.py"
+        for delivery in expected.values():
+            delivery["wrapper_sha256"] = M.digest(wrapper.read_bytes())
         self.assertEqual(owner["delivery"], expected)
         self.assertEqual(owner["root"], str(M.canonical(root)))
         self.assertEqual(set(p.name for p in root.iterdir()), {".rmlui-owner.json"})
-        return owner["delivery"]
+        return owner["delivery"]["rmlui"]
 
     def test_distinct_revisions_initialize_with_their_own_helpers(self):
         result = self.run_workflow()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         base = self.assert_owner("base")
         head = self.assert_owner("head")
-        self.assertNotEqual(base["helper_sha256"], head["helper_sha256"])
+        self.assertNotEqual(base["wrapper_sha256"], head["wrapper_sha256"])
         self.assertEqual([args[:4] for args in self.calls()],
                          [["-S", "base", "-B", "build/base"], ["-S", "head", "-B", "build/head"]])
 
@@ -2338,8 +2345,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory(prefix="rmlui-interpreter-")
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name).resolve(strict=True)
-        for name in ("cmake/rmlui_source.cmake", "tools/ci/rmlui_source.py",
-                     "vendor/rmlui/rmlui-6.1-source.json", "cmake/patches/rmlui-6.1-shadow.patch"):
+        for name in ("cmake/rmlui_source.cmake", *SOURCE_INPUTS):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes((ROOT / name).read_bytes())
@@ -2446,7 +2452,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
 
     def test_mixed_writer_fixture_refuses_at_bootstrap_preflight_without_mutation(self):
         build = self.root / "build"
-        helper = str(self.root / "tools/ci/rmlui_source.py")
+        helper = str(self.root / "tools/ci/dependency_source.py")
         initialized = subprocess.run([sys.executable, "-I", "-B", "-c", self.mixed_writer_program(),
                                       helper, str(build)], capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(initialized.returncode, 0, initialized.stdout + initialized.stderr)
@@ -2467,7 +2473,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
         # The unmodified reader still runs through LANGUAGES NONE.
         writer = self.mixed_writer_program()
         initialized = subprocess.run([sys.executable, "-I", "-B", "-c", writer,
-                                      str(self.root / "tools/ci/rmlui_source.py"), str(build)],
+                                      str(self.root / "tools/ci/dependency_source.py"), str(build)],
                                      capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(initialized.returncode, 0, initialized.stdout + initialized.stderr)
         owner = (build / ".rmlui-owner.json").read_bytes()
@@ -2575,7 +2581,8 @@ class HostedConfigurationContracts(unittest.TestCase):
                     expected = {key.upper(): value for key, value in base.items()}
                     expected.update(forced)
                     expected.update(proxy_environment)
-                    command.assert_called_once_with(source, expected_argv, expected, payload, cancellation=None)
+                    command.assert_called_once_with(source, expected_argv, expected, payload,
+                                                    cancellation=None, pin=M.RMLUI)
 
     def test_dependency_configuration_keeps_the_original_shared_option_order(self):
         vendor = (ROOT / "vendor/CMakeLists.txt").read_text(encoding="utf-8", errors="strict")
@@ -4612,7 +4619,7 @@ class OwnershipFieldDiagnostics(unittest.TestCase):
                     self.assertEqual(w.owner_path.read_bytes(), raw)
             for field in w.spec.delivery:
                 value = json.loads(original)
-                value["delivery"][field] = "secret"
+                value["delivery"]["rmlui"][field] = "secret"
                 raw = M.encoded(value)
                 w.owner_path.write_bytes(raw)
                 with self.assertRaisesRegex(M.Refusal, "delivery " + field) as result:
@@ -4773,11 +4780,11 @@ class ConfigureCallerBoundaries(unittest.TestCase):
                     # helper runs. No CMake or native gate commands execute.
                     def boundary():
                         if not os.path.lexists(root):
-                            init = subprocess.run([sys.executable, "-I", "-B", str(MODULE_PATH),
+                            init = subprocess.run([sys.executable, "-I", "-B", str(WRAPPER),
                                                    "init", "--root", str(root)], capture_output=True, check=False)
                             if init.returncode:
                                 return init
-                        return subprocess.run([sys.executable, "-I", "-B", str(MODULE_PATH),
+                        return subprocess.run([sys.executable, "-I", "-B", str(WRAPPER),
                                                "preflight", "--root", str(root)], capture_output=True, check=False)
                     result = boundary()
                     self.assertEqual(result.returncode, 0, result.stderr)
