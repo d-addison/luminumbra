@@ -73,7 +73,7 @@ public:
     void reset_shader();
 
     // RenderContext seam. Draw list (WaterPassInput) is
-    // built at the call site from m_water_render_data in chunk order (byte-stable);
+    // captured from scene storage in chunk order (byte-stable);
     // returns water draw/index counts the caller folds into stats.
     WaterDrawStats execute(const RenderContext& ctx,
                            const WaterPassInput& input,

@@ -5240,7 +5240,11 @@ class WorldVisualSweepWiring(unittest.TestCase):
                      "glow.judged ?", "row_step.judged ?"):
             self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", setter))
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
-        upload = block(pipeline, "void RenderPipeline::upload_water_mesh(")
+        storage = read(CLIENT / "rendering/rhi/gl/SceneStorage.cpp")
+        schedule = block(pipeline, "void RenderPipeline::upload_water_mesh(")
+        self.assertIn("m_scene.upload_water_mesh(", schedule)
+        self.assertIn("m_water_mesh_audit", schedule)
+        upload = block(storage, "void SceneStorage::upload_water_mesh(")
         header = read(CLIENT / "rendering/RenderPipeline.h")
         self.assertIn("bool m_water_mesh_audit = false;", header)
         public_api = header.split("class RenderPipeline {", 1)[1].split("private:", 1)[0]
@@ -5248,15 +5252,18 @@ class WorldVisualSweepWiring(unittest.TestCase):
         self.assertIn("set_water_mesh_audit", public_api)
         self.assertIn("auto& renderPipeline = *render_pipeline_owner; "
                       "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);", compact(main))
-        self.assertIn("if (m_water_mesh_audit)", upload)
+        self.assertIn("if (audit)", upload)
         self.assertIn("SummarizeWaterMesh(payload.vertices, payload.indices, origin)", compact(upload))
         self.assertIn("glm::vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z)", compact(upload))
-        self.assertIn("previous.water_mesh_summary.reset()", upload)
+        self.assertIn("data.water_mesh_summary = std::move(summary)", upload)
+        self.assertIn("recycle_water(std::move(previous))", upload)
         measure = block(pipeline, "WaterMeshHorizonFrame RenderPipeline::measure_water_horizon(")
         self.assertIn("if (!data.water_mesh_summary.has_value())", measure)
         self.assertIn("++result.unaudited_chunks;", measure)
         unload = block(pipeline, "void RenderPipeline::unload_water_resources(")
-        self.assertIn("data.water_mesh_summary.reset()", unload)
+        self.assertIn("m_scene.unload_water(chunk_id)", unload)
+        self.assertIn("recycle_water(", block(storage, "void SceneStorage::unload_water("))
+        self.assertIn("data.water_mesh_summary.reset()", block(storage, "void SceneStorage::recycle_water("))
         for text in ("MeasureHorizonRowStep(pixels, fb_w, fb_h, fb_h * 0.5)",
                      "MeasureAuroraColumnSteps(pixels, fb_w, fb_h)",
                      'failures.push_back("horizon_row_step:" + c.file)',
@@ -5477,8 +5484,8 @@ class WorldVisualSweepWiring(unittest.TestCase):
         loop = block(source, "WaterDrawStats submit(")
         self.assertIn("continue;", block(loop, "if (count == 0)"))
         self.assertIn("glDrawElements", loop)
-        self.assertIn("result.stats = submit(draw.items, model_location, draw.attribute)", source)
-        self.assertIn("submit(draw.items, model_location, nullptr)", block(source, "WaterVisibilityMask capture_visibility("))
+        self.assertIn("result.stats = submit(draw.resources, draw.items, model_location, draw.attribute)", source)
+        self.assertIn("submit(draw.resources, draw.items, model_location, nullptr)", block(source, "WaterVisibilityMask capture_visibility("))
 
     def test_water_visibility_replays_shipping_shader_and_exact_depth_only_when_requested(self):
         source = read(CLIENT / "rendering/passes/WaterPass.cpp")
@@ -7097,7 +7104,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
         plan = block(source, "RenderPipeline::plan_frame_passes() const")
         work = re.search(r"facts.glass_has_work\s*=\s*([^;]+);", plan).group(1)
         for empty, vao, mesh in itertools.product((False, True), repeat=3):
-            inputs = {"m_glass_pane_items.empty()": empty, "m_glass_quad_vao": vao,
+            inputs = {"m_glass_pane_items.empty()": empty, "m_scene.glass()": vao,
                       "m_gbuffer_pass->static_glass()": mesh}
             self.assertEqual(cpp_expression(work, **inputs), mesh or (not empty and vao), inputs)
         for stage in ("accum", "resolve"):
@@ -7111,7 +7118,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
     def test_glass_replay_admits_only_complete_resources_before_any_mutation(self):
         source = read(CLIENT / "rendering/RenderPipeline.cpp")
         pair = block(source, "bool RenderPipeline::render_far_world_off_pair(")
-        marker = "if (!m_glass_pane_items.empty() && !m_glass_quad_vao)"
+        marker = "if (!m_glass_pane_items.empty() && !m_scene.glass())"
         self.assertEqual(compact(block(pair, marker)), "return false;")
         predicate = re.search(r"if \((\(!m_glass_pane_items.empty\(\).*?)\) \{", pair, re.S).group(1)
         resources = ("m_glass_oit_pass->has_targets()",
@@ -7119,7 +7126,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
                      "m_glass_oit_pass->accum_shader()->IsValid()",
                      "m_glass_oit_pass->resolve_shader()",
                      "m_glass_oit_pass->resolve_shader()->IsValid()",
-                     "m_screen_quad_vao")
+                     "m_scene.screen()")
         for empty, mesh in itertools.product((False, True), repeat=2):
             for values in itertools.product((False, True), repeat=len(resources)):
                 bindings = dict(zip(resources, values))
@@ -7234,7 +7241,7 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
                         self.assertEqual(selected, submitted)
         glass = block(read(CLIENT / "rendering/passes/GlassOitPass.cpp"),
                       "void GlassOitPass::execute_accum(")
-        self.assertIn("input.glass_items && !input.glass_items->empty() && input.glass_vao != 0", compact(glass))
+        self.assertIn("input.glass_items && !input.glass_items->empty() && (input.pane || input.glass_vao != 0)", compact(glass))
         self.assertIn("return;", block(glass, "if (!panes && !input.meshes)"))
         self.assertLess(glass.index("if (!panes && !input.meshes)"),
                         glass.index("graphics().draw_glass("))

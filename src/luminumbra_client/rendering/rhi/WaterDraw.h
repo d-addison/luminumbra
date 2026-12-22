@@ -34,8 +34,7 @@ struct CausticsDraw {
     float time = 0;
 };
 
-// WaterDrawItem borrows the pipeline's mesh slots until 10M. The encoder
-// consumes both spans synchronously. The attribution hook runs only on the
+// The encoder consumes both spans synchronously. The attribution hook runs only on the
 // first traversal, after setting the per-chunk transform.
 struct WaterDraw {
     static constexpr HistoryClass history_class = HistoryClass::Water;

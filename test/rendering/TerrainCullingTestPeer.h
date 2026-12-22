@@ -27,7 +27,7 @@ struct TerrainCullingTestPeer {
     }
 
     static ChunkGeometryPool& TerrainPool(RenderPipeline& pipeline) {
-        return pipeline.m_chunk_geometry_pool;
+        return pipeline.m_scene.pool;
     }
 
     // Install real resident slices in deliberate cull order, then return the
@@ -42,7 +42,7 @@ struct TerrainCullingTestPeer {
             const auto& allocation = TerrainPool(pipeline).allocation(handles[index]);
             chunk.terrain_vertex_count = allocation.vertex_count;
             chunk.terrain_index_count = allocation.index_count;
-            auto& resident = pipeline.m_chunk_render_data[chunk.id];
+            auto& resident = pipeline.m_scene.chunks[chunk.id];
             resident.pool_handle = handles[index];
             resident.element_count = allocation.index_count;
             resident.mesh_version = 100 + index;

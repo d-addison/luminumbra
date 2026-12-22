@@ -1951,7 +1951,7 @@ TEST(FarWorldWaterContract, ProductionWaterUsesIndependentReadinessAndCombinedSu
     const auto prepare = ExtractBlock(pipeline, "void RenderPipeline::prepare_frame(");
     EXPECT_TRUE(
         std::regex_search(prepare, std::regex(R"(\.\s*SetPresentedLadderWaterUpload\s*\()")));
-    const auto header = ReadShader("src/luminumbra_client/rendering/RenderPipeline.h");
+    const auto header = ReadShader("src/luminumbra_client/rendering/rhi/SceneStorage.h");
     const auto eligibility = ExtractBlock(header, "bool PresentedLadderWaterEligible(");
     EXPECT_TRUE(std::regex_search(
         eligibility,

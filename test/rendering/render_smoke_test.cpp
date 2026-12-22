@@ -5947,7 +5947,8 @@ TEST(RenderSmokeTest, WaterVisibilityReplayRejectsSubmittedOccludedWaterAndEmpty
     ctx.sun.color = glm::vec3(1);
     ctx.sun.intensity = 1;
     WaterPassInput input;
-    input.draw_items.push_back({glm::mat4(1), vao, 6});
+    input.draw_items.push_back(
+        {glm::mat4(1), Rhi::Gl::Resources::import_geometry(resources, "water", vao), 6});
     const glm::vec4 sky(0.1f, 0.4f, 0.9f, 1.0f);
     glClearTexImage(ctx.opaque_scene.id, 0, GL_RGBA, GL_FLOAT, &sky[0]);
     const auto draw = [&](double depth, bool capture, bool empty, double sampled_depth = 0.0) {
@@ -17628,7 +17629,9 @@ TEST(RenderSmokeTest, ScenarioCaptureRequiresForwardStorageOnlyForSubmittedGeome
         WaterPassInput input;
         for (const auto count : counts) {
             input.draw_items.push_back(
-                {.model = glm::mat4(1), .vao_id = vao, .element_count = count});
+                {.model = glm::mat4(1),
+                 .geometry = Rhi::Gl::Resources::import_geometry(resources, "water", vao),
+                 .element_count = count});
         }
         // Use the same deferred-only owner as scenario capture. No forward
         // storage is available; an actual submission must still refuse.
@@ -19529,7 +19532,7 @@ TEST(RenderSmokeTest, WaterCausticsRegenerateIdenticallyAfterSkippedFrames) {
         WaterPassInput invalid;
         invalid.draw_items.push_back(
             {.model = glm::mat4(1),
-             .vao_id = 0,
+             .geometry = {},
              .element_count = std::numeric_limits<Luminumbra::u32>::max()});
         water.execute(ctx, invalid, camera);
         EXPECT_FALSE(water.caustics_valid());

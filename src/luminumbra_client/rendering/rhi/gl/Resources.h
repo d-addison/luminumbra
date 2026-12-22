@@ -114,6 +114,12 @@ public:
         return registry.m_imports->borrow<ResourceKind::Geometry>(name, object);
     }
 
+    // Reuse the same slot and native storage without keeping prior draws live.
+    static void renew_geometry(RenderResourceRegistry& registry, GeometryHandle& handle) {
+        if (const auto* slot = registry.m_imports->find(handle))
+            registry.m_imports->replace(handle, slot->object);
+    }
+
     static GeometryHandle imported_geometry(const RenderResourceRegistry& registry,
                                             std::string_view name) {
         return registry.m_imports->imported<ResourceKind::Geometry>(name);

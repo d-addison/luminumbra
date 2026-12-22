@@ -17,14 +17,16 @@ class Shader;
 
 namespace Rhi {
 
-// The direct hosts and RenderPipeline still lend the two VAOs and the SSAO
-// donor by name. Import once per binding and preserve captured generations.
+// Direct hosts can still lend a native pane. Never replace a captured generation.
 struct GlassInputs {
     FullscreenInputs shared;
     GeometryHandle pane;
     TextureHandle motion{};
 };
-GlassInputs glass_inputs(const RenderContext&, RenderResourceRegistry&, u32 pane);
+GlassInputs glass_inputs(const RenderContext&,
+                         RenderResourceRegistry&,
+                         u32 legacy_pane,
+                         GeometryHandle pane = {});
 
 // One generation covers both colors and the framebuffer sharing lighting depth.
 // A failed private allocation stays disabled until the next target rebuild.

@@ -49,6 +49,7 @@
 #include "passes/SsaoData.h" // SSAOData (extracted; still read here for stats)
 #include "passes/WaterfallPass.h"
 #include "rhi/ReadPixels.h"
+#include "rhi/SceneStorage.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -130,87 +131,6 @@ namespace Luminumbra::Rendering {
 // GBuffer + ShadowMap moved to GBuffer.h / ShadowMap.h
 // (included above) so passes + PassGlHelpers reference them without this
 // god-object. Definitions unchanged.
-
-// a live chunk's terrain geometry now lives inside the shared
-// bucketed persistent-mapped geometry pool (ChunkGeometryPool) instead of a
-// dedicated VAO/VBO/EBO per chunk. ChunkRenderData keeps the per-chunk
-// LIFECYCLE bookkeeping (mark-and-sweep TTL, mesh_version, capacity for the
-// distance-budgeted upload selection in manage_chunk_gpu_resources) and now
-// records the pool slice the chunk occupies. The legacy vao/vbo/ebo fields are
-// retained ONLY for the still-per-chunk water path (WaterRenderData mirrors
-// this layout); terrain leaves them 0 and the resource-registry stats count
-// pool blocks instead (see get_resource_registry_stats). pool_handle == kInvalid
-// means "not pool-resident".
-struct ChunkRenderData {
-    NearTerrainUploadState refinement;
-    u32 vao_id = 0;
-    u32 vbo_id = 0;
-    u32 ebo_id = 0;
-    u32 element_count = 0;
-    u32 mesh_version = 0;
-    u32 vertex_capacity = 0;
-    u32 index_capacity = 0;
-    u32 frames_since_inactive = 0;
-    u64 last_seen_frame = 0;
-    //  pool slice. Packs {block_index, vertex/index slot offsets}.
-    static constexpr u32 kInvalidPoolHandle = 0xFFFFFFFFu;
-    u32 pool_handle = kInvalidPoolHandle;
-    int diagnostic_lod = -1; // LOD of the resident upload, including retained stale geometry.
-
-    void SetPresentedTerrainUpload(FarWorldLiveUpload& upload,
-                                   const ChunkGeometryPool& pool) const noexcept {
-        upload.snapshot_version = mesh_version;
-        upload.uploaded_version = mesh_version;
-        upload.uploaded_indices = element_count;
-        upload.valid_allocation = pool.valid_allocation(pool_handle, element_count);
-    }
-};
-
-struct WaterRenderData {
-    u32 vao_id = 0;
-    u32 vbo_id = 0;
-    u32 ebo_id = 0;
-    u32 element_count = 0;
-    u32 mesh_version = 0;
-    u32 vertex_capacity = 0;
-    u32 index_capacity = 0;
-    u32 frames_since_inactive = 0;
-    u64 last_seen_frame = 0;
-    // Only a validated Ladder upload certifies this exact mesh version.
-    std::optional<u32> ladder_upload_version;
-    // Sorted world Y cells of that upload, bounded by kFarWorldLiveCellLimit.
-    std::vector<std::int32_t> water_surface_cells;
-    std::optional<WaterMeshSummary> water_mesh_summary;
-
-    bool LadderUploadValid() const noexcept {
-        return vao_id != 0 && vbo_id != 0 && ebo_id != 0 && ladder_upload_version == mesh_version;
-    }
-
-    // Retained water is the presented version until replacement adoption. Both
-    // the draw list and far-water mask must consume this same certificate.
-    bool PresentedLadderWaterEligible(bool enabled) const noexcept {
-        return LadderWaterPassEligible(
-            mesh_version, mesh_version, element_count, LadderUploadValid(), enabled);
-    }
-    void SetPresentedLadderWaterUpload(FarWorldLiveUpload& upload, bool enabled) const noexcept {
-        SetLadderWaterUpload(upload, mesh_version, enabled);
-    }
-
-    void SetLadderWaterUpload(FarWorldLiveUpload& upload,
-                              u32 snapshot_version,
-                              bool pass_enabled) const noexcept {
-        upload.water_snapshot_version = snapshot_version;
-        upload.water_uploaded_version = mesh_version;
-        upload.water_uploaded_indices = element_count;
-        upload.water_surface_cells = water_surface_cells;
-        upload.water_valid_allocation = LadderUploadValid();
-        upload.water_pass_eligible = LadderWaterPassEligible(snapshot_version,
-                                                             mesh_version,
-                                                             element_count,
-                                                             upload.water_valid_allocation,
-                                                             pass_enabled);
-    }
-};
 
 // FrameBufferObject moved to FrameBufferObject.h (included above). Definition unchanged.
 
@@ -1383,18 +1303,7 @@ private:
         }
     };
 
-    struct ChunkMeshPayload {
-        NearTerrainUploadState refinement;
-        u32 mesh_version = 0;
-        int diagnostic_lod = -1;
-        std::vector<VoxelVertex> vertices;
-        std::vector<u32> indices;
-        std::shared_ptr<const World::NearTerrainMeshSnapshot> near_terrain_snapshot;
-
-        bool has_mesh() const {
-            return !vertices.empty() && !indices.empty();
-        }
-    };
+    using ChunkMeshPayload = Rhi::ChunkMeshPayload;
 
     struct MeshUploadCandidate {
         ChunkMeshSnapshot chunk{};
@@ -1558,7 +1467,6 @@ private:
     void unload_water_resources(ChunkID chunk_id);
 
     void init_shaders();
-    void init_screen_quad();
     void cleanup_gpu_resources();
 
     // --- Per-pass GPU timers (GL_TIMESTAMP query pairs) ---
@@ -1892,17 +1800,8 @@ public:
     }
 
 private:
-    std::unordered_map<ChunkID, ChunkRenderData> m_chunk_render_data;
     bool m_water_mesh_audit = false;
-    std::unordered_map<ChunkID, WaterRenderData> m_water_render_data;
-    std::vector<ChunkRenderData> m_free_chunk_render_slots;
-    std::vector<WaterRenderData> m_free_water_render_slots;
-
-    // shared bucketed persistent-mapped pool backing all live terrain
-    // chunk geometry, plus fence-protected terrain command/origin buffer pairs.
-    // The G-buffer and shadow passes both submit live terrain through draw_chunks_mdi.
-    ChunkGeometryPool m_chunk_geometry_pool;
-
+    Rhi::SceneStorage m_scene{m_render_registry};
     Rhi::TerrainStream m_mdi_stream;
     using DrawElementsIndirectCommand = Rhi::TerrainStream::Command;
     using TerrainResident = ChunkGeometryPool::AllocationHandle;
@@ -1941,14 +1840,8 @@ private:
     // records (the ring slot records once per frame; timers are observability only).
     bool m_gpu_timers_suppressed = false;
 
-    u32 m_screen_quad_vao = 0;
-    u32 m_screen_quad_vbo = 0;
-
-    // the glass-pane draw list (shadow tint occluders;
-    // 's OIT glass reuses the same items) + the shared unit-quad VAO.
+    // The shadow tint and OIT passes share the same pane list and geometry.
     std::vector<GlassPaneItem> m_glass_pane_items;
-    u32 m_glass_quad_vao = 0;
-    u32 m_glass_quad_vbo = 0;
 
     // The GPU auto-exposure meter pass owns its 1-workgroup compute reduction,
     // 1-float SSBO, and readback ring. Pipeline state retains only the enable

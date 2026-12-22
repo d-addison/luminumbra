@@ -113,8 +113,6 @@ using GlResources = Rhi::Gl::Resources;
 
 namespace {
 
-constexpr size_t kMaxFreeChunkRenderSlots = 2048;
-constexpr size_t kMaxFreeWaterRenderSlots = 1024;
 constexpr int kTerrainFallbackTileSize = 32;
 
 void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {
@@ -128,40 +126,6 @@ void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {
 
 bool has_valid_shadow_cascade_splits(const ShadowMap& shadow_map) {
     return shadow_map.cascade_splits.size() >= ShadowMap::CASCADE_COUNT + 1;
-}
-
-void delete_chunk_slot(ChunkRenderData& data) {
-    if (data.vao_id) {
-        glDeleteVertexArrays(1, &data.vao_id);
-        data.vao_id = 0;
-    }
-    if (data.vbo_id) {
-        glDeleteBuffers(1, &data.vbo_id);
-        data.vbo_id = 0;
-    }
-    if (data.ebo_id) {
-        glDeleteBuffers(1, &data.ebo_id);
-        data.ebo_id = 0;
-    }
-    data = {};
-}
-
-void delete_water_slot(WaterRenderData& data, RenderResourceRegistry& registry) {
-    registry.forget_buffer_allocation(data.vbo_id);
-    registry.forget_buffer_allocation(data.ebo_id);
-    if (data.vao_id) {
-        glDeleteVertexArrays(1, &data.vao_id);
-        data.vao_id = 0;
-    }
-    if (data.vbo_id) {
-        glDeleteBuffers(1, &data.vbo_id);
-        data.vbo_id = 0;
-    }
-    if (data.ebo_id) {
-        glDeleteBuffers(1, &data.ebo_id);
-        data.ebo_id = 0;
-    }
-    data = {};
 }
 
 using PassGl::label_gl_object;
@@ -268,8 +232,7 @@ RenderPipeline::RenderPipeline()
                      static_cast<std::size_t>(cascade))});
         });
     m_foliage_pass->begin_ground_frame();
-    m_render_registry.track_backing_allocation("terrain_pool",
-                                               m_chunk_geometry_pool.storage_bytes());
+    m_render_registry.track_backing_allocation("terrain_pool", m_scene.pool.storage_bytes());
     m_render_registry.track_backing_allocation("legacy_far", m_legacy_far_resident_bytes);
     m_render_registry.track_backing_allocation("authored_textures",
                                                m_gbuffer_pass->texture_residency().bytes);
@@ -316,9 +279,7 @@ RenderPipeline::RenderPipeline()
                   GL_RGBA8,
                   10);
     track_texture("material_lut", m_materialLUT, 256, 4, 1, GL_RGBA8, 1);
-    m_render_registry.track_buffer_allocation(
-        "screen_quad", m_screen_quad_vbo, 20u * sizeof(float));
-    // Unregistered: foliage, froxels, glass, readback, cached meshes, sky and
+    // Unregistered: foliage, froxels, glass targets, readback, cached meshes, sky and
     // lighting scratch. Their owners can register backing without changing draws.
 }
 
@@ -530,7 +491,10 @@ bool RenderPipeline::startup(u32 screen_width,
             return false;
         }
         m_ssao_pass->init_ssao(m_render_registry, m_internal_width, m_internal_height);
-        init_screen_quad();
+        if (!m_scene.init_screen_quad()) {
+            cleanup_gpu_resources();
+            return false;
+        }
         m_taau_pass->init(m_render_registry,
                           screen_width,
                           screen_height); // OUTPUT res: TAAU history/backbuffer stay at output
@@ -1171,9 +1135,7 @@ RenderContext RenderPipeline::make_ssao_context(const Camera& camera) {
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
-    ctx.registry = &m_render_registry;
-    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
-    ctx.screen_quad_vao = m_screen_quad_vao;
+    m_scene.populate_fullscreen(ctx);
     ctx.ssao_quality = m_ssao_quality;
     ctx.gbuffer_position = GlResources::legacy_texture(
         m_render_registry, "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
@@ -1326,9 +1288,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
-    ctx.registry = &m_render_registry;
-    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
-    ctx.screen_quad_vao = m_screen_quad_vao;
+    m_scene.populate_fullscreen(ctx);
 
     // Group B — G-buffer attachment handles (adopt-by-name; wrap-existing GL names).
     ctx.gbuffer_position = GlResources::legacy_texture(
@@ -1436,9 +1396,7 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
-    ctx.registry = &m_render_registry;
-    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
-    ctx.screen_quad_vao = m_screen_quad_vao;
+    m_scene.populate_fullscreen(ctx);
     ctx.time_seconds = m_wall_clock_time;
     ctx.sun = m_sun;
     ctx.moon_direction = m_moonDirection;
@@ -1495,8 +1453,7 @@ RenderContext RenderPipeline::make_water_context(const Camera& camera) {
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
-    ctx.registry = &m_render_registry;
-    ctx.screen_quad_vao = m_screen_quad_vao;
+    m_scene.populate_fullscreen(ctx);
     ctx.time_seconds = m_wall_clock_time;
     ctx.sun = m_sun;
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
@@ -1523,8 +1480,7 @@ RenderContext RenderPipeline::make_glass_oit_context(const Camera& camera) {
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width;
     ctx.internal_height = m_internal_height;
-    ctx.registry = &m_render_registry;
-    ctx.screen_quad_vao = m_screen_quad_vao;
+    m_scene.populate_fullscreen(ctx);
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     ctx.opaque_scene =
         adopt_texture(GlResources::texture_name(m_render_registry, "lighting_opaque_color"));
@@ -1696,11 +1652,13 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
         return false;
     RenderContext ctx = make_ssao_context(camera);
     // (1) Mapping check: ctx fields must equal the raw pipeline sources.
-    bool mapping_ok = ctx.screen_width == m_screen_width && ctx.screen_height == m_screen_height &&
-                      ctx.screen_quad_vao == m_screen_quad_vao &&
-                      ctx.ssao_quality == m_ssao_quality &&
-                      ctx.gbuffer_position.id == m_gbuffer_pass->gbuffer().position_texture &&
-                      ctx.gbuffer_normal.id == m_gbuffer_pass->gbuffer().normal_texture;
+    bool mapping_ok =
+        ctx.screen_width == m_screen_width && ctx.screen_height == m_screen_height &&
+        ctx.fullscreen.quad == m_scene.screen() &&
+        ctx.screen_quad_vao == GlResources::name(m_render_registry, m_scene.screen()) &&
+        ctx.ssao_quality == m_ssao_quality &&
+        ctx.gbuffer_position.id == m_gbuffer_pass->gbuffer().position_texture &&
+        ctx.gbuffer_normal.id == m_gbuffer_pass->gbuffer().normal_texture;
 
     const auto render_ssao = [&]() {
         {
@@ -1959,10 +1917,10 @@ void RenderPipeline::clear_far_lod_preview_anchor() {
 RenderPipeline::RuntimeRenderStats RenderPipeline::get_runtime_render_stats() const {
     RuntimeRenderStats stats;
     stats.started = m_started;
-    stats.terrain_gpu_chunks = m_chunk_render_data.size();
-    stats.water_gpu_chunks = m_water_render_data.size();
-    stats.free_terrain_slots = m_free_chunk_render_slots.size();
-    stats.free_water_slots = m_free_water_render_slots.size();
+    stats.terrain_gpu_chunks = m_scene.chunks.size();
+    stats.water_gpu_chunks = m_scene.water.size();
+    stats.free_terrain_slots = m_scene.free_chunks().size();
+    stats.free_water_slots = m_scene.free_water().size();
 
     auto add_chunk_capacity = [](const ChunkRenderData& data, size_t& vertices, size_t& indices) {
         vertices += data.vertex_capacity;
@@ -1973,18 +1931,18 @@ RenderPipeline::RuntimeRenderStats RenderPipeline::get_runtime_render_stats() co
         indices += data.index_capacity;
     };
 
-    for (const auto& [id, data] : m_chunk_render_data) {
+    for (const auto& [id, data] : m_scene.chunks) {
         (void)id;
         add_chunk_capacity(data, stats.terrain_vertex_capacity, stats.terrain_index_capacity);
     }
-    for (const auto& data : m_free_chunk_render_slots) {
+    for (const auto& data : m_scene.free_chunks()) {
         add_chunk_capacity(data, stats.terrain_vertex_capacity, stats.terrain_index_capacity);
     }
-    for (const auto& [id, data] : m_water_render_data) {
+    for (const auto& [id, data] : m_scene.water) {
         (void)id;
         add_water_capacity(data, stats.water_vertex_capacity, stats.water_index_capacity);
     }
-    for (const auto& data : m_free_water_render_slots) {
+    for (const auto& data : m_scene.free_water()) {
         add_water_capacity(data, stats.water_vertex_capacity, stats.water_index_capacity);
     }
 
@@ -2223,14 +2181,15 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.textures += count(m_sky_lut.sky_view_texture());
 
     stats.renderbuffers += count(m_lighting_pass->lighting_fbo().depth_texture);
-    stats.buffers += count(m_screen_quad_vbo);
+    const auto quads = (m_scene.screen() ? 1u : 0u) + (m_scene.glass() ? 1u : 0u);
+    stats.buffers += quads;
     stats.buffers += m_skybox_pass->mesh().vertices ? 1u : 0u;
     stats.buffers += count(m_gbuffer_pass->instance_matrix_vbo());
     stats.buffers += count(m_gbuffer_pass->joint_palette_ssbo());
     const auto history = history_storage();
     stats.buffers += history.palette_bytes != 0 ? 1u : 0u;
     stats.textures += static_cast<std::size_t>(history.targets);
-    stats.vertex_arrays += count(m_screen_quad_vao);
+    stats.vertex_arrays += quads;
     stats.vertex_arrays += m_skybox_pass->mesh().geometry ? 1u : 0u;
     //  particle pass VAO + persistent-mapped instance ring buffers.
     // Released in cleanup_gpu_resources -> ParticlePass::destroy_buffers, so
@@ -2250,45 +2209,32 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
         }
     }
 
-    auto count_chunk_slot = [&stats](const ChunkRenderData& data) {
-        stats.vertex_arrays += data.vao_id != 0 ? 1u : 0u;
-        stats.buffers += data.vbo_id != 0 ? 1u : 0u;
-        stats.buffers += data.ebo_id != 0 ? 1u : 0u;
-    };
     auto count_water_slot = [&stats](const WaterRenderData& data) {
-        stats.vertex_arrays += data.vao_id != 0 ? 1u : 0u;
-        stats.buffers += data.vbo_id != 0 ? 1u : 0u;
-        stats.buffers += data.ebo_id != 0 ? 1u : 0u;
+        stats.vertex_arrays += data.geometry ? 1u : 0u;
+        stats.buffers += data.vertices ? 1u : 0u;
+        stats.buffers += data.indices ? 1u : 0u;
     };
 
-    stats.terrain_slots = m_chunk_render_data.size() + m_free_chunk_render_slots.size();
-    stats.water_slots = m_water_render_data.size() + m_free_water_render_slots.size();
-    for (const auto& [id, data] : m_chunk_render_data) {
-        (void)id;
-        count_chunk_slot(data);
-    }
-    for (const auto& data : m_free_chunk_render_slots) {
-        count_chunk_slot(data);
-    }
-
+    stats.terrain_slots = m_scene.chunks.size() + m_scene.free_chunks().size();
+    stats.water_slots = m_scene.water.size() + m_scene.free_water().size();
     // live terrain geometry is now backed by the shared pool's blocks
     // (each block: 1 VAO + vertex VBO + index EBO) plus the terrain MDI ring
     // (indirect command buffer + origin buffer per ring slot), rather than a
     // VAO/VBO/EBO per chunk. Count those here so the resource registry remains
     // accurate (debug-labelled, and empty after shutdown -- the pool/MDI buffers
     // are released in cleanup_gpu_resources).
-    for (const ChunkGeometryPool::Block& block : m_chunk_geometry_pool.blocks()) {
+    for (const ChunkGeometryPool::Block& block : m_scene.pool.blocks()) {
         if (block.geometry) {
             ++stats.vertex_arrays;
             stats.buffers += 2;
         }
     }
     stats.buffers += m_mdi_stream.buffer_count();
-    for (const auto& [id, data] : m_water_render_data) {
+    for (const auto& [id, data] : m_scene.water) {
         (void)id;
         count_water_slot(data);
     }
-    for (const auto& data : m_free_water_render_slots) {
+    for (const auto& data : m_scene.free_water()) {
         count_water_slot(data);
     }
 
@@ -2520,6 +2466,8 @@ void RenderPipeline::draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& v
     });
     out_draws = 0;
     out_indices = 0;
+    const auto& m_chunk_render_data = m_scene.chunks;
+    auto& m_chunk_geometry_pool = m_scene.pool;
     const std::size_t block_count = m_chunk_geometry_pool.block_count();
     if (visible_chunks.empty() || block_count == 0) {
         return;
@@ -3238,7 +3186,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
     m_diagnostic_deferred_only = deferred_only_capture;
     if (auto* sample = Client::Measurement::TraversalResourceScope::current()) {
         sample->gpu_bytes = m_render_registry.allocated_bytes();
-        sample->retired = m_chunk_geometry_pool.retired_count();
+        sample->retired = m_scene.pool.retired_count();
     }
     m_plant_procgen_pass->begin_plant_frame();
     m_foliage_pass->begin_ground_frame();
@@ -3270,13 +3218,13 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
         return false;
     // Frozen dispatch cannot initialize glass resources omitted by an earlier frame.
     // Refuse before detaching attribution or mutating the prepared frame and GL state.
-    if (!m_glass_pane_items.empty() && !m_glass_quad_vao) {
+    if (!m_glass_pane_items.empty() && !m_scene.glass()) {
         return false;
     }
     if ((!m_glass_pane_items.empty() || m_gbuffer_pass->static_glass()) &&
         (!m_glass_oit_pass->has_targets() || !m_glass_oit_pass->accum_shader() ||
          !m_glass_oit_pass->accum_shader()->IsValid() || !m_glass_oit_pass->resolve_shader() ||
-         !m_glass_oit_pass->resolve_shader()->IsValid() || !m_screen_quad_vao)) {
+         !m_glass_oit_pass->resolve_shader()->IsValid() || !m_scene.screen())) {
         return false;
     }
     const bool history_matches = m_taau_enabled == m_far_world_pair_taau_enabled &&
@@ -3483,19 +3431,19 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     if (m_frame_far_selection.effective == FarWorldMode::Ladder) {
         m_far_world->BeginLiveOwnership(m_far_world_frame);
         for (const auto& chunk : renderable_chunk_snapshots) {
-            const auto found = m_chunk_render_data.find(chunk.id);
+            const auto found = m_scene.chunks.find(chunk.id);
             FarWorldLiveUpload upload;
             upload.cell = {chunk.coords.x, chunk.coords.y, chunk.coords.z, 0};
             upload.snapshot_version = chunk.mesh_version;
-            if (chunk.has_terrain_mesh() && found != m_chunk_render_data.end()) {
+            if (chunk.has_terrain_mesh() && found != m_scene.chunks.end()) {
                 const auto& data = found->second;
                 // Ownership describes the retained surface actually drawn,
                 // even while a newer snapshot waits in the upload queue.
-                data.SetPresentedTerrainUpload(upload, m_chunk_geometry_pool);
+                data.SetPresentedTerrainUpload(upload, m_scene.pool);
             }
-            const auto water_found = m_water_render_data.find(chunk.id);
+            const auto water_found = m_scene.water.find(chunk.id);
             upload.water_snapshot_version = chunk.water_mesh_version;
-            if (water_found != m_water_render_data.end()) {
+            if (water_found != m_scene.water.end()) {
                 const auto& water_data = water_found->second;
                 water_data.SetPresentedLadderWaterUpload(
                     upload,
@@ -3783,7 +3731,7 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         shadow_input.terrain_revision = m_shadow_terrain_revision;
         // translucent occluders for the tint cascade.
         shadow_input.glass_items = &m_glass_pane_items;
-        shadow_input.glass_vao = m_glass_quad_vao;
+        shadow_input.pane = m_scene.glass();
         // Amortised-cascade schedule inputs (ignored while every interval is one).
         // m_far_world_frame advances once per rendered frame, so replays and parity
         // dispatches of the same frame plan identically. Offscreen targets (previews,
@@ -4247,13 +4195,12 @@ Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
     Rendering::FrameGraphFacts facts;
     facts.water_has_draws = !m_frame_water_input.draw_items.empty();
     facts.glass_has_work =
-        (!m_glass_pane_items.empty() && m_glass_quad_vao != 0) || m_gbuffer_pass->static_glass();
+        (!m_glass_pane_items.empty() && m_scene.glass()) || m_gbuffer_pass->static_glass();
     // The resolve stage needs the fullscreen quad and a usable shader. A resolve shader that
     // exists but failed to build can never run; a missing one is still created lazily by the
     // accumulation stage, so it does not count as unavailable.
     const std::unique_ptr<Shader>& resolve_shader = m_glass_oit_pass->resolve_shader();
-    facts.glass_can_resolve =
-        m_screen_quad_vao != 0 && !(resolve_shader && !resolve_shader->IsValid());
+    facts.glass_can_resolve = m_scene.screen() && !(resolve_shader && !resolve_shader->IsValid());
     // A diagnostic capture records the accumulation draws and reports an unavailable resolve.
     facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;
     facts.snapshot_read_outside = m_terrain_coverage_enabled || m_water_visibility_capture_enabled;
@@ -4272,8 +4219,8 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     if (!PerfLeverProbe::current &&
         m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {
         for (const auto& chunk : renderable_chunk_snapshots) {
-            auto it = m_water_render_data.find(chunk.id);
-            if (it != m_water_render_data.end() &&
+            auto it = m_scene.water.find(chunk.id);
+            if (it != m_scene.water.end() &&
                 WaterPreparationDrawConsumes(it->second.element_count) &&
                 (m_frame_far_selection.effective != FarWorldMode::Ladder ||
                  it->second.PresentedLadderWaterEligible(m_water_pass->shader() &&
@@ -4282,7 +4229,7 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
                     glm::mat4(1.0f),
                     glm::vec3(chunk.coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z)));
                 m_frame_water_input.draw_items.push_back(
-                    {model, it->second.vao_id, it->second.element_count});
+                    {model, it->second.geometry, it->second.element_count});
             }
         }
     }
@@ -4428,7 +4375,7 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     }
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
-    input.glass_vao = m_glass_quad_vao;
+    input.pane = m_scene.glass();
     input.meshes = m_gbuffer_pass->static_glass();
     input.root_path = m_root_path;
     // The reveal target reuses the SSAO raw texture when the frame graph shows their lifetimes
@@ -4461,7 +4408,7 @@ void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
     }
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
-    input.glass_vao = m_glass_quad_vao;
+    input.pane = m_scene.glass();
     input.meshes = m_gbuffer_pass->static_glass();
     input.root_path = m_root_path;
     m_glass_oit_pass->execute_resolve(ctx, input);
@@ -4472,7 +4419,7 @@ bool RenderPipeline::weather_overlay_will_run() const {
     const bool overlay_will_run =
         m_weather_type != WeatherType::None && m_weather_intensity > 0.0f &&
         m_skybox_pass->weather_shader() && m_skybox_pass->weather_shader()->IsValid() &&
-        lighting_fbo.fbo_id && lighting_fbo.opaque_color_texture && m_screen_quad_vao;
+        lighting_fbo.fbo_id && lighting_fbo.opaque_color_texture && m_scene.screen();
     return overlay_will_run;
 }
 
@@ -4746,10 +4693,8 @@ void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
         ctx.offscreen_fbo = m_offscreen_target_fbo;
         ctx.offscreen_w = m_offscreen_target_w;
         ctx.offscreen_h = m_offscreen_target_h;
-        ctx.registry = &m_render_registry;
-        ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
+        m_scene.populate_fullscreen(ctx);
         ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
-        ctx.screen_quad_vao = m_screen_quad_vao;
         const auto destination =
             GlResources::import_target(m_render_registry, "presentation", ctx.dest_fbo().id);
         ctx.exposure = m_frame_lighting_ctx.exposure;
@@ -5184,34 +5129,13 @@ void RenderPipeline::clear_all_chunk_data() {
         m_farlod->submitted_live_terrain().clear();
     }
     m_foliage_pass->clear_ground_meshes();
-    // Force clear all cached chunk render data to ensure fresh uploads.
-    // Retire the world's pool slices while keeping pending GPU storage charged
-    // to the same caps. delete_chunk_slot remains a no-op for terrain records.
-    for (auto& [id, data] : m_chunk_render_data) {
-        (void)id;
-        delete_chunk_slot(data);
-    }
-    m_chunk_render_data.clear();
     m_terrain_upload_queue.clear();
     m_near_terrain_upload_queue.clear();
     m_near_terrain_refinement.clear();
-    for (auto& data : m_free_chunk_render_slots) {
-        delete_chunk_slot(data);
-    }
-    m_free_chunk_render_slots.clear();
-    m_chunk_geometry_pool.clear();
-    ++m_shadow_terrain_revision;
-
-    for (auto& [id, data] : m_water_render_data) {
-        (void)id;
-        delete_water_slot(data, m_render_registry);
-    }
-    m_water_render_data.clear();
     m_water_upload_queue.clear();
-    for (auto& data : m_free_water_render_slots) {
-        delete_water_slot(data, m_render_registry);
-    }
-    m_free_water_render_slots.clear();
+    m_frame_water_input.draw_items.clear();
+    m_scene.clear();
+    ++m_shadow_terrain_revision;
     LUMINUMBRA_CORE_INFO("Cleared chunk render data cache");
 }
 
@@ -5279,7 +5203,7 @@ RenderContext RenderPipeline::make_aerial_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
-    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
+    ctx.fullscreen = m_scene.fullscreen();
     ctx.sun = m_sun;
     ctx.sky_day_factor = m_skyDayFactor;
     ctx.weather_state = &m_weather_state;
@@ -5333,7 +5257,7 @@ RenderContext RenderPipeline::make_god_rays_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
-    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
+    ctx.fullscreen = m_scene.fullscreen();
     // Group J: sun visibility + on-screen UV (crepuscular-ray origin). Zero when the
     // sun is below the horizon or off-screen -> execute_god_rays becomes a no-op.
     const glm::vec3 toSun = -m_sun.direction;
@@ -5453,62 +5377,6 @@ void RenderPipeline::init_halfres_cloud() {
     LUMINUMBRA_CORE_INFO("Half-res cloud target allocated {}x{} (1/{} per axis)", w, h, scale);
 }
 
-void RenderPipeline::init_screen_quad() {
-    const float quadVertices[] = {
-        -1.0f, 1.0f, 0.0f, 0.0f, 1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 0.0f,
-        1.0f,  1.0f, 0.0f, 1.0f, 1.0f, 1.0f,  -1.0f, 0.0f, 1.0f, 0.0f,
-    };
-    glGenVertexArrays(1, &m_screen_quad_vao);
-    GlResources::import_geometry(m_render_registry, "screen_quad", m_screen_quad_vao);
-    glGenBuffers(1, &m_screen_quad_vbo);
-
-    glBindVertexArray(m_screen_quad_vao);
-    label_gl_object(GL_VERTEX_ARRAY, m_screen_quad_vao, "screen_quad.vao");
-    glBindBuffer(GL_ARRAY_BUFFER, m_screen_quad_vbo);
-    label_gl_object(GL_BUFFER, m_screen_quad_vbo, "screen_quad.vbo");
-    glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)nullptr);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
-    glBindVertexArray(0);
-
-    // the shared glass-pane unit quad — a vertical
-    // XY-plane square (x -0.5..0.5, y 0..1, z 0), positioned/sized per pane by
-    // GlassPaneItem.model. Position-only (shadow_tint.vert reads location 0).
-    const float glassQuad[] = {
-        -0.5f,
-        0.0f,
-        0.0f,
-        0.5f,
-        0.0f,
-        0.0f,
-        0.5f,
-        1.0f,
-        0.0f,
-        -0.5f,
-        0.0f,
-        0.0f,
-        0.5f,
-        1.0f,
-        0.0f,
-        -0.5f,
-        1.0f,
-        0.0f,
-    };
-    glGenVertexArrays(1, &m_glass_quad_vao);
-    glGenBuffers(1, &m_glass_quad_vbo);
-
-    glBindVertexArray(m_glass_quad_vao);
-    label_gl_object(GL_VERTEX_ARRAY, m_glass_quad_vao, "glass_quad.vao");
-    glBindBuffer(GL_ARRAY_BUFFER, m_glass_quad_vbo);
-    label_gl_object(GL_BUFFER, m_glass_quad_vbo, "glass_quad.vbo");
-    glBufferData(GL_ARRAY_BUFFER, sizeof(glassQuad), glassQuad, GL_STATIC_DRAW);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)nullptr);
-    glBindVertexArray(0);
-}
-
 // ---  TAAU resolve (render.taau, default OFF) ---
 
 // the TAAU resolve pass contract — the lit-scene color source +
@@ -5524,9 +5392,7 @@ RenderContext RenderPipeline::make_taau_context() {
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
-    ctx.registry = &m_render_registry;
-    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
-    ctx.screen_quad_vao = m_screen_quad_vao;
+    m_scene.populate_fullscreen(ctx);
     ctx.lit_scene_color =
         adopt_texture(GlResources::texture_name(m_render_registry, "lighting_color"));
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
@@ -5551,22 +5417,11 @@ void RenderPipeline::cleanup_gpu_resources() {
     }
     m_legacy_far_resident_bytes = 0;
     m_legacy_far_vertex_arrays = 0;
-    for (auto& [id, d] : m_chunk_render_data) {
-        (void)id;
-        delete_chunk_slot(d);
-    }
-    m_chunk_render_data.clear();
     m_terrain_upload_queue.clear();
     m_near_terrain_upload_queue.clear();
     m_near_terrain_refinement.clear();
-    for (auto& d : m_free_chunk_render_slots) {
-        delete_chunk_slot(d);
-    }
-    m_free_chunk_render_slots.clear();
-    // Delete the shared terrain geometry pool and the per-frame MDI scratch
-    // buffers without rewriting pending storage, so the resource registry is
-    // empty after shutdown (RenderHealth empty_after_shutdown invariant).
-    m_chunk_geometry_pool.destroy();
+    m_water_upload_queue.clear();
+    m_frame_water_input.draw_items.clear();
     m_mdi_stream.destroy_mdi_buffers();
     m_mdi_command_scratch.clear();
     m_mdi_command_scratch.shrink_to_fit();
@@ -5575,16 +5430,6 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_mdi_resident_scratch.clear();
     m_mdi_resident_scratch.shrink_to_fit();
 
-    for (auto& [id, d] : m_water_render_data) {
-        (void)id;
-        delete_water_slot(d, m_render_registry);
-    }
-    m_water_render_data.clear();
-    m_water_upload_queue.clear();
-    for (auto& d : m_free_water_render_slots) {
-        delete_water_slot(d, m_render_registry);
-    }
-    m_free_water_render_slots.clear();
     m_glass_oit_pass->destroy(); // detach borrowed depth before its owner releases it
     m_lighting_pass->destroy_lighting_fbo(m_render_registry);
     m_gbuffer_pass->destroy_gbuffer(m_render_registry);
@@ -5592,22 +5437,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_ssao_pass->destroy_ssao(m_render_registry);
     m_taau_pass->destroy(m_render_registry); // registry-owned output-res history and replay
     destroy_halfres_cloud();                 // render-optimization: reduced-res sky-dome target
-    if (m_screen_quad_vao) {
-        glDeleteVertexArrays(1, &m_screen_quad_vao);
-        m_screen_quad_vao = 0;
-    }
-    if (m_screen_quad_vbo) {
-        glDeleteBuffers(1, &m_screen_quad_vbo);
-        m_screen_quad_vbo = 0;
-    }
-    if (m_glass_quad_vao) {
-        glDeleteVertexArrays(1, &m_glass_quad_vao);
-        m_glass_quad_vao = 0;
-    }
-    if (m_glass_quad_vbo) {
-        glDeleteBuffers(1, &m_glass_quad_vbo);
-        m_glass_quad_vbo = 0;
-    }
+    m_scene.destroy();
     m_luminance_meter_pass->destroy();
     m_metered_valid = false;
     // Release the remaining pass-owned volumes and geometry.
@@ -5783,9 +5613,9 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
     auto& queue = Water ? m_water_upload_queue : m_terrain_upload_queue;
     auto& records = [&]() -> auto& {
         if constexpr (Water)
-            return m_water_render_data;
+            return m_scene.water;
         else
-            return m_chunk_render_data;
+            return m_scene.chunks;
     }();
     constexpr u32 inactive_ttl = Water ? 30 : 15;
     auto& resource_frame = Water ? m_water_resource_frame : m_terrain_resource_frame;
@@ -6124,7 +5954,7 @@ WaterMeshHorizonFrame RenderPipeline::measure_water_horizon(const glm::vec3& eye
     WaterMeshHorizonFrame result;
     // Capture-only scan of resident chunk water. FarWorldWaterMesh is out of scope.
     // Each chunk uses two binary searches over upload-time sorted summaries.
-    for (const auto& [id, data] : m_water_render_data) {
+    for (const auto& [id, data] : m_scene.water) {
         (void)id;
         if (!data.water_mesh_summary.has_value()) {
             ++result.unaudited_chunks;
@@ -6142,278 +5972,39 @@ WaterMeshHorizonFrame RenderPipeline::measure_water_horizon(const glm::vec3& eye
 
 void RenderPipeline::upload_water_mesh(const ChunkMeshSnapshot& chunk,
                                        const ChunkMeshPayload& payload) {
-    if (!payload.has_mesh())
-        return;
-
-    const bool ladder = m_frame_far_selection.effective == FarWorldMode::Ladder;
-    if (payload.vertices.size() > std::numeric_limits<u32>::max() ||
-        payload.indices.size() > std::numeric_limits<u32>::max()) {
-        m_last_mesh_upload_stats.water_upload_failures++;
-        return;
-    }
-
-    FarVolumeGpuSizes checked_sizes;
-    if (!CheckFarVolumeGpuSizes(
-            payload.vertices.size(), payload.indices.size(), checked_sizes, sizeof(VoxelVertex)) ||
-        glGetError() != GL_NO_ERROR) {
-        m_last_mesh_upload_stats.water_upload_failures++;
-        return;
-    }
-
-    std::vector<std::int32_t> water_surface_cells;
-    if (ladder && !BuildFarWorldWaterSurfaceCells(
-                      payload.vertices, payload.indices, chunk.coords.y, water_surface_cells)) {
-        m_last_mesh_upload_stats.water_upload_failures++;
-        return;
-    }
-
-    auto it = m_water_render_data.find(chunk.id);
-    const bool version_reused =
-        it != m_water_render_data.end() && it->second.mesh_version != payload.mesh_version;
-    // Stage in a separate slot. Both backends retain the old buffers and
-    // certificate until every write and attribute setup succeeds.
-    WaterRenderData data;
-    bool slot_created = false;
-    bool slot_from_pool = false;
-    if (!m_free_water_render_slots.empty()) {
-        data = m_free_water_render_slots.back();
-        m_free_water_render_slots.pop_back();
-        slot_from_pool = true;
-    } else {
-        glGenVertexArrays(1, &data.vao_id);
-        glGenBuffers(1, &data.vbo_id);
-        glGenBuffers(1, &data.ebo_id);
-        slot_created = true;
-    }
-
-    const u32 vertex_count = static_cast<u32>(payload.vertices.size());
-    const u32 index_count = static_cast<u32>(payload.indices.size());
-    const bool needs_growth =
-        data.vertex_capacity < vertex_count || data.index_capacity < index_count;
-
-    // Match the far-volume backend: check the upload error and query the actual
-    // store size. Reuse may retain a larger store, but both writes must succeed.
-    const auto validate_upload = [needs_growth](GLenum target, std::uint64_t bytes) {
-        const bool uploaded = glGetError() == GL_NO_ERROR;
-        GLint64 actual = 0;
-        glGetBufferParameteri64v(target, GL_BUFFER_SIZE, &actual);
-        const bool queried = glGetError() == GL_NO_ERROR;
-        return uploaded && queried && actual >= static_cast<GLint64>(bytes) &&
-               (!needs_growth || actual == static_cast<GLint64>(bytes));
-    };
-
-    // Names are reserved but only become objects once bound, so label after the
-    // binds. Pooled slots are relabeled because they now belong to this chunk.
-    const bool relabel = slot_created || slot_from_pool;
-    const std::string label_prefix =
-        relabel ? "water.chunk." + std::to_string(chunk.id) : std::string();
-    glBindVertexArray(data.vao_id);
-    if (relabel) {
-        label_gl_object(GL_VERTEX_ARRAY, data.vao_id, label_prefix + ".vao");
-    }
-    glBindBuffer(GL_ARRAY_BUFFER, data.vbo_id);
-    if (relabel) {
-        label_gl_object(GL_BUFFER, data.vbo_id, label_prefix + ".vbo");
-    }
-    if (needs_growth) {
-        glBufferData(GL_ARRAY_BUFFER,
-                     static_cast<GLsizeiptr>(checked_sizes.vertex_bytes),
-                     payload.vertices.data(),
-                     GL_STATIC_DRAW);
-        data.vertex_capacity = vertex_count;
-    } else {
-        glBufferSubData(GL_ARRAY_BUFFER,
-                        0,
-                        static_cast<GLsizeiptr>(checked_sizes.vertex_bytes),
-                        payload.vertices.data());
-    }
-
-    const bool vertex_uploaded = validate_upload(GL_ARRAY_BUFFER, checked_sizes.vertex_bytes);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, data.ebo_id);
-    if (relabel) {
-        label_gl_object(GL_BUFFER, data.ebo_id, label_prefix + ".ebo");
-    }
-    if (needs_growth) {
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                     static_cast<GLsizeiptr>(checked_sizes.index_bytes),
-                     payload.indices.data(),
-                     GL_STATIC_DRAW);
-        data.index_capacity = index_count;
-    } else {
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER,
-                        0,
-                        static_cast<GLsizeiptr>(checked_sizes.index_bytes),
-                        payload.indices.data());
-    }
-
-    const bool index_uploaded = validate_upload(GL_ELEMENT_ARRAY_BUFFER, checked_sizes.index_bytes);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(
-        0, 3, GL_FLOAT, GL_FALSE, sizeof(VoxelVertex), (void*)offsetof(VoxelVertex, position));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(
-        1, 3, GL_FLOAT, GL_FALSE, sizeof(VoxelVertex), (void*)offsetof(VoxelVertex, normal));
-    glBindVertexArray(0);
-
-    const bool attributes_valid = glGetError() == GL_NO_ERROR;
-    if (!vertex_uploaded || !index_uploaded || !attributes_valid || data.vao_id == 0 ||
-        data.vbo_id == 0 || data.ebo_id == 0) {
-        delete_water_slot(data, m_render_registry);
-        m_last_mesh_upload_stats.water_upload_failures++;
-        return;
-    }
-    if (needs_growth) {
-        m_render_registry.record_buffer_allocation(data.vbo_id, checked_sizes.vertex_bytes);
-        m_render_registry.record_buffer_allocation(data.ebo_id, checked_sizes.index_bytes);
-    }
-    data.ladder_upload_version = ladder ? std::optional<u32>(payload.mesh_version) : std::nullopt;
-    data.water_surface_cells = std::move(water_surface_cells);
-    data.water_mesh_summary.reset();
-    if (m_water_mesh_audit) {
-        const glm::vec3 origin =
-            glm::vec3(chunk.coords) * glm::vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
-        data.water_mesh_summary = SummarizeWaterMesh(payload.vertices, payload.indices, origin);
-    }
-    data.element_count = index_count;
-    data.mesh_version = payload.mesh_version;
-    data.frames_since_inactive = 0;
-    if (it == m_water_render_data.end()) {
-        m_water_render_data.emplace(chunk.id, std::move(data));
-    } else {
-        auto previous = std::move(it->second);
-        it->second = std::move(data);
-        previous.mesh_version = previous.element_count = previous.frames_since_inactive = 0;
-        previous.ladder_upload_version.reset();
-        previous.water_surface_cells.clear();
-        previous.water_mesh_summary.reset();
-        // At most kMaxFreeWaterRenderSlots spare GPU slots are retained.
-        if (m_free_water_render_slots.size() < kMaxFreeWaterRenderSlots)
-            m_free_water_render_slots.push_back(std::move(previous));
-        else
-            delete_water_slot(previous, m_render_registry);
-    }
-
-    if (slot_created) {
-        m_last_mesh_upload_stats.water_slots_created++;
-    } else if (needs_growth) {
-        m_last_mesh_upload_stats.water_slots_grown++;
-    } else if (slot_from_pool || version_reused) {
-        m_last_mesh_upload_stats.water_slots_reused++;
-    }
+    auto& stats = m_last_mesh_upload_stats;
+    m_scene.upload_water_mesh(chunk.id,
+                              chunk.coords,
+                              payload,
+                              m_frame_far_selection.effective == FarWorldMode::Ladder,
+                              m_water_mesh_audit,
+                              {stats.water_slots_created,
+                               stats.water_slots_grown,
+                               stats.water_slots_reused,
+                               stats.water_upload_failures});
 }
 
 void RenderPipeline::upload_chunk_mesh(const ChunkMeshSnapshot& chunk,
                                        const ChunkMeshPayload& payload) {
-    if (!payload.has_mesh()) {
+    auto& stats = m_last_mesh_upload_stats;
+    if (!m_scene.upload_chunk_mesh(chunk.id,
+                                   payload,
+                                   {stats.terrain_slots_created,
+                                    stats.terrain_slots_grown,
+                                    stats.terrain_slots_reused,
+                                    stats.terrain_upload_failures})) {
         return;
     }
-
-    if (payload.vertices.size() > std::numeric_limits<u32>::max() ||
-        payload.indices.size() > std::numeric_limits<u32>::max()) {
-        m_last_mesh_upload_stats.terrain_upload_failures++;
-        return;
-    }
-
-    // terrain geometry now lives in the shared bucketed
-    // persistent-mapped pool instead of a dedicated VBO/EBO/VAO per chunk.
-    // ChunkRenderData stays the per-chunk LIFECYCLE record (TTL, mesh_version,
-    // capacity for the distance-budgeted upload selection); it now carries a
-    // pool handle (vao/vbo/ebo stay 0 for terrain). The free-slot list is no
-    // longer GL-backed for terrain but is retained so the existing telemetry
-    // (terrain_slots_reused) keeps meaning "record reused without a pool grow".
-    auto it = m_chunk_render_data.find(chunk.id);
-    bool record_created = false;
-    bool record_from_pool = false;
-    if (it == m_chunk_render_data.end()) {
-        ChunkRenderData render_data;
-        if (!m_free_chunk_render_slots.empty()) {
-            render_data = m_free_chunk_render_slots.back();
-            m_free_chunk_render_slots.pop_back();
-            record_from_pool = true;
-        } else {
-            record_created = true;
-        }
-        // A recycled record never carries a stale pool handle: unload_chunk_resources
-        // frees the pool slice and clears the handle before pushing to the free list.
-        render_data.pool_handle = ChunkRenderData::kInvalidPoolHandle;
-        it = m_chunk_render_data.emplace(chunk.id, render_data).first;
-    }
-
-    ChunkRenderData& render_data = it->second;
-    const u32 vertex_count = static_cast<u32>(payload.vertices.size());
-    const u32 index_count = static_cast<u32>(payload.indices.size());
-    const bool had_allocation = render_data.pool_handle != ChunkRenderData::kInvalidPoolHandle;
-    const u32 prior_vertex_capacity = render_data.vertex_capacity;
-    const u32 prior_index_capacity = render_data.index_capacity;
-
-    const std::string label_seed = std::to_string(chunk.id);
-    const u32 new_handle = m_chunk_geometry_pool.update(render_data.pool_handle,
-                                                        payload.vertices.data(),
-                                                        vertex_count,
-                                                        payload.indices.data(),
-                                                        index_count,
-                                                        label_seed.c_str());
-    if (new_handle == ChunkRenderData::kInvalidPoolHandle) {
-        // A failed replacement keeps the old allocation and foliage support.
-        // Its version remains stale, so it will be retried through the queue.
-        m_last_mesh_upload_stats.terrain_upload_failures++;
-        if (record_created)
-            m_last_mesh_upload_stats.terrain_slots_created++;
-        return;
-    }
-
-    render_data.pool_handle = new_handle;
-    m_foliage_pass->update_ground_mesh(chunk.id, chunk.coords, payload.vertices, payload.indices);
-    const ChunkGeometryPool::Allocation& alloc = m_chunk_geometry_pool.allocation(new_handle);
-    // Track the reserved slot capacity (not just the written count) so the
-    // distance-budget "needs growth" checks match the pool's reservation.
-    // The allocation ledger counts complete backing storage separately.
-    render_data.vertex_capacity = alloc.vertex_slot;
-    render_data.index_capacity = alloc.index_slot;
-    render_data.element_count = index_count;
-    render_data.mesh_version = payload.mesh_version;
     ++m_shadow_terrain_revision;
-    render_data.refinement = payload.refinement;
-    render_data.diagnostic_lod = payload.diagnostic_lod;
-    render_data.frames_since_inactive = 0;
-
+    m_foliage_pass->update_ground_mesh(chunk.id, chunk.coords, payload.vertices, payload.indices);
     if (m_farlod) {
         m_farlod->resident_live_terrain().add_origin(
             glm::vec3(chunk.coords) * glm::vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z));
     }
-
-    // Telemetry parity with the legacy slot accounting: a brand-new record is a
-    // "slot created"; an existing chunk whose mesh outgrew its reserved slot
-    // (so the pool reallocated, raising capacity) is a "slot grown"; a
-    // replacement within the prior capacities is a "slot reused".
-    const bool grew = had_allocation && (render_data.vertex_capacity > prior_vertex_capacity ||
-                                         render_data.index_capacity > prior_index_capacity);
-    if (record_created && !had_allocation) {
-        m_last_mesh_upload_stats.terrain_slots_created++;
-    } else if (grew) {
-        m_last_mesh_upload_stats.terrain_slots_grown++;
-    } else if (record_from_pool || had_allocation) {
-        m_last_mesh_upload_stats.terrain_slots_reused++;
-    }
 }
 
 void RenderPipeline::unload_water_resources(ChunkID chunk_id) {
-    auto it = m_water_render_data.find(chunk_id);
-    if (it != m_water_render_data.end()) {
-        WaterRenderData data = std::move(it->second);
-        data.element_count = 0;
-        data.mesh_version = 0;
-        data.ladder_upload_version.reset();
-        data.water_surface_cells.clear();
-        data.water_mesh_summary.reset();
-        data.frames_since_inactive = 0;
-        if (m_free_water_render_slots.size() < kMaxFreeWaterRenderSlots) {
-            m_free_water_render_slots.push_back(std::move(data));
-        } else {
-            delete_water_slot(data, m_render_registry);
-        }
-        m_water_render_data.erase(it);
-    }
+    m_scene.unload_water(chunk_id);
 }
 
 void RenderPipeline::unload_chunk_resources(ChunkID chunk_id) {
@@ -6423,28 +6014,8 @@ void RenderPipeline::unload_chunk_resources(ChunkID chunk_id) {
     }
     m_near_terrain_refinement.forget(chunk_id);
     m_foliage_pass->remove_ground_mesh(chunk_id);
-    auto it = m_chunk_render_data.find(chunk_id);
-    if (it != m_chunk_render_data.end()) {
-        ChunkRenderData data = it->second;
-        // return the pool slice before recycling the record. The
-        // recycled record must NOT carry a stale handle into the free list.
-        if (data.pool_handle != ChunkRenderData::kInvalidPoolHandle) {
-            m_chunk_geometry_pool.free(data.pool_handle);
-            ++m_shadow_terrain_revision;
-            data.pool_handle = ChunkRenderData::kInvalidPoolHandle;
-        }
-        data.element_count = 0;
-        data.mesh_version = 0;
-        data.vertex_capacity = 0;
-        data.index_capacity = 0;
-        data.frames_since_inactive = 0;
-        if (m_free_chunk_render_slots.size() < kMaxFreeChunkRenderSlots) {
-            m_free_chunk_render_slots.push_back(data);
-        } else {
-            delete_chunk_slot(data);
-        }
-        m_chunk_render_data.erase(it);
-    }
+    if (m_scene.unload_chunk(chunk_id))
+        ++m_shadow_terrain_revision;
 }
 
 // --- HELPERS ---

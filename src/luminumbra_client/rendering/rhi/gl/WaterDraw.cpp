@@ -41,14 +41,15 @@ GLsizei WaterElementCount(u32 count) {
 
 // WaterRenderData still owns the vertex and element buffers. Validate the
 // borrowed VAO and index range without binding it or reading back mesh data.
-bool valid_mesh(const WaterDrawItem& item) {
-    if (!glIsVertexArray(item.vao_id))
+bool valid_mesh(const RenderResourceRegistry& registry, const WaterDrawItem& item) {
+    const auto vao = Resources::name(registry, item.geometry);
+    if (!glIsVertexArray(vao))
         return false;
     // Position is a float3, either tightly packed or the first member of
     // the pipeline's interleaved vertex. Direct hosts may use a constant normal.
     const auto position = [&](GLenum key) {
         GLint value = 0;
-        glGetVertexArrayIndexediv(item.vao_id, 0, key, &value);
+        glGetVertexArrayIndexediv(vao, 0, key, &value);
         return value;
     };
     if (!position(GL_VERTEX_ATTRIB_ARRAY_ENABLED) || position(GL_VERTEX_ATTRIB_ARRAY_SIZE) != 3 ||
@@ -56,7 +57,7 @@ bool valid_mesh(const WaterDrawItem& item) {
         position(GL_VERTEX_BINDING_STRIDE) < 12)
         return false;
     GLint elements = 0;
-    glGetVertexArrayiv(item.vao_id, GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
+    glGetVertexArrayiv(vao, GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
     if (!elements)
         return false;
     GLint64 bytes = 0;
@@ -139,7 +140,8 @@ void generate_caustics(
     glViewport(0, 0, static_cast<GLsizei>(extent.width), static_cast<GLsizei>(extent.height));
 }
 
-WaterDrawStats submit(std::span<const WaterDrawItem> items,
+WaterDrawStats submit(const RenderResourceRegistry& registry,
+                      std::span<const WaterDrawItem> items,
                       GLint model_location,
                       void (*attribute)(const WaterDrawItem&)) {
     WaterDrawStats stats;
@@ -151,7 +153,7 @@ WaterDrawStats submit(std::span<const WaterDrawItem> items,
         glUniformMatrix4fv(model_location, 1, GL_FALSE, &item.model[0][0]);
         if (attribute)
             attribute(item);
-        glBindVertexArray(item.vao_id);
+        glBindVertexArray(Resources::name(registry, item.geometry));
         AttributedGl::Submit(
             glDrawElements, GLenum{GL_TRIANGLES}, count, GLenum{GL_UNSIGNED_INT}, nullptr);
         ++stats.water_draws;
@@ -190,7 +192,7 @@ WaterVisibilityMask capture_visibility(const WaterDraw& draw, GLuint depth, GLin
             constexpr GLfloat zero[4]{};
             glClearTexImage(color, 0, GL_RGBA, GL_FLOAT, zero);
             glDisable(GL_BLEND);
-            submit(draw.items, model_location, nullptr);
+            submit(draw.resources, draw.items, model_location, nullptr);
             complete = read_pixels(ColorAttachment{draw.resources, target},
                                    {0, 0, draw.extent},
                                    PixelFormat::RGBA8,
@@ -291,7 +293,7 @@ WaterResult Gl::draw_water(const WaterDraw& draw, std::span<const TextureBinding
     bool active = false;
     for (const auto& item : draw.items) {
         if (WaterElementCount(item.element_count)) {
-            if (!valid_mesh(item))
+            if (!valid_mesh(draw.resources, item))
                 return {};
             active = true;
         }
@@ -331,7 +333,7 @@ WaterResult Gl::draw_water(const WaterDraw& draw, std::span<const TextureBinding
         glBindTexture(binding.target, binding.image);
         set_uniform(draw.program, draw.textures[i].name, static_cast<int>(binding.unit));
     }
-    result.stats = submit(draw.items, model_location, draw.attribute);
+    result.stats = submit(draw.resources, draw.items, model_location, draw.attribute);
     if (draw.capture_visibility)
         result.visibility = capture_visibility(draw, depth, model_location);
     glBindVertexArray(0);

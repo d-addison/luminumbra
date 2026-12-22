@@ -13,6 +13,7 @@
 #include "rendering/passes/WaterPass.h"
 #include "rendering/rhi/DrawResources.h"
 #include "rendering/rhi/ReadPixels.h"
+#include "rendering/rhi/gl/Resources.h"
 #include "rhi_migration_capture.h"
 
 #include <algorithm>
@@ -147,10 +148,11 @@ struct WaterScene {
         glBindVertexArray(0);
         glm::mat4 right(1);
         right[3][0] = 32;
-        input.draw_items = {{glm::mat4(1), mesh, 6},
-                            {glm::mat4(1), 0, 0},
-                            {glm::mat4(1), 0, std::numeric_limits<u32>::max()},
-                            {right, mesh, 6}};
+        const auto geometry = Rhi::Gl::Resources::import_geometry(resources, "water", mesh);
+        input.draw_items = {{glm::mat4(1), geometry, 6},
+                            {glm::mat4(1), {}, 0},
+                            {glm::mat4(1), {}, std::numeric_limits<u32>::max()},
+                            {right, geometry, 6}};
         ctx.registry = &resources;
         ctx.screen_width = 40;
         ctx.screen_height = 30;

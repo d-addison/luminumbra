@@ -1,5 +1,6 @@
 #include "RenderResourceRegistry.h"
 
+#include "rhi/gl/FrameBuffers.h"
 #include "rhi/gl/ResourceTable.h"
 
 #include <algorithm>
@@ -113,6 +114,18 @@ void RenderResourceRegistry::track_buffer_allocation(std::string_view name,
         std::string(name), TrackedAllocation{AllocationKind::Buffer, &gl_id, nullptr, bytes});
 }
 
+void RenderResourceRegistry::track_buffer_allocation(std::string_view name,
+                                                     Rhi::BufferHandle buffer,
+                                                     std::size_t bytes) {
+    m_tracked_allocations.insert_or_assign(
+        std::string(name),
+        TrackedAllocation{AllocationKind::Buffer, nullptr, nullptr, bytes, buffer});
+}
+
+u32 RenderResourceRegistry::TrackedAllocation::current_id() const {
+    return buffer ? Rhi::Gl::buffer_name(buffer) : (gl_id ? *gl_id : 0);
+}
+
 void RenderResourceRegistry::track_backing_allocation(std::string_view name,
                                                       const std::size_t& bytes) {
     m_tracked_allocations.insert_or_assign(
@@ -199,8 +212,7 @@ RenderResourceRegistry::allocation_ledger() const {
     }
     for (const auto& [name, allocation] : m_tracked_allocations) {
         if (const auto bytes = allocation.current_bytes(); bytes != 0) {
-            result.push_back(
-                {name, allocation.kind, allocation.gl_id ? *allocation.gl_id : 0, bytes});
+            result.push_back({name, allocation.kind, allocation.current_id(), bytes});
         }
     }
     for (const auto& [id, bytes] : m_buffer_allocations) {
