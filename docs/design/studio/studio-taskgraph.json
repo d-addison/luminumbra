@@ -1,0 +1,698 @@
+{
+  "schema": "luminumbra.studio_taskgraph.v1",
+  "status": "approved",
+  "owner_alignment_locked": "2026-12-22",
+  "source_commit": "aa81264e2bdf52d939791d3a9ddc5fa323623e64",
+  "generated_on": "2026-12-22",
+  "milestone": {
+    "title": "Luminumbra Studio & Live Agentic Authoring",
+    "description": "One authoring core with two hosts (a standalone Studio app and an in-game overlay), five authoring modes, seven live-reload domains with deterministic rollback (including C Plugin ABI state serialize/deserialize for in-place worker hot-swap), GTA 6 / Crysis / Arma-scale (16+ km) photorealism-forward PBR & FPS/open-world action + Garry's Mod-style physics/modding sandbox craft targets, and an opt-in live agent bridge (cosmetic auto-accept after Tier 0 + Tier 1 pass, human gate on Promotion/PR & SimData). Scheduled to begin after Milestone 6 (v0.7.0 \u2014 Rendering foundation / Vulkan backend) lands.",
+    "state": "approved",
+    "prerequisite_milestone": "v0.7.0 \u2014 Rendering foundation \u2014 provisional (Milestone #6, Vulkan backend)",
+    "due_on": null,
+    "primary_repo": "d-addison/luminumbra",
+    "partner_repo": "banso-labs/banso",
+    "owner_decisions": {
+      "target_games": "5 core archetypes: open-world survival/exploration, GTA 6 / Crysis / Arma-scale (16+ km) open-world action/combined-arms & FPSs, co-op continuing-host, systemic RPGs/world-builders, and Garry's Mod-style ultra-extensible physics/scripting/modding sandboxes; explicit non-goals (no Blender replacement, no single-shard MMO, no mobile/console/web/macOS in this milestone)",
+      "visual_and_hardware_bar": "Photorealism-forward PBR (GTA 6 / Crysis-grade fidelity & FPS responsiveness; higher GPU/VRAM baseline accepted: RTX 3060 12GB entry-recommended, RTX 5070/5070 Ti 12-16GB creator/ultra)",
+      "schedule": "Wait to start Studio W0+ until Milestone 6 (v0.7.0 Vulkan backend) lands \u2014 target Vulkan directly with zero throwaway GL viewport rework",
+      "native_plugin_reload": "Add versioned state serialize/deserialize callbacks to C Plugin ABI so native plugins hot-swap in-place inside the isolated worker (fail-closed fallback to SessionCheckpoint)",
+      "agent_autonomy": "Agents auto-accept cosmetic patches under semantic leases when Tier 0 (engine invariants) AND Tier 1 (local VLM critique) pass; human approval mandatory for VQ Promotion/PR and all SimData/authority edits",
+      "distribution": "Unsigned preview Studio binaries (Linux x64 + Windows x64, SHA-256 digests, separate from game download) first -> signed releases later"
+    },
+    "exit_criteria": [
+      "A creator can open Studio, edit in all five modes, save through the existing format owners and reopen with identical bytes.",
+      "Every live-reload domain either applies a validated generation or keeps the previous one, and never leaves a mixed state.",
+      "A restored session checkpoint reproduces the original authority hashes, including after replayed ticks.",
+      "An agent patch can be staged, seen, accepted or rolled back, and promoted into a normal reviewed change without any engine listener.",
+      "Headless Linux and Windows qualification passes, and shipping game builds contain no Studio or bridge code."
+    ],
+    "policy_notes": [
+      "Acceptance is correctness and visual evidence. Timings are recorded as descriptive data; timing gates stay with the profiling milestone.",
+      "Footprint entries that do not exist at source_commit are new files.",
+      "Existing GitHub milestones and issues were not checked for overlap when this graph was written."
+    ],
+    "number": 19,
+    "url": "https://github.com/d-addison/luminumbra/milestone/19"
+  },
+  "waves": [
+    {
+      "id": "W0",
+      "title": "Foundations: StaticViewport and ImGui docking"
+    },
+    {
+      "id": "W1",
+      "title": "Shared dual-host core and extension registry"
+    },
+    {
+      "id": "W2",
+      "title": "Five authoring modes"
+    },
+    {
+      "id": "W3",
+      "title": "Live hot reload and tick-barrier checkpoints"
+    },
+    {
+      "id": "W4",
+      "title": "Banso live bridge, pinning, critique and Stream Deck"
+    },
+    {
+      "id": "W5",
+      "title": "Packaging, headless qualification and docs"
+    }
+  ],
+  "issues": [
+    {
+      "id": "LS-01",
+      "title": "Repin Dear ImGui to the docking branch and split a backend-free imgui_core",
+      "wave": "W0",
+      "priority": "P0",
+      "depends_on": [],
+      "prerequisite": "Milestone #6 (v0.7.0 Vulkan backend)",
+      "parallel_group": "W0-A",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "vendor/CMakeLists.txt",
+        "test/CMakeLists.txt",
+        "src/luminumbra_client/rendering/rhi/ImGuiBackend.h",
+        "src/luminumbra_client/rendering/rhi/vk/ImGuiBackend.cpp",
+        "test/studio/ImGuiDockingTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "A test that creates a dockspace does not compile, because the pinned v1.92.1 source has no docking API.",
+        "green_after": [
+          "The dockspace test passes with no GPU/window context, linked only to imgui_core.",
+          "Existing developer widgets build and render unchanged on the Vulkan RHI backend with docking and multi-viewport flags off in the game client.",
+          "The docking source is pinned to an exact commit, not to a branch name."
+        ]
+      },
+      "risk_level": "medium",
+      "github_issue": 2911,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2911"
+    },
+    {
+      "id": "LS-02",
+      "title": "Add StaticViewport: borrowed-context Vulkan rendering split out of StaticRenderer",
+      "wave": "W0",
+      "priority": "P0",
+      "depends_on": [],
+      "prerequisite": "Milestone #6 (v0.7.0 Vulkan backend)",
+      "parallel_group": "W0-B",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "include/luminumbra/rendering/StaticRenderer.h",
+        "include/luminumbra/rendering/StaticViewport.h",
+        "include/luminumbra/rendering/BorrowedImage.h",
+        "tools/static_preview/CMakeLists.txt",
+        "src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp",
+        "src/luminumbra_client/rendering/static_preview/StaticPassOwner.cpp",
+        "test/studio/StaticViewportTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "Constructing StaticRenderer while the host owns the Vulkan device/window violates its exclusive-ownership contract, so an in-app viewport test cannot pass.",
+        "green_after": [
+          "StaticViewport renders inside a host-owned Vulkan RHI device/context and returns a BorrowedImage handle without a CPU copy.",
+          "Its pixels equal StaticRenderer output for the same scene, camera and lights on the headless Vulkan/software lane.",
+          "Host RHI render state is preserved before and after a render.",
+          "Existing StaticRenderer callers and captures are unchanged."
+        ]
+      },
+      "risk_level": "high",
+      "github_issue": 2912,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2912"
+    },
+    {
+      "id": "LS-03",
+      "title": "Build luminumbra_studio_core: documents, commands, modules and panel registry",
+      "wave": "W1",
+      "priority": "P0",
+      "depends_on": [],
+      "parallel_group": "W1-A",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "src/luminumbra_studio/CMakeLists.txt",
+        "src/luminumbra_studio/core/DocumentStore.h",
+        "src/luminumbra_studio/core/DocumentStore.cpp",
+        "src/luminumbra_studio/core/CommandStack.h",
+        "src/luminumbra_studio/core/CommandStack.cpp",
+        "src/luminumbra_studio/core/PanelRegistry.h",
+        "src/luminumbra_studio/core/PanelRegistry.cpp",
+        "include/luminumbra/abi/studio_panel.h",
+        "docs/schemas/studio-panel.v1.schema.json",
+        "tools/ci/test_engine_game_boundary.py",
+        "test/studio/StudioCoreTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "No shared document or undo owner exists; a test that edits a file changed on disk since opening has nothing to refuse the stale save.",
+        "green_after": [
+          "Undo and redo restore exact document bytes, and the history stays within its entry and byte limits.",
+          "A save over a file changed on disk is refused with both digests reported.",
+          "Module startup and shutdown use the existing core ModuleRegistry; the panel registry only adds panels, channels and inspectors.",
+          "The core target links no GL, GLFW, RmlUi or game code, enforced by the boundary check."
+        ]
+      },
+      "risk_level": "medium",
+      "github_issue": 2913,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2913"
+    },
+    {
+      "id": "LS-04",
+      "title": "Ship the Studio app shell, saved workspaces and the in-game overlay host",
+      "wave": "W1",
+      "priority": "P0",
+      "depends_on": [
+        "LS-01",
+        "LS-02",
+        "LS-03"
+      ],
+      "parallel_group": "W1-B",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "src/luminumbra_studio/ui/StudioShell.h",
+        "src/luminumbra_studio/ui/StudioShell.cpp",
+        "src/luminumbra_studio/ui/DockLayout.cpp",
+        "src/luminumbra_studio/ui/Palette.cpp",
+        "src/luminumbra_client/app/StudioOverlayHost.h",
+        "src/luminumbra_client/app/StudioOverlayHost.cpp",
+        "src/luminumbra_client/app/UiInputRouter.cpp",
+        "tools/studio/app/main_studio.cpp",
+        "docs/schemas/studio-workspace.v1.schema.json",
+        "test/studio/StudioShellTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "There is no Studio target to launch, and no test shows that opening an authoring overlay leaves a session's authority hashes unchanged.",
+        "green_after": [
+          "The app opens, renders one static kit, saves its workspace and exits cleanly on the software GL lane.",
+          "A saved workspace reopens with the same panels, and an unknown panel id becomes a labelled placeholder instead of an error.",
+          "Opening, docking and closing the overlay leaves authority hashes equal to a run without it.",
+          "The standalone app links luminumbra_render_static and never luminumbra_client."
+        ]
+      },
+      "risk_level": "medium",
+      "github_issue": 2914,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2914"
+    },
+    {
+      "id": "LS-05",
+      "title": "Add the supervised Studio worker over studio_ipc.v1",
+      "wave": "W1",
+      "priority": "P0",
+      "depends_on": [
+        "LS-02",
+        "LS-03"
+      ],
+      "parallel_group": "W1-C",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "tools/studio/worker/main_worker.cpp",
+        "tools/studio/worker/WorkerSession.cpp",
+        "tools/studio/ipc/StudioIpc.h",
+        "tools/studio/ipc/StudioIpc.cpp",
+        "tools/studio/ipc/SharedFrameSlots.cpp",
+        "docs/schemas/studio-ipc.v1.schema.json",
+        "docs/security-threat-model.md",
+        "test/studio/StudioIpcTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "Studio has no isolated owner for a full game session; a crash in a session or plugin would take the editor down with it.",
+        "green_after": [
+          "Killing the worker leaves unsaved Studio documents intact, and the worker restarts from the last sent full state.",
+          "Bad MAC, oversized header, unknown message, wrong build commit and wrong authority revision are each refused by a named test.",
+          "The transport uses inherited private pipes and shared memory, and a test confirms that neither process opens a listening socket."
+        ]
+      },
+      "risk_level": "high",
+      "github_issue": 2915,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2915"
+    },
+    {
+      "id": "LS-06",
+      "title": "World and Terrain mode with far-brick preview and cave-collision overlay",
+      "wave": "W2",
+      "priority": "P1",
+      "depends_on": [
+        "LS-04",
+        "LS-05"
+      ],
+      "parallel_group": "W2",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "src/luminumbra_studio/panels/world/WorldPanel.cpp",
+        "src/luminumbra_studio/panels/world/TerrainPatchDocument.cpp",
+        "src/luminumbra_studio/panels/world/FarImpactPreview.cpp",
+        "src/luminumbra_studio/panels/world/CollisionLayerView.cpp",
+        "docs/schemas/terrain-patch.v1.schema.json",
+        "docs/plans/world-content-layers.md",
+        "test/studio/WorldModeTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "A staged terrain stroke gives no count of affected far bricks before saving, and the existing TerrainLayers facets are not visible anywhere.",
+        "green_after": [
+          "The preview's brick and tile sets equal ComputeFarEditedAffectedSet for the staged footprints, and a limit refusal is shown as a refusal, not as zero.",
+          "The preview writes nothing to the save directory.",
+          "The overlay draws the current TerrainLayers facets and flags a seeded mismatch between them and the density field.",
+          "Replaying a saved terrain patch in a fresh worker gives equal authority hashes.",
+          "The stale single-heightfield statements in the world content plan are corrected."
+        ]
+      },
+      "risk_level": "high",
+      "github_issue": 2916,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2916"
+    },
+    {
+      "id": "LS-07",
+      "title": "Ecotope graph mode with background preview and rejection reasons",
+      "wave": "W2",
+      "priority": "P1",
+      "depends_on": [
+        "LS-04",
+        "LS-05"
+      ],
+      "parallel_group": "W2",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "src/luminumbra_common/world/Ecotope.h",
+        "src/luminumbra_common/world/Ecotope.cpp",
+        "src/luminumbra_common/world/EcotopePreview.h",
+        "src/luminumbra_common/world/EcotopePreview.cpp",
+        "src/luminumbra_client/app/EcotopePreviewPanel.cpp",
+        "src/luminumbra_studio/ui/NodeCanvas.cpp",
+        "src/luminumbra_studio/panels/ecotope/EcotopePanel.cpp",
+        "test/studio/EcotopeModeTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "The placement observer fires only for emitted sites, so a test asking why a candidate was rejected gets no answer.",
+        "green_after": [
+          "A separate optional rejection observer reports one reason per rejected candidate; emitted sites are byte-identical with it on or off.",
+          "Preview work runs off the UI thread, the latest edit wins, and a stale result is never shown.",
+          "An invalid graph keeps the last valid preview and marks the failing node.",
+          "Moving nodes changes the layout file only and never the IR digest."
+        ]
+      },
+      "risk_level": "medium",
+      "github_issue": 2917,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2917"
+    },
+    {
+      "id": "LS-08",
+      "title": "Kit and Material Lookdev mode with wetness preview",
+      "wave": "W2",
+      "priority": "P1",
+      "depends_on": [
+        "LS-04"
+      ],
+      "parallel_group": "W2",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "src/luminumbra_client/app/KitBrowser.cpp",
+        "src/luminumbra_client/app/KitBrowserPanel.cpp",
+        "src/luminumbra_studio/panels/kits/KitPanel.cpp",
+        "src/luminumbra_studio/panels/materials/MaterialPanel.cpp",
+        "src/luminumbra_studio/panels/materials/PhysicalMaterialDocument.cpp",
+        "test/rendering/test_frame_attribution_wiring.py",
+        "test/studio/LookdevModeTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "Kit browsing works only inside the client, and a wetness slider would have to edit the library to be seen.",
+        "green_after": [
+          "Kits, parts, LODs and finish classes can be inspected in the standalone app.",
+          "The wetness slider changes preview uniforms only; library and registry digests stay equal.",
+          "Saving a physical material round-trips through the strict parser, and an out-of-range value is refused at its field.",
+          "The draw-attribution wiring test still passes."
+        ]
+      },
+      "risk_level": "medium",
+      "github_issue": 2918,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2918"
+    },
+    {
+      "id": "LS-09",
+      "title": "Atmosphere and Acoustics mode",
+      "wave": "W2",
+      "priority": "P2",
+      "depends_on": [
+        "LS-04"
+      ],
+      "parallel_group": "W2",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "src/luminumbra_studio/ui/Timeline.cpp",
+        "src/luminumbra_studio/panels/environment/EnvironmentPanel.cpp",
+        "src/luminumbra_studio/panels/acoustics/AcousticsPanel.cpp",
+        "docs/schemas/studio-environment-preset.v1.schema.json",
+        "test/studio/EnvironmentModeTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "A named look cannot be saved and reproduced; time, weather and camera are set by separate debug controls.",
+        "green_after": [
+          "A saved preset reproduces the same captured image on the software GL lane.",
+          "Scrubbing changes only the preview; applying weather to a session requires a forked, tainted session.",
+          "Acoustic values are labelled as reverb proxies and never as measured RT60."
+        ]
+      },
+      "risk_level": "medium",
+      "github_issue": 2919,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2919"
+    },
+    {
+      "id": "LS-10",
+      "title": "Mods and Profiler mode with debug-channel wipe and pass graph",
+      "wave": "W2",
+      "priority": "P1",
+      "depends_on": [
+        "LS-04"
+      ],
+      "parallel_group": "W2",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "src/luminumbra_client/rendering/RenderGraph.h",
+        "src/luminumbra_client/rendering/RenderPipeline.cpp",
+        "src/luminumbra_client/rendering/passes/DebugViewPass.h",
+        "src/luminumbra_client/rendering/passes/DebugViewPass.cpp",
+        "src/luminumbra_studio/panels/mods/ModsPanel.cpp",
+        "src/luminumbra_studio/panels/profiler/ProfilerPanel.cpp",
+        "test/studio/DebugWipeTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "The frame plan reports debug_view as live when its mode is None, and a debug channel always covers the whole viewport.",
+        "green_after": [
+          "The plan reports debug_view as idle when off, and live when on.",
+          "With the wipe on, pixels outside the scissor equal the final image and pixels inside equal the full-screen channel.",
+          "With the debug view off, captures are byte-identical to the previous build.",
+          "The pass graph lists nodes from the declared table, so its count cannot drift from the source.",
+          "Mod rows show tier, trust and digest and refuse to enable an untrusted native plugin."
+        ]
+      },
+      "risk_level": "medium",
+      "github_issue": 2920,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2920"
+    },
+    {
+      "id": "LS-11",
+      "title": "Live reload transaction for shaders, UI, materials and kits",
+      "wave": "W3",
+      "priority": "P0",
+      "depends_on": [
+        "LS-08",
+        "LS-10"
+      ],
+      "parallel_group": "W3-A",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "src/luminumbra_studio/core/LiveTransaction.h",
+        "src/luminumbra_studio/core/LiveTransaction.cpp",
+        "src/luminumbra_studio/core/LiveWatcher.cpp",
+        "src/luminumbra_client/rendering/Shader.h",
+        "src/luminumbra_client/rendering/Shader.cpp",
+        "src/luminumbra_client/ui/core/UIHotReload.h",
+        "src/luminumbra_client/ui/Rml_UIManager.cpp",
+        "test/studio/LiveTransactionTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "Reverting to an earlier good shader or UI document is impossible, because only the current generation is retained.",
+        "green_after": [
+          "Each of the four domains applies a valid patch, refuses an invalid one and keeps the previous generation.",
+          "Rolling back one revision restores the previous digest and an identical capture.",
+          "A patch touching two domains applies both or neither.",
+          "Patches pushed directly do not wait for file-watch settling or the one-second UI poll.",
+          "Prepare and swap durations are recorded separately in the acknowledgement."
+        ]
+      },
+      "risk_level": "high",
+      "github_issue": 2921,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2921"
+    },
+    {
+      "id": "LS-12",
+      "title": "Tick-barrier SessionCheckpoint with verified restore",
+      "wave": "W3",
+      "priority": "P0",
+      "depends_on": [
+        "LS-05"
+      ],
+      "parallel_group": "W3-B",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "src/luminumbra_common/world/SessionCheckpoint.h",
+        "src/luminumbra_common/world/SessionCheckpoint.cpp",
+        "src/luminumbra_common/world/GameSession.h",
+        "src/luminumbra_common/world/GameSession.cpp",
+        "tools/studio/worker/WorkerSession.cpp",
+        "test/studio/SessionCheckpointTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "GameSession has no checkpoint API, so a test that edits, restores and compares every authority hash cannot be written.",
+        "green_after": [
+          "Restoring a checkpoint gives equal authority hashes and sub-hashes at the captured tick.",
+          "Running the same inputs for 300 ticks after a restore gives the same hashes as the uninterrupted run.",
+          "Capture away from a tick boundary is refused.",
+          "An owner that cannot be captured makes the checkpoint fail by name; no partial checkpoint is accepted.",
+          "The memory cap evicts the oldest checkpoint first and reports it."
+        ]
+      },
+      "risk_level": "critical",
+      "github_issue": 2922,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2922"
+    },
+    {
+      "id": "LS-13",
+      "title": "Live reload for ecotope IR, Luau and in-place native plugins (C ABI state serialize/deserialize) in forked sessions",
+      "wave": "W3",
+      "priority": "P1",
+      "depends_on": [
+        "LS-07",
+        "LS-11",
+        "LS-12"
+      ],
+      "parallel_group": "W3-C",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "include/luminumbra/abi/plugin.h",
+        "src/luminumbra_studio/core/SessionTaint.h",
+        "src/luminumbra_common/mods/PropMods.h",
+        "src/luminumbra_common/mods/PropMods.cpp",
+        "src/luminumbra_common/mods/NativePluginLoader.h",
+        "tools/studio/worker/LiveAuthority.cpp",
+        "docs/security-threat-model.md",
+        "test/studio/LiveAuthorityTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "Authority content can be changed only by starting a new session, the C Plugin ABI has no state serialize/deserialize hooks, and the native loader allows one load per instance.",
+        "green_after": [
+          "Ecotope IR, ecotope Luau and prop hook programs swap only at a tick boundary in a forked session marked as tainted.",
+          "A runtime failure restores the checkpoint taken before the swap, with equal authority hashes.",
+          "C Plugin ABI adds versioned serialize_state / deserialize_state callbacks so trusted native plugins hot-swap in-place inside the isolated worker (quiesce -> serialize -> swap new loader instance -> deserialize), failing closed to SessionCheckpoint restore if deserialize fails or plugin omits state hooks.",
+          "Untrusted or digest-mismatched native plugins are refused.",
+          "Remote, replay and qualification sessions refuse every authority patch.",
+          "A tainted session cannot overwrite the source save."
+        ]
+      },
+      "risk_level": "critical",
+      "github_issue": 2923,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2923"
+    },
+    {
+      "id": "LS-14",
+      "title": "Add the lum-studio.v1 bridge client and texture frame taps",
+      "wave": "W4",
+      "priority": "P0",
+      "depends_on": [
+        "LS-11",
+        "LS-12"
+      ],
+      "parallel_group": "W4-A",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "tools/studio/bridge/StudioBridge.h",
+        "tools/studio/bridge/StudioBridge.cpp",
+        "tools/studio/bridge/FrameTap.cpp",
+        "src/luminumbra_client/rendering/rhi/AsyncReadbackRing.h",
+        "src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp",
+        "docs/schemas/lum-studio.v1.schema.json",
+        "docs/security-threat-model.md",
+        "test/studio/StudioBridgeTest.cpp"
+      ],
+      "acceptance_criteria": {
+        "red_before": "The readback ring copies buffers only, so a colour frame cannot be captured without a synchronous read, and there is no agent message contract.",
+        "green_after": [
+          "The bridge connects out to a loopback daemon and opens no listener.",
+          "With the peer stalled, frames and telemetry are dropped and counted, while commits, rollbacks and acknowledgements are never dropped.",
+          "A captured texture matches a synchronous read of the same frame, and a busy ring skips instead of waiting.",
+          "Unknown messages, stale revisions, missing capabilities and paths outside the content root are refused by named tests.",
+          "Shipping builds contain no bridge symbols."
+        ]
+      },
+      "risk_level": "high",
+      "github_issue": 2924,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2924"
+    },
+    {
+      "id": "LS-15",
+      "title": "Banso live lane: revisions, semantic leases and promotion",
+      "wave": "W4",
+      "priority": "P0",
+      "depends_on": [
+        "LS-14"
+      ],
+      "parallel_group": "W4-B",
+      "repos": [
+        "banso-labs/banso"
+      ],
+      "file_footprint": [
+        "banso: live session service and /api/v2/live routes",
+        "banso: EventSchemaRegistry entries for studio events",
+        "banso: semantic lease table",
+        "banso: live-to-TaskGraph promotion",
+        "banso: contract tests against lum-studio.v1"
+      ],
+      "acceptance_criteria": {
+        "red_before": "Two agents can stage patches for the same chunk or ecotope with no conflict reported, and an accepted live range has no route to a reviewed change.",
+        "green_after": [
+          "Overlapping leases are refused with the current holder named; an expired lease cannot commit.",
+          "A commit based on an old live_rev is refused.",
+          "Promotion replays the accepted range onto a clean worktree and refuses if the result differs from the live digests.",
+          "Promotion runs the normal quality lane and creates a draft change; it never merges.",
+          "Both repositories test against the same schema digest."
+        ]
+      },
+      "risk_level": "high"
+    },
+    {
+      "id": "LS-16",
+      "title": "Spatial pins, agent rail and three-tier critique",
+      "wave": "W4",
+      "priority": "P1",
+      "depends_on": [
+        "LS-06",
+        "LS-14",
+        "LS-15"
+      ],
+      "parallel_group": "W4-C",
+      "repos": [
+        "d-addison/luminumbra",
+        "banso-labs/banso"
+      ],
+      "file_footprint": [
+        "src/luminumbra_studio/panels/agents/PinTool.cpp",
+        "src/luminumbra_studio/panels/agents/AgentRail.cpp",
+        "src/luminumbra_studio/panels/agents/ABCompare.cpp",
+        "src/luminumbra_studio/core/InvariantCheck.cpp",
+        "docs/schemas/studio-critique.v1.schema.json",
+        "test/studio/AgentRailTest.cpp",
+        "banso: local-inference and frontier critique adapters"
+      ],
+      "acceptance_criteria": {
+        "red_before": "An agent receives no world position, camera or asset identity with a request, and nothing blocks a visibly broken patch before a person sees it.",
+        "green_after": [
+          "A pin reopens at the same camera and names the same chunk and asset.",
+          "Seeded faults (non-finite pixels, a missing texture, a black frame) are blocked by Tier 0 engine checks before any model runs.",
+          "Cosmetic patches under an active semantic lease that pass BOTH Tier 0 (engine invariants) AND Tier 1 (local VLM critique) auto-accept into the live session with one-key rollback preserved; SimData/authority patches and all VQ Promotion -> PR actions still require explicit human approval.",
+          "No model can override a failed Tier 0 engine check.",
+          "With no local model available, the rail says so and cosmetic patches wait for a person instead of auto-accepting.",
+          "Frontier Tier 2 critique sends nothing until the configured session consent is given.",
+          "A/B compares two retained images from the same camera and tick."
+        ]
+      },
+      "risk_level": "medium",
+      "github_issue": 2925,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2925"
+    },
+    {
+      "id": "LS-17",
+      "title": "Stream Deck Studio Live page",
+      "wave": "W4",
+      "priority": "P2",
+      "depends_on": [
+        "LS-15",
+        "LS-16"
+      ],
+      "parallel_group": "W4-D",
+      "repos": [
+        "banso-labs/banso"
+      ],
+      "file_footprint": [
+        "banso: banso-daemon-deck Studio Live page",
+        "banso: deck action and stale-state tests"
+      ],
+      "acceptance_criteria": {
+        "red_before": "The deck has no Studio Live page, and a key press carries no proof of which revision the operator was looking at.",
+        "green_after": [
+          "All eight keys act through the same daemon commands as the on-screen controls.",
+          "Accept and rollback carry the displayed live_rev and are refused if it has changed.",
+          "Promote requires a held press.",
+          "A lost connection shows every key as disabled rather than in its last state."
+        ]
+      },
+      "risk_level": "low"
+    },
+    {
+      "id": "LS-18",
+      "title": "Package Studio and qualify it headlessly on Linux and Windows",
+      "wave": "W5",
+      "priority": "P1",
+      "depends_on": [
+        "LS-06",
+        "LS-07",
+        "LS-08",
+        "LS-09",
+        "LS-10",
+        "LS-13",
+        "LS-16",
+        "LS-17"
+      ],
+      "parallel_group": "W5",
+      "repos": [
+        "d-addison/luminumbra"
+      ],
+      "file_footprint": [
+        "tools/studio/package/package_studio.py",
+        "tools/studio/package/test_package_studio.py",
+        "tools/static_preview/run_software_gl.py",
+        "test/studio/StudioQualificationTest.cpp",
+        "docs/studio/index.md",
+        "docs/studio/extending.md",
+        "docs/v1-release-candidate-process.md"
+      ],
+      "acceptance_criteria": {
+        "red_before": "A clean machine cannot install or run Studio, and no lane exercises it on both platforms.",
+        "green_after": [
+          "A package installed to an empty directory opens, edits, saves, reopens and uninstalls on Linux x64 and Windows x64.",
+          "The package check rejects game content, credentials, absolute build paths and undeclared libraries, each proven with a seeded violation.",
+          "All five modes and all seven reload domains run in the headless lane on both platforms, or are listed as unsupported with a reason.",
+          "The guides let a reader build a sample panel using only the installed SDK."
+        ]
+      },
+      "risk_level": "medium",
+      "github_issue": 2926,
+      "github_url": "https://github.com/d-addison/luminumbra/issues/2926"
+    }
+  ]
+}
