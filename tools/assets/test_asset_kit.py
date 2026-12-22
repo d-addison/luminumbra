@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 import math
 import subprocess
@@ -179,6 +178,7 @@ class ShippedFixtureTests(unittest.TestCase):
 
     def test_version_one_is_closed_to_props_and_bundles(self) -> None:
         manifest = prop_manifest()
+        del manifest["fracture_sidecars"]
         manifest["schema"] = ak.SCHEMA_V1
         with self.assertRaisesRegex(ak.KitError, "missing field sound_id"):
             ak.load_manifest(manifest, materials=self.materials)
@@ -234,6 +234,7 @@ class DetailTests(unittest.TestCase):
         self.doc = prop_manifest()
         self.part = self.doc["parts"][0]
         self.part["prop"].pop("fracture")
+        del self.doc["fracture_sidecars"]
         self.part["lods"] = []
         self.doc["glbs"] = {}
         self.glbs = {}
@@ -689,6 +690,14 @@ class RefusalTests(unittest.TestCase):
         with self.assertRaises(pm.RegistryError):
             pm.strict_loads('{"schema": "a", "schema": "b"}')
 
+    def test_fracture_sidecar_inventory_must_match_the_fragment_glb(self):
+        for pins in ({}, {"other.fracture.json": "0" * 64},
+                     {"synthetic_wall.fracture.json": "Z" * 64}):
+            manifest = prop_manifest()
+            manifest["fracture_sidecars"] = pins
+            with self.subTest(pins=pins), self.assertRaisesRegex(ak.KitError, "fracture sidecar"):
+                ak.load_manifest(manifest, materials=self.materials)
+
     def test_shared_fracture_file_is_refused(self) -> None:
         manifest = prop_manifest()
         second = copy.deepcopy(manifest["parts"][0])
@@ -700,10 +709,17 @@ class RefusalTests(unittest.TestCase):
     def test_glb_bytes_are_checked_against_the_inventory(self) -> None:
         manifest = prop_manifest()
         glbs = {name: name.encode() for name in manifest["glbs"]}
+        name = "synthetic_wall.fracture.json"
+        glbs[name] = json.dumps({"schema": "luminumbra.fracture.v1",
+                                 "glb_sha256": ak.sha256_hex(glbs["synthetic_wall.glb"])}).encode()
+        manifest["fracture_sidecars"][name] = ak.sha256_hex(glbs[name])
         with self.assertRaisesRegex(ak.KitError, "GLB digest mismatch"):
             ak.load_manifest(manifest, glbs, self.materials)
-        manifest["glbs"] = {name: hashlib.sha256(data).hexdigest() for name, data in glbs.items()}
+        manifest["glbs"] = {key: ak.sha256_hex(glbs[key]) for key in manifest["glbs"]}
         ak.load_manifest(manifest, glbs, self.materials)
+        glbs[name] += b" "
+        with self.assertRaisesRegex(ak.KitError, "fracture sidecar digest mismatch"):
+            ak.load_manifest(manifest, glbs, self.materials)
         del glbs["far.glb"]
         with self.assertRaisesRegex(ak.KitError, "GLB inventory mismatch"):
             ak.load_manifest(manifest, glbs, self.materials)

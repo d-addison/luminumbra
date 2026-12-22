@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../DrawHistory.h"
+
 struct GLFWwindow;
 struct ImDrawData;
 struct ImTextureRef;
@@ -8,6 +10,8 @@ namespace Luminumbra::Rendering::Rhi {
 class PreviewImage;
 
 namespace ImGuiBackend {
+inline constexpr HistoryClass history_class = HistoryClass::Other;
+
 // A null window selects renderer-only setup for an existing platform host.
 bool initialize(GLFWwindow* window = nullptr);
 void new_frame();

@@ -34,6 +34,7 @@ def stage(root, processor):
     manifest = parse_json(Path(__file__).with_name("prop_kit.json").read_bytes())
     prop = manifest["parts"][0]
     del prop["prop"]["fracture"]
+    del manifest["fracture_sidecars"]
     manifest["parts"] = [
         dict(prop, id="trim", lods=[dict(level=0, glb="rail.glb"), dict(level=1, glb="bead.glb")]),
         dict(prop, id="plain", lods=[dict(level=0, glb="plain.glb")]),

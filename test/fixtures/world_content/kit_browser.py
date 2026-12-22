@@ -62,6 +62,7 @@ def stage(root, processor):
     files["glass.glb"] = encode_glb(document, binary)
     manifest = parse_json(Path(__file__).with_name("prop_kit.json").read_bytes())
     del manifest["parts"][0]["prop"]["fracture"]
+    del manifest["fracture_sidecars"]
     manifest["parts"].append(dict(manifest["parts"][0], id="glass_cup",
                                   lods=[{"level": 0, "glb": "glass.glb"}]))
     manifest["parts"][0]["prop"] = dict(manifest["parts"][0]["prop"],

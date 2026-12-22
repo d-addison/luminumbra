@@ -53,6 +53,8 @@ struct WaterfallBindings {
 };
 
 struct WaterfallDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Water;
+
     const RenderResourceRegistry& resources;
     TargetHandle target;
     bool window;

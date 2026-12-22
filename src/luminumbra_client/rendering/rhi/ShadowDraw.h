@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../DrawHistory.h"
 #include "../ShadowMap.h"
 #include "RasterState.h"
 
@@ -61,6 +62,9 @@ struct ShadowLayer {
 };
 
 struct ShadowDraw {
+    // Only the tint panes draw directly. Terrain and caster callbacks carry their own tags.
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
     const RenderResourceRegistry& resources;
     ShadowTargets targets;
     u32 resolution;

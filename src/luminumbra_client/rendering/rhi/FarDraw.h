@@ -10,6 +10,11 @@ class FarVolumeGpuDriver;
 namespace Rhi {
 std::unique_ptr<FarVolumeGpuDriver> make_far_volume_driver();
 
+struct FarRegionDraw {
+    HistoryClass history_class;
+    ParameterWriter identity;
+};
+
 // Legacy terrain inherits the bound G-buffer program and targets. The caller
 // selects the visible regions and emits water last, under its own marker.
 class FarRegionPass {
@@ -18,7 +23,7 @@ public:
     ~FarRegionPass();
     FarRegionPass(const FarRegionPass&) = delete;
     FarRegionPass& operator=(const FarRegionPass&) = delete;
-    void draw(const FarRegionMesh& mesh, u32 count, ParameterWriter identity) const;
+    void draw(const FarRegionMesh& mesh, u32 count, FarRegionDraw command) const;
 
 private:
     ProgramHandle program_;

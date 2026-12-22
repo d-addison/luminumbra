@@ -65,7 +65,12 @@ comes from the material) and is exempt from biome binding. `prop` carries:
   distinct, non-degenerate points. Boxes are axis aligned; capsules run along +Y.
 - `sockets`: up to 16 named frames, taken from the 48 gameplay frames per held body.
 - `fracture`: optional GLB key in the same kit, used by one part only and not a LOD.
-  The fracture owner defines what the GLB contains.
+  For `props/wall.glb`, ship `props/wall.fracture.json` in the same bundle.
+  Pin the GLB in `glbs` and the sidecar in the top-level `fracture_sidecars` map.
+  Each map uses the bundle-relative filename as key and the lowercase SHA-256 of
+  the exact file bytes as value. Include exactly one sidecar per fracture GLB.
+  Kits without fracture GLBs may omit the map. The loader checks both hashes,
+  the sidecar's own `glb_sha256` and the fracture contract (`docs/destruction.md`).
 - `container`: optional free object, at most 16 KiB canonical. Reserved here; the
   container owner defines its contents.
 - `morph`: optional boolean, default false. A morph part's GLBs are validated with

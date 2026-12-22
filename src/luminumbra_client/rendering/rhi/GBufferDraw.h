@@ -70,6 +70,10 @@ struct InstanceBatch {
 };
 
 struct InstanceDraw {
+    HistoryClass history_class() const {
+        return wind > 0.0f ? HistoryClass::Foliage : HistoryClass::Rigid;
+    }
+
     const GBufferProgram& pipeline;
     InstanceBatch batch;
     std::span<const StaticInstanceSurface> surfaces;
@@ -83,6 +87,10 @@ struct InstanceDraw {
 };
 
 struct CasterDraw {
+    HistoryClass history_class() const {
+        return wind > 0.0f ? HistoryClass::Foliage : HistoryClass::Rigid;
+    }
+
     ProgramHandle program;
     TextureHandle albedo;
     InstanceBatch batch;
@@ -92,6 +100,8 @@ struct CasterDraw {
 };
 
 struct ImpostorDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Foliage;
+
     const GBufferBegin& stage;
     ProgramHandle program;
     bool diagnostic;
@@ -129,6 +139,8 @@ struct IndexRange {
 };
 
 struct SkinnedDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Skinned;
+
     const GBufferProgram& pipeline;
     GeometryHandle geometry;
     BufferHandle palette;
@@ -146,6 +158,8 @@ struct SkinnedDraw {
 // Depth-only skinned caster. The palette must already fit the storage: this
 // draw never grows it. The program is the active shadow-caster program.
 struct SkinnedCasterDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Skinned;
+
     ProgramHandle program;
     GeometryHandle geometry;
     BufferHandle palette;
@@ -167,6 +181,8 @@ bool draw_impostors(const ImpostorDraw&);
 } // namespace Gl
 
 void create_gbuffer(GBuffer&, RenderResourceRegistry&, Extent, bool authored);
+void refresh_gbuffer(GBuffer&, RenderResourceRegistry&);
+bool resize_gbuffer(GBuffer&, RenderResourceRegistry&, Extent);
 void destroy_gbuffer(GBuffer&, RenderResourceRegistry&);
 StaticCallerState authored_caller(const GBuffer&);
 void finish_terrain();

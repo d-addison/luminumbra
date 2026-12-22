@@ -27,6 +27,12 @@
 #include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
+HistoryClass history_class(const StaticDraw& draw) {
+    return draw.material && draw.material->alpha_mode == StaticAlphaMode::Blend
+               ? StaticGlass::history_class
+               : StaticBatch::history_class;
+}
+
 namespace {
 void Require(bool condition, const char* message) {
     if (!condition)
@@ -545,7 +551,7 @@ void submit(const auto& batch,
     set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
     set_uniform(program, "u_normal", glm::mat3(glm::make_mat3(draw.normal.data())));
     set_uniform(program, "u_baseFactor", glm::vec4(glm::make_vec4(material.base_color.data())));
-    const bool glass = material.alpha_mode == StaticAlphaMode::Blend;
+    const bool glass = history_class(draw) == HistoryClass::Transparent;
     set_uniform(
         program,
         "u_emissiveFactor",

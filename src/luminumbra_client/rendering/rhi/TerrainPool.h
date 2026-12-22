@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../DrawHistory.h"
 #include "../RenderResourceHandles.h"
 #include "../TerrainStreamRing.h"
 #include "../TerrainSubmit.h"
@@ -162,6 +163,8 @@ private:
 class TerrainStream {
 public:
     struct Command {
+        static constexpr HistoryClass history_class = HistoryClass::Rigid;
+
         u32 count;
         u32 instanceCount; // Exactly one resident per command.
         u32 firstIndex;    // Index elements from the start of the block.
@@ -169,6 +172,8 @@ public:
         u32 baseInstance; // Absolute origin index across all buckets.
     };
     struct Submission {
+        static constexpr HistoryClass history_class = HistoryClass::Rigid;
+
         std::span<const Command> commands;
         std::span<const Vec4> origins;
         std::span<const TerrainPool::AllocationHandle> residents;
