@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "5aff3606bda065e6960422ecdb54ab4c068d106bc530e4968942511d77e88acd",
+  "reason": "The atmosphere service and capture fixture change shared CMake manifests, selecting all client units. The integration queue handles compiler diagnostics for this selection."
+}

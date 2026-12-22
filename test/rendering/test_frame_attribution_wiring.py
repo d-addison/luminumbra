@@ -896,21 +896,28 @@ class NamedPassWiring(unittest.TestCase):
     def test_sky_lut_objects_are_labelled_after_their_first_bind(self):
         # glObjectLabel is skipped for a generated name that was never bound, so a
         # label placed between glGen and glBind leaves the object unnamed in captures.
-        source = read(CLIENT / 'rendering/SkyAtmosphereLut.ipp')
-        sites = list(re.finditer(r'glGen(Buffers|Textures)\(1,\s*&([\w.]+)\);', source))
-        self.assertEqual(len(sites), 4, 'name every new sky LUT allocation here')
-        for site in sites:
-            kind, name = site.groups()
-            bind, identifier = (('glBindBuffer', 'GL_BUFFER') if kind == 'Buffers'
-                                else ('glBindTexture', 'GL_TEXTURE'))
-            end = source.find('\n}\n', site.end())
-            body = source[site.end():end]
-            with self.subTest(name=name):
-                bound = re.search(re.escape(bind) + r'\([^;]*\b' + re.escape(name) + r'\);', body)
-                self.assertIsNotNone(bound, f'{name}: bind after generation')
-                labelled = re.search(r'label_gl_object\(\s*' + identifier + r',\s*' + re.escape(name) + r'\s*,', body)
-                self.assertIsNotNone(labelled, f'{name}: label the object')
-                self.assertGreater(labelled.start(), bound.start(), f'{name}: label after the first bind')
+        backend = CLIENT / 'rendering/rhi/gl'
+        source = read(backend / 'Atmosphere.cpp')
+        self.assertEqual(source.count('glGenBuffers('), 1)
+        self.assertNotIn('glGenTextures(', source)
+        deferred = block(source, 'bool allocate()')
+        self.assertLess(deferred.index('glGenBuffers(1, &buffer)'),
+                        deferred.index('glBindBuffer(GL_COPY_WRITE_BUFFER, buffer)'))
+        self.assertLess(deferred.index('glBindBuffer(GL_COPY_WRITE_BUFFER, buffer)'),
+                        deferred.index('label_gl_object(GL_BUFFER, buffer, "sky.lut.deferred_readback")'))
+        self.assertIn('m_output.allocate(kSkyViewBytes, "sky.lut.compute_ssbo")', source)
+        storage = block(read(backend / 'Compute.cpp'), 'bool StorageBuffer::allocate(')
+        self.assertLess(storage.index('glBindBuffer(GL_SHADER_STORAGE_BUFFER, name)'),
+                        storage.index('label_gl_object(GL_BUFFER, name, label)'))
+        for label in ('transmittance', 'multiscatter', 'skyview'):
+            self.assertIn(f'"sky.lut.{label}"', source)
+        self.assertEqual(block(source, 'bool Atmosphere::ensure_textures(').count('allocate_texture('), 3)
+        self.assertIn('.debug_label = shape.label', block(source, 'TextureHandle allocate_texture('))
+        registry = read(backend / 'ResourceStorage.cpp')
+        create = compact(block(registry, 'RenderResourceRegistry::create_texture('))
+        self.assertIn('glBindTexture(target, gl_id)', block(registry, 'bool allocate_texture_storage('))
+        self.assertLess(create.index('allocate_texture_storage(owned.gl_id, owned.desc)'),
+                        create.index('label_gl_object( GL_TEXTURE, owned.gl_id, desc.debug_label'))
 
     def test_shader_program_names_survive_cache_hits_and_reload(self):
         shader = read(CLIENT / 'rendering/Shader.cpp')
@@ -1564,13 +1571,11 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_compute('),
         ('rendering/passes/FoliagePass.cpp', 'compile_compute_program'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_compute('),
-        ('rendering/SkyAtmosphereLut.ipp', 'compile_compute'):
+        ('rendering/rhi/gl/Atmosphere.cpp', 'compile_compute'):
             ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
-        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::ensure_skyview_compute_resources'):
+        ('rendering/rhi/gl/Atmosphere.cpp', 'Atmosphere::ensure_skyview_compute_resources'):
             ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
-        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::prewarm_gpu_compute'):
-            ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
-        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::build_sky_lut_gpu_init'):
+        ('rendering/rhi/gl/Atmosphere.cpp', 'Atmosphere::ensure_base_programs'):
             ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
         ("rendering/WorldLoadingVisualizer.cpp", "WorldLoadingVisualizer::Startup"):
             ("startup", "main_client.cpp", "main", "g_loading_visualizer->Startup("),
@@ -2460,7 +2465,7 @@ class FrameAttributionWiring(unittest.TestCase):
         compute_factory = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"),
                                 "ComputeProgramResult CreateCachedComputeProgram(")
         self.assertIn("Phase::ShaderLoad", compute_factory)
-        for path, marker in (("rendering/SkyAtmosphereLut.ipp", "Rhi::Program compile_compute("),
+        for path, marker in (("rendering/rhi/gl/Atmosphere.cpp", "Program compile_compute("),
                              ("rendering/passes/LuminanceMeterPass.cpp", "Rhi::Program create_compute_program("),
                              ("rendering/passes/FoliagePass.cpp", "Rhi::Program compile_compute_program(")):
             wrapper = block(read(CLIENT / path), marker)
@@ -2584,9 +2589,6 @@ class FrameAttributionWiring(unittest.TestCase):
             ("rendering/passes/FoliagePass.h", ("m_compute_prog", "m_prefix_prog")),
             ("rendering/passes/FroxelPass.h", ("m_inject_program", "m_integrate_program")),
             ("rendering/passes/LuminanceMeterPass.h", ("m_reduce_program",)),
-            ("rendering/SkyAtmosphereLut.h", ("m_skyview_compute_prog",
-                                           "m_transmittance_compute_prog",
-                                           "m_multiscatter_compute_prog")),
         ):
             source = read(CLIENT / path)
             for member in members:
@@ -2596,8 +2598,16 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("AttributedGl::DeleteProgram(glDeleteProgram, native)", storage)
         programs = read(CLIENT / "rendering/rhi/gl/UiPrograms.cpp")
         self.assertIn("EnumArray<Program, ProgramId>", programs)
-        self.assertIn("const Rhi::Program& prog",
-                      read(CLIENT / "rendering/SkyAtmosphereLut.ipp"))
+        atmosphere = read(CLIENT / "rendering/rhi/Atmosphere.h")
+        for member in ("m_skyview_compute_prog", "m_transmittance_compute_prog",
+                       "m_multiscatter_compute_prog"):
+            self.assertIn(f"Program {member}{{}};", atmosphere)
+        backend = read(CLIENT / "rendering/rhi/gl/Atmosphere.cpp")
+        self.assertIn("dispatch_lut(const Program& program", backend)
+        self.assertIn("Gl::dispatch({.program = program.handle()", block(backend, "bool dispatch_lut("))
+        self.assertIn("m_atmosphere.prewarm(kAtmosphereKernels)",
+                      block(read(CLIENT / "rendering/SkyAtmosphereLut.ipp"),
+                            "void SkyAtmosphereLut::prewarm_gpu_compute("))
         # Helpers must not erase the retained bit by converting creation to GLuint.
         for path in CLIENT.rglob("*"):
             if path.suffix in (".cpp", ".h", ".ipp"):
