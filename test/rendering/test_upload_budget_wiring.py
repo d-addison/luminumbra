@@ -3466,8 +3466,7 @@ class UploadBudgetWiring(unittest.TestCase):
             (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'bool CaptureFog('),
             (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'Json capture_coverage_uniforms('),
             (RENDERING / 'rhi/gl/ParityTargets.cpp', 'bool ParityTargets::clean('),
-            (RENDERING / 'static_preview/StaticRenderer.cpp',
-             'StaticFrame StaticRenderer::Render('),
+            (RENDERING / 'rhi/gl/StaticPreview.cpp', 'void StaticPreview::read_frame('),
         ]
         for path, signature in scopes:
             with self.subTest(path=path.name, signature=signature):
