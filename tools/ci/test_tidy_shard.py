@@ -287,7 +287,7 @@ class ShardWorkflowTests(unittest.TestCase):
         self.assertIn("name: Static analysis / clang-tidy shard ${{ matrix.shard }}/8\n", job)
         self.assertIn("runs-on: ubuntu-24.04\n", job)
         self.assertIn("timeout-minutes: 60\n", job)
-        self.assertRegex(job, r"strategy:\n      fail-fast: false\n      matrix:\n        shard: \[1, 2, 3, 4, 5, 6, 7, 8\]")
+        self.assertRegex(job, r"strategy:\n      fail-fast: false\n      max-parallel: 4\n      matrix:\n        shard: \[1, 2, 3, 4, 5, 6, 7, 8\]")
         self.assertIn("--shard ${{ matrix.shard }}/8", job)
         self.assertIn("TIDY_CACHE_MODE: ${{ github.event_name == 'pull_request' && 'readwrite' || 'writeonly' }}", job)
         self.assertEqual(job.count("key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-${{ github.sha }}"), 2)
