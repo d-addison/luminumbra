@@ -170,13 +170,45 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                                 static_cast<long long>(ms),
                                 static_cast<int>(record.severity));
                     ImGui::TextWrapped("%s", record.message.c_str());
+                    if (record.truncated)
+                        ImGui::TextDisabled("Message truncated");
                 }
                 if (follow)
                     ImGui::SetScrollHereY(1.0f);
             }
             ImGui::EndChild();
-            auto history_callback = [](ImGuiInputTextCallbackData* data) {
+            auto input_callback = [](ImGuiInputTextCallbackData* data) {
                 auto* console = static_cast<DeveloperConsole*>(data->UserData);
+                if (data->EventFlag == ImGuiInputTextFlags_CallbackCompletion) {
+                    const std::string_view prefix(data->Buf,
+                                                  static_cast<std::size_t>(data->CursorPos));
+                    const auto candidates = console->m_commands.Complete(prefix);
+                    if (candidates.empty())
+                        return 0;
+                    std::string replacement = candidates.front();
+                    if (candidates.size() > 1) {
+                        const auto shared = std::mismatch(replacement.begin(),
+                                                          replacement.end(),
+                                                          candidates.back().begin(),
+                                                          candidates.back().end());
+                        replacement.erase(shared.first, replacement.end());
+                        std::string suggestions;
+                        for (const auto& match : candidates) {
+                            if (suggestions.size() >= DeveloperLogSink::kMessageLimit)
+                                break;
+                            suggestions += match + "\n";
+                        }
+                        console->m_log->Push(LogSeverity::Info, suggestions);
+                    }
+                    const auto suffix =
+                        static_cast<std::size_t>(data->BufTextLen - data->CursorPos);
+                    if (replacement.size() + suffix <= DeveloperCommandRegistry::kInputLimit &&
+                        replacement.size() > prefix.size()) {
+                        data->DeleteChars(0, data->CursorPos);
+                        data->InsertChars(0, replacement.c_str());
+                    }
+                    return 0;
+                }
                 const auto line = data->EventKey == ImGuiKey_UpArrow
                                       ? console->m_history.Up(data->Buf)
                                       : console->m_history.Down();
@@ -192,8 +224,9 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                                  m_input.data(),
                                  m_input.size(),
                                  ImGuiInputTextFlags_EnterReturnsTrue |
-                                     ImGuiInputTextFlags_CallbackHistory,
-                                 history_callback,
+                                     ImGuiInputTextFlags_CallbackHistory |
+                                     ImGuiInputTextFlags_CallbackCompletion,
+                                 input_callback,
                                  this)) {
                 Submit(m_input.data());
                 m_input[0] = '\0';
