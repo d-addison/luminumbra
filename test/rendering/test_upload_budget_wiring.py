@@ -3274,7 +3274,9 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn(condition, readiness)
         self.assertNotIn('water_edge_flux', readiness)
         self.assertIn('SourceReadinessRequiresTheSameArraysAsInjection', native)
-        for signature in ('bool SHIELD_WorldSystem::IsUnderwater(',
+        immersion = body(world, 'bool SHIELD_WorldSystem::IsUnderwater(')
+        self.assertIn('ResidentWaterAt(world_pos.x, world_pos.z)', immersion)
+        for signature in ('SHIELD_WorldSystem::ResidentWaterAt(',
                           'std::int64_t SHIELD_WorldSystem::debug_water_volume_near(',
                           'bool SHIELD_WorldSystem::debug_lowest_land_pos(',
                           'bool SHIELD_WorldSystem::debug_find_shoreline(',
