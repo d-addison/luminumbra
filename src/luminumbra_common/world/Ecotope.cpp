@@ -62,170 +62,174 @@ CultureVariations(const Authoring::VariationSet& source, const CultureKit* kit, 
         }
     }
     return choices;
-    void NormalizeIntegral(Json & value, double number) {
-        if (number >= -999999.0 && number <= 999999.0 && std::trunc(number) == number) {
-            value = static_cast<int>(number);
+}
+
+void NormalizeIntegral(Json& value, double number) {
+    if (number >= -999999.0 && number <= 999999.0 && std::trunc(number) == number) {
+        value = static_cast<int>(number);
+    }
+}
+
+double NormalizedNumber(Json& value, double lo, double hi, const char* what) {
+    const double number = Number(value, lo, hi, what);
+    NormalizeIntegral(value, number);
+    return number == 0.0 ? 0.0 : number;
+}
+
+std::array<double, 2> ParsePoint2(Json& value, const char* what) {
+    Require(value.is_array() && value.size() == 2, std::string(what) + " must have 2 numbers");
+    return {NormalizedNumber(value[0], -999999.0, 999999.0, what),
+            NormalizedNumber(value[1], -999999.0, 999999.0, what)};
+}
+
+EcotopeRules::Program::VistaCone ParseVistaCone(Json& item) {
+    const auto eye = ParsePoint2(item.at("eye"), "landmark cone eye");
+    const auto target = ParsePoint2(item.at("landmark"), "landmark cone target");
+    const double slope = NormalizedNumber(item.at("slope"), 0.0, 10.0, "landmark cone slope");
+    Require(slope > 0.0, "landmark cone slope must be positive");
+    const double ax = target[0] - eye[0];
+    const double az = target[1] - eye[1];
+    const double lengthSq = ax * ax + az * az;
+    Require(lengthSq > 0.0, "landmark cone eye and target must differ");
+    return {eye,
+            {ax, az},
+            {-az, ax},
+            lengthSq,
+            std::sqrt(lengthSq),
+            slope,
+            std::sqrt(1.0 + slope * slope)};
+}
+
+void ParseProtectList(Json& list, ModTier tier, EcotopeRules::Program& program) {
+    Require(list.is_array() && list.size() <= EcotopeRules::Program::maxVolumesPerList,
+            "invalid landmark protect list");
+    for (auto& volume : list) {
+        Require(volume.is_object(), "invalid landmark protect volume");
+        if (volume.contains("center")) {
+            Fields(volume, {"center", "radius_m", "max_height_m"});
+            const auto center = ParsePoint2(volume.at("center"), "protect center");
+            const double radius =
+                NormalizedNumber(volume.at("radius_m"), 0.0, 10000.0, "protect radius_m");
+            Require(radius > 0.0, "protect radius_m must be positive");
+            const double ceiling =
+                NormalizedNumber(volume.at("max_height_m"), 0.0, 1000.0, "protect max_height_m");
+            program.protectDiscs.push_back({tier, center, radius, ceiling});
+        } else {
+            Fields(volume, {"eye", "landmark", "slope", "max_height_m"});
+            const auto cone = ParseVistaCone(volume);
+            const double ceiling =
+                NormalizedNumber(volume.at("max_height_m"), 0.0, 1000.0, "protect max_height_m");
+            program.protectCones.push_back({tier, cone, ceiling});
         }
     }
+}
 
-    double NormalizedNumber(Json & value, double lo, double hi, const char* what) {
-        const double number = Number(value, lo, hi, what);
-        NormalizeIntegral(value, number);
-        return number == 0.0 ? 0.0 : number;
+void ParseFrameList(Json& list, ModTier tier, EcotopeRules::Program& program) {
+    Require(list.is_array() && list.size() <= EcotopeRules::Program::maxVolumesPerList,
+            "invalid landmark frame list");
+    for (auto& volume : list) {
+        Fields(volume, {"eye", "landmark", "slope"});
+        program.frameCones.push_back({tier, ParseVistaCone(volume)});
     }
+}
 
-    std::array<double, 2> ParsePoint2(Json & value, const char* what) {
-        Require(value.is_array() && value.size() == 2, std::string(what) + " must have 2 numbers");
-        return {NormalizedNumber(value[0], -999999.0, 999999.0, what),
-                NormalizedNumber(value[1], -999999.0, 999999.0, what)};
-    }
-
-    EcotopeRules::Program::VistaCone ParseVistaCone(Json & item) {
-        const auto eye = ParsePoint2(item.at("eye"), "landmark cone eye");
-        const auto target = ParsePoint2(item.at("landmark"), "landmark cone target");
-        const double slope = NormalizedNumber(item.at("slope"), 0.0, 10.0, "landmark cone slope");
-        Require(slope > 0.0, "landmark cone slope must be positive");
-        const double ax = target[0] - eye[0];
-        const double az = target[1] - eye[1];
-        const double lengthSq = ax * ax + az * az;
-        Require(lengthSq > 0.0, "landmark cone eye and target must differ");
-        return {eye,
-                {ax, az},
-                {-az, ax},
-                lengthSq,
-                std::sqrt(lengthSq),
-                slope,
-                std::sqrt(1.0 + slope * slope)};
-    }
-
-    void ParseProtectList(Json & list, ModTier tier, EcotopeRules::Program & program) {
-        Require(list.is_array() && list.size() <= EcotopeRules::Program::maxVolumesPerList,
-                "invalid landmark protect list");
-        for (auto& volume : list) {
-            Require(volume.is_object(), "invalid landmark protect volume");
-            if (volume.contains("center")) {
-                Fields(volume, {"center", "radius_m", "max_height_m"});
-                const auto center = ParsePoint2(volume.at("center"), "protect center");
-                const double radius =
-                    NormalizedNumber(volume.at("radius_m"), 0.0, 10000.0, "protect radius_m");
-                Require(radius > 0.0, "protect radius_m must be positive");
-                const double ceiling = NormalizedNumber(
-                    volume.at("max_height_m"), 0.0, 1000.0, "protect max_height_m");
-                program.protectDiscs.push_back({tier, center, radius, ceiling});
-            } else {
-                Fields(volume, {"eye", "landmark", "slope", "max_height_m"});
-                const auto cone = ParseVistaCone(volume);
-                const double ceiling = NormalizedNumber(
-                    volume.at("max_height_m"), 0.0, 1000.0, "protect max_height_m");
-                program.protectCones.push_back({tier, cone, ceiling});
+bool ParseAttractList(Json& list,
+                      ModTier tier,
+                      std::size_t landmarkIndex,
+                      EcotopeRules::Program& program) {
+    Require(list.is_array() && list.size() <= EcotopeRules::Program::maxVolumesPerList,
+            "invalid landmark attract list");
+    for (auto& entry : list) {
+        Fields(entry, {"spline", "distance_m"});
+        const double distance =
+            NormalizedNumber(entry.at("distance_m"), 0.0, 120.0, "attract distance_m");
+        Require(distance > 0.0, "attract distance_m must be positive");
+        auto& spline = entry.at("spline");
+        Require(spline.is_array() && spline.size() >= 2 &&
+                    spline.size() <= EcotopeRules::Program::maxSplinePoints,
+                "attract spline needs 2 to 64 waypoints");
+        std::vector<std::array<double, 2>> points;
+        points.reserve(spline.size());
+        for (auto& node : spline) {
+            const auto pt = ParsePoint2(node, "attract waypoint");
+            if (!points.empty()) {
+                Require(pt[0] != points.back()[0] || pt[1] != points.back()[1],
+                        "degenerate attract spline segment");
             }
+            points.push_back(pt);
         }
+        program.attractSplines.push_back({tier, landmarkIndex, std::move(points), distance});
     }
+    return !list.empty();
+}
 
-    void ParseFrameList(Json & list, ModTier tier, EcotopeRules::Program & program) {
-        Require(list.is_array() && list.size() <= EcotopeRules::Program::maxVolumesPerList,
-                "invalid landmark frame list");
-        for (auto& volume : list) {
-            Fields(volume, {"eye", "landmark", "slope"});
-            program.frameCones.push_back({tier, ParseVistaCone(volume)});
-        }
+bool ParseLandmarks(Json& root,
+                    ModTier tier,
+                    EcotopeRules::Program& program,
+                    Names& allLandmarkIds) {
+    if (!root.contains("landmarks")) {
+        return false;
     }
-
-    bool ParseAttractList(
-        Json & list, ModTier tier, std::size_t landmarkIndex, EcotopeRules::Program & program) {
-        Require(list.is_array() && list.size() <= EcotopeRules::Program::maxVolumesPerList,
-                "invalid landmark attract list");
-        for (auto& entry : list) {
-            Fields(entry, {"spline", "distance_m"});
-            const double distance =
-                NormalizedNumber(entry.at("distance_m"), 0.0, 120.0, "attract distance_m");
-            Require(distance > 0.0, "attract distance_m must be positive");
-            auto& spline = entry.at("spline");
-            Require(spline.is_array() && spline.size() >= 2 &&
-                        spline.size() <= EcotopeRules::Program::maxSplinePoints,
-                    "attract spline needs 2 to 64 waypoints");
-            std::vector<std::array<double, 2>> points;
-            points.reserve(spline.size());
-            for (auto& node : spline) {
-                const auto pt = ParsePoint2(node, "attract waypoint");
-                if (!points.empty()) {
-                    Require(pt[0] != points.back()[0] || pt[1] != points.back()[1],
-                            "degenerate attract spline segment");
-                }
-                points.push_back(pt);
-            }
-            program.attractSplines.push_back({tier, landmarkIndex, std::move(points), distance});
-        }
-        return !list.empty();
+    auto& list = root.at("landmarks");
+    Require(list.is_array() && list.size() <= EcotopeRules::Program::maxLandmarks,
+            "invalid landmarks list");
+    Require(program.landmarks.size() + list.size() <= EcotopeRules::Program::maxLandmarks,
+            "too many landmarks");
+    for (auto& item : list) {
+        Fields(item, {"id", "protect", "frame", "attract"});
+        const auto landmarkId = Id(item, "id");
+        Require(allLandmarkIds.insert(landmarkId).second, "duplicate landmark " + landmarkId);
+        const auto landmarkIndex = program.landmarks.size();
+        ParseProtectList(item.at("protect"), tier, program);
+        ParseFrameList(item.at("frame"), tier, program);
+        const bool hasAttract = ParseAttractList(item.at("attract"), tier, landmarkIndex, program);
+        program.landmarks.push_back({landmarkId, tier, hasAttract});
     }
+    return !list.empty();
+}
 
-    bool ParseLandmarks(
-        Json & root, ModTier tier, EcotopeRules::Program & program, Names & allLandmarkIds) {
-        if (!root.contains("landmarks")) {
-            return false;
-        }
-        auto& list = root.at("landmarks");
-        Require(list.is_array() && list.size() <= EcotopeRules::Program::maxLandmarks,
-                "invalid landmarks list");
-        Require(program.landmarks.size() + list.size() <= EcotopeRules::Program::maxLandmarks,
-                "too many landmarks");
-        for (auto& item : list) {
-            Fields(item, {"id", "protect", "frame", "attract"});
-            const auto landmarkId = Id(item, "id");
-            Require(allLandmarkIds.insert(landmarkId).second, "duplicate landmark " + landmarkId);
-            const auto landmarkIndex = program.landmarks.size();
-            ParseProtectList(item.at("protect"), tier, program);
-            ParseFrameList(item.at("frame"), tier, program);
-            const bool hasAttract =
-                ParseAttractList(item.at("attract"), tier, landmarkIndex, program);
-            program.landmarks.push_back({landmarkId, tier, hasAttract});
-        }
-        return !list.empty();
-    }
+EcotopePartBounds ValidateBounds(const EcotopePartBounds& bounds, const std::string& part) {
+    Require(std::isfinite(bounds.heightM) && bounds.heightM >= 0.0,
+            "invalid part height for " + part);
+    Require(std::isfinite(bounds.footprintRadiusM) && bounds.footprintRadiusM >= 0.0,
+            "invalid part footprint radius for " + part);
+    return {bounds.heightM == 0.0 ? 0.0 : bounds.heightM,
+            bounds.footprintRadiusM == 0.0 ? 0.0 : bounds.footprintRadiusM};
+}
 
-    EcotopePartBounds ValidateBounds(const EcotopePartBounds& bounds, const std::string& part) {
-        Require(std::isfinite(bounds.heightM) && bounds.heightM >= 0.0,
-                "invalid part height for " + part);
-        Require(std::isfinite(bounds.footprintRadiusM) && bounds.footprintRadiusM >= 0.0,
-                "invalid part footprint radius for " + part);
-        return {bounds.heightM == 0.0 ? 0.0 : bounds.heightM,
-                bounds.footprintRadiusM == 0.0 ? 0.0 : bounds.footprintRadiusM};
-    }
-
-    std::vector<EcotopePartBounds> MeasureRuleParts(const Authoring::VariationSet& variations,
-                                                    ModTier tier,
-                                                    const EcotopeRules::Measure& measure) {
-        std::vector<EcotopePartBounds> measured;
-        measured.reserve(variations.pool.size());
-        if (!measure) {
-            measured.assign(variations.pool.size(), {std::numeric_limits<double>::infinity(), 0.0});
-            return measured;
-        }
-        const double scaleTop = variations.scaleRange[1];
-        for (const auto& member : variations.pool) {
-            const auto bounds = ValidateBounds(measure(member.part), member.part);
-            const double margin =
-                tier == ModTier::SimData ? bounds.footprintRadiusM * scaleTop : 0.0;
-            measured.push_back({bounds.heightM * scaleTop, margin});
-        }
+std::vector<EcotopePartBounds> MeasureRuleParts(const Authoring::VariationSet& variations,
+                                                ModTier tier,
+                                                const EcotopeRules::Measure& measure) {
+    std::vector<EcotopePartBounds> measured;
+    measured.reserve(variations.pool.size());
+    if (!measure) {
+        measured.assign(variations.pool.size(), {std::numeric_limits<double>::infinity(), 0.0});
         return measured;
     }
-
-    ModPackage Package(const std::string& id, ModTier tier, std::string_view bytes) {
-        ModPackage package;
-        package.manifest.id = "ecotope." + id;
-        package.manifest.version = "1.0.0";
-        package.manifest.tier = tier;
-        const auto digest = Props::Digest(bytes);
-        const auto nibble = [](char c) {
-            return c <= '9' ? c - '0' : c - 'a' + 10;
-        };
-        for (std::size_t i = 0; i < package.content_hash.size(); ++i) {
-            package.content_hash[i] =
-                static_cast<std::uint8_t>(16 * nibble(digest[2 * i]) + nibble(digest[2 * i + 1]));
-        }
-        return package;
+    const double scaleTop = variations.scaleRange[1];
+    for (const auto& member : variations.pool) {
+        const auto bounds = ValidateBounds(measure(member.part), member.part);
+        const double margin = tier == ModTier::SimData ? bounds.footprintRadiusM * scaleTop : 0.0;
+        measured.push_back({bounds.heightM * scaleTop, margin});
     }
+    return measured;
+}
+
+ModPackage Package(const std::string& id, ModTier tier, std::string_view bytes) {
+    ModPackage package;
+    package.manifest.id = "ecotope." + id;
+    package.manifest.version = "1.0.0";
+    package.manifest.tier = tier;
+    const auto digest = Props::Digest(bytes);
+    const auto nibble = [](char c) {
+        return c <= '9' ? c - '0' : c - 'a' + 10;
+    };
+    for (std::size_t i = 0; i < package.content_hash.size(); ++i) {
+        package.content_hash[i] =
+            static_cast<std::uint8_t>(16 * nibble(digest[2 * i]) + nibble(digest[2 * i + 1]));
+    }
+    return package;
+}
 } // namespace
 
 EcotopePartBounds
