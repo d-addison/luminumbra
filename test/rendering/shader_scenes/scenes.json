@@ -141,8 +141,8 @@
   "inputs": {
     "res/shaders/config_constants.gen.glsl": "bd1729e6d035c8ca8da9393f6185ebeee357b5536867cb1237adfebbe0e0f896",
     "res/shaders/far_world_position.glsl": "23354aa38ddde84232b8249fc61c40a3783a0b463d58f3b635d5d96ddee13902",
-    "res/shaders/foliage.frag": "ef56b1cd7582cb41b05baefaeefe554d353bf27310444e2f715edb9521693a1b",
-    "res/shaders/foliage.vert": "30f44c639bd6e1c4b1a444c74fba73f67fb94c13e2b5380b3d670533ca5d9e2a",
+    "res/shaders/foliage.frag": "696e6c289beaefead7c4159d9dc8372c24ec98d409e3fe0a21a949fd433e757e",
+    "res/shaders/foliage.vert": "27d2ae717d5d41e0c73381e0a118e7ce56b30f6dad9a98d02124aa609d954a27",
     "res/shaders/g_buffer.frag": "9de2a96adec3d2ab087ffaa80385926d34d55b9ff40e26b78c2bdd79792c8dd8",
     "res/shaders/g_buffer.vert": "cb2cc3a6ba2920f59902d72fcbcba5bd8a6bca14783fd7cbe5b830f04f9fe344",
     "res/shaders/gbuffer_finish.glsl": "41d7ba2986452160e8294aa4136b42f2f4a7000a5b169ebb323d5caf46d32607",
