@@ -1925,6 +1925,9 @@ void RenderPipeline::prepare_world_swap() {
         m_far_session->paused = false;
     }
     m_far_world->PrepareWorldSwap();
+    if (m_farlod) {
+        m_farlod->prepare_world_swap();
+    }
     m_waterfall_pass->destroy_geometry();
     m_capture_waterfall_geometry = false;
     m_particle_pass->clear_waterfall_spray();
@@ -1934,9 +1937,6 @@ void RenderPipeline::prepare_world_swap() {
     m_prev_view_proj = glm::mat4(1.0f);
     m_prev_view_proj_valid = false;
     m_prev_motion_valid = false;
-    if (m_farlod) {
-        m_farlod->prepare_world_swap();
-    }
     // The drain retains resident meshes; keep their inventory until rebind or shutdown.
 }
 

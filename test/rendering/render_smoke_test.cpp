@@ -16434,8 +16434,8 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
         ASSERT_GT(passes.particles.execute(ctx, camera), 0u);
         EXPECT_EQ(ReadFloatUniform(passes.particles.shader()->Id(), "u_farPlane"), expected);
         EXPECT_EQ(ReadFloatUniform(passes.particles.shader()->Id(), "u_nearPlane"), .1f);
-        ExpectProjectionPlane(ReadMatrixUniform(passes.particles.shader()->Id(), "u_projection"),
-                              expected);
+        ExpectProjectionPlane(
+            ReadMatrixUniform(passes.particles.shader()->Id(), "u_projection"), expected, jitter);
         passes.debug_depth.execute(ctx);
         GLint debug_program = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &debug_program);
