@@ -14,12 +14,20 @@ name: Release cut
 on:
   schedule:
     - cron: "23 */6 * * *"
+    # Weekly automated RC release every Tuesday: 17:00 UTC (12:00 EST) promotes
+    # devel to main and 19:00 UTC cuts & publishes the weekly RC once main CI passes.
+    - cron: "0 17 * * 2"
+    - cron: "0 19 * * 2"
   workflow_dispatch:
     inputs:
       dry_run:
         description: "Decide without creating a signed tag"
         type: boolean
         default: true
+      weekly_rc:
+        description: "Promote devel as a weekly RC even if the milestone still has open issues"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -87,6 +95,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY_ID: ${{ github.repository_id }}
+          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_WEEKLY_RC: ${{ inputs.weekly_rc }}
         run: |
           set -euo pipefail
           echo "action=NOOP" >> "$GITHUB_OUTPUT"
@@ -203,11 +213,16 @@ jobs:
             jq -n --arg head "$head" --arg release "$release_gate" --arg native "$native_gate" \
               --argjson windows "$windows_gates" \
               '{commit:$head,results:({"release-gates":$release,"native-evidence":$native} + $windows)}' > gates.json
+            weekly_flags=()
+            if test "${GITHUB_EVENT_SCHEDULE:-}" = "0 17 * * 2" || test "${GITHUB_EVENT_SCHEDULE:-}" = "0 19 * * 2" || test "${INPUT_WEEKLY_RC:-false}" = "true"; then
+              weekly_flags+=(--weekly-rc)
+            fi
             python3 -I -B tools/release/release_cut.py decide --branch "$branch" --head "$head" \
               --version-file version.txt --milestones milestones.json --gates gates.json --tags tags.txt \
               --main-version-file main-version.txt --branches branches.txt --open-prs open-prs.json \
               --devel-version-file devel-version.txt --promotion-repo-root "$GITHUB_WORKSPACE" \
-              --releases releases.json --resumable-branches resumable.txt --devel-in-main "$devel_in_main" > decision.json
+              --releases releases.json --resumable-branches resumable.txt --devel-in-main "$devel_in_main" \
+              "${weekly_flags[@]}" > decision.json
             action=$(jq -r '.action' decision.json)
             echo "$branch: action=$action reason=$(jq -r '.reason' decision.json)"
             # Consider a ready devel action before retrying an unpublished main cut.
