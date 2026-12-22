@@ -32,7 +32,8 @@ enum class TerrainMetric {
     Radius,
     Sites,
     Structures,
-    Revision
+    Revision,
+    Culture
 };
 struct TerrainSetting {
     std::string_view path;
@@ -183,12 +184,7 @@ inline constexpr TerrainSetting terrainSettings[] = {
      Response::Distribution},
     {"terrain.hydro.max_offset", SettingKind::Real, 0, 32, TerrainMetric::Erosion, Response::Up},
     {"biomes.table", SettingKind::Table, 0, 1, TerrainMetric::Climate, Response::Distribution},
-    {"biomes.culture_table",
-     SettingKind::Table,
-     0,
-     1,
-     TerrainMetric::Climate,
-     Response::Distribution},
+    {"biomes.culture_table", SettingKind::Table, 0, 1, TerrainMetric::Culture, Response::Up},
     {"biomes.temperature_frequency",
      SettingKind::Real,
      .0001,

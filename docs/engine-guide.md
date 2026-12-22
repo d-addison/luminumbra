@@ -1623,7 +1623,7 @@ Non-finite samples fail.
 | `terrain.hydro.sediment_capacity` | Real | 0…1 | Height | Distribution |
 | `terrain.hydro.max_offset` | Real | 0…32 | Erosion | Up |
 | `biomes.table` | Table | empty / data path | Climate | Distribution |
-| `biomes.culture_table` | Table | empty / data path | Climate | Distribution |
+| `biomes.culture_table` | Table | empty / data path | Culture | Up |
 | `biomes.temperature_frequency` | Real | 0.0001…0.02 | Climate | Distribution |
 | `biomes.humidity_frequency` | Real | 0.0001…0.02 | Climate | Distribution |
 | `biomes.relief_enabled` | Flag | false / true | Height | Distribution |
