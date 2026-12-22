@@ -1060,13 +1060,24 @@ target_link_libraries(sky_band_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_band_metrics_test)
 
 # GL-free L2 spherical harmonics sky irradiance and camera-invariant cave indirect light.
-add_executable(sky_irradiance_test
-    rendering/sky_irradiance_test.cpp
+add_library(sky_irradiance_test_support STATIC
     ../src/luminumbra_client/rendering/SkyIrradiance.cpp)
-target_include_directories(sky_irradiance_test PRIVATE ../src)
-target_link_libraries(sky_irradiance_test PRIVATE gtest_main glm)
+target_include_directories(sky_irradiance_test_support PUBLIC ../src)
+target_link_libraries(sky_irradiance_test_support PUBLIC glm::glm)
+luminumbra_configure_first_party_target(sky_irradiance_test_support)
+luminumbra_pin_fp_determinism(sky_irradiance_test_support)
+
+add_executable(sky_irradiance_test rendering/sky_irradiance_test.cpp)
+target_link_libraries(sky_irradiance_test PRIVATE gtest_main sky_irradiance_test_support)
 luminumbra_configure_first_party_target(sky_irradiance_test)
 luminumbra_pin_fp_determinism(sky_irradiance_test)
+
+add_executable(hybrid_rt_gi_test rendering/hybrid_rt_gi_test.cpp)
+target_link_libraries(hybrid_rt_gi_test PRIVATE
+    gtest_main luminumbra_hybrid_rt_gi luminumbra_look_model
+    luminumbra_hybrid_lighting sky_irradiance_test_support)
+luminumbra_configure_first_party_target(hybrid_rt_gi_test)
+luminumbra_pin_fp_determinism(hybrid_rt_gi_test)
 
 add_executable(water_mesh_audit_test rendering/water_mesh_audit_test.cpp)
 target_include_directories(water_mesh_audit_test PRIVATE ../src)
@@ -3714,6 +3725,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     lighting_capabilities_test
     rhi_acceleration_structure_test
     hybrid_rt_shadows_test
+    hybrid_rt_gi_test
     raster_reflections_test
     hybrid_rt_reflections_test
     motion_history_test
