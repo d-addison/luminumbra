@@ -2804,7 +2804,8 @@ class CachedGitSafetyTests(unittest.TestCase):
                               f"core.sshCommand={os.devnull}", f"core.askPass={os.devnull}",
                               f"core.attributesFile={os.devnull}", f"core.excludesFile={os.devnull}",
                               "credential.helper=", "credential.interactive=false",
-                              "protocol.allow=never", "submodule.recurse=false"):
+                              "protocol.allow=never", "submodule.recurse=false",
+                              "gc.auto=0", "maintenance.auto=false"):
                     index = command.index(value)
                     self.assertEqual(command[index - 1], "-c")
         # Real Git must also ignore an injected repository and monitor config.

@@ -359,7 +359,8 @@ def git(source: Path, *args: str, cache: Path, network=False) -> str:
               "protocol.ext.allow=never",
               "protocol.http.allow=never",
               "protocol.https.allow=" + ("always" if network else "never"),
-              "init.templateDir=", "core.pager=cat", "core.useReplaceRefs=false")
+              "init.templateDir=", "core.pager=cat", "core.useReplaceRefs=false",
+              "gc.auto=0", "maintenance.auto=false")
     options = [option for value in config for option in ("-c", value)]
     # Preserve NUL-framed tree records and trailing whitespace in paths.
     return subprocess.check_output(
