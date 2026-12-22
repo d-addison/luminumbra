@@ -4,7 +4,7 @@ Luminumbra is a C++20 voxel engine for a persistent simulated world. The
 repository builds a shared simulation engine, a graphical client, a headless
 dedicated server, and asset/validation tools from one CMake tree.
 
-> Looking for a topic-grouped guide index? See [docs/README.md](README.md).
+> Looking for a topic-grouped guide index? See [docs/README.md](@ref docs-hub).
 
 ## Engine at a Glance
 
@@ -37,7 +37,7 @@ publication order remains a deterministic function of simulation inputs.
 
 ### Rendering, Authoring & Verification
 - [Rendering backend proposal](@ref rendering-backend-proposal) — production API comparison and staged OpenGL migration parity gates.
-- [Motion history](motion-history.md) — render-owned temporal history and motion-vector contracts.
+- [Motion history](@ref motion-history) — render-owned temporal history and motion-vector contracts.
 - [OpenGL GPU capture recipe](gpu-capture-recipe.md) — named passes, resource labels, RenderDoc/Nsight evidence, and PIX timing.
 - [Performance measurement](performance.md) — relative regression gate and statistical interpretation.
 - [Visual regression](visual-regression.md) — maintained captures and visual evidence.

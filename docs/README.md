@@ -1,4 +1,4 @@
-# Luminumbra Documentation
+# Luminumbra Documentation {#docs-hub}
 
 Welcome to the Luminumbra documentation hub. Guides are organized below by topic so you
 can jump directly to the relevant architecture contract, authoring workflow, or CI reference.
@@ -9,7 +9,6 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 
 | Document | Description |
 |---|---|
-| [Project Overview](../README.md) | Quick start, build commands, capabilities, and repository layout |
 | [Engine/Framework Guide](engine-guide.md) | Runtime subsystems, save/world format compatibility, and where engine changes belong |
 | [Architecture](architecture.md) | Layer ownership (`common` / `client` / `server`), simulation model, and rendering boundaries |
 | [Development & Testing](development.md) | Platform toolchains, CMake presets, CTest tiers, and local validation workflow |
@@ -28,7 +27,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Distant World Contract](distant-world.md) | 16 km volumetric far representation, distant policy, and streaming performance contract |
 | [Active Regions](active-regions.md) | Persistent region ownership, scheduling cadence, and authority rules |
 | [Far-World Horizon v2](far-world-horizon-v2.md) | Horizon ladder, far-volume generation, meshing, reconciliation, and memory budgets |
-| [Pristine Far Pages](far-pristine-pages.md) | Count-bounded cave depth extensions and pristine terrain pages |
+| [Pristine Far Pages](@ref far-pristine-pages) | Count-bounded cave depth extensions and pristine terrain pages |
 | [Far Authority Overlay](far-authority-overlay.md) | `FSV1` byte layout, limits, and refusal table for edit-baked far bricks |
 | [Terrain Resolution Options](development/terrain-resolution-options.md) | Band-limited presets and half-metre authoritative grid comparison |
 
@@ -38,11 +37,11 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 
 | Document | Description |
 |---|---|
-| [Motion History](motion-history.md) | Render-owned temporal history, motion vectors, and reconstruction contracts |
-| [HDR & Post-Processing](hdr-post.md) | Tone mapping, exposure, and post-processing stages |
-| [Decals](decals.md) | Projected decal pipeline and attribution |
+| [Motion History](@ref motion-history) | Render-owned temporal history, motion vectors, and reconstruction contracts |
+| [HDR & Post-Processing](@ref hdr-post) | Tone mapping, exposure, and post-processing stages |
+| [Decals](@ref decals) | Projected decal pipeline and attribution |
 | [Visual Catalog](visual-catalog.md) | Maintained visual scenario groups ([Baselines](visual-baselines.md) · [Regression guide](visual-regression.md)) |
-| [Shader-Ball Look-Dev](shaderball-lookdev.md) | Finish class calibration under pinned lighting rigs |
+| [Shader-Ball Look-Dev](@ref shaderball-lookdev) | Finish class calibration under pinned lighting rigs |
 | [GPU Capture Recipe](gpu-capture-recipe.md) | Named passes, RenderDoc / Nsight Graphics captures, and CPU-side PIX timing |
 | [World Anomaly Sweep](development/world-anomaly-sweep.md) | Headless seam, prop, and roof anomaly checks |
 
@@ -52,7 +51,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 
 | Document | Description |
 |---|---|
-| [Prop Kit Contract](prop-kit-contract.md) | Pinned asset kits, variation sets, exclusions, and validation ([Kit checks](prop-kit-check.md)) |
+| [Prop Kit Contract](@ref prop-kit-contract) | Pinned asset kits, variation sets, exclusions, and validation ([Kit checks](@ref prop-kit-check)) |
 | [Compiled Prefab Runtime](compiled-prefab-runtime.md) | ECS hierarchy loading from pinned authoring generations |
 | [Installed Static Preview](static-preview.md) | Neutral production renderer, materials, camera, and capture API |
 | [Persistent Viewport Host](persistent-viewport.md) | Authenticated complete-state viewport updates and Blender integration |
@@ -68,11 +67,11 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | Document | Description |
 |---|---|
 | [Creature Entities](creature-entities.md) | Creature simulation, perception, rosters, and persistence |
-| [Destruction](destruction.md) | Fracture sets, sidecars, and structural breakup |
-| [Surface Weather](surface-weather.md) | Wetness, snow, and weather surface state |
+| [Destruction](@ref destructible-props) | Fracture sets, sidecars, and structural breakup |
+| [Surface Weather](@ref surface-weather) | Wetness, snow, and weather surface state |
 | [Deterministic Work Budgets](deterministic-work-budgets.md) | Bounded per-tick work and payload profiles ([Telemetry](sim-budget-telemetry.md)) |
 | [Audio Release Policy](audio-release-policy.md) | Shipping audio defaults, `--no-audio` capture contract, and device behavior |
-| [Developer Console](developer-console.md) | Commands, bindings, and diagnostics ([UI & Input Services](ui-input-services.md)) |
+| [Developer Console](developer-console.md) | Commands, bindings, and diagnostics ([UI & Input Services](@ref ui-input-services)) |
 | [Recovery & Durability](recovery-durability-qualification.md) | Crash recovery, save verification, and regional admission contracts |
 
 ---
@@ -88,4 +87,4 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Windows Daily Runner](windows-daily-runner.md) | Self-hosted MSVC/MSYS2 proof workflow and prerequisites |
 | [CI Qualification Capture](ci-qualification-capture.md) | Binary-bound qualification evidence and artifacts |
 | [Release Notes](release-notes-v0.3.2.md) | `v0.3.2` release summary ([v0.3.0 archive](release-notes-v0.3.0.md)) |
-| [Release Tooling](../tools/release/README.md) | Automated release cuts, signing, SBOMs, and publication gate verification |
+| Release Tooling (`tools/release/README.md`) | Automated release cuts, signing, SBOMs, and publication gate verification |
