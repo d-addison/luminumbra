@@ -972,6 +972,10 @@ target_include_directories(rendering_defaults_test PRIVATE ../src)
 target_link_libraries(rendering_defaults_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
+add_executable(look_model_test rendering/look_model_test.cpp)
+target_link_libraries(look_model_test PRIVATE gtest_main luminumbra_look_model)
+luminumbra_configure_first_party_target(look_model_test)
+
 # GL-free tiered raster reflection and probe fallback model.
 add_executable(raster_reflections_test
     rendering/raster_reflections_test.cpp
@@ -3686,6 +3690,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     storm_reload_evidence_test
     tree_lod_test
     rendering_defaults_test
+    look_model_test
     lighting_capabilities_test
     raster_reflections_test
     motion_history_test
