@@ -3460,8 +3460,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME InstalledSdkRuntime COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --hosts --prepared)
     set_tests_properties(InstalledSdkRuntime PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED SdkRuntimePackage)
+    add_test(NAME InstalledSdkSurface COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --surface)
+    set_tests_properties(InstalledSdkSurface PROPERTIES TIMEOUT 300)
     add_library(installed_sdk_hosts_compile OBJECT EXCLUDE_FROM_ALL
-        sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp)
+        sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp sdk/runtime_hosts/surface.cpp)
     target_link_libraries(installed_sdk_hosts_compile PRIVATE
         Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
     luminumbra_configure_first_party_target(installed_sdk_hosts_compile)

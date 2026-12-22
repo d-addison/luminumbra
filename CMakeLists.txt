@@ -248,7 +248,8 @@ endfunction()
 
 # SDK targets are independent of the composed hosts and their dependencies.
 add_subdirectory(tools/sdk)
-foreach(_service IN ITEMS luminumbra_runtime luminumbra_simulation_clock luminumbra_commands)
+foreach(_service IN ITEMS luminumbra_runtime luminumbra_simulation_clock luminumbra_commands
+                          luminumbra_fields)
   luminumbra_configure_first_party_target(${_service})
   luminumbra_pin_fp_determinism(${_service})
 endforeach()
