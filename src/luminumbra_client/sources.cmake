@@ -302,7 +302,8 @@ if(NOT TARGET luminumbra_hybrid_lighting)
     add_library(luminumbra_hybrid_lighting OBJECT
         ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp
         ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/AccelerationStructure.cpp
-        ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtShadows.cpp)
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtShadows.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtReflections.cpp)
     target_include_directories(luminumbra_hybrid_lighting PUBLIC
         ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/.. ${CMAKE_SOURCE_DIR}/include)
     target_link_libraries(luminumbra_hybrid_lighting PUBLIC glm::glm entt)

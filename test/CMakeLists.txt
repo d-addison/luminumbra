@@ -978,11 +978,16 @@ target_link_libraries(look_model_test PRIVATE gtest_main luminumbra_look_model)
 luminumbra_configure_first_party_target(look_model_test)
 
 # GL-free tiered raster reflection and probe fallback model.
-add_executable(raster_reflections_test
-    rendering/raster_reflections_test.cpp
+add_library(raster_reflections_test_support STATIC
     ../src/luminumbra_client/rendering/RasterReflections.cpp)
+target_include_directories(raster_reflections_test_support PRIVATE ../src)
+target_link_libraries(raster_reflections_test_support PRIVATE glm::glm)
+luminumbra_configure_first_party_target(raster_reflections_test_support)
+
+add_executable(raster_reflections_test rendering/raster_reflections_test.cpp)
 target_include_directories(raster_reflections_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(raster_reflections_test PRIVATE gtest_main glm::glm)
+target_link_libraries(raster_reflections_test PRIVATE
+    gtest_main glm::glm raster_reflections_test_support)
 luminumbra_configure_first_party_target(raster_reflections_test)
 
 # Render-owned history and reconstruction contracts need no client or graphics device.
@@ -1041,6 +1046,13 @@ add_executable(hybrid_rt_shadows_test rendering/hybrid_rt_shadows_test.cpp)
 target_link_libraries(hybrid_rt_shadows_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(hybrid_rt_shadows_test)
 luminumbra_pin_fp_determinism(hybrid_rt_shadows_test)
+
+add_executable(hybrid_rt_reflections_test rendering/hybrid_rt_reflections_test.cpp)
+target_include_directories(hybrid_rt_reflections_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(hybrid_rt_reflections_test PRIVATE
+    gtest_main glm::glm raster_reflections_test_support luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(hybrid_rt_reflections_test)
+luminumbra_pin_fp_determinism(hybrid_rt_reflections_test)
 
 add_executable(sky_band_metrics_test rendering/sky_band_metrics_test.cpp)
 target_include_directories(sky_band_metrics_test PRIVATE ../src)
@@ -3703,6 +3715,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     rhi_acceleration_structure_test
     hybrid_rt_shadows_test
     raster_reflections_test
+    hybrid_rt_reflections_test
     motion_history_test
     render_history_ownership_test
     sky_deck_metrics_test
