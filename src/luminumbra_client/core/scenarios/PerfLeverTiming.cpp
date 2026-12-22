@@ -11,6 +11,7 @@
 #include "rendering/UploadBudget.h"
 
 #include <fstream>
+#include <utility>
 
 namespace Luminumbra::Client::ScenarioHarness {
 
@@ -21,6 +22,10 @@ void ScenarioRunnerImpl::runPerfLeverTiming() {
         const auto& metadata = gameSession->GetMetadata();
         if (!world || metadata.worldType != "flat_lands" || world->get_seed() != 424242)
             throw std::runtime_error("unexpected perf lever world");
+        if (!g_app.hardwareInfo)
+            throw std::runtime_error("missing GL adapter for perf lever timing");
+        auto report = PerfLeverTimingHeader(g_app.hardwareInfo->inputs);
+        LUMINUMBRA_CORE_INFO("Perf lever timing gl_renderer={}", report.at("gl_renderer").dump());
         const auto tick = gameSession->GetSimulationTickCount();
         const auto eye = glm::vec3(metadata.spawnPoint) + glm::vec3(0, 3, 0);
         constexpr float pitch = -10;
@@ -69,12 +74,11 @@ void ScenarioRunnerImpl::runPerfLeverTiming() {
         auto path = nlohmann::json::array();
         for (const auto pose : kPerfLeverPath)
             path.push_back({pose.yaw, pitch, pose.solar_time});
-        nlohmann::json report{{"schema", "luminumbra.perf_lever_timing.v1"},
-                              {"preset", metadata.worldType},
-                              {"seed", world->get_seed()},
-                              {"tick", tick},
-                              {"eye", {eye.x, eye.y, eye.z}},
-                              {"path", path}};
+        report["preset"] = metadata.worldType;
+        report["seed"] = world->get_seed();
+        report["tick"] = tick;
+        report["eye"] = {eye.x, eye.y, eye.z};
+        report["path"] = std::move(path);
         report["rounds"] = MeasurePerfLevers<GlBenchmarkTimestamps>([&](PerfLeverPose pose) {
             draw(pose);
             if (!renderPipeline.render_uploads_settled() ||

@@ -86,15 +86,59 @@ The RC validator enforces three invariants:
    `severity` (`P0`, `P1`, `P2`, or `P3`), and `state` (`open` or `closed`).
    Any open `P0` or `P1` blocker refuses the cut. Open `P2` and `P3` items do
    not block.
-3. **Required green gate receipts:** All six qualification gates must be present
-   with status `"passed"` (or `"pass"`) and non-empty `evidence`, matching the
-   candidate `commit` when supplied:
+3. **Required green gate receipts:** Supply the full candidate `commit` and all
+   seven receipts with status `"passed"` (or `"pass"`). The first six carry
+   non-empty evidence references. The last carries the actual comparison inputs.
    - `required-ci-strict-promotion`
    - `final-revision-native-manual`
    - `ucrt64-120-second-guard`
    - `server-load-qualification`
    - `paired-performance-gates`
    - `owner-native-windows-smoke`
+   - `cross-platform-determinism`
+
+### Server determinism evidence
+
+The [compatibility charter](v1-compatibility-charter.md) defines the numeric
+rules. For each `1.x` candidate or final release, the Release records workflow
+captures the qualified main commit on Windows MSVC, Windows MSYS2 UCRT64, Linux GCC
+and Linux Clang. The server's compiled Git prefix and regional revision must
+match. Each capture runs one worker with throttling disabled, using the
+default preset and two 90-tick scenarios from `tools/release/v1_determinism.json`.
+
+- The historical all-off configuration uses the revision-6 preset, seed
+  `424242` and surface/collision radii 4/2. Both static smoke and replay must
+  reach the existing Release golden `045f7c2f0645bcce`.
+- Shipping settings use seed `1337` and radii 1/1. Compare moving smoke with
+  its own repeat and with moving smoke on every other toolchain. The recorded
+  workload uses a different anchor, so compare its replay separately.
+
+Playback must verify the boot state and all three checkpoints at ticks 30,
+60 and 90. The bundle includes the effective rules revision from the boot
+descriptor, start and end hashes, SHA-256 of the complete recording including
+checkpoint sub-hashes, and both smoke hashes. Shipping captures also verify
+the regional schedule checksum and compare all 90 tick digests across builds.
+The two smoke runs must agree on all simulation sub-hashes.
+The gate compares their canonical JSON digest
+across builds, excluding the render mesh. The executable SHA-256 identifies
+each build separately. A duplicate binary cannot fill two toolchain slots.
+
+For an offline check, run the capture command once in each qualified checkout
+using its Release server and the corresponding toolchain name. Then collect
+the four JSON files and compare them against the same full lowercase Git SHA.
+
+```sh
+python3 -I -B tools/release/cross_platform_determinism.py capture \
+  --server "$SERVER" --commit "$CANDIDATE" --toolchain "$LANE" --output "$LANE.json"
+python3 -I -B tools/release/cross_platform_determinism.py compare --commit "$CANDIDATE" \
+  linux-gcc.json linux-clang.json windows-msvc.json windows-ucrt64.json > equality.json
+```
+
+Append the resulting receipt object to `gate_receipts` in the RC input.
+The workflow passes it to `release_records.py assemble --determinism`
+and attests the complete record. Both the milestone check and the publication
+validator recompute equality from the embedded bundles. A success string,
+URL, missing toolchain, stale commit or changed revision fails the check.
 
 ## Deterministic release-notes generation
 

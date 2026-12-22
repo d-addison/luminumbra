@@ -12,6 +12,9 @@ from pathlib import Path
 from statistics import fmean, median
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gl_renderer import require_gl_renderer
+
 
 PASSES = {
     "static_prop_spatial": "gbuffer",
@@ -113,9 +116,11 @@ def mean_ms(frames, name, clock):
     return fmean(values)
 
 
-def summarize(report):
+def summarize(report, *, allow_software_renderer=False):
+    renderer = require_gl_renderer(report, allow_software_renderer=allow_software_renderer)
     pairs = paired_runs(report)
     result = {"schema": "luminumbra.perf_lever_deltas.v1", "rounds": len(pairs),
+              "gl_renderer": renderer,
               "method": "off minus on, median and range of paired path means (ms/frame)",
               "levers": {}, "refused": {}, "regressions": {}}
     for lever, name in PASSES.items():
@@ -180,7 +185,8 @@ def distribution(values):
         f"p{p}": ordered[math.ceil(len(values)*p/100)-1] for p in (50, 95, 99)}}
 
 
-def ladder_run(report, off, ticks):
+def ladder_run(report, off, ticks, *, allow_software_renderer=False):
+    renderer = require_gl_renderer(report, allow_software_renderer=allow_software_renderer)
     require(report["schema"] == "luminumbra.render_benchmark.v3" and report["frames"] == ticks
             and report["warmup_frames"] == 400, "expected full v3 flight with 400 warmup frames")
     work = report["workload"]
@@ -188,8 +194,9 @@ def ladder_run(report, off, ticks):
             "wrong traversal")
     require((report["width"], report["height"], report["profile"]["name"]) ==
             (3840, 1600, "quality"), "unexpected size or profile")
-    identity = [report[k] for k in ("gl_renderer", "width", "height", "profile", "settings",
-                                    "ssao_quality", "cloud_quality")] + [work["camera_samples"]]
+    identity = {k: report[k] for k in ("width", "height", "profile", "settings",
+                                       "ssao_quality", "cloud_quality")}
+    identity.update(gl_renderer=renderer, camera_samples=work["camera_samples"])
     expected = {"cli:--far-ladder-diagnostics": "true"}
     if off:
         expected["env:LUMIN_PERF_LEVERS_OFF"] = off
@@ -260,14 +267,15 @@ def ladder_run(report, off, ticks):
     return identity, stats, clocks, signatures
 
 
-def ladder_summary(reports, ticks=1800):
+def ladder_summary(reports, ticks=1800, *, allow_software_renderer=False):
     order = ladder_order()
     runs, data = [], {}
     identity = None
     for i, report in enumerate(reports):
         require(i < len(order), "extra arm")
         off = order[i]
-        current, stats, clocks, signatures = ladder_run(report, off, ticks)
+        current, stats, clocks, signatures = ladder_run(
+            report, off, ticks, allow_software_renderer=allow_software_renderer)
         require(identity is None or identity == current, "different host, settings or camera path")
         identity = current
         runs.append(stats)
@@ -285,7 +293,8 @@ def ladder_summary(reports, ticks=1800):
                        for (a, b), indices in zip(paired, matches)]
             entry[key] = dict(delta=median(deltas), halves=deltas, matched=matched)
         levers[name] = entry
-    return dict(schema="luminumbra.ladder_lever_deltas.v1", runs=runs, levers=levers,
+    return dict(schema="luminumbra.ladder_lever_deltas.v1", gl_renderer=identity["gl_renderer"],
+                runs=runs, levers=levers,
                 method="off minus on, paired half means in ms/frame", refused={})
 
 
@@ -298,6 +307,8 @@ def read_reports(directory):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, nargs="?")
+    parser.add_argument("--allow-software-renderer", action="store_true",
+                        help="allow software and Mesa D3D12 renderers for structural fixtures only")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ladder", action="store_true", help="directory of mirrored v3 arms")
     mode.add_argument("--ladder-order", action="store_true", help="print the ordered off lists")
@@ -309,15 +320,17 @@ def main(argv=None):
         parser.error("expected a report or ladder directory")
     try:
         if args.ladder:
-            result = ladder_summary(read_reports(args.report))
+            result = ladder_summary(read_reports(args.report),
+                                    allow_software_renderer=args.allow_software_renderer)
         else:
             with args.report.open(encoding="utf-8") as source:
-                result = summarize(json.load(source, object_pairs_hook=unique_object))
+                result = summarize(json.load(source, object_pairs_hook=unique_object),
+                                   allow_software_renderer=args.allow_software_renderer)
     except (ValueError, OSError, RecursionError, KeyError, TypeError) as error:
         print(f"Invalid timing report: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, allow_nan=False))
-    return int(bool(result["refused"] or result["regressions"]))
+    return int(bool(result["refused"] or result.get("regressions")))
 
 
 if __name__ == "__main__":

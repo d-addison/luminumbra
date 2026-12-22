@@ -21,6 +21,7 @@ below obeys the rules in this charter.
 | C++ SDK and engine internals | `experimental` / `internal` | No binary ABI stability; rebuild against matching SDK | Minor or any release per tier |
 | Network protocol | `stable` | Same-minor negotiation (`1.X` ↔ `1.X` only) | Minor version boundary for wire changes |
 | Release platforms | `stable` | Signed Windows x64 and Linux x64 binaries | `2.0.0` only (with deprecation window) |
+| Simulation determinism | `stable` | Exact replay and world hashes across qualified x64 builds | Changes require new pins and compatibility review |
 | CLI flags, config keys, exit codes, structured outputs | `stable` | Additive-only evolution within `1.x` | `2.0.0` only |
 
 ## Stability tiers
@@ -68,7 +69,7 @@ Luminumbra makes a clean save-format break at `v1.0.0`:
 
 Pre-1.0 identity constants such as `kContainerVersion` (`2`),
 `kIndexedMetadataVersion` (`3`), `kTerrainGenerationRevision` (`1`), and
-`kAuthorityRulesRevision` (`24`) are documented in
+`kAuthorityRulesRevision` (`25`) are documented in
 [engine-guide.md](engine-guide.md) and establish the baseline frozen or
 cleanly advanced at `v1.0.0`.
 
@@ -248,6 +249,54 @@ Stop the applications first and check for manually placed files or overrides
 inside the directory. Back those up separately. Removing personal data requires
 a separate, explicit user action. The shader cache can be cleared independently
 while the client is closed and will be rebuilt as needed.
+
+## Cross-platform determinism
+
+For the same seed, resolved content, effective configuration, boot workload
+and ordered inputs, Release builds must agree exactly on authoritative replay
+checkpoints and world hashes. The four required x64 toolchains are Windows
+MSVC, Windows MSYS2 UCRT64, Linux GCC and Linux Clang. A single differing
+hash blocks the cut. There is no floating-point tolerance, majority vote or
+per-platform baseline. This guarantee excludes render output, timings,
+asynchronous streaming arrival order and arbitrary intermediate floats.
+
+`tools/release/v1_determinism.json` freezes the following 1.0 identities.
+
+| Identity | Pin |
+| --- | --- |
+| Active regions enabled | `kAuthorityRulesRevision = 25` |
+| Active regions disabled | `kNonRegionalAuthorityRulesRevision = 20` |
+| World hash revision | `1`, corresponding to `luminumbra.persistence.world_hash.v1` and `fnv1a_64_stable_json` |
+| Complete ordinary replay with boot descriptor | `LREC1` version `5` |
+
+The world hash is a 16-digit lowercase hexadecimal checksum. Its canonical
+input preserves chunk order, the water cursor when present, and the ordered
+wind, weather, aether, scents, ecology and plants slots, followed by any
+registered authority contributors. The hash revision identifies this contract
+separately from the authority rules negotiated at admission. A change to
+either requires explicit compatibility review and renewed qualification.
+See the [simulation identity contract](development/system-config-identity.md).
+
+### Floating-point and SIMD rules
+
+The engine's `luminumbra_pin_fp_determinism` sets `-ffp-contract=off` for
+GCC and Clang, including UCRT64 GCC, and `/fp:precise` for MSVC. These flags
+also reach consumers of inline simulation arithmetic through the libraries.
+Implicit fusion can change a binary32 rounding decision and the resulting
+authoritative state. The simulation targets keep fast math disabled.
+
+Vendored FastNoise2 uses a separate numeric policy. Terrain and ambient
+noise cap x86 FastSIMD dispatch at AVX2 to prevent AVX-512 selection on
+newer machines. The AVX2 path fixes the Simplex skew and unskew operation
+order and explicitly fuses fractal octave accumulation. The generator uses
+`-mavx2 -mfma -fno-associative-math` over the vendor fast-math defaults or
+`/arch:AVX2 /fp:precise` on MSVC. The separate `PreciseAVX.cpp` uses vector
+division and square root for reciprocal and inverse square root, with
+`-mavx2 -fno-fast-math -ffp-contract=off -fno-lto` or
+`/arch:AVX2 /fp:precise /GL-`. Lower SIMD fallbacks do not qualify the
+AVX2 terrain bit goldens. See the [terrain investigation](msvc-terrain-determinism.md)
+for historical compiler differences and the
+[release-candidate process](v1-release-candidate-process.md) for the equality gate.
 
 ## Deprecation windows
 

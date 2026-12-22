@@ -325,6 +325,19 @@ class PathGateTests(unittest.TestCase):
         self.assertIn('add_test(NAME FrameDefectDetectors', test_cmake)
         self.assertIn('${CMAKE_SOURCE_DIR}/' + suite, test_cmake)
 
+    def test_release_determinism_contract_is_scheduled_once(self):
+        suite = "tools/release/test_cross_platform_determinism.py"
+        script = "tools/release/cross_platform_determinism.py"
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        self.assertIn(script, gate.CI_ENTRYPOINTS)
+        for source in (suite, script, "tools/release/v1_determinism.json",
+                       "tools/gates/validate-determinism-matrix.ps1"):
+            with self.subTest(source=source):
+                self.assertTrue(gate.needs_python(source))
+        cmake = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertEqual(cmake.count("NAME CrossPlatformDeterminismContract\n"), 1)
+        self.assertIn("${CMAKE_CURRENT_SOURCE_DIR}/release/test_cross_platform_determinism.py", cmake)
+
     def test_every_tracked_python_test_file_has_a_runner(self):
         # A test_*.py that no runner names never runs, so it passes silently forever.
         # Each file must be a python-tests command, a CMake or workflow reference, or
