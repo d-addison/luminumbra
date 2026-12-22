@@ -270,7 +270,8 @@ private:
                                       entt::registry& registry,
                                       const Camera& camera,
                                       const glm::vec4 (&frustum_planes)[6],
-                                      GBufferDrawStats& stats);
+                                      GBufferDrawStats& stats,
+                                      RenderResourceRegistry* history = nullptr);
 
     FarWorldPassUniforms m_geometry_far_uniforms, m_static_far_uniforms, m_skinned_far_uniforms;
     FarWorldPassUniforms m_geometry_ladder_uniforms, m_static_ladder_uniforms,

@@ -29,6 +29,15 @@ def encode(kit, source, output, processor):
         for name in sorted(manifest["glbs"]):
             original, encoded = source / name, stage / name
             encoded.parent.mkdir(parents=True, exist_ok=True)
+            # The sidecar binds the exact fragment mesh, including rest transforms.
+            sidecar = name.removesuffix(".glb") + ".fracture.json"
+            if sidecar in manifest.get("fracture_sidecars", {}):
+                data = (source / sidecar).read_bytes()
+                parts.asset_kit.check_fracture_bytes(
+                    sidecar, data, manifest["fracture_sidecars"][sidecar], file_digest(original))
+                shutil.copyfile(original, encoded)
+                (stage / sidecar).write_bytes(data)
+                continue
             profile = "morph" if name in kit.morphs else "kit"
             subprocess.run([processor, original, encoded, "--encode-kit"], check=True)
             report, status = report_for_path(encoded, profile=profile, processor=processor)

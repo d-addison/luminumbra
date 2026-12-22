@@ -63,6 +63,14 @@
         "items": {"$ref": "#/$defs/id"}
       }
     },
+    "fracture_sidecars": {
+      "type": "object",
+      "propertyNames": {
+        "maxLength": 255,
+        "pattern": "^(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\\.fracture\\.json$"
+      },
+      "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    },
     "glbs": {
       "type": "object",
       "minProperties": 1,

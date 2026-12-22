@@ -355,7 +355,8 @@ void main() { color = vec4(tint, texelFetch(source, ivec2(0), 0).r); })";
         const auto write = [&](Rhi::ProgramHandle program) {
             Rhi::set_uniform(program, "skin", skin ? 1 : 0);
         };
-        Rhi::SceneDraw draw{registry,
+        Rhi::SceneDraw draw{skin ? HistoryClass::Skinned : HistoryClass::Rigid,
+                            registry,
                             shader.handle(),
                             mesh->geometry(),
                             {target, {width, height}},
@@ -410,7 +411,8 @@ void main() { color = vec4(tint, texelFetch(source, ivec2(0), 0).r); })";
     EXPECT_FALSE(glIsEnabled(GL_BLEND));
     capture.finish(draws, 0, "mesh/fbo/greater/no-cull/no-blend/vao0/unit0", glGetError());
     const std::array parameters{Rhi::Parameter{"skin", 0}};
-    Rhi::SceneDraw probe{registry,
+    Rhi::SceneDraw probe{HistoryClass::Rigid,
+                         registry,
                          shader.handle(),
                          meshes.front()->geometry(),
                          {target, {width, height}},

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../DrawHistory.h"
 #include "../GBuffer.h"
 
 #include <array>
@@ -43,6 +44,8 @@ inline constexpr std::uint32_t kDecalReceiverTableSize = 256;
 // and the one-per-frame copy of the normal attachment, and it brackets the frame state.
 class DecalBoxDraw {
 public:
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
     DecalBoxDraw();
     ~DecalBoxDraw();
     DecalBoxDraw(const DecalBoxDraw&) = delete;

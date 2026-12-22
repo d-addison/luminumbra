@@ -4,6 +4,7 @@
 #include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/authoring/StaticPropLod.h"
 #include "luminumbra_common/core/JsonCompare.h"
+#include "luminumbra_common/destruction/FractureSet.h"
 
 #include <algorithm>
 #include <cmath>
@@ -691,6 +692,37 @@ std::vector<KitLibrarySlot> LibrarySlots(std::span<const std::uint8_t> bytes) {
     return result;
 }
 
+void LoadFractures(WorldContentKit& kit,
+                   const Json& pins,
+                   const KitGlbs* members,
+                   std::size_t count) {
+    Require(pins.is_object() && pins.size() == count, "fracture sidecar inventory mismatch");
+    for (auto& [id, part] : kit.parts) {
+        if (!part.prop || part.prop->fractureGlb.empty())
+            continue;
+        const auto& glb = part.prop->fractureGlb;
+        const auto name = glb.substr(0, glb.size() - 4) + ".fracture.json";
+        Require(name.size() <= 255 && pins.contains(name) && pins.at(name).is_string(),
+                "fracture sidecar pin missing " + name);
+        const auto& pin = pins.at(name).get_ref<const std::string&>();
+        Require(pin.size() == 64 && pin.find_first_not_of("0123456789abcdef") == std::string::npos,
+                "invalid fracture sidecar pin " + name);
+        kit.fractureSidecarDigests.emplace(name, pin);
+        if (!members)
+            continue;
+        const auto found = members->find(name);
+        Require(found != members->end() && !found->second.empty() &&
+                    found->second.size() <= Destruction::kMaxSidecarBytes &&
+                    Sha256(found->second) == pin,
+                "fracture sidecar digest mismatch " + name);
+        const auto bytes = found->second;
+        auto loaded = Destruction::load_fracture_set(
+            {reinterpret_cast<const char*>(bytes.data()), bytes.size()}, members->at(glb));
+        Require(loaded.ok(), "invalid fracture set " + id);
+        part.prop->fractureSet = std::move(loaded.set);
+    }
+}
+
 void LoadParts(WorldContentKit& kit,
                const Json& manifest,
                const KitGlbs* glbs,
@@ -702,7 +734,7 @@ void LoadParts(WorldContentKit& kit,
         FieldsOptional(
             manifest,
             {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"},
-            {"bundle", "species_variants", "tree_species"});
+            {"bundle", "species_variants", "fracture_sidecars", "tree_species"});
     else
         Fields(manifest,
                {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"});
@@ -724,7 +756,9 @@ void LoadParts(WorldContentKit& kit,
     }
 
     const auto& files = manifest.at("glbs");
-    Require(files.is_object() && !files.empty() && (!glbs || files.size() == glbs->size()),
+    const auto sidecars = manifest.value("fracture_sidecars", Json::object());
+    Require(files.is_object() && !files.empty() &&
+                (!glbs || files.size() + sidecars.size() == glbs->size()),
             "GLB inventory mismatch");
     Names fileNames;
     for (const auto& [name, digest] : files.items()) {
@@ -829,6 +863,7 @@ void LoadParts(WorldContentKit& kit,
     for (const auto& name : fractureFiles)
         Require(!lodFiles.contains(name), "fracture GLB is also a LOD " + name);
     Require(usedFiles.size() == files.size(), "unused GLB");
+    LoadFractures(kit, sidecars, glbs, fractureFiles.size());
     if (v2 && glbs)
         CheckDetails(parts, kit, *glbs);
     LoadSpecies(kit, manifest);
@@ -988,6 +1023,11 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
         for (const auto& [name, digest] : bundle.glbDigests) {
             const auto [it, inserted] = merged.glbDigests.emplace(name, digest);
             Require(inserted || it->second == digest, "bundle GLB digest conflict " + name);
+        }
+        for (const auto& [name, digest] : bundle.fractureSidecarDigests) {
+            const auto [it, inserted] = merged.fractureSidecarDigests.emplace(name, digest);
+            Require(inserted || it->second == digest,
+                    "bundle fracture sidecar digest conflict " + name);
         }
         merged.speciesVariants.insert(bundle.speciesVariants.begin(), bundle.speciesVariants.end());
         merged.treeSpecies.insert(bundle.treeSpecies.begin(), bundle.treeSpecies.end());

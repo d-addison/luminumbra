@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DrawHistory.h"
 #include "luminumbra_common/world/FarHorizon.h"
 #include "luminumbra_common/world/FarWantedSet.h"
 
@@ -99,6 +100,15 @@ void AdvanceSelectedFarWorld(const FarWorldSelection& selection,
 // receives or retains a borrowed resource pointer. Origin subtraction happens
 // in double before narrowing.
 struct FarWorldDrawCommand {
+    // The combined tile keeps water at the tail of its index buffer. Classify
+    // each surface even when one indirect command submits both ranges.
+    HistoryClass history_class(std::uint32_t index_offset) const {
+        const auto count = static_cast<std::uint64_t>(index_count);
+        return index_offset < count && count - index_offset <= diagnostic_water_indices
+                   ? HistoryClass::Water
+                   : HistoryClass::Rigid;
+    }
+
     World::FarBuildIdentity diagnostic_identity{};
     std::array<std::int64_t, 2> diagnostic_span{};
     std::uint64_t diagnostic_water_indices = 0;

@@ -144,7 +144,8 @@ DecalDraw::prepare(const RenderContext& ctx,
                           {"gDepth", depth, ViewDimension::Image2D, !depth, 2},
                           {"u_scentField", field, ViewDimension::Image2D, false, 1}}};
     const Extent extent{ctx.internal_w(), ctx.internal_h()};
-    SceneDraw draw{registry,
+    SceneDraw draw{history_class,
+                   registry,
                    program,
                    storage_->triangle.handle(),
                    {target, extent, SceneDestination::InheritedStage},

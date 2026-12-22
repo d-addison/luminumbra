@@ -395,6 +395,7 @@ class KitLods(unittest.TestCase):
         doc = json.loads((parts.ROOT / "test/fixtures/world_content/prop_kit.json").read_bytes())
         part = doc["parts"][0]
         del part["prop"]["fracture"]
+        del doc["fracture_sidecars"]
         part["id"] = "panel"
         part["prop"]["material_slots"] = {"part": "steel", "glass_panel": "glass"}
         part["lods"] = [{"level": 0, "glb": "panel.glb"}]

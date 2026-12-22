@@ -29,11 +29,11 @@
 #include <span>
 #include <vector>
 
-#include <entt/entt.hpp>
+#include <entt/entity/fwd.hpp>
 
-#include "components/DestructionComponents.h"
-#include "destruction/DebrisContacts.h"
-#include "destruction/FractureSet.h"
+#include "../components/DestructionComponents.h"
+#include "../destruction/DebrisContacts.h"
+#include "../destruction/FractureSet.h"
 
 namespace Luminumbra::Systems {
 
@@ -116,6 +116,10 @@ public:
     // digest again replaces nothing and returns the same value.
     std::uint64_t register_fracture(std::shared_ptr<const Destruction::FractureSet> set);
     const Destruction::FractureSet* find_fracture(std::uint64_t digest) const;
+
+    const Destruction::FractureLibrary& fracture_library() const;
+    // Discard transient bodies, impacts and queued damage when replacing a world.
+    void reset_world();
 
     void set_carve_hook(CarveHook hook);
     // Replace the height source (empty restores flat ground). Call again after

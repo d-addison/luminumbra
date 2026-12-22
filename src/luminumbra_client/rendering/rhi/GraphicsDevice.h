@@ -1,11 +1,13 @@
 #pragma once
 
+#include "../DrawHistory.h"
 #include "../RenderResourceHandles.h"
 #include "RhiBackend.h"
 
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 
 namespace Luminumbra::Rendering {
@@ -50,19 +52,27 @@ struct Extent {
 // A window is always explicit. An empty or retired offscreen target must
 // never redirect a rejected operation to the window.
 struct Presentation {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
     bool window;
 };
 struct ClearColor {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
     bool set_viewport;
     Extent restore_viewport{};
     unsigned exit_binding = 0;
 };
 struct Resolve {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
     TextureHandle output;
     TargetHandle copy_to;
     Extent copy_extent;
 };
 struct Deferred {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
     bool depth_enabled;
     TargetHandle copy_depth_from{};
     TextureHandle second_color{};
@@ -70,12 +80,18 @@ struct Deferred {
     TextureHandle retained_array{};
 };
 struct Dome {
+    static constexpr HistoryClass history_class = HistoryClass::Sky;
+
     bool cull_enabled;
     bool inherited_target;
     bool reduced;
 };
-struct Composite {};
+struct Composite {
+    static constexpr HistoryClass history_class = HistoryClass::Sky;
+};
 struct Overlay {
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
     // When present, first copy the destination color for sampling.
     TextureHandle snapshot{};
     TextureHandle retained_position{};
@@ -118,11 +134,24 @@ struct Draw {
     std::span<const SampledTexture> textures;
     std::span<const Parameter> parameters{};
     ParameterWriter write{};
+
+    HistoryClass history_class() const {
+        return std::visit(
+            []<class State>(const State&) {
+                if constexpr (std::is_same_v<State, Blend>)
+                    return HistoryClass::Transparent;
+                else
+                    return State::history_class;
+            },
+            state);
+    }
 };
 
 // Indexed, premultiplied UI in an active layer or the explicit window.
 // The UI pass selects its program and sets loose parameters before submission.
 struct UiDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
     const RenderResourceRegistry& resources;
     ProgramHandle program;
     GeometryHandle geometry;

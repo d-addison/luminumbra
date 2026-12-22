@@ -146,8 +146,19 @@ void RenderResourceRegistry::forget_buffer_allocation(u32 gl_id) {
     }
 }
 
+HistoryStorage RenderResourceRegistry::history_storage() const {
+    HistoryStorage result;
+    result.allocations = m_history_allocations;
+    result.palette_bytes = m_palette_bytes;
+    for (const auto& [name, texture] : m_owned_textures) {
+        if (texture.desc.lifetime == ResourceLifetime::History)
+            result.add_target(texture.allocation_bytes);
+    }
+    return result;
+}
+
 std::size_t RenderResourceRegistry::allocated_bytes() const {
-    std::size_t total = 0;
+    std::size_t total = m_palette_bytes;
     for (const auto& [name, texture] : m_owned_textures) {
         total = add_allocation_bytes(total, texture.allocation_bytes);
     }
@@ -165,6 +176,9 @@ std::size_t RenderResourceRegistry::allocated_bytes() const {
 std::vector<RenderResourceRegistry::AllocationRecord>
 RenderResourceRegistry::allocation_ledger() const {
     std::vector<AllocationRecord> result;
+    if (m_palette_buffer)
+        result.push_back(
+            {"palette_history", AllocationKind::Buffer, m_palette_buffer, m_palette_bytes});
     for (const auto& [name, texture] : m_owned_textures) {
         result.push_back({name, AllocationKind::Texture, texture.gl_id, texture.allocation_bytes});
     }
@@ -216,15 +230,24 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
                 return false;
     }
     RenderResourceRegistry replacement;
+    const TargetExtent* motion = nullptr;
     // The temporary registry retires partial allocations on every exit.
     for (const auto& e : extents) {
         const auto key = std::string(e.name);
         if (const auto it = m_owned_textures.find(key); it != m_owned_textures.end()) {
+            if (e.name == "gbuffer_motion" &&
+                it->second.desc.lifetime == ResourceLifetime::History) {
+                motion = &e;
+                replacement.m_borrowed_motion = &it->second;
+                continue;
+            }
             auto desc = it->second.desc;
             desc.width = e.width;
             desc.height = e.height;
             if (!replacement.create_texture(e.name, desc))
                 return false;
+            if (desc.lifetime == ResourceLifetime::History)
+                ++m_history_allocations;
         } else {
             auto desc = m_owned_renderbuffers.at(key).desc;
             desc.width = e.width;
@@ -235,7 +258,8 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
     }
     for (const auto& [name, fbo] : m_owned_fbos) {
         const auto contained = [&](const FboAttachment& attachment) {
-            return replacement.m_owned_textures.contains(attachment.texture_name) ||
+            return (motion && attachment.texture_name == motion->name) ||
+                   replacement.m_owned_textures.contains(attachment.texture_name) ||
                    replacement.m_owned_renderbuffers.contains(attachment.texture_name);
         };
         if (!std::any_of(fbo.desc.attachments.begin(), fbo.desc.attachments.end(), contained))
@@ -243,6 +267,18 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
         if (!std::all_of(fbo.desc.attachments.begin(), fbo.desc.attachments.end(), contained) ||
             !replacement.create_fbo(name, fbo.desc))
             return false;
+    }
+    // Different attachment sizes are legal while staging. Redefine the borrowed
+    // image last, once all other allocations and completeness checks have passed.
+    if (motion) {
+        auto& image = m_owned_textures.at("gbuffer_motion");
+        if (image.desc.width == motion->width && image.desc.height == motion->height) {
+            // A stale G-buffer snapshot must not release the retained attachment.
+            m_imports->retire_aliases(image.handle, image.gl_id);
+            m_table->replace(image.handle, image.gl_id);
+        } else if (!redefine_texture(image, motion->width, motion->height)) {
+            return false;
+        }
     }
     // No allocations or draws during publication. The replacement registry now
     // owns the retired objects and deletes FBOs before their attachments.
