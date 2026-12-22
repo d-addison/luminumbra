@@ -73,6 +73,7 @@ PYTHON_TESTS = (
     "tools/ci/test_replay_workspace.py",
     "test/rendering/test_upload_budget_wiring.py",
     "test/rendering/test_cave_flourish_world_reset_contract.py",
+    "test/rendering/test_foliage_motion_wiring.py",
     "test/rendering/test_gl_name_scan_wiring.py",
     "test/rendering/test_lighting_adr.py",
     "tools/ci/test_ci_paths.py",

@@ -47,6 +47,10 @@ uniform mat4  u_view;
 uniform mat4  u_projection;
 uniform vec3  u_cameraPos;
 uniform float u_time;
+uniform float u_prevTime = 0.0;
+uniform mat4  u_prev_view_proj = mat4(0.0);
+uniform vec2  u_jitter_ndc = vec2(0.0);
+uniform int   u_swayMotionEnabled = 1;
 uniform float u_swayAmplitude; // global sway strength multiplier
 uniform float u_swaySpeed;     // global sway oscillation speed
 uniform float u_fadeStart;     // world distance where foliage begins fading
@@ -59,7 +63,24 @@ out VS_OUT {
     float heightT;    // 0 at the blade root.. 1 at the tip (base-to-tip gradient)
     vec3  worldPos;
     vec3  worldNormal;
+    vec4  currClip;   // unjittered current clip position (for motion vectors)
+    vec4  prevClip;   // unjittered previous clip position (previous-time sway)
 } vs_out;
+
+// Consolidated wind sway displacement at a given wall-clock time. Both current
+// and previous frames apply identical math to the undisplaced position so the
+// emitted motion vector tracks the exact per-frame sway delta under jitter.
+vec3 foliageSway(vec3 base, float bend, float swayScale, float t) {
+    float osc = sin(t * u_swaySpeed + aPhase);
+    vec2 windDisp = aSway * u_swayAmplitude * swayScale * bend * (0.6 + 0.4 * osc);
+    // Wind is a field velocity, not a blade-size multiplier. Bound displacement
+    // by this blade's height so short ground cover cannot stretch into long spikes.
+    float maxBend = max(aSize.y, 0.0) * 0.45;
+    windDisp *= min(1.0, maxBend / max(length(windDisp), 0.0001));
+    base.x += windDisp.x;
+    base.z += windDisp.y;
+    return base;
+}
 
 // Emit a degenerate (off-screen) vertex so an entire blade is culled cheaply.
 void emitCulled(vec3 worldPos) {
@@ -70,6 +91,8 @@ void emitCulled(vec3 worldPos) {
     vs_out.heightT = 0.0;
     vs_out.worldPos = worldPos;
     vs_out.worldNormal = vec3(0.0, 1.0, 0.0);
+    vs_out.currClip = vec4(0.0);
+    vs_out.prevClip = vec4(0.0);
 }
 
 void main() {
@@ -107,20 +130,15 @@ void main() {
 
     // WIND SWAY: displace only the upper part of the card (quadratic in height
     // so the base is pinned). The sway flag scale rides in aColor.a; pebbles /
-    // clutter pack a 0 there so they do not  The oscillation is a cheap
-    // deterministic sine driven by render time + the per-instance phase.
+    // clutter pack a 0 there so they do not sway. Evaluate both current and
+    // previous times from the same undisplaced position for motion vectors.
+    vec3 undisplaced = aPos + local;
     float swayScale = aColor.a;
     float bend = cornerY * cornerY; // 0 at base, 1 at tip
-    float osc = sin(u_time * u_swaySpeed + aPhase);
-    vec2 windDisp = aSway * u_swayAmplitude * swayScale * bend * (0.6 + 0.4 * osc);
-    // Wind is a field velocity, not a blade-size multiplier. Bound displacement
-    // by this blade's height so short ground cover cannot stretch into long spikes.
-    float maxBend = max(aSize.y, 0.0) * 0.45;
-    windDisp *= min(1.0, maxBend / max(length(windDisp), 0.0001));
-    local.x += windDisp.x;
-    local.z += windDisp.y;
-
-    vec3 worldPos = aPos + local;
+    vec3 worldPos = foliageSway(undisplaced, bend, swayScale, u_time);
+    vec3 prevWorldPos = u_swayMotionEnabled != 0
+        ? foliageSway(undisplaced, bend, swayScale, u_prevTime)
+        : worldPos;
 
     // Distance fade against the far-LOD horizon: no foliage past u_fadeEnd. The
     // fade is QUADRATIC in the normalized ring distance so the far half of the
@@ -138,6 +156,10 @@ void main() {
     }
 
     vec4 clip = u_projection * (u_view * vec4(worldPos, 1.0));
+    // Remove subpixel NDC jitter from the current clip position (RH perspective
+    // projection[2].xy += jitter shifts clip.xy/w by -jitter).
+    vs_out.currClip = vec4(clip.xy + u_jitter_ndc * clip.w, clip.zw);
+    vs_out.prevClip = u_prev_view_proj * vec4(prevWorldPos, 1.0);
 
     vs_out.texCoord = vec2(cornerX * 0.5 + 0.5, cornerY);
     vs_out.color = aColor;

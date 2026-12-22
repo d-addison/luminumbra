@@ -970,18 +970,25 @@ target_include_directories(raster_reflections_test PRIVATE ../src ../src/luminum
 target_link_libraries(raster_reflections_test PRIVATE gtest_main glm::glm)
 luminumbra_configure_first_party_target(raster_reflections_test)
 
+# Shared CPU reference and ghosting metrics for GL-free and software-GL motion tests.
+add_library(motion_history_test_support STATIC
+    ../src/luminumbra_client/rendering/MotionFixtures.cpp
+    ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
+target_include_directories(motion_history_test_support PUBLIC ../src)
+target_link_libraries(motion_history_test_support PUBLIC glm::glm)
+luminumbra_configure_first_party_target(motion_history_test_support)
+
 # Render-owned history and reconstruction contracts need no client or graphics device.
 add_executable(motion_history_test
     support/AllocationScope.cpp
     rendering/render_history_test.cpp
     rendering/motion_vectors_test.cpp
     rendering/motion_fixtures_test.cpp
-    ../src/luminumbra_client/rendering/MotionFixtures.cpp
     rendering/ghosting_metrics_test.cpp
-    ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
+    rendering/foliage_sway_test.cpp)
 target_include_directories(motion_history_test PRIVATE ../src)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
+target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json asset_import_test_support motion_history_test_support)
 luminumbra_configure_first_party_target(motion_history_test)
 add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
@@ -989,6 +996,9 @@ add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_motion_thresholds.py")
 add_test(NAME TransparencyMotionPlan COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_transparency_motion_plan.py")
+add_test(NAME FoliageMotionWiring COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_foliage_motion_wiring.py")
+set_tests_properties(FoliageMotionWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
 
 # Render-owned history isolation proof against simulation, replay, and lockstep hashes.
 add_executable(render_history_ownership_test
@@ -1638,6 +1648,8 @@ add_executable(pass_context_test
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.
     rendering/foliage_invalidation_test.cpp
+    # Consolidated foliage sway motion vectors and ghosting threshold verification on software-GL.
+    rendering/foliage_motion_gl_test.cpp
     # Hi-Z depth pyramid: CPU reference unit tests and the GPU-vs-CPU bit-exact check.
     rendering/hiz_pyramid_test.cpp
     rendering/instance_submission_test.cpp
@@ -1659,6 +1671,7 @@ target_include_directories(pass_context_test PRIVATE
 target_link_libraries(pass_context_test PRIVATE
     gtest_main
     luminumbra_client
+    motion_history_test_support
 )
 
 if(WIN32)

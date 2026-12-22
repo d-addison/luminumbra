@@ -188,9 +188,22 @@ nonempty `reason` for review. Keep the initial calibration fixed. The ratchet
 replays the changes and checks the effective values, so an earlier explanation
 cannot authorize a later increase.
 
+## Foliage sway motion
+
+Instanced foliage scatter (`FoliagePass`, `Rhi::FoliageDraw`) consolidates wind
+displacement into `foliageSway()` in `res/shaders/foliage.vert` (mirrored by
+`FoliageSway.h`). Both current and previous positions are evaluated from the
+same undisplaced vertex at `u_time` and `u_prevTime`, subpixel NDC jitter is
+removed from the current clip position, and `res/shaders/foliage.frag` emits
+the jitter-free screen motion vector at location 1 (`gMotionVector`) into the
+shared RG16F `gbuffer_motion` plane without alpha blending. Stationary roots,
+non-swaying clutter and calm blades emit exact zero across the Halton jitter
+cycle; disabling the sway vector (`sway_motion_enabled = false`) breaks both
+the 1/16 pixel reference check and the committed `foliage` ghosting limit.
+
 Build `motion_history_test` and run CTest with the filters `^HistoryStorage[.]`
-and `^(RenderHistory|MotionVectors|MotionFixtures|GhostingMetrics|MotionThresholdRatchet|TransparencyMotionPlan)`.
-Build `pass_context_test` and select `^HistoryStorageGl[.]` under software GL.
+and `^(RenderHistory|MotionVectors|MotionFixtures|GhostingMetrics|FoliageSway|MotionThresholdRatchet|FoliageMotionWiring|TransparencyMotionPlan)`.
+Build `pass_context_test` and select `^(HistoryStorageGl|FoliageMotionGl)[.]` under software GL.
 The ratchet also runs with `python3 -B test/rendering/test_motion_thresholds.py`,
 and the transparency detector runs with
 `python3 -B test/rendering/test_transparency_motion_plan.py`.

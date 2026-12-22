@@ -1275,6 +1275,9 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.season_phase = m_seasonPhase;
     ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
+    ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
+                                   m_frame_prepared.projection,
+                                   m_taau_jitter_ndc);
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
@@ -1282,6 +1285,9 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
     ctx.time_seconds = m_wall_clock_time;
+    ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    ctx.prev_view_proj = m_prev_view_proj;
+    ctx.prev_time = m_prev_time;
     ctx.sun = m_sun;
     ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
@@ -1289,6 +1295,8 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.moon_illumination = m_moonIllumination;
     ctx.cloud_state = m_cloud_state;
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
+    ctx.motion_vectors = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
     return ctx;
 }
 
