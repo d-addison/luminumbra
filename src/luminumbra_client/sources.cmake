@@ -2,6 +2,14 @@
 # Paths are anchored to this file so the list is safe to include from any
 # CMakeLists.txt in the tree.
 
+# The client and standalone tests share the same GL-free implementation.
+if(NOT TARGET luminumbra_look_model)
+    add_library(luminumbra_look_model OBJECT ${CMAKE_CURRENT_LIST_DIR}/rendering/LookModel.cpp)
+    target_include_directories(luminumbra_look_model PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
+    target_link_libraries(luminumbra_look_model PUBLIC nlohmann_json::nlohmann_json)
+    luminumbra_configure_first_party_target(luminumbra_look_model)
+endif()
+
 set(CLIENT_INTERNAL_SOURCES
     # App (pre-main() helpers + frame-loop regions peeled out of main_client.cpp)
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAttribution.cpp
@@ -82,6 +90,7 @@ set(CLIENT_INTERNAL_SOURCES
 
     # Rendering
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusteredLights.cpp
+    $<TARGET_OBJECTS:luminumbra_look_model>
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h

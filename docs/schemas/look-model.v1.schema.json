@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra look model",
+  "description": "Start with the named preset. Apply global overrides, then the matching biome, then the matching scene. Each layer replaces only the fields it supplies, including entire RGB triples.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "look_model_version"],
+  "properties": {
+    "schema": {"const": "luminumbra.look_model.v1"},
+    "look_model_version": {"type": "integer", "const": 1},
+    "preset": {
+      "enum": ["PhotorealDefault", "AtmosphericFilm", "StylisedPainterly"],
+      "default": "PhotorealDefault"
+    },
+    "overrides": {"$ref": "#/$defs/layer"},
+    "biome_overrides": {
+      "description": "Use a biome name or its decimal table ID from 0 through 254.",
+      "type": "object",
+      "propertyNames": {"pattern": "^([a-z][a-z0-9_]{0,63}|0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-4])$"},
+      "additionalProperties": {"$ref": "#/$defs/layer"}
+    },
+    "scene_overrides": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[a-z][a-z0-9_]{0,63}$"},
+      "additionalProperties": {"$ref": "#/$defs/layer"}
+    }
+  },
+  "if": {"properties": {"preset": {"const": "PhotorealDefault"}}},
+  "then": {
+    "properties": {
+      "overrides": {"$ref": "#/$defs/photoreal"},
+      "biome_overrides": {"additionalProperties": {"$ref": "#/$defs/photoreal"}},
+      "scene_overrides": {"additionalProperties": {"$ref": "#/$defs/photoreal"}}
+    }
+  },
+  "$defs": {
+    "rgb": {
+      "description": "Linear RGB multipliers. Unity preserves each input channel.",
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {"type": "number", "minimum": 0, "maximum": 2}
+    },
+    "layer": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "tone_curve": {
+          "description": "Tone curve exponent. Unity preserves the baseline curve.",
+          "type": "number", "minimum": 0.5, "maximum": 2
+        },
+        "contrast": {"type": "number", "minimum": 0, "maximum": 2},
+        "exposure_bias_ev": {
+          "description": "Exposure offset in stops.",
+          "type": "number", "minimum": -8, "maximum": 8
+        },
+        "shadow_tint": {"$ref": "#/$defs/rgb"},
+        "color_ramp_low": {"$ref": "#/$defs/rgb", "description": "Low-luminance end of the ramp."},
+        "color_ramp_high": {"$ref": "#/$defs/rgb", "description": "High-luminance end of the ramp."},
+        "ambient_tint": {"$ref": "#/$defs/rgb"},
+        "ambient_intensity": {"type": "number", "minimum": 0, "maximum": 4},
+        "quantization": {
+          "description": "Color quantization strength. Zero disables quantization.",
+          "type": "number", "minimum": 0, "maximum": 1
+        },
+        "banding": {
+          "description": "Lighting band strength. Zero disables banding.",
+          "type": "number", "minimum": 0, "maximum": 1
+        }
+      }
+    },
+    "photoreal": {
+      "type": "object",
+      "properties": {
+        "quantization": {"const": 0},
+        "banding": {"const": 0}
+      }
+    }
+  }
+}
