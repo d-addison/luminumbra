@@ -292,6 +292,127 @@ ma_uint64 MiniaudioManager::VoiceFrames(AudioEventHandle handle) const {
     return it == m_activeSounds.end() ? 0 : ma_sound_get_time_in_pcm_frames(it->second.get());
 }
 
+// The mixer owns the envelope. The control thread publishes normalized targets
+// and reclaims the graph only after the mixer acknowledges silence.
+struct MiniaudioManager::AmbientBedVoice {
+    struct Envelope {
+        ma_node_base node{};
+        static_assert(std::atomic<float>::is_always_lock_free);
+        static constexpr float kSilent = -1.0f;
+        static constexpr ma_uint32 kFadeFrames = kSampleRate / 4;
+        std::atomic<float> target{};
+        AudioModel::SampleRamp<kFadeFrames> gain;
+        float base = 1.f;
+
+        static void
+        Process(ma_node* node, const float**, ma_uint32*, float** output, ma_uint32* frames) {
+            auto& ramp = *static_cast<Envelope*>(node);
+            ramp.gain.Set(std::max(0.f, ramp.target.load(std::memory_order_relaxed)));
+            auto* samples = output[0];
+            for (ma_uint32 i = 0; i < *frames; ++i, samples += 2) {
+                const float scale = ramp.base * ramp.gain.Next();
+                samples[0] *= scale;
+                samples[1] *= scale;
+            }
+            if (ramp.gain.Silent()) {
+                // A reversal published during this block wins over the acknowledgement.
+                float zero = 0;
+                ramp.target.compare_exchange_strong(zero, kSilent, std::memory_order_relaxed);
+            }
+        }
+    } envelope;
+
+    ma_sound sound{};
+    bool loaded = false;
+    const ma_allocation_callbacks* hooks = nullptr;
+    bool releasing = false;
+    float queuedGain = 0;
+
+    ~AmbientBedVoice() {
+        if (hooks)
+            ma_node_uninit(&envelope.node, hooks);
+        if (loaded)
+            ma_sound_uninit(&sound);
+    }
+};
+
+std::unique_ptr<MiniaudioManager::AmbientBedVoice>
+MiniaudioManager::StartAmbientBed(const AudioEventID& event, float gain) {
+    const auto* def = GetEventDefinition(event);
+    if (!def || def->files.empty())
+        return {};
+
+    auto voice = std::make_unique<AmbientBedVoice>();
+    const auto path = m_rootPath + def->files.front();
+    constexpr ma_uint32 flags = MA_SOUND_FLAG_DECODE | MA_SOUND_FLAG_NO_PITCH |
+                                MA_SOUND_FLAG_NO_SPATIALIZATION |
+                                MA_SOUND_FLAG_NO_DEFAULT_ATTACHMENT;
+    if (InitSoundFromFile(m_engine.get(), path.c_str(), flags, nullptr, nullptr, &voice->sound) !=
+        MA_SUCCESS)
+        return {};
+    voice->loaded = true;
+    if (!InitStereoNode(m_engine.get(), voice->envelope))
+        return {};
+    voice->hooks = &m_engine->allocationCallbacks;
+    voice->envelope.target.store(gain, std::memory_order_relaxed);
+    ma_sound_set_looping(&voice->sound, MA_TRUE);
+    voice->envelope.base = def->volume * m_currentEnvironment.ambient_volume;
+    auto* bus = GroupFor(BusId::Ambient);
+    ma_node* downstream = bus ? static_cast<ma_node*>(bus) : ma_engine_get_endpoint(m_engine.get());
+    if (ma_node_attach_output_bus(&voice->sound, 0, &voice->envelope.node, 0) != MA_SUCCESS ||
+        ma_sound_start(&voice->sound) != MA_SUCCESS ||
+        ma_node_attach_output_bus(&voice->envelope.node, 0, downstream, 0) != MA_SUCCESS)
+        return {};
+    return voice;
+}
+
+void MiniaudioManager::SetAmbientBedTarget(const AudioEventID& event, float gain) {
+    if (!m_engine)
+        return;
+    gain = AudioModel::Clamp01(gain);
+    const auto it = m_ambientBeds.find(event);
+    if (it == m_ambientBeds.end()) {
+        if (gain > 0 && m_ambientBeds.size() < kLogicalLimit) {
+            if (auto voice = StartAmbientBed(event, gain))
+                m_ambientBeds.emplace(event, std::move(voice));
+        }
+        return;
+    }
+    auto& voice = *it->second;
+    if (voice.releasing)
+        voice.queuedGain = gain;
+    else
+        voice.envelope.target.store(gain, std::memory_order_relaxed);
+}
+
+void MiniaudioManager::ReleaseAmbientBed(const AudioEventID& event) {
+    const auto it = m_ambientBeds.find(event);
+    if (it == m_ambientBeds.end())
+        return;
+    auto& voice = *it->second;
+    voice.queuedGain = 0;
+    if (!voice.releasing) {
+        voice.releasing = true;
+        voice.envelope.target.store(0, std::memory_order_relaxed);
+    }
+}
+
+void MiniaudioManager::ReapAmbientBeds() {
+    for (auto it = m_ambientBeds.begin(); it != m_ambientBeds.end();) {
+        auto& voice = it->second;
+        if (voice->envelope.target.load(std::memory_order_relaxed) < 0) {
+            const float queued = voice->queuedGain;
+            voice.reset();
+            if (queued > 0)
+                voice = StartAmbientBed(it->first, queued);
+        }
+        if (voice)
+            ++it;
+        else
+            it = m_ambientBeds.erase(it);
+    }
+}
+
 // miniaudio's delay node scales the delay input and output. It has no
 // separate dry path. Keep the direct signal audible from the first frame,
 // including when the biome asks for zero reflections.
@@ -303,6 +424,8 @@ struct MiniaudioManager::ReverbNode {
     std::array<std::array<float, 2>, kFrames> history{};
     std::size_t cursor = 0;
     std::atomic<float> wet{}, dry{}, feedback{};
+    // A weather change must not step the gain of the entire ambient bus.
+    AudioModel::SampleRamp<kPeriodFrames> wetMix, dryMix{1.f}, echoGain;
 
     void Set(AudioModel::ReverbProxyParams params) {
         wet.store(params.wet, std::memory_order_relaxed);
@@ -313,13 +436,13 @@ struct MiniaudioManager::ReverbNode {
     static void
     Process(ma_node* node, const float**, ma_uint32*, float** output, ma_uint32* frames) {
         auto& room = *static_cast<ReverbNode*>(node);
-        const AudioModel::ReverbProxyParams params{
-            .wet = room.wet.load(std::memory_order_relaxed),
-            .dry = room.dry.load(std::memory_order_relaxed),
-            .feedback = room.feedback.load(std::memory_order_relaxed),
-        };
+        room.wetMix.Set(room.wet.load(std::memory_order_relaxed));
+        room.dryMix.Set(room.dry.load(std::memory_order_relaxed));
+        room.echoGain.Set(room.feedback.load(std::memory_order_relaxed));
         auto* samples = output[0];
         for (ma_uint32 i = 0; i < *frames; ++i, samples += 2) {
+            const AudioModel::ReverbProxyParams params{
+                room.wetMix.Next(), room.dryMix.Next(), room.echoGain.Next()};
             auto& echo = room.history[room.cursor];
             for (std::size_t channel = 0; channel < 2; ++channel) {
                 samples[channel] =
@@ -392,6 +515,11 @@ bool MiniaudioManager::Init(EngineInitializer initialize_engine) {
     m_lastAppliedAmbientGain = -1.0f;
     m_lastAppliedMusicDuckGain = -1.0f;
 
+    // A reopened graph must respect the listener's mix before any bed resumes.
+    SetMasterVolume(m_masterVolume);
+    SetSfxVolume(m_sfxVolume);
+    ApplyAmbientBusGain();
+    ++m_playbackRevision;
     LUMINUMBRA_CORE_INFO("Miniaudio Manager Initialized.");
     return true;
 }
@@ -427,6 +555,8 @@ void MiniaudioManager::ApplyAmbientBusGain() {
 void MiniaudioManager::Update() {
     if (!m_engine)
         return;
+
+    ReapAmbientBeds();
 
     // Update spatial audio clustering system
     if (m_spatial_clustering_enabled && m_spatial_cluster) {
@@ -636,10 +766,8 @@ void MiniaudioManager::Shutdown() {
         }
         m_oneShotSounds.clear();
         m_ambientSounds.clear();
-        if (m_windSound) {
-            ma_sound_uninit(m_windSound.get());
-            m_windSound.reset();
-        }
+        m_ambientBeds.clear();
+        m_windStrength = 0;
         // Bus groups: uninit AFTER every attached sound, BEFORE the engine.
         auto uninit_group = [](std::unique_ptr<ma_sound_group>& group) {
             if (group) {
@@ -719,6 +847,7 @@ bool MiniaudioManager::LoadBank(const std::string& bankPath) {
         m_eventDefinitions[event_id] = def;
     }
 
+    ++m_playbackRevision;
     LUMINUMBRA_CORE_INFO("Loaded sound bank: " + std::to_string(m_eventDefinitions.size()) +
                          " events from " + full_path);
     return true;
@@ -1003,6 +1132,7 @@ bool MiniaudioManager::SetEventPosition(AudioEventHandle handle, const glm::vec3
 }
 
 void MiniaudioManager::SetMasterVolume(float volume) {
+    m_masterVolume = volume;
     if (m_engine) {
         ma_engine_set_volume(m_engine.get(), volume);
     }
@@ -1154,34 +1284,6 @@ void MiniaudioManager::SetEnvironment(const AudioEnvironment& environment) {
 void MiniaudioManager::SetWindParameters(const glm::vec3& direction, float strength) {
     m_windDirection = direction;
     m_windStrength = strength;
-
-    // Create or update wind sound
-    if (strength > 0.0f && !m_windSound && m_engine) {
-        // You would need a wind sound file
-        const std::string windPath = m_rootPath + "assets/audio/sfx/weather/wind_loop.ogg";
-        m_windSound = std::make_unique<ma_sound>();
-
-        // The wind bed is a looping ambience: route through the ambient bus.
-        if (InitSoundFromFile(m_engine.get(),
-                              windPath.c_str(),
-                              MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,
-                              GroupFor(BusId::Ambient),
-                              nullptr,
-                              m_windSound.get()) == MA_SUCCESS) {
-            ma_sound_set_looping(m_windSound.get(), true);
-            ma_sound_set_volume(m_windSound.get(), strength * 0.6f);
-            ma_sound_start(m_windSound.get());
-        } else {
-            m_windSound.reset();
-        }
-    } else if (m_windSound) {
-        ma_sound_set_volume(m_windSound.get(), strength * 0.6f);
-        if (strength <= 0.0f) {
-            ma_sound_stop(m_windSound.get());
-            ma_sound_uninit(m_windSound.get());
-            m_windSound.reset();
-        }
-    }
 }
 
 void MiniaudioManager::UpdateAudioOcclusion(AudioEventHandle handle, float occlusion_factor) {

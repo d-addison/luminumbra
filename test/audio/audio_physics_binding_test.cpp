@@ -367,6 +367,9 @@ TEST(AudioPhysicsBinding, FailedFileLoadsReleaseAllocationsAndLeaveNoWindNode) {
                 EXPECT_EQ(AudioAllocations().load(), baseline);
                 manager.PlayAmbientLoop(event, glm::vec3(0), 10.0f);
                 EXPECT_EQ(AudioAllocations().load(), baseline);
+                manager.SetAmbientBedTarget(event, 1.f);
+                EXPECT_EQ(manager.AmbientBedCount(), 0u);
+                EXPECT_EQ(AudioAllocations().load(), baseline);
             }
             manager.SetWindParameters(glm::vec3(1), 1.0f);
             EXPECT_EQ(AudioAllocations().load(), baseline);

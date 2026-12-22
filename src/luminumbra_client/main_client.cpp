@@ -3251,6 +3251,7 @@ int main(int argc, char* argv[]) {
     // common boundary for menu exits, world replacements and failed-entry drains.
     auto release_player_controller = [&]() {
         g_app.audio.Reset(audioManager.get());
+        envAudio->ResetAtmosphere();
         renderPipeline.set_biome_atmosphere({});
         if (g_playerController) {
             ReleasePhotoModeAndHud(g_app, renderPipeline);
@@ -3361,6 +3362,7 @@ int main(int argc, char* argv[]) {
         g_app.weather = {};
         // Thunder and the flash from the previous world must not carry over.
         g_app.audio.Reset(audioManager.get());
+        envAudio->ResetAtmosphere();
         renderPipeline.set_lightning_state({});
         g_app.interactions = {};
         g_app.foliage.loaded = false;
@@ -4622,6 +4624,7 @@ int main(int argc, char* argv[]) {
                              runtime_boot_output.string());
         prepare_world_entry();
         g_app.audio.Reset(audioManager.get());
+        envAudio->ResetAtmosphere();
         if (auto* world_system = gameSession->GetWorldSystem()) {
             world_system->clear_world(nullptr);
         }
@@ -4945,17 +4948,11 @@ int main(int argc, char* argv[]) {
         audioManager->StopMusic();
         audioManager->PlayOneShot2D("ui_world_loaded",
                                     Luminumbra::Client::BusId::Ui); // Play a sound on completion
-        // Start the constant ambient soundscape (zen atmosphere): a gentle
-        // forest-rustle bed + soft birdsong, centred at spawn with a huge radius so it
-        // stays audible as the player roams (the listener follows the player each
-        // frame). Volumes in the bank.
+        // Day/night and weather beds follow the listener in EnvironmentalAudioSystem.
         {
             const auto& sp = gameSession->GetMetadata().spawnPoint;
             const glm::vec3 ambPos(sp.x, sp.y, sp.z);
             audioManager->PlayAmbientLoop("ambient_forest", ambPos, 1.0e6f);
-            // the birdsong bed is now OWNED by EnvironmentalAudioSystem
-            // (day-gated + crossfaded with the night bed) — no 24/7 birds.
-            audioManager->PlayAmbientLoop("ambient_wind", ambPos, 1.0e6f);
         }
         // Under the ambient bed, a soft in-game music bed picked by the time of day
         // (day = exploration, night = dusk). The dawn/dusk detector swaps it at the
