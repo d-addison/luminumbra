@@ -718,7 +718,7 @@ TEST_F(StoryVignette, LinkedStorylineRefusesBrokenLinksInvalidSchemaAndMalformed
     // Storyline linking negative controls.
 }
 
-TEST_F(StoryVignette, LinkedStorylineRefusesBrokenLinksAndMismatchedMetadata) {
+TEST_F(StoryVignette, LinkedStorylineRefusesBrokenLinks) {
     const auto sets = LoadVariationSets(variations.dump(), "camp", [&](const auto& part) {
         return defaults.parts.contains({"camp", part}) || part == "fern" || part == "bark" ||
                part == "pine";
@@ -742,22 +742,6 @@ TEST_F(StoryVignette, LinkedStorylineRefusesBrokenLinksAndMismatchedMetadata) {
     }
     {
         auto docs = StorylineFixtureJson();
-        docs[2]["storyline"]["story_seed"] = "other_raid";
-        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
-    }
-    {
-        auto docs = StorylineFixtureJson();
-        docs[2]["id"] = "burnt_camp";
-        docs[2]["storyline"]["previous"] = "drag_site";
-        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
-    }
-    {
-        auto docs = StorylineFixtureJson();
-        docs[2]["storyline"]["order"] = 3;
-        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
-    }
-    {
-        auto docs = StorylineFixtureJson();
         docs[0]["storyline"]["next"] = "unknown_node";
         EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
     }
@@ -774,6 +758,37 @@ TEST_F(StoryVignette, LinkedStorylineRefusesBrokenLinksAndMismatchedMetadata) {
     {
         auto docs = StorylineFixtureJson();
         docs[2]["storyline"]["next"] = "burnt_camp";
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+}
+
+TEST_F(StoryVignette, LinkedStorylineRefusesMismatchedMetadata) {
+    const auto sets = LoadVariationSets(variations.dump(), "camp", [&](const auto& part) {
+        return defaults.parts.contains({"camp", part}) || part == "fern" || part == "bark" ||
+               part == "pine";
+    });
+    const auto linkAll = [&](const std::vector<Json>& list) {
+        std::vector<Vignette> items;
+        items.reserve(list.size());
+        for (const auto& doc : list) {
+            items.push_back(Vignette::Load(doc.dump(), sets));
+        }
+        return Storyline::Link(std::move(items));
+    };
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["storyline"]["story_seed"] = "other_raid";
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["id"] = "burnt_camp";
+        docs[2]["storyline"]["previous"] = "drag_site";
+        EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
+    }
+    {
+        auto docs = StorylineFixtureJson();
+        docs[2]["storyline"]["order"] = 3;
         EXPECT_THROW((void)linkAll(docs), std::invalid_argument);
     }
     {
