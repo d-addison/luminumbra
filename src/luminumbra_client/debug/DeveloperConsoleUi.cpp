@@ -18,7 +18,7 @@ bool ContainsCaseInsensitive(std::string_view text, std::string_view search) {
                                          }) != text.end();
 }
 
-void RenderLogEntries(const std::vector<LogRecord>& records) {
+void RenderLogEntries(const std::vector<DeveloperLogRecord>& records) {
     if (records.empty())
         ImGui::TextDisabled("No log entries");
     for (const auto& record : records) {
