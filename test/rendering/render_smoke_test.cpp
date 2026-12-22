@@ -14109,13 +14109,13 @@ TEST(RenderSmokeTest, ColdAndWarmCacheFailuresCannotReplaceLiveProgram) {
         const ExpectedLayout expected{"cache", {{"u_probe", SamplerType::Sampler2D, -1}}, {}, {}};
         ASSERT_TRUE(shader.ValidateLayout(expected));
         EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
-        const GLuint live_id = shader.ID();
+        const GLuint live_id = shader.Id();
         ASSERT_TRUE(WriteLayoutShader(fragment, "not valid glsl"));
-        EXPECT_FALSE(shader.ReloadFromFiles());
+        EXPECT_FALSE(shader.Reload());
         EXPECT_TRUE(shader.IsValid());
-        EXPECT_EQ(shader.ID(), live_id);
+        EXPECT_EQ(shader.Id(), live_id);
         ASSERT_TRUE(WriteLayoutShader(fragment, good));
-        EXPECT_TRUE(shader.ReloadFromFiles());
+        EXPECT_TRUE(shader.Reload());
         EXPECT_TRUE(shader.IsValid());
         EXPECT_TRUE(shader.ValidateLayout(expected));
         return;
