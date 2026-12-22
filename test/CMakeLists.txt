@@ -1241,7 +1241,7 @@ add_library(soundscape_test_support STATIC
     ../src/luminumbra_client/audio/Soundscape.cpp
 )
 target_include_directories(soundscape_test_support PRIVATE ../include ../src)
-target_link_libraries(soundscape_test_support PRIVATE glm::glm entt nlohmann_json)
+target_link_libraries(soundscape_test_support PRIVATE glm::glm entt nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(soundscape_test_support)
 
 # Exercise the actual variation loader and ecotope sampler without a client or audio backend.
