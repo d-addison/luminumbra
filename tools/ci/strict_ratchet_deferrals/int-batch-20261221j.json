@@ -1,5 +1,0 @@
-{
-  "schema": 1,
-  "selection": "29df5567962659b733a405642f32dbeba865ac6d16e2eb00bb7ecd6e08afb102",
-  "reason": "Batch 12 touches shared worldgen and ground-cover headers selecting 330 compiler-unit pairs across GCC and Clang; local tests, contracts, and diff-scoped clang-tidy passed on all 27 changed TUs."
-}

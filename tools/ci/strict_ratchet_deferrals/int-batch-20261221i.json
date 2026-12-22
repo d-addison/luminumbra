@@ -1,5 +1,0 @@
-{
-  "schema": 1,
-  "full_tree_inputs": "f5183d664259017a4d2827e366f7511a9e3d63c0c71b773eb018d9a59e17b2f0",
-  "reason": "Integration batch for deterministic kit turntables (#2736), VRAM texture pool and mip reduction (#2784), dithered LOD cross-fade (#2782), and GPU-driven instance culling with indirect draws (#2783) changes Diligent configuration-only test/rendering/dual_backend_diligent.cpp and shared rendering headers, triggering a full-tree strict-diagnostics selection exceeding the 900s PR budget; changed units are verified on this PR and the remaining tree is swept on devel."
-}
