@@ -1,7 +1,7 @@
 #pragma once
 
-#include "GameSession.h"
-#include "PlayerAvatar.h"
+#include "../world/GameSession.h"
+#include "../world/PlayerAvatar.h"
 
 #include <chrono>
 #include <cstddef>
