@@ -1,5 +1,6 @@
 #pragma once
 
+#include "HistoryStorage.h"
 #include "RenderResourceHandles.h"
 
 #include <cstddef>
@@ -134,6 +135,16 @@ public:
     void record_buffer_allocation(u32 gl_id, std::size_t bytes);
     void forget_buffer_allocation(u32 gl_id);
     std::size_t allocated_bytes() const;
+    // No ledger snapshot or allocation is needed to sample the history counters.
+    HistoryStorage history_storage() const;
+    bool reserve_palette_history(u32 instance_cap);
+    void clear_palette_history() {
+        m_palette_slots.clear();
+    }
+    bool store_palette(u32 entity, std::span<const float> matrices);
+    std::span<const PaletteHistorySlots::Slot> palette_slots() const {
+        return m_palette_slots.slots();
+    }
     // Render-thread diagnostic snapshot; adopted aliases never add storage.
     // Owned targets follow successful storage allocation, including History and replay.
     std::vector<AllocationRecord> allocation_ledger() const;
@@ -144,7 +155,7 @@ public:
     };
     // Render-thread transaction, bounded to 32 attachments. All referencing FBOs
     // must be wholly contained in this group. Failure retains every old object;
-    // success publishes complete replacements before retiring the old storage.
+    // success publishes fresh generations. The motion image reuses its GL name.
     // Callers refresh cached handles immediately, before issuing any draw.
     bool replace_targets(std::span<const TargetExtent> extents);
     // --- Owned path ----------------------------------------------------------
@@ -199,6 +210,13 @@ private:
         std::size_t allocation_bytes = 0;
         Rhi::TextureHandle handle;
     };
+    // A staging registry may attach the live motion image while checking candidate
+    // FBOs. It never owns or publishes that image.
+    const OwnedTexture* m_borrowed_motion = nullptr;
+    u64 m_history_allocations = 0;
+    u32 m_palette_buffer = 0;
+    std::size_t m_palette_bytes = 0;
+    PaletteHistorySlots m_palette_slots;
     struct OwnedFbo {
         u32 gl_id = 0;
         FboDesc desc;
@@ -210,6 +228,7 @@ private:
         Rhi::DepthHandle handle;
     };
 
+    bool redefine_texture(OwnedTexture& owned, u32 width, u32 height);
     bool attach_fbo(OwnedFbo& fbo_entry); // (re)binds attachments per desc
 
     struct TrackedAllocation {

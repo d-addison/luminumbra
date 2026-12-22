@@ -55,6 +55,7 @@ MAX_SOCKETS = 16
 MAX_MATERIAL_SLOTS = 16
 MAX_MASS_GRAMS = 10_000_000
 MAX_CONTAINER_BYTES = 16 * 1024
+MAX_FRACTURE_BYTES = 256 * 1024
 
 V1_MANIFEST_KEYS = ("schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts")
 PROP_KEYS = (
@@ -312,6 +313,17 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def check_fracture_bytes(name: str, data: bytes, pin: str, glb_digest: str) -> None:
+    require(0 < len(data) <= MAX_FRACTURE_BYTES and sha256_hex(data) == pin,
+            f"fracture sidecar digest mismatch {name}")
+    try:
+        sidecar = physical_materials.strict_loads(data.decode("utf-8"))
+    except (ValueError, RecursionError) as error:
+        raise KitError(f"invalid fracture sidecar {name}") from error
+    require(isinstance(sidecar, dict) and sidecar.get("schema") == "luminumbra.fracture.v1"
+            and sidecar.get("glb_sha256") == glb_digest, f"invalid fracture sidecar {name}")
+
+
 def check_detail(part, level, triangles, edge):
     caps, limit = detail_budget(part)
     where = f"{part['id']} LOD{level}"
@@ -439,7 +451,7 @@ def load_manifest(
     """
     v2 = isinstance(manifest, dict) and manifest.get("schema") == SCHEMA_V2
     if v2:
-        fields(manifest, V1_MANIFEST_KEYS, ("bundle", "species_variants", "tree_species"))
+        fields(manifest, V1_MANIFEST_KEYS, ("bundle", "species_variants", "fracture_sidecars", "tree_species"))
     else:
         fields(manifest, V1_MANIFEST_KEYS)
     require(v2 or manifest["schema"] == SCHEMA_V1, "unsupported kit schema")
@@ -459,8 +471,10 @@ def load_manifest(
 
     files = manifest["glbs"]
     require(isinstance(files, dict) and files, "GLB inventory mismatch")
+    sidecars = manifest.get("fracture_sidecars", {})
+    require(isinstance(sidecars, dict), "fracture sidecar inventory mismatch")
     if glbs is not None:
-        require(len(files) == len(glbs), "GLB inventory mismatch")
+        require(len(files) + len(sidecars) == len(glbs), "GLB inventory mismatch")
     for name, digest in files.items():
         require(glb_path(name), f"invalid GLB name {name}")
         if glbs is None:
@@ -525,6 +539,14 @@ def load_manifest(
     for name in sorted(fracture_files):
         require(name not in lod_files, f"fracture GLB is also a LOD {name}")
     require(len(used) == len(files), "unused GLB")
+    require(len(sidecars) == len(fracture_files), "fracture sidecar inventory mismatch")
+    for glb in sorted(fracture_files):
+        name = glb[:-4] + ".fracture.json"
+        pin = sidecars.get(name)
+        require(len(name) <= 255 and isinstance(pin, str), f"fracture sidecar pin missing {name}")
+        require(SHA_RE.fullmatch(pin) is not None, f"invalid fracture sidecar pin {name}")
+        if glbs is not None:
+            check_fracture_bytes(name, glbs.get(name, b""), pin, files[glb])
     counts = check_library_parts(parts, glbs, library, v2) if glbs is not None else Counter()
     try:
         messages = kit_contract.variant_warnings(manifest, strict)
@@ -537,7 +559,8 @@ def load_manifest(
     return {"schema": 2 if v2 else 1, "kit_id": kit_id, "bundle": bundle,
             "admission": admission, "untinted": counts,
             "tree_species": manifest.get("tree_species", list(groups)),
-            "glbs": dict(files), "parts": summary_parts, "species_variants": groups}
+            "glbs": dict(files), "fracture_sidecars": dict(sidecars),
+            "parts": summary_parts, "species_variants": groups}
 
 
 def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -549,7 +572,7 @@ def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     indices: set[int] = set()
     merged: dict[str, Any] = {"schema": 2, "kit_id": first["kit_id"], "bundle": {"index": 0, "count": 1},
                               "admission": first["admission"], "untinted": Counter(),
-                              "glbs": {}, "parts": {}, "species_variants": {}, "tree_species": []}
+                              "glbs": {}, "fracture_sidecars": {}, "parts": {}, "species_variants": {}, "tree_species": []}
     sounds: set[str] = set()
     for bundle in summaries:
         require(bundle["admission"] == first["admission"], "bundle admission mismatch")
@@ -560,6 +583,9 @@ def merge_bundles(summaries: list[dict[str, Any]]) -> dict[str, Any]:
         indices.add(bundle["bundle"]["index"])
         for name, digest in bundle["glbs"].items():
             require(merged["glbs"].setdefault(name, digest) == digest, f"bundle GLB digest conflict {name}")
+        for name, digest in bundle["fracture_sidecars"].items():
+            require(merged["fracture_sidecars"].setdefault(name, digest) == digest,
+                    f"bundle fracture sidecar digest conflict {name}")
         for part_id, sound in bundle["parts"].items():
             require(part_id not in merged["parts"], f"duplicate part {part_id}")
             merged["parts"][part_id] = sound
@@ -729,6 +755,17 @@ def read_glbs(manifest: Any, directory: Path) -> dict[str, bytes]:
         target = directory / name
         require(target.is_file(), f"GLB digest mismatch {name}")
         glbs[name] = target.read_bytes()
+    if isinstance(manifest, dict):
+        sidecars = manifest.get("fracture_sidecars", {})
+        require(isinstance(sidecars, dict), "fracture sidecar inventory mismatch")
+        for name in sidecars:
+            require(len(name) <= 255 and name.endswith(".fracture.json")
+                    and name.removesuffix(".fracture.json") + ".glb" in glbs,
+                    f"invalid fracture sidecar name {name}")
+            target = directory / name
+            require(target.is_file() and target.stat().st_size <= MAX_FRACTURE_BYTES,
+                    f"fracture sidecar digest mismatch {name}")
+            glbs[name] = target.read_bytes()
     return glbs
 
 
@@ -739,7 +776,7 @@ def material_ids(path: Path) -> set[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifests", nargs="+", type=Path)
-    parser.add_argument("--glb-dir", type=Path, help="directory holding the kit GLBs, checked against the digests")
+    parser.add_argument("--glb-dir", type=Path, help="directory holding kit GLBs and fracture sidecars, checked against the digests")
     parser.add_argument("--materials", type=Path, help="physical_materials.json; required for prop parts")
     parser.add_argument("--matlib", nargs=2, metavar=("DIR", "SHA256"))
     parser.add_argument("--strict", action="store_true", help="reject undersized species groups")

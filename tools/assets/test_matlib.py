@@ -236,6 +236,7 @@ class LibraryAdmission(unittest.TestCase):
         doc = prop_manifest()
         part = doc["parts"][0]
         part["prop"].pop("fracture")
+        del doc["fracture_sidecars"]
         source = self.root / "part.glb"
         write_part(source, [self.material])
         doc["glbs"] = {lod["glb"]: digest(source) for lod in part["lods"]}

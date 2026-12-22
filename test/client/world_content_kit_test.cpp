@@ -66,7 +66,8 @@ WorldContentKit AdmitSnapshot(const fs::path& directory,
         if (entry.is_directory() || name == "manifest.json" ||
             (variety && name == "variation_sets.json"))
             continue;
-        if (!entry.is_regular_file() || entry.path().extension() != ".glb")
+        if (!entry.is_regular_file() ||
+            (!name.ends_with(".glb") && !name.ends_with(".fracture.json")))
             throw std::invalid_argument("unexpected kit file " + name);
         glbs.emplace(name, Bytes(payloads.emplace_back(Read(entry.path()))));
     }
@@ -614,10 +615,12 @@ protected:
     std::string manifest = Read(root / "test/fixtures/world_content/prop_kit.json");
     std::string nearMesh = Read(fs::path(KIT_FIXTURE_DIR) / "near.glb");
     std::string farMesh = Read(fs::path(KIT_FIXTURE_DIR) / "far.glb");
-    std::string readback = Read(fs::path(KIT_FIXTURE_DIR) / "readback.glb");
+    std::string wall = Read(fs::path(FRACTURE_FIXTURE_DIR) / "synthetic_wall.glb");
+    std::string sidecar = Read(fs::path(FRACTURE_FIXTURE_DIR) / "synthetic_wall.fracture.json");
     KitGlbs glbs{{"near.glb", Bytes(nearMesh)},
                  {"far.glb", Bytes(farMesh)},
-                 {"readback.glb", Bytes(readback)}};
+                 {"synthetic_wall.glb", Bytes(wall)},
+                 {"synthetic_wall.fracture.json", Bytes(sidecar)}};
     std::set<std::string> materials = ShippedMaterialIds();
     KitLoadOptions options{[this](std::string_view id) {
         return materials.contains(std::string(id));
@@ -688,7 +691,7 @@ TEST_F(PropKitTest, LoadsThePropFixtureEndToEnd) {
     EXPECT_EQ(prop.proxies[2].points.size(), 6u);
     ASSERT_EQ(prop.sockets.size(), 1u);
     EXPECT_EQ(prop.sockets[0].name, "grip");
-    EXPECT_EQ(prop.fractureGlb, "readback.glb");
+    EXPECT_EQ(prop.fractureGlb, "synthetic_wall.glb");
     EXPECT_EQ(prop.containerJson, R"({"reserved":true})");
     EXPECT_EQ(kit.glbDigests.size(), 3u);
 }
@@ -815,6 +818,25 @@ TEST_F(PropKitTest, PropVariationRefusesInvalidRanges) {
     Change(path, Json{{"edge_wear", 1.01}}, "edge_wear out of range");
     Change(path, Json{{"dirt", true}}, "dirt must be a number");
     Change(path, Json{{"edge_wear", "1"}}, "edge_wear must be a number");
+}
+
+TEST_F(PropKitTest, FracturePinBindsTheExactSidecarBytes) {
+    const auto kit = Load();
+    const auto& tin_cup = kit.parts.at("tin_cup");
+    ASSERT_TRUE(tin_cup.prop.has_value());
+    if (!tin_cup.prop) {
+        return;
+    }
+    ASSERT_NE(tin_cup.prop->fractureSet, nullptr);
+    EXPECT_EQ(kit.fractureSidecarDigests.size(), 1u);
+    Change("/fracture_sidecars/synthetic_wall.fracture.json",
+           std::string(64, '0'),
+           "fracture sidecar digest mismatch");
+    sidecar.push_back(' ');
+    glbs.at("synthetic_wall.fracture.json") = Bytes(sidecar);
+    Refuses("fracture sidecar digest mismatch");
+    glbs.erase("synthetic_wall.fracture.json");
+    Refuses("GLB inventory mismatch");
 }
 
 TEST_F(PropKitTest, DigestPinsTheManifestButIgnoresFormatting) {
@@ -1053,6 +1075,8 @@ TEST_F(PropKitTest, SharedFractureFileIsRefused) {
 
 TEST_F(PropKitTest, VersionOneStaysClosedToProps) {
     auto document = Json::parse(manifest);
+    document.erase("fracture_sidecars");
+    glbs.erase("synthetic_wall.fracture.json");
     document["schema"] = "luminumbra.asset_kit.v1";
     manifest = document.dump();
     EXPECT_THROW((void)LoadAssetKit(manifest, glbs, AssetKitDigest(manifest), options),
@@ -1138,7 +1162,7 @@ TEST_F(SplitKitTest, ChecksMaterialSharingAcrossTheWholeKit) {
     for (std::uint32_t index = 0; index < 5; ++index) {
         const auto id = "cup_" + std::to_string(index);
         auto bundle = LoadBundle(index, 5, id.c_str());
-        bundle.librarySlots["readback.glb"].push_back(
+        bundle.librarySlots["synthetic_wall.glb"].push_back(
             {"handle", "pin", "wood", "", "matte_dielectric"});
         bundles.push_back(std::move(bundle));
     }
@@ -1191,14 +1215,17 @@ TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
     // reaching the digest mismatch proves every join passed without an "unused kit part".
     auto document = VariantAtlas(3);
     const auto prop = Json::parse(manifest).at("parts").at(0);
-    document.at("glbs")["readback.glb"] = Json::parse(manifest).at("glbs").at("readback.glb");
+    document["fracture_sidecars"] = Json::parse(manifest).at("fracture_sidecars");
+    document.at("glbs")["synthetic_wall.glb"] =
+        Json::parse(manifest).at("glbs").at("synthetic_wall.glb");
     document.at("parts").push_back(prop);
     const auto text = document.dump();
     const auto atlas = Read(root / "data/common/atlas_biomes.json");
     auto bindings = Read(root / "data/common/atlas_content.json");
     const KitGlbs files{{"near.glb", Bytes(nearMesh)},
                         {"far.glb", Bytes(farMesh)},
-                        {"readback.glb", Bytes(readback)}};
+                        {"synthetic_wall.glb", Bytes(wall)},
+                        {"synthetic_wall.fracture.json", Bytes(sidecar)}};
     std::string digest;
     try {
         (void)LoadWorldContentKit(atlas, bindings, text, files, "", options);

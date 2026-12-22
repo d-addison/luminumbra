@@ -234,7 +234,7 @@ def artifacts(data: bytes) -> dict[str, bytes]:
                     version = 2 if INDEX in members else 1
                     require(document == {"container": "LMR1", "container_version": 2,
                                          "terrainGenerationRevision": 1,
-                                         "authorityRulesRevision": 24,
+                                         "authorityRulesRevision": 25,
                                          "schema": f"luminumbra.persistence.world_manifest.v{version}"}
                             and type(document["terrainGenerationRevision"]) is int
                             and type(document["authorityRulesRevision"]) is int,

@@ -5,6 +5,7 @@ from dataclasses import replace
 import hashlib
 import json
 import os
+import runpy
 from pathlib import Path
 import struct
 import subprocess
@@ -231,6 +232,7 @@ class MeshoptBundle(unittest.TestCase):
         manifest = json.loads((parts.ROOT / "test/fixtures/world_content/prop_kit.json").read_bytes())
         part = manifest["parts"][0]
         part["prop"].pop("fracture")
+        del manifest["fracture_sidecars"]
         part["prop"]["morph"] = True
         part["lods"] = [dict(level=0, glb="part.glb")]
         doc, data = with_targets(1)
@@ -261,6 +263,7 @@ class MeshoptBundle(unittest.TestCase):
         doc = json.loads((parts.ROOT / "test/fixtures/world_content/prop_kit.json").read_bytes())
         prop = doc["parts"][0]["prop"]
         del doc["glbs"][prop.pop("fracture")]
+        del doc["fracture_sidecars"]
         prop["morph"] = True
         source = self.base / "source"
         source.mkdir()
@@ -297,6 +300,23 @@ class MeshoptBundle(unittest.TestCase):
             parts.admit(candidate, tree, CHECKER, PROCESSOR)
             refused = subprocess.run([CHECKER, "--admit", tree, kit.world_content_sha256], capture_output=True)
             self.assertIn(b"asset kit digest mismatch", refused.stderr)
+
+    def test_fracture_members_retain_their_exact_reviewed_bytes(self):
+        fixtures = parts.ROOT / "test/fixtures"
+        source = self.base / "wall"
+        runpy.run_path(str(fixtures / "world_content/make_glbs.py"))["main"](source)
+        (source / "readback.glb").unlink()
+        mesh, sidecar = runpy.run_path(str(fixtures / "fracture/make_fracture_fixture.py"))["generate"](source)
+        (source / parts.MANIFEST).write_bytes((fixtures / "world_content/prop_kit.json").read_bytes())
+        members = {p.name: meshopt_bundle.identity(p) for p in source.iterdir()}
+        kit = replace(parts.catalog()[parts.FIXTURE], members=members)
+        output = self.base / "wall.zip"
+        report = meshopt_bundle.encode(kit, source, output, PROCESSOR)
+        with zipfile.ZipFile(output) as archive:
+            for path in (mesh, sidecar):
+                self.assertEqual(archive.read(path.name), path.read_bytes())
+                self.assertEqual(report["members"][path.name], members[path.name])
+            self.assertNotEqual(archive.read("near.glb"), (source / "near.glb").read_bytes())
 
     def test_pinned_bundle(self):
         kit = parts.catalog()[parts.FIXTURE]

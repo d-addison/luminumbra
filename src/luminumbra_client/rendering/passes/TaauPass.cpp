@@ -48,6 +48,22 @@ void TaauPass::init(RenderResourceRegistry& registry, u32 width, u32 height) {
     m_history_valid = false; // no usable history until the first resolve fills it
 }
 
+void TaauPass::resize(RenderResourceRegistry& registry, u32 width, u32 height) {
+    release_replay(registry);
+    invalidate_history();
+    m_history_write = 0;
+    for (int i = 0; i < 2; ++i) {
+        const auto* key = i == 0 ? "taau_history_0" : "taau_history_1";
+        if (!registry.resize_texture(key, width, height)) {
+            // Never sample a partially resized pair.
+            destroy(registry);
+            init(registry, width, height);
+            return;
+        }
+        m_images[i] = registry.texture(key);
+    }
+}
+
 bool TaauPass::prepare_replay(RenderResourceRegistry& registry) {
     if (replay_available())
         return true;
@@ -61,6 +77,7 @@ bool TaauPass::prepare_replay(RenderResourceRegistry& registry) {
         return false;
     // One output-sized RGBA16F texture (8 bytes/texel), retained only during replay.
     auto replay = *history;
+    replay.lifetime = ResourceLifetime::Persistent; // Replay scratch holds no frame history.
     replay.debug_label = "taau.replay_output";
     m_scratch = Rhi::create_scratch(registry, "taau_replay_output", replay);
     Rhi::publish_texture(registry, m_scratch, m_replay_output);

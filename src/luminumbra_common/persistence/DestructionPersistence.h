@@ -20,25 +20,25 @@
 //                          which hides cross-machine float differences.
 //   Deltas go first; snapshots fill the remaining budget; whatever does not fit is
 //   deferred to the next call (never dropped).
-//
-// Neither codec is wired into GameSession / WorldSaveService / Replicate.cpp here;
-// docs/destruction.md lists the wiring points.
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
 
+#include <entt/entity/fwd.hpp>
 #include <nlohmann/json.hpp>
 
-#include "components/DestructionComponents.h"
-#include "destruction/FractureSet.h"
+#include "../components/DestructionComponents.h"
+#include "../destruction/FractureSet.h"
 
 namespace Luminumbra::Persistence {
 
 inline constexpr std::uint32_t kDestructionSaveVersion = 1;
 inline constexpr std::int64_t kMaxCoordinateMm = 100'000'000;
+inline constexpr std::size_t kStageDeltaBytes = 1 + 8 + 3 + 4 + 4 + 4 + 12 + 6 + 32;
 inline constexpr std::size_t kDefaultReplicationBudgetBytes = 1200;
 
 nlohmann::json encode_destructible(const Components::DestructibleComponent& component);
@@ -49,6 +49,24 @@ bool decode_destructible(const nlohmann::json& record,
                          const Destruction::FractureSet& set,
                          Components::DestructibleComponent& out,
                          std::string* error);
+
+using DestructionRoster = std::map<std::uint64_t, Components::DestructibleComponent>;
+
+std::vector<const Components::DestructibleComponent*>
+sorted_destructibles(const entt::registry& registry);
+
+bool write_destructibles(nlohmann::json& metadata,
+                         const entt::registry& registry,
+                         const Destruction::FractureLibrary& library);
+bool read_destructibles(const nlohmann::json& metadata,
+                        const Destruction::FractureLibrary& library,
+                        DestructionRoster& out,
+                        std::string& error);
+void replace_destructibles(entt::registry& registry, DestructionRoster& saved);
+// Resolve saved fracture identities from pinned installed kits without loading render assets.
+bool load_installed_fractures(const std::filesystem::path& root,
+                              Destruction::FractureLibrary& library,
+                              std::string& error);
 
 struct StageDelta {
     std::uint64_t stable_id = 0;
@@ -89,13 +107,15 @@ struct ReplicationCursor {
 struct ReplicationPacket {
     std::vector<std::uint8_t> bytes;
     std::uint32_t deferred_records = 0; // records left for the next call
+    bool has_stages = false;
 };
 
 // `objects` must be sorted by stable_id. Emits only what changed since the cursor.
 ReplicationPacket
 encode_replication(const std::vector<const Components::DestructibleComponent*>& objects,
                    ReplicationCursor& cursor,
-                   std::size_t budget_bytes = kDefaultReplicationBudgetBytes);
+                   std::size_t budget_bytes = kDefaultReplicationBudgetBytes,
+                   bool stages_only = false);
 
 struct DecodedReplication {
     std::vector<StageDelta> deltas;

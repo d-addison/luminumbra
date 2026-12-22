@@ -3,10 +3,12 @@
 #include "../systems/PhysicsSystem.h"
 #include "../world/WorldClock.h"
 #include "AuthorityContributor.h"
+#include "DestructionPersistence.h"
 #include "PublicationFilesystem.h"
 #include "SavedInputLimits.h"
 #include "SavedJsonAdmission.h"
 #include "WorldSaveEncoding.h"
+#include <entt/entity/registry.hpp>
 #include <set>
 
 #include "../HashCheckpoint.h"
@@ -35,6 +37,109 @@
 #include <utility>
 
 namespace Luminumbra::Persistence {
+
+std::vector<const Components::DestructibleComponent*>
+sorted_destructibles(const entt::registry& registry) {
+    using Component = Components::DestructibleComponent;
+    const auto view = registry.view<const Component>();
+    std::vector<const Component*> objects;
+    objects.reserve(view.size());
+    for (const auto entity : view)
+        objects.push_back(&view.get<const Component>(entity));
+    std::ranges::sort(objects, {}, &Component::stable_id);
+    return objects;
+}
+
+bool write_destructibles(nlohmann::json& metadata,
+                         const entt::registry& registry,
+                         const Destruction::FractureLibrary& library) {
+    const auto objects = sorted_destructibles(registry);
+    metadata.erase("destructibles");
+    if (objects.empty())
+        return true;
+    auto records = nlohmann::json::array();
+    std::size_t remaining = SavedInputLimits::kMetadataBytes;
+    std::optional<std::uint64_t> previous;
+    for (const auto* object : objects) {
+        const auto set = library.find(object->fracture_digest);
+        if (previous == object->stable_id || set == library.end() || !set->second)
+            return false;
+        auto record = encode_destructible(*object);
+        Components::DestructibleComponent checked;
+        if (!decode_destructible(record, *set->second, checked, nullptr))
+            return false;
+        const auto size = record.dump().size();
+        if (size > remaining)
+            return false;
+        remaining -= size;
+        records.push_back(std::move(record));
+        previous = object->stable_id;
+    }
+    metadata["destructibles"] = std::move(records);
+    return true;
+}
+
+bool read_destructibles(const nlohmann::json& metadata,
+                        const Destruction::FractureLibrary& library,
+                        DestructionRoster& out,
+                        std::string& error) {
+    const auto records = metadata.find("destructibles");
+    DestructionRoster staged;
+    if (records != metadata.end()) {
+        if (!records->is_array()) {
+            error = "destruction.roster";
+            return false;
+        }
+        for (const auto& record : *records) {
+            const auto digest = record.find("digest");
+            if (digest == record.end() || !digest->is_number_unsigned()) {
+                error = "destruction.digest";
+                return false;
+            }
+            const auto set = library.find(digest->get<std::uint64_t>());
+            if (set == library.end() || !set->second) {
+                error = "destruction.unregistered";
+                return false;
+            }
+            Components::DestructibleComponent object;
+            if (!decode_destructible(record, *set->second, object, &error))
+                return false;
+            if (!staged.emplace(object.stable_id, object).second) {
+                error = "destruction.duplicate";
+                return false;
+            }
+        }
+    }
+    out.swap(staged);
+    error.clear();
+    return true;
+}
+
+void replace_destructibles(entt::registry& registry, DestructionRoster& saved) {
+    using Component = Components::DestructibleComponent;
+    if (saved.empty() && std::as_const(registry).view<const Component>().empty())
+        return;
+    auto view = registry.view<Component>();
+    for (const auto entity : view) {
+        auto& live = view.get<Component>(entity);
+        const auto found = saved.find(live.stable_id);
+        if (found != saved.end()) {
+            live = found->second;
+            saved.erase(found);
+        } else {
+            registry.remove<Component>(entity);
+            // A prop may also carry placement or other independently owned state.
+            const auto pools = registry.storage();
+            if (std::none_of(pools.begin(), pools.end(), [entity](const auto& pool) {
+                    return pool.second.contains(entity);
+                }))
+                registry.destroy(entity);
+        }
+    }
+    for (const auto& entry : saved)
+        registry.emplace<Component>(registry.create(), entry.second);
+}
+
 namespace {
 using Bits3 = std::array<std::uint32_t, 3>;
 std::string Base64Encode(std::string_view bytes);
