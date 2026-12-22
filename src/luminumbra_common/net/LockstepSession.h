@@ -392,7 +392,8 @@ public:
     // single-listen-socket fan-out) as a ready transport -- adopts the socket, sets it
     // non-blocking, and owns ONLY that connection (no listen socket). Returns nullptr if
     // `sock` is invalid. `sock` is a native SOCKET cast to intptr_t (-1 = none).
-    static std::unique_ptr<TcpTransport> FromAcceptedSocket(std::intptr_t sock);
+    static std::unique_ptr<TcpTransport>
+    FromAcceptedSocket(std::intptr_t sock, std::size_t first_frame_limit = kMaxFramePayloadBytes);
 
     // Diagnostics only: read-only buffer accounting, with no polling or I/O.
     // receive_bytes includes the consumed prefix until compaction or full drain.
@@ -422,6 +423,7 @@ private:
     std::intptr_t m_socket = -1; // SOCKET (winsock) / fd; -1 = none
     std::intptr_t m_listen_socket = -1;
     bool m_peer_closed = false;
+    std::size_t m_first_frame_limit = kMaxFramePayloadBytes;
     std::vector<std::uint8_t> m_recv_buffer; // accumulates partial frames and bounded read-ahead
     std::size_t m_recv_offset = 0;           // first unread byte; consuming a frame moves no bytes
     OutboundByteQueue m_send_q;              // bounded outbound queue; no busy-spin
@@ -445,11 +447,13 @@ public:
 
     // Bind+listen on `port` (0 = OS-assigned ephemeral; read back via port), with a
     // backlog sized for the expected concurrent client count. Returns false on failure.
-    bool Listen(std::uint16_t port, int backlog = 32);
+    bool Listen(std::uint16_t port, int backlog = 32, const std::string& address = "0.0.0.0");
 
     // Non-blocking: accepts ONE pending connection into its own transport, or nullptr if
     // none is pending right now. Returned as the IConnectionAcceptor base.
     std::unique_ptr<ILockstepTransport> AcceptOne() override;
+    // Reject oversized first frames at the TCP prefix, before buffering the payload.
+    std::unique_ptr<TcpTransport> AcceptOne(std::size_t first_frame_limit);
 
     // Blocks (bounded by timeout_ms via select) for the next inbound connection, then
     // accepts it. Returns nullptr on timeout / error. Convenience for accept loops/tests.

@@ -1,110 +1,138 @@
+#include "JsonArtifact.h"
 #include "ModeHelpers.h"
-#include "core/Log.h"
 #include "core/Profiler.h"
 #include "luminumbra_common/ai/DistantPolicy.h"
-#include "net/LockstepSession.h"
 
-#include <chrono>
-#include <cstdint>
-#include <future>
-#include <memory>
-#include <vector>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <utility>
 
 namespace {
 
-bool PollRuntimeTcpHello(RuntimeTcpClientSlot& slot,
-                         const Luminumbra::Net::HelloMsg& expected,
-                         std::chrono::steady_clock::time_point now) {
-    if (now >= slot.hello_deadline) {
-        LUMINUMBRA_CORE_ERROR("net-host: Hello handshake deadline expired for client slot {}",
-                              slot.client_id);
-        slot.transport->Close();
-        slot.transport.reset();
-        slot.awaiting_hello = false;
-        return false;
-    }
-
-    std::vector<std::uint8_t> frame;
-    if (!slot.transport->TryReceiveFrame(frame)) {
-        if (!slot.transport->IsPeerConnected()) {
-            slot.transport.reset();
-            slot.awaiting_hello = false;
-        }
-        return false;
-    }
-    Luminumbra::Net::HelloMsg hello;
-    slot.awaiting_hello = false;
-    if (!Luminumbra::Net::DecodeHello(frame, hello) ||
-        !Luminumbra::Net::HelloMatches(expected, hello) || hello.client_id != slot.client_id) {
-        const auto* reason = expected.preset_content_hash != hello.preset_content_hash
-                                 ? luminumbra::ai::ContentMismatch(expected.preset_content_hash,
-                                                                   hello.preset_content_hash)
-                                 : "incompatible session identity";
-        LUMINUMBRA_CORE_ERROR("net-host: {} for client {}", reason, slot.client_id);
-        slot.transport->Close();
-        slot.transport.reset();
-        return false;
-    }
-    slot.accepted = true;
-    slot.connected = true;
-    return true;
-}
+// Bound both new socket work and retained incomplete Hellos independently of player slots.
+constexpr std::size_t kAcceptsPerPoll = 8;
+constexpr std::size_t kPendingLimit = 32;
 
 } // namespace
 
-void StartRuntimeTcpAccept(RuntimeTcpClientSlot& slot) {
-    slot.transport = std::make_unique<Luminumbra::Net::TcpTransport>();
-    Luminumbra::Net::TcpTransport* transport = slot.transport.get();
-    const std::uint16_t port = slot.port;
-    slot.accepting = true;
-    slot.accept_result = std::async(std::launch::async, [transport, port]() {
-        // Each attempt uses a disposable thread. Tracy retains explicit thread
-        // names for the process lifetime, so keep only the scoped job zone here.
-        LUMIN_PROFILE_ZONE_N("TCP accept worker job");
-        return transport->Listen(port, /*timeout_ms=*/250);
-    });
+bool RuntimeTcpHost::Listen(const ServerCliOptions& options, std::uint32_t clients) {
+    if (!clients || clients > kMaxClients || m_listener.IsListening())
+        return false;
+    const auto backlog = std::max(static_cast<int>(clients), static_cast<int>(kPendingLimit));
+    // Keep the default listener reachable on every interface. An explicit LAN address
+    // must bind successfully before it can be advertised to other machines.
+    const auto address = options.host == "127.0.0.1" ? "0.0.0.0" : options.host;
+    if (!m_listener.Listen(options.port, backlog, address) || !port()) {
+        LUMINUMBRA_CORE_ERROR("net-host: cannot listen on TCP {}:{}", address, options.port);
+        return false;
+    }
+    m_host = options.host == "0.0.0.0" ? "127.0.0.1" : options.host;
+    m_slots.resize(clients);
+    std::uint32_t id = 0;
+    for (auto& slot : m_slots)
+        slot.client_id = ++id;
+
+    // Publish while the listener is live, including when the OS selected the port.
+    LUMINUMBRA_CORE_INFO(
+        "net-host: listening on TCP {}:{} for {} clients", m_host, port(), clients);
+    if (options.artifact_path.empty())
+        return true;
+    const std::filesystem::path path(options.artifact_path);
+    std::error_code ec;
+    if (path.has_parent_path())
+        std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path);
+    const nlohmann::json discovery{
+        {"schema", "luminumbra.tcp_listener.v1"},
+        {"endpoint", Endpoint()},
+    };
+    return Luminumbra::Server::WriteJsonArtifact(out, discovery, options.artifact_path);
 }
 
-bool PollRuntimeTcpAccept(RuntimeTcpClientSlot& slot, const Luminumbra::Net::HelloMsg& expected) {
-    return PollRuntimeTcpAccept(slot, expected, std::chrono::steady_clock::now());
+nlohmann::json RuntimeTcpHost::Endpoint() const {
+    return {{"transport", "tcp"}, {"host", m_host}, {"port", port()}};
 }
 
-bool PollRuntimeTcpAccept(RuntimeTcpClientSlot& slot,
-                          const Luminumbra::Net::HelloMsg& expected,
-                          std::chrono::steady_clock::time_point now) {
-    if (slot.accepted) {
-        return false;
-    }
-    if (slot.awaiting_hello) {
-        return PollRuntimeTcpHello(slot, expected, now);
-    }
-    if (!slot.accepting) {
-        StartRuntimeTcpAccept(slot);
-    }
-    if (!slot.accept_result.valid() ||
-        LUMIN_PROFILE_WAIT("TCP accept future poll",
-                           slot.accept_result.wait_for(std::chrono::milliseconds(0))) !=
-            std::future_status::ready) {
-        return false;
+std::vector<RuntimeTcpClientSlot*> RuntimeTcpHost::Poll(const Luminumbra::Net::HelloMsg& expected,
+                                                        std::uint64_t tick,
+                                                        Clock::time_point now) {
+    LUMIN_PROFILE_ZONE_N("TCP admission poll");
+    std::vector<RuntimeTcpClientSlot*> joined;
+    // Matching identities have the same encoded length. Allow room for mismatch diagnostics
+    // without granting an unauthenticated peer the full replication frame budget.
+    const auto limit = std::max<std::size_t>(4096, Luminumbra::Net::EncodeHello(expected).size());
+    for (std::size_t i = 0; i < kAcceptsPerPoll; ++i) {
+        auto transport = m_listener.AcceptOne(limit);
+        if (!transport)
+            break;
+        m_pending.push_back({std::move(transport), now + kHelloTimeout});
     }
 
-    const bool accepted = LUMIN_PROFILE_WAIT("TCP accept future get", slot.accept_result.get());
-    slot.accepting = false;
-    if (accepted) {
-        slot.awaiting_hello = true;
-        slot.hello_deadline = now + RuntimeTcpClientSlot::kHelloTimeout;
-        return false;
-    }
+    for (auto& pending : m_pending) {
+        auto transport = std::move(pending.transport);
+        if (now >= pending.deadline) {
+            LUMINUMBRA_CORE_WARN("net-host: Hello handshake deadline expired");
+            continue;
+        }
+        std::vector<std::uint8_t> frame;
+        if (!transport->TryReceiveFrame(frame)) {
+            if (transport->IsPeerConnected())
+                pending.transport = std::move(transport);
+            continue;
+        }
 
-    slot.transport.reset();
-    return false;
+        Luminumbra::Net::HelloMsg hello;
+        if (!Luminumbra::Net::DecodeHello(frame, hello) ||
+            Luminumbra::Net::EncodeHello(hello) != frame) {
+            LUMINUMBRA_CORE_WARN("net-host: malformed or incompatible Hello");
+            continue;
+        }
+        if (!Luminumbra::Net::HelloMatches(expected, hello)) {
+            const auto* reason = expected.preset_content_hash != hello.preset_content_hash
+                                     ? luminumbra::ai::ContentMismatch(expected.preset_content_hash,
+                                                                       hello.preset_content_hash)
+                                     : "incompatible session identity";
+            LUMINUMBRA_CORE_WARN("net-host: {} for client {}", reason, hello.client_id);
+            continue;
+        }
+        if (!hello.client_id || hello.client_id > m_slots.size())
+            continue;
+        auto& slot = m_slots[hello.client_id - 1];
+        if (slot.transport)
+            continue;
+        slot.transport = std::move(transport);
+        slot.joined_tick = tick;
+        slot.left_tick = 0;
+        slot.last_ack = 0;
+        slot.accepted = true;
+        joined.push_back(&slot);
+    }
+    std::erase_if(m_pending, [](const Pending& pending) { return !pending.transport; });
+    // Even a full pool of silent peers must leave a path for a fresh, complete Hello.
+    while (m_pending.size() > kPendingLimit)
+        m_pending.pop_front();
+    return joined;
+}
+
+std::uint32_t RuntimeTcpHost::Prune(Luminumbra::Net::ReplicationServer& server,
+                                    std::uint64_t tick,
+                                    const std::function<void(std::uint32_t)>& stop) {
+    std::uint32_t left = 0;
+    for (auto& slot : m_slots) {
+        if (!slot.transport || slot.transport->IsPeerConnected())
+            continue;
+        slot.left_tick = tick;
+        slot.last_ack = server.AckedSnapshotSeq(slot.client_id);
+        stop(slot.client_id);
+        server.RemoveClient(slot.client_id);
+        CloseRuntimeTcpSlot(slot);
+        ++left;
+        LUMINUMBRA_CORE_INFO("net-host: client {} left at host tick {}", slot.client_id, tick);
+    }
+    return left;
 }
 
 void CloseRuntimeTcpSlot(RuntimeTcpClientSlot& slot) {
-    if (slot.accepting && slot.accept_result.valid()) {
-        LUMIN_PROFILE_WAIT("TCP accept future wait", slot.accept_result.wait());
-    }
-    if (slot.transport) {
-        slot.transport->Close();
-    }
+    slot.transport.reset();
 }
