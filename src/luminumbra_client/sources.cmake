@@ -36,6 +36,7 @@ set(CLIENT_INTERNAL_SOURCES
 
     # Core
     ${CMAKE_CURRENT_LIST_DIR}/core/HardwareInfo.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/StbImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/RuntimeScenarioConfig.cpp
 
     # Audio
@@ -127,6 +128,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderPipeline.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderResourceRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ResourceStorage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AdapterIdentity.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AssetTexture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GraphicsDevice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GBufferDraw.cpp
