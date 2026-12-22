@@ -360,8 +360,8 @@ TEST_F(EcotopeLandmarksTest, ProtectConeAndRadiusExcludeTallScatterAndRestoreOnR
     EXPECT_EQ(restoredCover, baselineCover);
 
     // Negative control: omitting part bounds conservatively treats unmeasured scatter as tall.
-    const auto unmeasuredRules =
-        EcotopeRules::Compile({scatterSim.dump(), volumes.dump()}, biomes, pools, Classify);
+    const std::vector<std::string> unmeasuredFiles{scatterSim.dump(), volumes.dump()};
+    const auto unmeasuredRules = EcotopeRules::Compile(unmeasuredFiles, biomes, pools, Classify);
     const auto unmeasuredSim = Finish(unmeasuredRules.server(19, window, Woodland));
     for (const auto& entry : unmeasuredSim.authority) {
         if (entry.placement.pass == EcotopePass::Authored) {
