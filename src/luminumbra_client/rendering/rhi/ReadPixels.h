@@ -2,6 +2,12 @@
 
 #include "GraphicsDevice.h"
 
+#include <vector>
+
+namespace Luminumbra::Rendering {
+struct GBuffer;
+}
+
 namespace Luminumbra::Rendering::Rhi {
 
 struct PixelRegion {
@@ -49,5 +55,18 @@ using PixelSource = std::variant<WindowBackBuffer, ColorAttachment, TextureSlice
                                       std::span<unsigned char> destination) {
     return read_pixels(source, region, format, std::as_writable_bytes(destination));
 }
+
+// Completed-frame captures are tightly packed, bottom first. Only consume the
+// destination after a successful read. Depth must match the attached generation.
+[[nodiscard]] bool
+read_backbuffer_rgb8(int width, int height, std::vector<unsigned char>& destination);
+[[nodiscard]] bool read_texture_rgba8(TextureSlice source, std::vector<unsigned char>& destination);
+[[nodiscard]] bool
+read_capture_depth(const GBuffer& gbuffer, Extent extent, std::span<float> destination);
+
+// Keep the clear and single error poll separate so timing-only sweeps never
+// perform a readback or introduce another synchronization point.
+void clear_capture_frame();
+[[nodiscard]] bool capture_error();
 
 } // namespace Luminumbra::Rendering::Rhi

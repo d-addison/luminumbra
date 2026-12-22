@@ -5166,7 +5166,10 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
         self.assertIn("presentation_clock().set_capture_tick(presentation_frames, 60);", drive)
         complete = compact(block(self.backend, "bool render_completed("))
         self.assertIn("actual_tick() != step.simulation_tick", complete)
-        self.assertIn("glGetError() != GL_NO_ERROR", complete)
+        self.assertIn("Rendering::Rhi::capture_error()", complete)
+        adapter = read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp")
+        self.assertEqual(compact(block(adapter, "bool capture_error(")),
+                         "return glGetError() != GL_NO_ERROR;")
         self.assertIn("width != kCapturePinnedWidth", complete)
         self.assertIn("height != kCapturePinnedHeight", complete)
         self.assertIn("heartbeat->fetch_add(1, std::memory_order_relaxed);", complete)
@@ -5181,7 +5184,7 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
                        ".ids.bin", ".draws.json", ".diagnostics.json", ".probe-"):
             self.assertIn(suffix, capture)
         self.assertIn("CaptureManifestPath(path)", capture)
-        self.assertIn("glGetError() != GL_NO_ERROR", capture)
+        self.assertIn("Rendering::Rhi::capture_error()", capture)
         self.assertLess(self.main.index("scenario_runner->onPostRenderCapture(deltaTime)"),
                         self.main.rindex("glfwSwapBuffers(window)"))
 
@@ -5539,21 +5542,24 @@ class WorldVisualSweepWiring(unittest.TestCase):
     def test_capture_and_analysis_refuse_partial_or_unaddressable_rgb_buffers(self):
         callback = block(self.capture, "deps.render_and_read =")
         measure = block(self.sweep, "void MeasureSweepFrame(")
-        for source, width, height, size in ((callback, "w", "h", "out_pixels.max_size()"),
-                                           (measure, "width", "height", "pixels.size()")):
-            checked = re.search(r"if \(([^{}]+(?:max_size|pixels.size)[^{}]+)\) \{", source)
-            self.assertIsNotNone(checked, "RGB storage must be checked before multiplication")
-            guard = checked.group(1)
-            guard = guard.replace(f"static_cast<std::size_t>({width})", width)
-            guard = guard.replace(f"static_cast<std::size_t>({height})", height)
-            guard = guard.replace("3u", "3")
-            for w, h, n, refused in ((0, 2, 12, True), (2, 0, 12, True),
-                                      (-1, 2, 12, True), (2, -1, 12, True),
-                                      (2, 2, 0, True), (2, 2, 11, True),
-                                      (2, 2, 12, False), (2, 2, 13, False),
-                                      (2**31-1, 2**31-1, 2**64-1, False),
-                                      (2**31-1, 2**31-1, 2**63-1, True)):
-                self.assertEqual(cpp_expression(guard, **{width: w, height: h, size: n}), refused)
+        self.assertIn("!Rendering::Rhi::read_backbuffer_rgb8(w, h, out_pixels)", callback)
+        adapter = block(read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp"),
+                        "bool read_backbuffer_rgb8(")
+        self.assertIn("if (!CapturePixelBytes(width, height, 3, bytes) || "
+                      "bytes > destination.max_size()) return false;", compact(adapter))
+        self.assertLess(adapter.index("destination.max_size()"), adapter.index("destination.resize("))
+        checked = re.search(r"if \(([^{}]+pixels.size[^{}]+)\) \{", measure)
+        self.assertIsNotNone(checked, "RGB storage must be checked before multiplication")
+        guard = checked.group(1).replace("static_cast<std::size_t>(width)", "width")
+        guard = guard.replace("static_cast<std::size_t>(height)", "height").replace("3u", "3")
+        for w, h, n, refused in ((0, 2, 12, True), (2, 0, 12, True),
+                                  (-1, 2, 12, True), (2, -1, 12, True),
+                                  (2, 2, 0, True), (2, 2, 11, True),
+                                  (2, 2, 12, False), (2, 2, 13, False),
+                                  (2**31-1, 2**31-1, 2**64-1, False),
+                                  (2**31-1, 2**31-1, 2**63-1, True)):
+            self.assertEqual(cpp_expression(guard, **{"width": w, "height": h, "pixels.size()": n}),
+                             refused)
 
 
 class ParticleContributorTests(unittest.TestCase):
@@ -6023,7 +6029,7 @@ class ComparisonAtmosphereWiring(unittest.TestCase):
             body = block(capture, "void ScenarioRunnerImpl::" + function)
             assignment = "stats.atmosphere = ResolvedAtmosphereToJson(renderPipeline);"
             self.assertIn(assignment, body)
-            self.assertLess(body.index("glReadPixels("), body.index(assignment))
+            self.assertLess(body.index("!readScenarioPixels("), body.index(assignment))
             self.assertLess(body.index(assignment), body.index("writeScenarioPixels("))
         for file, function in (("WeatherVisual.cpp", "WeatherPixelStatsToJson("),
                                ("TimeOfDaySeasonSweep.cpp", "TimeOfDayPixelStatsToJson(")):
@@ -7874,8 +7880,14 @@ class DiagnosticScenarioCaptureWiring(unittest.TestCase):
         self.assertIn("if (!WritePixelBufferPpm(path, width, height, pixels)) {", writer)
         self.assertIn("return false;", block(writer, "if (!WritePixelBufferPpm("))
         self.assertNotIn("std::ofstream", writer)
-        self.assertLess(writer.index("CapturePixelBytes(width, height, 3, bytes)"),
-                        writer.index("std::vector<unsigned char> pixels(bytes)"))
+        self.assertLess(writer.index("!Rendering::Rhi::read_backbuffer_rgb8("),
+                        writer.index("if (!WritePixelBufferPpm("))
+        adapter = block(read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp"),
+                        "bool read_backbuffer_rgb8(")
+        self.assertLess(adapter.index("CapturePixelBytes(width, height, 3, bytes)"),
+                        adapter.index("destination.resize(bytes)"))
+        self.assertIn("return read_pixels(WindowBackBuffer{extent}, {0, 0, extent}, "
+                      "PixelFormat::RGB8, destination);", compact(adapter))
         pixels = read(CLIENT / "rendering/PixelIo.cpp")
         checked = block(pixels, "bool WritePixelBufferPpm(")
         self.assertIn("const bool written = WritePixelBufferPpmStream(output, width, height, pixels);", checked)
@@ -8501,7 +8513,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
                 self.assertEqual(required, include_water and water_layer and water_draws != 0)
         # Dry frames still need readable depth; submitted water never bypasses
         # validity or extent checks, including a missing or stale replay.
-        self.assertLess(reader.index("!source.read_aov("), reader.index("if (include_water"))
+        self.assertLess(reader.index("!Rhi::read_capture_depth("), reader.index("if (include_water"))
         water = block(reader, "if (include_water")
         self.assertIn("!water.valid() || water.width != width || water.height != height", water)
         self.assertIn("return {};", water)
@@ -8526,8 +8538,13 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
     def test_capture_reads_matching_depth_before_colour_and_replay(self):
         capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
         reader = block(capture, "SkyPixelMask ReadScenarioSkyMask(")
-        self.assertIn("DiagnosticGlSource source", reader)
-        self.assertIn("DiagnosticAov::Depth", reader)
+        self.assertIn("!Rhi::read_capture_depth(pipeline.gbuffer(),", reader)
+        depth = block(read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp"), "bool read_capture_depth(")
+        self.assertIn("DiagnosticSource source(gbuffer,", depth)
+        self.assertIn("return source.read_aov(DiagnosticAov::Depth, destination);", depth)
+        colour = block(capture, "bool ScenarioRunnerImpl::readScenarioPixels(")
+        self.assertIn("!Rendering::Rhi::read_backbuffer_rgb8(width, height, pixels)", colour)
+        self.assertIn('return refuseScenarioCapture("scenario_color_readback_unavailable")', colour)
         self.assertLess(reader.index("DiagnosticReadbackBudget("), reader.index("std::vector<float> depth"))
         self.assertIn("pipeline.internal_width()", reader)
         self.assertIn("pipeline.internal_height()", reader)
@@ -8535,7 +8552,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         for method in ("capturePlayerView", "captureFarLodHorizon", "captureCreatureSlice",
                        "captureSkinnedMeshVisual"):
             body = block(capture, "void ScenarioRunnerImpl::" + method + "(")
-            self.assertLess(body.index("ReadScenarioSkyMask("), body.index("glReadPixels("))
+            self.assertLess(body.index("ReadScenarioSkyMask("), body.index("!readScenarioPixels("))
             self.assertIn('refuseScenarioCapture("scenario_geometry_readback_unavailable")', body)
         paired = block(capture, "void ScenarioRunnerImpl::captureFarLodHorizon(")
         self.assertLess(paired.index("ReadScenarioSkyMask("), paired.index("render_far_world_off_pair("))
@@ -8558,7 +8575,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertEqual(paired.count("writeScenarioPixels("), 1)
         replay = paired.index("render_far_world_off_pair(")
         # The distant-ON RGB read, then its diagnostic publication, then the replay.
-        self.assertLess(paired.index("glReadPixels("), paired.index("writeScenarioPixels("))
+        self.assertLess(paired.index("!readScenarioPixels("), paired.index("writeScenarioPixels("))
         self.assertLess(paired.index("writeScenarioPixels("), replay)
         self.assertIn("far_on_published", paired[:replay])
         self.assertIn("if (far_on_published)", paired[replay:])
@@ -8691,8 +8708,8 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         writer = block(harness, "bool WriteBackbufferPpm(")
         self.assertIn("sky_mask == nullptr", writer)
         self.assertIn("!sky_mask->valid_for(width, height)", writer)
-        self.assertLess(writer.index("sky_mask == nullptr"), writer.index("glReadPixels("))
-        self.assertLess(writer.index("!sky_mask->valid_for(width, height)"), writer.index("glReadPixels("))
+        self.assertLess(writer.index("sky_mask == nullptr"), writer.index("!Rendering::Rhi::read_backbuffer_rgb8("))
+        self.assertLess(writer.index("!sky_mask->valid_for(width, height)"), writer.index("!Rendering::Rhi::read_backbuffer_rgb8("))
         self.assertLess(writer.index("if (!WritePixelBufferPpm("), writer.index("*out_stats = stats"))
         self.assertLess(writer.index("if (!WritePixelBufferPpm("), writer.index("*out_lod_hole_stats = hole_stats"))
 

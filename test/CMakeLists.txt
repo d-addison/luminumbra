@@ -1437,6 +1437,7 @@ add_executable(render_smoke_test
     rendering/rhi_8d_test.cpp
     rendering/rhi_8b_test.cpp
     rendering/rhi_8t_test.cpp
+    rendering/rhi_10q_test.cpp
     rendering/RuntimeBootShaderCache_test.cpp
     rendering/RuntimeRecorderArtifactWrite_test.cpp
     rendering/render_smoke_test.cpp

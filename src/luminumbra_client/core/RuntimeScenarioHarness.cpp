@@ -2,10 +2,8 @@
 #define NOMINMAX
 #endif
 
-#include <glad/glad.h>
-
-#include "core/Log.h"
 #include "core/RuntimeScenarioHarness.h"
+#include "core/Log.h"
 #include "core/scenarios/ScenarioCommon.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h" //  species base_color -> creature tint
 #include "luminumbra_common/animation/AnimationRuntime.h"
@@ -27,6 +25,7 @@
 #include "rendering/LightningBolt.h"
 #include "rendering/passes/FoliagePass.h"
 #include "rendering/passes/ParticlePass.h"
+#include "rendering/rhi/ReadPixels.h"
 // lockstep transport seam (engine-generic; ILockstepTransport +
 // LoopbackTransport + LockstepSession). Named SendFrame/TryReceiveFrame to dodge
 // the <windows.h> SendMessage macro (see LockstepSession.h note).
@@ -257,7 +256,7 @@ WaterRegionPatch AnalyzeWaterRegionPatch(const std::vector<unsigned char>& pixel
         if (y_from_top < 0 || y_from_top >= height) {
             continue;
         }
-        const int y = height - 1 - y_from_top; // glReadPixels rows start at the bottom
+        const int y = height - 1 - y_from_top; // capture rows start at the bottom
         for (int ox = -radius; ox <= radius; ++ox) {
             const int x = center_x + ox;
             if (x < 0 || x >= width) {
@@ -294,18 +293,17 @@ WaterRegionPatch AnalyzeWaterRegionPatch(const std::vector<unsigned char>& pixel
 // Mean luminance (Rec.601, 0-255) of the water-like pixels inside the same
 // ROI AnalyzeScreenshotPixels gates on. Read back from the back buffer so the
 // caustics-animation probe samples exactly what the screenshot capture sees.
-WaterCausticsSample SampleBackbufferWaterLuminance(const SkyPixelMask& sky_mask,
-                                                   int width,
-                                                   int height,
-                                                   double elapsed_seconds) {
+std::optional<WaterCausticsSample> SampleBackbufferWaterLuminance(const SkyPixelMask& sky_mask,
+                                                                  int width,
+                                                                  int height,
+                                                                  double elapsed_seconds) {
     if (!sky_mask.valid_for(width, height)) {
         throw std::invalid_argument("Water sample geometry evidence must match");
     }
-    // The validated mask bounds RGB allocation to 4096 x 4096 x 3 bytes.
-    std::vector<unsigned char> pixels(sky_mask.pixels.size() * 3u);
-    glReadBuffer(GL_BACK);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+    std::vector<unsigned char> pixels;
+    if (!Rendering::Rhi::read_backbuffer_rgb8(width, height, pixels)) {
+        return std::nullopt;
+    }
     return AnalyzeWaterLuminance(pixels, sky_mask, width, height, elapsed_seconds);
 }
 
@@ -348,29 +346,15 @@ WaterCausticsSample AnalyzeWaterLuminance(const std::vector<unsigned char>& pixe
     return sample;
 }
 
-double SampleCausticsTextureDelta(unsigned int texture_id,
-                                  std::vector<unsigned char>& previous_texels) {
-    if (texture_id == 0) {
+std::optional<double> SampleCausticsTextureDelta(Rendering::Rhi::TextureSlice source,
+                                                 std::vector<unsigned char>& previous_texels) {
+    if (!source.texture) {
         return -1.0;
     }
-
-    GLint previous_binding = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_binding);
-    glBindTexture(GL_TEXTURE_2D, texture_id);
-    GLint width = 0;
-    GLint height = 0;
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
-    if (width <= 0 || height <= 0) {
-        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_binding));
-        return -1.0;
+    std::vector<unsigned char> texels;
+    if (!Rendering::Rhi::read_texture_rgba8(source, texels)) {
+        return std::nullopt;
     }
-
-    std::vector<unsigned char> texels(static_cast<std::size_t>(width) *
-                                      static_cast<std::size_t>(height) * 4u);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_binding));
 
     double delta = -1.0;
     if (previous_texels.size() == texels.size()) {
@@ -503,16 +487,10 @@ bool WriteBackbufferPpm(const std::filesystem::path& path,
         (sky_mask == nullptr || !sky_mask->valid_for(width, height))) {
         return false;
     }
-    std::size_t bytes = 0;
-    if (!Rendering::CapturePixelBytes(width, height, 3, bytes)) {
+    std::vector<unsigned char> pixels;
+    if (!Rendering::Rhi::read_backbuffer_rgb8(width, height, pixels)) {
         return false;
     }
-
-    // CapturePixelBytes bounds the readback to 64M pixels before allocation.
-    std::vector<unsigned char> pixels(bytes);
-    glReadBuffer(GL_BACK);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
     const auto stats = out_stats ? AnalyzeScreenshotPixels(pixels, *sky_mask, width, height)
                                  : ScreenshotPixelStats{};
     const auto hole_stats = out_lod_hole_stats
