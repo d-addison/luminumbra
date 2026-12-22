@@ -164,6 +164,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterfallDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RasterReflections.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtReflections.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Program.cpp

@@ -15,7 +15,8 @@ enum class ReflectionQualityTier {
 enum class ReflectionSurfaceKind {
     Water,
     WetSurface,
-    Glass
+    Glass,
+    Metal
 };
 
 enum class ReflectionSource {
@@ -57,7 +58,7 @@ struct ReflectionResolveResult {
 };
 
 // Returns the deterministic per-tier raster reflection policy used as the
-// reference stack for water, wet surfaces, and glass.
+// reference stack for water, wet surfaces, glass, and metals.
 ReflectionTierPolicy GetReflectionTierPolicy(ReflectionQualityTier tier);
 
 // Resolves a single reflection sample through the tiered raster stack
