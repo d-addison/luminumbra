@@ -241,8 +241,9 @@ TEST(DiffuseReverb, ToneTransitionsStayContinuousAcrossCallbackBoundaries) {
         const float input = block.front();
         room.process(block);
         maxDifference = std::max(maxDifference, std::abs(input - block.front()));
-        if (b % 160 == 129)
+        if (b % 160 == 129) {
             EXPECT_FLOAT_EQ(block.front(), input);
+        }
         for (std::size_t i = 0; i < block.size(); ++i) {
             ASSERT_TRUE(std::isfinite(block[i]));
             maxStep = std::max(maxStep, std::abs(block[i] - previous[i % 2]));
