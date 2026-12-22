@@ -172,7 +172,6 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ParticleDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterfallDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/RasterReflections.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Program.cpp
@@ -312,7 +311,9 @@ if(NOT TARGET luminumbra_hybrid_lighting)
         ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp
         ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/AccelerationStructure.cpp
         ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtShadows.cpp
-        ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtReflections.cpp)
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/RasterReflections.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtReflections.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/NrdDenoiser.cpp)
     target_include_directories(luminumbra_hybrid_lighting PUBLIC
         ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/.. ${CMAKE_SOURCE_DIR}/include)
     target_link_libraries(luminumbra_hybrid_lighting PUBLIC glm::glm entt)
