@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "009ba76cc5e858c121bb53579d144700348cf6471fcd40820fbd308e77457add", "reason": "Adding the program inspection adapter and rendering smoke fixture to the client and test manifests selects the full client tree. The changed units are scheduled for separate verification."}
