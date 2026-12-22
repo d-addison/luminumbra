@@ -43,12 +43,11 @@ enum class ReplMessageType : std::uint8_t {
     // containers/ContainerReplication). They never change the Snapshot or Ack encodings above.
     ContainerDelta = 0x04, // server -> client: container records changed since the client's acks
     ContainerAck = 0x05,   // client -> server: container revisions the client now holds
+    Destruction = 0x06,    // reliable, ordered stage deltas and rubble snapshots
     // Simulated ground trace field summaries (TDF1 delta and TDA1 ack codecs in
     // fields/TraceFieldReplication). They never change Snapshot or Ack encodings.
-    TraceDelta = 0x06, // server -> client: trace cells changed/removed since the client's acks
-    TraceAck = 0x07,   // client -> server: trace cell revisions the client now holds
-
-    Destruction = 0x06, // reliable, ordered stage deltas and rubble snapshots
+    TraceDelta = 0x07, // server -> client: trace cells changed/removed since the client's acks
+    TraceAck = 0x08,   // client -> server: trace cell revisions the client now holds
 
     // Body protocol tags. They are fresh: none shares a byte with a lockstep message
     // (0x01..0x04) or a replication message (0x01..0x06), so the legacy
