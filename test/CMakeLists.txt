@@ -1027,25 +1027,20 @@ target_include_directories(sky_deck_metrics_test PRIVATE ../src)
 target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
-# GL-free hardware capability and lighting tier resolution contracts.
-add_library(lighting_capabilities_test_support STATIC
-    ../src/luminumbra_client/rendering/LightingCapabilities.cpp)
-target_include_directories(lighting_capabilities_test_support PRIVATE ../src/luminumbra_client)
-luminumbra_configure_first_party_target(lighting_capabilities_test_support)
-
+# GL-free lighting and reference ray contracts.
 add_executable(lighting_capabilities_test rendering/lighting_capabilities_test.cpp)
-target_include_directories(lighting_capabilities_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(lighting_capabilities_test PRIVATE gtest_main lighting_capabilities_test_support)
+target_link_libraries(lighting_capabilities_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(lighting_capabilities_test)
 
-add_executable(rhi_acceleration_structure_test
-    rendering/rhi_acceleration_structure_test.cpp
-    ../src/luminumbra_client/rendering/rhi/AccelerationStructure.cpp)
-target_include_directories(rhi_acceleration_structure_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(rhi_acceleration_structure_test PRIVATE
-    gtest_main glm::glm lighting_capabilities_test_support)
+add_executable(rhi_acceleration_structure_test rendering/rhi_acceleration_structure_test.cpp)
+target_link_libraries(rhi_acceleration_structure_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(rhi_acceleration_structure_test)
 luminumbra_pin_fp_determinism(rhi_acceleration_structure_test)
+
+add_executable(hybrid_rt_shadows_test rendering/hybrid_rt_shadows_test.cpp)
+target_link_libraries(hybrid_rt_shadows_test PRIVATE gtest_main luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(hybrid_rt_shadows_test)
+luminumbra_pin_fp_determinism(hybrid_rt_shadows_test)
 
 add_executable(sky_band_metrics_test rendering/sky_band_metrics_test.cpp)
 target_include_directories(sky_band_metrics_test PRIVATE ../src)
@@ -3706,6 +3701,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     look_model_test
     lighting_capabilities_test
     rhi_acceleration_structure_test
+    hybrid_rt_shadows_test
     raster_reflections_test
     motion_history_test
     render_history_ownership_test

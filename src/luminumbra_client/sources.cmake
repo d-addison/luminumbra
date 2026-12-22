@@ -297,10 +297,19 @@ endif()
 # GL-free temporal plan admission (shared by both client source sets).
 list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/TemporalAudit.cpp)
 
-# GL-free lighting capabilities and acceleration structures.
-list(APPEND CLIENT_INTERNAL_SOURCES
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/AccelerationStructure.cpp)
+# Share the GL-free lighting implementation with the standalone rendering tests.
+if(NOT TARGET luminumbra_hybrid_lighting)
+    add_library(luminumbra_hybrid_lighting OBJECT
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/AccelerationStructure.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtShadows.cpp)
+    target_include_directories(luminumbra_hybrid_lighting PUBLIC
+        ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/.. ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(luminumbra_hybrid_lighting PUBLIC glm::glm entt)
+    luminumbra_configure_first_party_target(luminumbra_hybrid_lighting)
+    luminumbra_pin_fp_determinism(luminumbra_hybrid_lighting)
+endif()
+list(APPEND CLIENT_INTERNAL_SOURCES $<TARGET_OBJECTS:luminumbra_hybrid_lighting>)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.
