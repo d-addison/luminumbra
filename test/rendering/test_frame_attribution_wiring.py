@@ -15,6 +15,10 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
+
 CLIENT = ROOT / "src/luminumbra_client"
 
 
@@ -8683,7 +8687,7 @@ class IsolationBackdropCoverageTests(unittest.TestCase):
         process = subprocess.run(
             [sys.executable, "-I", "-B", str(ROOT / "tools/gates/check-isolation-backdrop.py"),
              "greenscreen", str(output), str(expect_geometry).lower(), str(path)],
-            capture_output=True, text=True, check=False, timeout=5)
+            capture_output=True, text=True, check=False, timeout=HANG_GUARD_SECONDS)
         result = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(process.returncode, 0 if result["passed"] else 1, process.stderr)
         return result
