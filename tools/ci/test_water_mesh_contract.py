@@ -352,7 +352,12 @@ class WaterPreparationContract(unittest.TestCase):
         self.assertIn("m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)",
                       snapshot)
         # The graph prunes the snapshot unless water, glass or an outside capture consumes it.
-        self.assertIn("const Rendering::RenderGraphPlan frame_plan = plan_frame_passes();", snapshot)
+        self.assertEqual(pipeline.count("plan_frame_passes();"), 1)
+        self.assertLess(snapshot.index("m_frame_water_input.draw_items.push_back("),
+                        snapshot.index("auto frame_plan = plan_frame_passes();"))
+        self.assertIn("m_frame_plan = std::move(frame_plan);", snapshot)
+        self.assertIn('const bool snapshot_pruned = m_frame_plan.prunes("opaque_snapshot");',
+                      snapshot)
         self.assertRegex(snapshot, r"if \(!snapshot_pruned\) \{ "
                          r"begin_gpu_pass_timer\(GpuTimerPass::OpaqueSnapshot\); "
                          r"m_lighting_pass->copy_lighting_color_to_opaque_texture\(m_frame_lighting_ctx\); "
@@ -370,7 +375,8 @@ class WaterPreparationContract(unittest.TestCase):
         self.assertIn("facts.snapshot_read_outside = m_terrain_coverage_enabled || "
                       "m_water_visibility_capture_enabled;", plan)
         self.assertIn("facts.weather_overlay_runs = weather_overlay_will_run();", plan)
-        self.assertIn("return kGraph.plan_frame(kOrder, Rendering::BuildFrameGraphInputs(facts));", plan)
+        self.assertIn("return schedule.graph.plan_frame(schedule.order, "
+                      "Rendering::BuildFrameGraphInputs(facts));", plan)
         graph = source("src/luminumbra_client/rendering/RenderGraph.h")
         mapping = graph.split("inline RenderGraphFrameInputs BuildFrameGraphInputs(", 1)[1].split(
             "class RenderGraph", 1)[0]
@@ -383,18 +389,25 @@ class WaterPreparationContract(unittest.TestCase):
                       "inputs.idle_nodes.push_back(\"glass_oit_resolve\"); }", mapping)
         self.assertIn("if (facts.glass_capture_active) { "
                       "inputs.externally_consumed.push_back(\"glass_oit_accum\"); }", mapping)
-        self.assertIn("if (facts.snapshot_read_outside) { "
+        self.assertIn("facts.force_snapshot = !PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune);",
+                      plan)
+        self.assertIn("if (facts.snapshot_read_outside || facts.force_snapshot) { "
                       "inputs.externally_consumed.push_back(\"opaque_snapshot\"); }", mapping)
-        # The glass stages skip their pass exactly when the plan does not run them; a plan with
-        # unknown names skips nothing.
+        # Dispatch applies one plan to both glass stages and the later snapshots.
+        dispatch = pipeline.split("void RenderPipeline::dispatch_stages(", 1)[1].split(
+            "RenderPipeline::stage_executor_table()", 1)[0]
+        guard = ("if (!plan->runs(node) && fn != &RenderPipeline::execute_stage_water) { "
+                 "record_frame_stage(node.c_str()); continue; }")
+        self.assertLess(dispatch.index(guard), dispatch.index("(this->*fn)(camera);"))
+        self.assertIn("if (fn == &RenderPipeline::execute_stage_opaque_snapshot) "
+                      "plan = &m_frame_plan;", dispatch)
+        self.assertIn("if (!plan.unknown_inputs.empty()) { plan.live = order; return plan; }", graph)
         for stage, node in (("accum", "glass_oit_accum"), ("resolve", "glass_oit_resolve")):
             body = pipeline.split(f"void RenderPipeline::execute_stage_glass_oit_{stage}(", 1)[1].split(
                 "void RenderPipeline::", 1)[0]
-            self.assertIn(f"record_frame_stage(\"{node}\");", body)
-            self.assertIn("const Rendering::RenderGraphPlan plan = plan_frame_passes(); "
-                          f"if (plan.unknown_inputs.empty() && !plan.runs(\"{node}\")) {{ return; }}",
-                          body)
-            self.assertLess(body.index("return;"), body.index(f"m_glass_oit_pass->execute_{stage}("))
+            self.assertLess(body.index(f'record_frame_stage("{node}");'),
+                            body.index(f"m_glass_oit_pass->execute_{stage}("))
+            self.assertNotIn("plan_frame_passes()", body)
         water = pipeline.split("void RenderPipeline::execute_stage_water(", 1)[1].split(
             "const WaterVisibilityMask&", 1)[0]
         self.assertIn("water_ctx, water_input, camera, m_water_visibility_capture_enabled",
@@ -418,10 +431,11 @@ class WaterPreparationContract(unittest.TestCase):
                           'LUMIN_PROFILE_ZONE_N("GL weather_opaque_snapshot");',
                           'record_frame_stage("weather_opaque_snapshot");'):
             self.assertIn(statement, snapshot)
-        self.assertIn("const Rendering::RenderGraphPlan plan = plan_frame_passes();", snapshot)
-        self.assertIn('if (plan.unknown_inputs.empty() ? plan.runs("weather_opaque_snapshot") '
-                      ': weather_overlay_will_run()) { '
-                      'm_lighting_pass->copy_lighting_color_to_opaque_texture(weather_ctx); }', snapshot)
+        self.assertIn("facts.weather_overlay_runs = weather_overlay_will_run();", pipeline)
+        self.assertIn('{"weather_opaque_snapshot", &RenderPipeline::execute_stage_weather_opaque_snapshot}',
+                      pipeline)
+        self.assertIn("m_lighting_pass->copy_lighting_color_to_opaque_texture(weather_ctx);", snapshot)
+        self.assertNotIn("plan_frame_passes()", snapshot)
         self.assertNotIn("m_weather_type", snapshot)
 
     def test_empty_and_overflow_draws_cannot_trigger_caustics(self):

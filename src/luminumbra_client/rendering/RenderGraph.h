@@ -44,8 +44,7 @@ struct RenderGraphNode {
 
 // Facts about one frame that the static declaration cannot know.
 struct RenderGraphFrameInputs {
-    // Nodes with no work this frame (for example water with an empty draw list). They are
-    // skipped by their own logic; they do not demand the outputs of earlier nodes.
+    // Idle nodes (for example water with an empty draw list) demand no earlier outputs.
     std::vector<std::string> idle_nodes;
     // Nodes whose output a consumer outside the graph reads this frame (for example a capture
     // that samples the opaque snapshot). They stay live.
@@ -61,6 +60,8 @@ struct RenderGraphPlan {
     std::vector<std::string> idle;
     std::vector<std::string> pruned;
     std::vector<std::string> unknown_inputs;
+    // Captures can read a live producer's attachments after the last scheduled reader.
+    std::vector<std::string> external_outputs;
 
     bool prunes(const std::string& name) const {
         return std::find(pruned.begin(), pruned.end(), name) != pruned.end();
@@ -92,6 +93,12 @@ struct FrameGraphFacts {
     bool glass_capture_active = false; // a diagnostic capture reads the accumulation draws
     bool snapshot_read_outside = false; // terrain coverage or water visibility reads the snapshot
     bool weather_overlay_runs = true;
+    bool god_rays_run = true;
+    bool aerial_runs = true;
+    bool froxels_enabled = true;
+    bool lighting_readback = false;
+    bool force_snapshot = false;
+    bool deferred_only = false;
 };
 
 // Map the frame facts onto the graph's per-frame inputs. Glass resolve is the only reader of the
@@ -99,22 +106,52 @@ struct FrameGraphFacts {
 // records its draws.
 inline RenderGraphFrameInputs BuildFrameGraphInputs(const FrameGraphFacts& facts) {
     RenderGraphFrameInputs inputs;
-    if (!facts.water_has_draws) {
-        inputs.idle_nodes.push_back("water");
+    if (facts.deferred_only) {
+        // Reduced diagnostic captures omit forward contributors even when they have work.
+        inputs.idle_nodes = {"plant_procgen",
+                             "ground_decals",
+                             "water",
+                             "waterfall",
+                             "glass_oit_accum",
+                             "glass_oit_resolve",
+                             "foliage",
+                             "weather_opaque_snapshot",
+                             "weather_overlay",
+                             "particles"};
+    } else {
+        if (!facts.water_has_draws) {
+            inputs.idle_nodes.push_back("water");
+        }
+        if (!facts.weather_overlay_runs) {
+            inputs.idle_nodes.push_back("weather_overlay");
+        }
+        if (!facts.glass_has_work) {
+            inputs.idle_nodes.push_back("glass_oit_accum");
+        }
+        if (!facts.glass_has_work || !facts.glass_can_resolve) {
+            inputs.idle_nodes.push_back("glass_oit_resolve");
+        }
+        if (facts.glass_capture_active) {
+            inputs.externally_consumed.push_back("glass_oit_accum");
+        }
     }
-    if (!facts.weather_overlay_runs) {
-        inputs.idle_nodes.push_back("weather_overlay");
+    if (!facts.god_rays_run) {
+        inputs.idle_nodes.push_back("god_rays");
     }
-    if (!facts.glass_has_work) {
-        inputs.idle_nodes.push_back("glass_oit_accum");
+    if (!facts.aerial_runs) {
+        inputs.idle_nodes.push_back("aerial");
     }
-    if (!facts.glass_has_work || !facts.glass_can_resolve) {
-        inputs.idle_nodes.push_back("glass_oit_resolve");
+    if (!facts.froxels_enabled) {
+        inputs.idle_nodes.push_back("froxel_inject");
+        inputs.idle_nodes.push_back("froxel_integrate");
     }
-    if (facts.glass_capture_active) {
-        inputs.externally_consumed.push_back("glass_oit_accum");
+    if (facts.lighting_readback) {
+        // Terrain coverage reads the light sources after the normal shading passes.
+        inputs.externally_consumed.push_back("shadow");
+        inputs.externally_consumed.push_back("ssao_blur");
+        inputs.externally_consumed.push_back("froxel_integrate");
     }
-    if (facts.snapshot_read_outside) {
+    if (facts.snapshot_read_outside || facts.force_snapshot) {
         inputs.externally_consumed.push_back("opaque_snapshot");
     }
     return inputs;
@@ -273,6 +310,21 @@ public:
             m_roots.push_back(name);
         return true;
     }
+    // An exported resource demands its final value, including the last active writer when
+    // a conditional overwrite is idle. Its storage must survive through the end of the frame.
+    bool declare_output(const std::string& resource) {
+        for (const auto& node : m_nodes) {
+            if (std::find(node.writes.begin(), node.writes.end(), resource) != node.writes.end()) {
+                if (!is_output(resource))
+                    m_outputs.push_back(resource);
+                return true;
+            }
+        }
+        return false;
+    }
+    bool is_output(const std::string& resource) const {
+        return std::find(m_outputs.begin(), m_outputs.end(), resource) != m_outputs.end();
+    }
     // Declare that `name` fully replaces the listed resources it writes (a copy, not a blend).
     // Earlier writers of a replaced resource are then not kept alive by later readers. A write
     // that is not declared here is treated as a read-modify-write that keeps earlier writers
@@ -284,12 +336,8 @@ public:
         return true;
     }
 
-    // Plan one frame over a schedule previously returned by schedule(). Walks the schedule
-    // backwards keeping the set of demanded resources: a node is live when it is a root, is
-    // externally consumed, or writes a demanded resource. A live node demands what it reads
-    // and what it blends over, and stops demanding what it fully overwrites. Idle nodes are
-    // skipped without demanding
-    // anything. Everything else is pruned.
+    // Walk backwards from terminal resources and side effects. Live nodes demand their
+    // inputs and blend destinations. Full overwrites end demand for the previous version.
     RenderGraphPlan plan_frame(const std::vector<std::string>& order,
                                const RenderGraphFrameInputs& inputs) const {
         RenderGraphPlan plan;
@@ -304,15 +352,21 @@ public:
             if (!has_node(name))
                 plan.unknown_inputs.push_back(name);
         }
+        if (!plan.unknown_inputs.empty()) {
+            plan.live = order;
+            return plan;
+        }
         std::vector<char> live(order.size(), 0);
-        std::vector<std::string> demanded;
+        std::vector<std::string> demanded = m_outputs;
         for (std::size_t k = order.size(); k-- > 0;) {
             const RenderGraphNode* node = find_node(order[k]);
             if (node == nullptr || listed(inputs.idle_nodes, node->name))
                 continue;
-            bool is_live =
-                listed(m_roots, node->name) || listed(inputs.externally_consumed, node->name);
+            const bool external = listed(inputs.externally_consumed, node->name);
+            bool is_live = external || listed(m_roots, node->name);
             for (const std::string& written : node->writes) {
+                if (external && !listed(plan.external_outputs, written))
+                    plan.external_outputs.push_back(written);
                 if (listed(demanded, written))
                     is_live = true;
             }
@@ -366,7 +420,6 @@ public:
             m_nodes.end());
     }
 
-private:
     const RenderGraphNode* find_node(const std::string& name) const {
         for (const RenderGraphNode& node : m_nodes) {
             if (node.name == name)
@@ -374,12 +427,15 @@ private:
         }
         return nullptr;
     }
+
+private:
     bool has_node(const std::string& name) const {
         return find_node(name) != nullptr;
     }
 
     std::vector<RenderGraphNode> m_nodes;
     std::vector<std::string> m_roots;
+    std::vector<std::string> m_outputs;
     std::map<std::string, std::vector<std::string>> m_overwrites;
 };
 
@@ -415,13 +471,16 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     // 2c: pheromone ground decals additively tint the ALBEDO attachment only.
     g.add({"ground_decals", {"gbuffer.albedo"}, {"gbuffer.albedo"}, {}, true});
     // 3: SSAO reads position+normal, writes raw; blur reads raw, writes blur.
-    g.add({"ssao", {"gbuffer.position", "gbuffer.normal_material"}, {"ssao.raw"}, {}, false});
-    g.add({"ssao_blur", {"ssao.raw"}, {"ssao.blur"}, {}, false});
+    g.add({"ssao",
+           {"gbuffer.position", "gbuffer.normal_material", "gbuffer.depth"},
+           {"ssao.raw"},
+           {},
+           false});
+    g.add(
+        {"ssao_blur", {"ssao.raw", "gbuffer.position", "gbuffer.depth"}, {"ssao.blur"}, {}, false});
     // 4: Lighting consumes the G-buffer + shadows + AO, writes the lit color + its own depth.
     {
-        std::vector<std::string> reads = gbuf_color;
-        if (authored_static)
-            reads.push_back("gbuffer.authored_surface");
+        auto reads = gbuf_all();
         reads.push_back("shadow.depth_array");
         reads.push_back("shadow.tint_array"); //  the glass transmission multiply
         reads.push_back("ssao.blur");
@@ -434,7 +493,11 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     g.add({"skybox", {"lighting.depth", "gbuffer.depth"}, {"lighting.color"}, {}, false});
     // 7: snapshot #1 of the lit opaque+sky color, then water blends over it.
     g.add({"opaque_snapshot", {"lighting.color"}, {"lighting.opaque_color"}, {}, false});
-    g.add({"water", {"lighting.opaque_color", "lighting.depth"}, {"lighting.color"}, {}, true});
+    g.add({"water",
+           {"lighting.opaque_color", "lighting.depth", "gbuffer.depth"},
+           {"lighting.color"},
+           {},
+           true});
     // 7-W: waterfall veils blend over the lit scene, depth-tested.
     g.add({"waterfall", {"lighting.depth"}, {"lighting.color"}, {}, true});
     // WBOIT glass — panes accumulate into oit.accum/
@@ -505,11 +568,9 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     // Debug-view override (default-OFF) re-writes the swapchain with a single G-buffer channel.
     g.add({"debug_view", gbuf_all(false), {"swapchain.color"}, {}, true});
 
-    // Pruning declarations. Roots have an effect outside the graph: the swapchain, and the
-    // exposure meter whose result the readback ring consumes next frame.
-    g.declare_root("final_blit");
-    g.declare_root("debug_view");
-    g.declare_root("luminance_meter");
+    // Presentation and the next frame's exposure readback consume the final values.
+    g.declare_output("swapchain.color");
+    g.declare_output("exposure.meter");
     // The three snapshot stages copy the lit color over the shared opaque texture, so a reader
     // after a later snapshot never keeps an earlier one alive.
     g.declare_overwrites("opaque_snapshot", {"lighting.opaque_color"});
