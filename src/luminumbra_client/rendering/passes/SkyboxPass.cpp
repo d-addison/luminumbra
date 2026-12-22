@@ -526,7 +526,8 @@ void SkyboxPass::execute_weather_overlay(const RenderContext& ctx,
          .state = Rhi::Overlay{{}, inputs.position},
          .binding_exit = Rhi::BindingExit::Keep,
          .textures = textures,
-         .write = Rhi::ParameterWriter(write)});
+         .write = Rhi::ParameterWriter(write),
+         .transparency = ctx.transparency});
 }
 
 void SkyboxPass::composite(const RenderContext& ctx,

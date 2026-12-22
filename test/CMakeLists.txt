@@ -974,17 +974,22 @@ target_link_libraries(raster_reflections_test PRIVATE gtest_main glm::glm)
 luminumbra_configure_first_party_target(raster_reflections_test)
 
 # Render-owned history and reconstruction contracts need no client or graphics device.
+add_library(motion_fixture_support STATIC
+    ../src/luminumbra_client/rendering/MotionFixtures.cpp
+    ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
+target_include_directories(motion_fixture_support PUBLIC ../src)
+target_link_libraries(motion_fixture_support PUBLIC glm::glm)
+luminumbra_configure_first_party_target(motion_fixture_support)
+
 add_executable(motion_history_test
     support/AllocationScope.cpp
     rendering/render_history_test.cpp
     rendering/motion_vectors_test.cpp
     rendering/motion_fixtures_test.cpp
-    ../src/luminumbra_client/rendering/MotionFixtures.cpp
-    rendering/ghosting_metrics_test.cpp
-    ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
+    rendering/ghosting_metrics_test.cpp)
 target_include_directories(motion_history_test PRIVATE ../src)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
+target_link_libraries(motion_history_test PRIVATE gtest_main motion_fixture_support glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(motion_history_test)
 add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
@@ -992,6 +997,7 @@ add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_motion_thresholds.py")
 add_test(NAME TransparencyMotionPlan COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_transparency_motion_plan.py")
+set_tests_properties(TransparencyMotionPlan PROPERTIES TIMEOUT 30)
 
 # Render-owned history isolation proof against simulation, replay, and lockstep hashes.
 add_executable(render_history_ownership_test
@@ -1598,6 +1604,26 @@ elseif(APPLE)
 else()
     target_link_libraries(decal_box_gl_test PRIVATE OpenGL::GL)
 endif()
+
+add_executable(glass_motion_test rendering/glass_motion_test.cpp)
+target_compile_definitions(glass_motion_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(glass_motion_test PRIVATE ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(glass_motion_test PRIVATE gtest_main luminumbra_client motion_fixture_support)
+if(WIN32)
+    target_link_libraries(glass_motion_test PRIVATE opengl32)
+elseif(APPLE)
+    target_link_libraries(glass_motion_test PRIVATE ${OPENGL_LIBRARIES})
+else()
+    target_link_libraries(glass_motion_test PRIVATE OpenGL::GL)
+endif()
+luminumbra_configure_first_party_target(glass_motion_test)
+add_test(NAME glass-over-moving-object COMMAND glass_motion_test
+    --gtest_filter=GlassMotion.GlassOverMovingObject)
+add_test(NAME glass-history-rejection COMMAND glass_motion_test
+    --gtest_filter=GlassMotion.StableWeightAndRejectionAtOpaqueDepthEdges)
+set_tests_properties(glass-over-moving-object glass-history-rejection PROPERTIES TIMEOUT 30
+    RESOURCE_LOCK luminumbra_gl_context
+    ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0;LIBGL_ALWAYS_SOFTWARE=1")
 
 # the pilot-pass seam contract — DebugView + GroundDecal
 # execute(RenderContext&) active paths against a real hidden GL context (both are

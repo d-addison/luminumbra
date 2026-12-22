@@ -70,6 +70,7 @@ PYTHON_TESTS = (
     "test/tools/check_profiler_contract.py",
     "test/persistence/test_world_entry_filesystem_wiring.py",
     "test/rendering/test_frame_attribution_wiring.py",
+    "test/rendering/test_transparency_motion_plan.py",
     "tools/ci/test_replay_workspace.py",
     "test/rendering/test_upload_budget_wiring.py",
     "test/rendering/test_cave_flourish_world_reset_contract.py",
