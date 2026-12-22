@@ -173,6 +173,7 @@ PYTHON_TESTS = (
     "tools/perf/test_perf.py",
     "tools/perf/test_plan_qualification.py",
     "tools/perf/test_prepare_server_comparison.py",
+    "tools/perf/test_reference_workloads.py",
     "tools/perf/test_regional_admission_report.py",
     "tools/perf/test_render_budget.py",
     "tools/perf/test_render_contract.py",
@@ -208,6 +209,7 @@ PYTHON_TESTS = (
     "tools/persistence/test_recovery_cell_validator.py",
     "tools/persistence/test_recovery_qualification_runner.py",
     "tools/rendering/acceptance/test_scene_matrix.py",
+    "tools/rendering/acceptance/test_lighting_baseline.py",
     "tools/ci/test_vendor_hermetic.py",
     "test/static_preview/test_runtime_closure.py",
     "test/static_preview/test_shader_install_closure.py",
@@ -272,6 +274,7 @@ PYTHON_MODULES = {
     "tools/perf/far_budget.py", "tools/perf/run_far_budget.py",
     "tools/perf/fixture_paths.py",
     "tools/perf/capture_identity.py",
+    "tools/perf/reference_workloads.py",
     "tools/perf/regional_admission_report.py",
     "tools/perf/far_world_report.py",
     "tools/gates/far_ladder_oracle.py",
@@ -292,6 +295,7 @@ PYTHON_MODULES = {
     "tools/persistence/recovery_cell_validator.py",
     "tools/persistence/recovery_qualification_runner.py",
     "tools/rendering/acceptance/scene_matrix.py",
+    "tools/rendering/acceptance/lighting_baseline.py",
 }
 # blender-authoring.yml covers these explicit files on Linux and Windows.
 # The service implementation, package/launch scripts and prefab fixture stay on
@@ -538,8 +542,11 @@ def needs_python(path: str) -> bool:
                         "src/luminumbra_client/rendering/passes/WaterPass.h"}
             or path == "tools/gates/baselines/diagnostic-rois.json"
             or path == "tools/perf/fixtures/regional-admission-workloads.json"
+            or path == "tools/perf/qualification/reference-workloads.v1.json"
+            or path == "docs/schemas/reference-workloads.v1.schema.json"
             or path == "test/fixtures/world_content/placements.json"
             or path == "tools/rendering/acceptance/world_content_routes.v1.json"
+            or path == "tools/rendering/acceptance/lighting_baseline_scenes.json"
             or path == "vendor/rmlui/rmlui-6.1-source.json"
             or path == "cmake/rmlui_source.cmake" or path.startswith("cmake/patches/rmlui-"))
 

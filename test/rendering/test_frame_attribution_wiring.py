@@ -1259,6 +1259,14 @@ class GpuStageAttributionWiring(unittest.TestCase):
                         initialize.index('gpu_timestamp_backend_counter_bits'))
         backend = block(read(CLIENT / 'rendering/rhi/Timestamps.h'), 'struct Timestamps')
         self.assertIn('static unsigned counter_bits()', backend)
+        self.assertIn('static void flush()', backend)
+        backend_impl = read(CLIENT / 'rendering/rhi/gl/Timestamps.cpp')
+        flush_impl = block(backend_impl, 'void Timestamps::flush()')
+        self.assertIn('glFlush()', flush_impl)
+        checkpoint = block(block(measurement, 'class GpuQueryRing'), 'void checkpoint_passes()')
+        self.assertIn('kGpuBackendSupportsFlush<Backend>', checkpoint)
+        self.assertIn('ensure_checkpoint_banks()', checkpoint)
+        self.assertIn('wait_until_ready(', resolve)
 
     def test_no_raw_timestamp_subtraction_outside_the_pair_helpers(self):
         raw = re.compile(r'\b(?:end|end_ns|end_ts|stop|stop_ns)\s*-\s*(?:begin|begin_ns|begin_ts|start|start_ns)\b')

@@ -111,6 +111,9 @@ struct AuthorityRuntimeHashes {
     // Canonical container state bytes; empty when the world holds no containers, in which
     // case the composite hash keeps its legacy bytes.
     std::string containers;
+    // Canonical simulated trace field bytes; empty when no traces are stamped, keeping
+    // legacy composite hashes byte-identical.
+    std::string trace_fields;
     std::string destruction{};
 };
 

@@ -105,6 +105,11 @@ void Timestamps::stamp(Query query) {
     }
 }
 
+void Timestamps::flush() {
+    if (glFlush)
+        glFlush();
+}
+
 bool Timestamps::available(Query query) {
     const auto* slot = table().find(query);
     if (!slot)

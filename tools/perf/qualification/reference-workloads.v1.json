@@ -1,0 +1,427 @@
+{
+  "schema": "luminumbra.reference_workloads.v1",
+  "issue": 2659,
+  "parent_issue": 2246,
+  "milestone": "v0.8.0",
+  "purpose": "frozen_reference_workloads_and_source_frame_gpu_timings",
+  "machine": {
+    "source": "docs/assets/visual-baselines/20260908/receipts.json",
+    "os": "Windows 11 Education 10.0.26200",
+    "cpu": "AMD Ryzen 7 9800X3D (8 cores, 16 logical processors)",
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "driver": "595.97",
+    "renderer_backend": "OpenGL",
+    "compiler": "GNU UCRT64 15.1.0",
+    "build_type": "Release"
+  },
+  "renderer": {
+    "qualified_renderer": "NVIDIA GeForce RTX 5070 Ti",
+    "context": "OpenGL 4.5 core",
+    "require_hardware_gl": true,
+    "disallow_software_gl": true,
+    "disallow_mesa_d3d12": true,
+    "disallow_synchronous_readback": true,
+    "required_identity_fields": [
+      "vendor",
+      "renderer",
+      "version",
+      "software"
+    ]
+  },
+  "settings": {
+    "settings_schema_version": 2,
+    "graphics": {
+      "base_preset": "high",
+      "preset_revision": 5,
+      "overrides": {}
+    },
+    "perf_profile": "quality",
+    "render_scale": 1.0,
+    "framebuffer": [
+      1920,
+      1080
+    ],
+    "isolation_layers": null,
+    "wireframe": false,
+    "vsync": false,
+    "frame_cap": 0,
+    "hidden_window": true,
+    "audio": false,
+    "ui": false,
+    "no_menu_backdrop": true
+  },
+  "capture_recipe": {
+    "visual_routes_source": "tools/rendering/acceptance/world_content_routes.v1.json",
+    "scene_matrix_source": "tools/rendering/acceptance/scene_matrix.json",
+    "seed": 424242,
+    "deterministic_seed_required": true,
+    "fresh_world_per_endpoint": true,
+    "benchmark_schema": "v3",
+    "paired_runs": 3,
+    "alternating_order": true,
+    "warmup_frames": 120,
+    "measured_frames": 600,
+    "required_flags": [
+      "--hidden-window",
+      "--no-audio",
+      "--no-ui",
+      "--no-menu-backdrop"
+    ],
+    "benchmark_arguments": [
+      "--auto-create-world",
+      "--auto-enter-world",
+      "--world-preset",
+      "{preset}",
+      "--hidden-window",
+      "--no-audio",
+      "--no-ui",
+      "--no-menu-backdrop",
+      "--capture-size",
+      "1920x1080",
+      "--perf-profile",
+      "quality",
+      "--render-benchmark",
+      "{benchmark}",
+      "--render-benchmark-schema",
+      "v3",
+      "--render-benchmark-warmup",
+      "120",
+      "--render-benchmark-frames",
+      "600",
+      "--render-benchmark-screenshot",
+      "{screenshot}",
+      "--scene-config",
+      "{scene}",
+      "--declare-render-overrides",
+      "{overrides}",
+      "--save-root",
+      "{save_root}",
+      "--runtime-root",
+      "{runtime_root}"
+    ],
+    "pass_timing_arguments": [
+      "--auto-create-world",
+      "--auto-enter-world",
+      "--world-preset",
+      "{preset}",
+      "--hidden-window",
+      "--no-audio",
+      "--no-ui",
+      "--no-menu-backdrop",
+      "--capture-size",
+      "1920x1080",
+      "--perf-profile",
+      "quality",
+      "--render-benchmark",
+      "{benchmark}",
+      "--render-benchmark-schema",
+      "v3",
+      "--render-benchmark-warmup",
+      "120",
+      "--render-benchmark-frames",
+      "600",
+      "--scene-config",
+      "{scene}",
+      "--declare-render-overrides",
+      "{overrides}",
+      "--gpu-pass-timing",
+      "--frame-attribution-csv",
+      "--save-root",
+      "{save_root}",
+      "--runtime-root",
+      "{runtime_root}"
+    ],
+    "survey_arguments": [
+      "--auto-create-world",
+      "--auto-enter-world",
+      "--world-preset",
+      "{preset}",
+      "--hidden-window",
+      "--no-audio",
+      "--no-ui",
+      "--no-menu-backdrop",
+      "--survey",
+      "{survey_dir}",
+      "--save-root",
+      "{save_root}",
+      "--runtime-root",
+      "{runtime_root}"
+    ],
+    "required_outputs": [
+      "scene.json",
+      "render-overrides.json",
+      "benchmark.json",
+      "original.ppm"
+    ]
+  },
+  "gpu_timings": {
+    "benchmark_schema": "luminumbra.render_benchmark.v3",
+    "source_frame_join": true,
+    "require_gpu_timers_supported": true,
+    "disallow_missing_samples": true,
+    "disallow_zero_only_passes": true,
+    "warmup_frames": 120,
+    "measured_frames": 600,
+    "frame_budget_ms": {
+      "p95_max": 16.67,
+      "p99_max": 20.0,
+      "max_regression_pct": 2.0
+    },
+    "required_frame_fields": [
+      "frame",
+      "gpu_frame",
+      "frame_wall_ms",
+      "cpu_submit_ms",
+      "present_ms",
+      "gpu_frame_ms",
+      "gpu_pass_sum_ms",
+      "passes"
+    ],
+    "required_passes": [
+      "shadow",
+      "gbuffer",
+      "ssao",
+      "ssao_blur",
+      "lighting",
+      "water",
+      "skybox",
+      "particle",
+      "foliage",
+      "aerial",
+      "final_blit"
+    ],
+    "required_gpu_stages": [
+      "depth_blit_to_lighting",
+      "opaque_snapshot",
+      "froxel_inject",
+      "froxel_integrate",
+      "taau_resolve",
+      "foliage_count",
+      "foliage_prefix",
+      "foliage_emit",
+      "cloud_dome",
+      "cloud_composite"
+    ],
+    "required_statistics": [
+      "p50",
+      "p95",
+      "p99",
+      "max",
+      "mad"
+    ],
+    "pass_attribution": {
+      "files": [
+        "logs/pass-attribution.csv",
+        "logs/pass-attribution-summary.csv",
+        "logs/gpu-pass-timing.csv",
+        "logs/gpu-pass-timing-summary.csv",
+        "logs/gpu-pass-timing.json"
+      ],
+      "validator": "tools/perf/check_gpu_pass_timing.py"
+    },
+    "benchmark_validator": "tools/perf/validate_render_capture.py"
+  },
+  "oblique_foliage_overdraw": {
+    "workload": "forest",
+    "endpoint_index": 1,
+    "pose": "elevated",
+    "method": "RenderDoc Quad Overdraw (Draw)",
+    "targets": [
+      "ground_cover",
+      "instanced_trees"
+    ],
+    "diagnostic_view_mode": 37,
+    "separate_from_timing_run": true,
+    "recipe_doc": "docs/gpu-capture-recipe.md",
+    "required_fields": [
+      "event_id",
+      "target",
+      "pose",
+      "overlay_legend",
+      "screenshot",
+      "method",
+      "units"
+    ]
+  },
+  "poses": {
+    "ground": {
+      "kind": "explicit",
+      "pos": [
+        8,
+        19.1,
+        8
+      ],
+      "yaw": 35,
+      "pitch": -6,
+      "fov": 110
+    },
+    "elevated": {
+      "kind": "explicit",
+      "pos": [
+        8,
+        56,
+        8
+      ],
+      "yaw": 35,
+      "pitch": -6,
+      "fov": 110
+    },
+    "high": {
+      "kind": "explicit",
+      "pos": [
+        8,
+        112,
+        8
+      ],
+      "yaw": 35,
+      "pitch": -6,
+      "fov": 110
+    },
+    "cave_air": {
+      "kind": "explicit",
+      "pos": [
+        8.469266,
+        -46.070644,
+        11.695518
+      ],
+      "yaw": 0,
+      "pitch": 0,
+      "fov": 110
+    },
+    "waterfall_0": {
+      "kind": "survey_derived",
+      "source": "src/luminumbra_client/rendering/SceneSurvey.cpp",
+      "survey_label": "waterfall_0",
+      "selector": "SelectSurveyWaterfalls",
+      "rank": 0,
+      "target": "crest_foot_midpoint",
+      "downstream_m": {
+        "base": 16,
+        "per_drop_m": 1.1
+      },
+      "up_m": {
+        "base": 4,
+        "per_drop_m": 0.45,
+        "minimum_ground_clearance": 2.5
+      },
+      "fov": 55
+    }
+  },
+  "weather": {
+    "clear": {
+      "type": "none",
+      "intensity": 0.0
+    },
+    "rain": {
+      "type": "rain",
+      "intensity": 1.0
+    }
+  },
+  "workloads": {
+    "forest": {
+      "preset": "default",
+      "preset_revision": 9,
+      "seed": 424242,
+      "time_of_day": 0.04,
+      "source_frame_gpu_timings": true,
+      "oblique_foliage_overdraw": true,
+      "endpoints": [
+        {
+          "pose": "ground",
+          "weather": "clear",
+          "role": "ground_level_forest"
+        },
+        {
+          "pose": "elevated",
+          "weather": "clear",
+          "role": "oblique_forest_overdraw",
+          "overdraw": "RenderDoc Quad Overdraw (Draw)",
+          "overdraw_targets": [
+            "ground_cover",
+            "instanced_trees"
+          ]
+        },
+        {
+          "pose": "ground",
+          "weather": "clear",
+          "role": "forest_return_to_ground"
+        }
+      ]
+    },
+    "coast": {
+      "preset": "archipelago",
+      "preset_revision": 9,
+      "seed": 424242,
+      "time_of_day": 0.04,
+      "source_frame_gpu_timings": true,
+      "oblique_foliage_overdraw": false,
+      "endpoints": [
+        {
+          "pose": "elevated",
+          "weather": "clear",
+          "role": "coast_shoreline_entry"
+        },
+        {
+          "pose": "high",
+          "weather": "clear",
+          "role": "aerial_coast_horizon"
+        },
+        {
+          "pose": "elevated",
+          "weather": "clear",
+          "role": "coast_return_to_elevated"
+        }
+      ]
+    },
+    "falls": {
+      "preset": "mountains",
+      "preset_revision": 9,
+      "seed": 424242,
+      "time_of_day": 0.14,
+      "source_frame_gpu_timings": true,
+      "oblique_foliage_overdraw": false,
+      "endpoints": [
+        {
+          "pose": "waterfall_0",
+          "weather": "clear",
+          "role": "falls_clear_baseline"
+        },
+        {
+          "pose": "waterfall_0",
+          "weather": "rain",
+          "role": "rain_over_falls"
+        },
+        {
+          "pose": "waterfall_0",
+          "weather": "clear",
+          "role": "falls_return_to_clear"
+        }
+      ]
+    },
+    "cave": {
+      "preset": "default",
+      "preset_revision": 9,
+      "seed": 424242,
+      "time_of_day": 0.5,
+      "source_frame_gpu_timings": true,
+      "oblique_foliage_overdraw": false,
+      "endpoints": [
+        {
+          "pose": "ground",
+          "weather": "clear",
+          "role": "night_surface_entry"
+        },
+        {
+          "pose": "cave_air",
+          "weather": "clear",
+          "role": "dark_cave_interior"
+        },
+        {
+          "pose": "ground",
+          "weather": "clear",
+          "role": "night_return_to_surface"
+        }
+      ]
+    }
+  }
+}

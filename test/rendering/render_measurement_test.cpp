@@ -1249,6 +1249,214 @@ TEST(GpuQueryRingAvailability, ReadyFrameDoesNotAuthorizeMissingPassEndpoint) {
     ring.shutdown();
 }
 
+namespace {
+struct DelayedFlushState {
+    struct Entry {
+        std::uint64_t timestamp = 0;
+        std::uint64_t stamped_epoch = 0;
+        int polls_after_flush = 0;
+        bool issued = false;
+        bool never_ready = false;
+    };
+    std::uint32_t next_id = 0;
+    std::uint64_t clock = 1000000;
+    std::uint64_t flush_epoch = 0;
+    int flush_calls = 0;
+    int required_polls_after_flush = 0;
+    bool supported = true;
+    int reads = 0;
+    int invalid_reads = 0;
+    std::map<std::uint32_t, Entry> entries;
+    std::map<std::uint32_t, bool> pinned_unready;
+};
+
+struct DelayedFlushTimestamps {
+    using Query = std::uint32_t;
+    std::shared_ptr<DelayedFlushState> state;
+    bool supported() const {
+        return state->supported;
+    }
+    unsigned counter_bits() const {
+        return 64u;
+    }
+    void create(std::uint32_t* ids, std::size_t count) const {
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t id = ++state->next_id;
+            ids[i] = id;
+            state->entries[id] = {};
+        }
+    }
+    void destroy(const std::uint32_t*, std::size_t) const {}
+    void stamp(std::uint32_t id) const {
+        state->clock += 1000000;
+        auto& entry = state->entries.at(id);
+        entry.timestamp = state->clock;
+        entry.stamped_epoch = state->flush_epoch;
+        entry.polls_after_flush = 0;
+        entry.issued = true;
+        const auto pinned = state->pinned_unready.find(id);
+        entry.never_ready = pinned != state->pinned_unready.end() && pinned->second;
+    }
+    void flush() const {
+        ++state->flush_epoch;
+        ++state->flush_calls;
+    }
+    bool available(std::uint32_t id) const {
+        auto& entry = state->entries.at(id);
+        if (!entry.issued || entry.never_ready)
+            return false;
+        if (state->flush_epoch <= entry.stamped_epoch)
+            return false;
+        ++entry.polls_after_flush;
+        return entry.polls_after_flush > state->required_polls_after_flush;
+    }
+    std::uint64_t result(std::uint32_t id) const {
+        ++state->reads;
+        const auto& entry = state->entries.at(id);
+        if (!entry.issued || entry.never_ready || state->flush_epoch <= entry.stamped_epoch ||
+            entry.polls_after_flush <= state->required_polls_after_flush) {
+            ++state->invalid_reads;
+        }
+        return entry.timestamp;
+    }
+};
+} // namespace
+
+TEST(GpuQueryRingAvailability, CheckpointedLateReloadPassesResolveWithoutSyntheticZero) {
+    constexpr std::array<std::size_t, 5> kPasses = {0, 7, 10, 15, 18};
+    auto state = std::make_shared<DelayedFlushState>();
+    state->required_polls_after_flush = 1;
+    SampleRing samples(1);
+    GpuQueryRing<DelayedFlushTimestamps> ring(
+        samples, DelayedFlushTimestamps{state}, std::chrono::milliseconds(500));
+    ring.initialize();
+    samples.append(0);
+    ring.begin_frame(0);
+    for (int segment = 0; segment < 6; ++segment) {
+        for (const std::size_t pass : kPasses) {
+            ring.begin_pass(pass);
+            ring.end_pass(pass);
+        }
+        ring.checkpoint_passes();
+    }
+    for (const std::size_t pass : kPasses) {
+        ring.begin_pass(pass);
+        ring.end_pass(pass);
+    }
+    ring.end_frame();
+    ring.drain();
+    EXPECT_EQ(state->invalid_reads, 0);
+    EXPECT_GT(state->flush_calls, 0);
+    const auto& sample = samples.at(0);
+    ASSERT_TRUE(sample.gpu.has_value());
+    EXPECT_EQ(sample.gpu_unavailable, nullptr);
+    ASSERT_TRUE(sample.passSum.has_value());
+    for (const std::size_t pass : kPasses) {
+        EXPECT_TRUE(sample.issued[pass]);
+        EXPECT_EQ(sample.pass_unavailable[pass], nullptr);
+        EXPECT_DOUBLE_EQ(sample.passes[pass].value_or(-1.0), 7.0);
+    }
+    EXPECT_DOUBLE_EQ(sample.passSum.value_or(-1.0), 35.0);
+    ring.shutdown();
+}
+
+TEST(GpuQueryRingAvailability, DrainFlushesAndResolvesLastFrameLatePasses) {
+    constexpr std::array<std::size_t, 4> kPasses = {7, 10, 15, 18};
+    auto state = std::make_shared<DelayedFlushState>();
+    state->required_polls_after_flush = 2;
+    SampleRing samples(1);
+    GpuQueryRing<DelayedFlushTimestamps> ring(
+        samples, DelayedFlushTimestamps{state}, std::chrono::milliseconds(500));
+    ring.initialize();
+    samples.append(0);
+    ring.begin_frame(0);
+    for (const std::size_t pass : kPasses) {
+        ring.begin_pass(pass);
+        ring.end_pass(pass);
+    }
+    ring.end_frame();
+    ring.drain();
+    EXPECT_EQ(state->invalid_reads, 0);
+    EXPECT_GT(state->flush_calls, 0);
+    const auto& sample = samples.at(0);
+    ASSERT_TRUE(sample.gpu.has_value());
+    EXPECT_EQ(sample.gpu_unavailable, nullptr);
+    ASSERT_TRUE(sample.passSum.has_value());
+    for (const std::size_t pass : kPasses) {
+        EXPECT_TRUE(sample.issued[pass]);
+        EXPECT_EQ(sample.pass_unavailable[pass], nullptr);
+        EXPECT_DOUBLE_EQ(sample.passes[pass].value_or(-1.0), 1.0);
+    }
+    EXPECT_DOUBLE_EQ(sample.passSum.value_or(-1.0), 4.0);
+    ring.shutdown();
+}
+
+TEST(GpuQueryRingAvailability, PermanentlyUnresolvedPassIsExplicitlyMarkedWithReason) {
+    auto state = std::make_shared<DelayedFlushState>();
+    // Slot 0 pass 10 (final_blit) end query is handle 4 + 10 * 2 = 24.
+    state->pinned_unready[24] = true;
+    SampleRing samples(1);
+    GpuQueryRing<DelayedFlushTimestamps> ring(
+        samples, DelayedFlushTimestamps{state}, std::chrono::milliseconds(5));
+    ring.initialize();
+    samples.append(0);
+    ring.begin_frame(0);
+    ring.begin_pass(0);
+    ring.end_pass(0);
+    ring.begin_pass(10);
+    ring.end_pass(10);
+    ring.end_frame();
+    ring.drain();
+    EXPECT_EQ(state->invalid_reads, 0);
+    EXPECT_GT(state->flush_calls, 0);
+    const auto& sample = samples.at(0);
+    ASSERT_TRUE(sample.gpu.has_value());
+    EXPECT_TRUE(sample.issued[0]);
+    EXPECT_DOUBLE_EQ(sample.passes[0].value_or(-1.0), 1.0);
+    EXPECT_EQ(sample.pass_unavailable[0], nullptr);
+    EXPECT_TRUE(sample.issued[10]);
+    EXPECT_FALSE(sample.passes[10].has_value());
+    EXPECT_STREQ(sample.pass_unavailable[10], "unsupported_or_unresolved");
+    EXPECT_FALSE(sample.passSum.has_value());
+    ring.shutdown();
+}
+
+TEST(GpuQueryRingAvailability, UnsupportedDriverExplicitlyReportsReasonForEveryIssuedPass) {
+    constexpr std::array<std::size_t, 4> kPasses = {7, 10, 15, 18};
+    auto state = std::make_shared<DelayedFlushState>();
+    state->supported = false;
+    SampleRing samples(1);
+    GpuQueryRing<DelayedFlushTimestamps> ring(
+        samples, DelayedFlushTimestamps{state}, std::chrono::milliseconds(5));
+    ring.initialize();
+    samples.append(0);
+    ring.begin_frame(0);
+    for (const std::size_t pass : kPasses) {
+        ring.begin_pass(pass);
+        ring.end_pass(pass);
+    }
+    ring.checkpoint_passes();
+    for (const std::size_t pass : kPasses) {
+        ring.begin_pass(pass);
+        ring.end_pass(pass);
+    }
+    ring.end_frame();
+    ring.drain();
+    EXPECT_EQ(state->reads, 0);
+    EXPECT_EQ(state->invalid_reads, 0);
+    EXPECT_EQ(state->flush_calls, 0);
+    const auto& sample = samples.at(0);
+    EXPECT_FALSE(sample.gpu.has_value());
+    EXPECT_STREQ(sample.gpu_unavailable, "unsupported_or_unresolved");
+    EXPECT_FALSE(sample.passSum.has_value());
+    for (const std::size_t pass : kPasses) {
+        EXPECT_TRUE(sample.issued[pass]);
+        EXPECT_FALSE(sample.passes[pass].has_value());
+        EXPECT_STREQ(sample.pass_unavailable[pass], "unsupported_or_unresolved");
+    }
+    ring.shutdown();
+}
+
 TEST(GpuPassTiming, CachedPresentationHasOneNotRunRow) {
     auto state = std::make_shared<FakeTimestampState>();
     GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});

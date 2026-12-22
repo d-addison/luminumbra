@@ -7309,6 +7309,10 @@ int main(int argc, char* argv[]) {
                     // Snapshot completed simulation events once, before scatter and decals.
                     if (traces_enabled) {
                         const auto tick = gameSession->GetSimulationTickCount();
+                        const bool use_simulated_traces = gameSession->SimulatedTracesEnabled() ||
+                                                          !gameSession->GetTraceField().empty();
+                        trace_events.bind_simulated(
+                            use_simulated_traces ? &gameSession->GetTraceField() : nullptr);
                         std::optional<Luminumbra::Vec3> feet;
                         if (g_playerController &&
                             g_playerController->GetMovementMode() ==
@@ -7316,8 +7320,15 @@ int main(int argc, char* argv[]) {
                             gameSession->GetPhysicsSystem() &&
                             gameSession->GetPhysicsSystem()->is_player_grounded())
                             feet = g_playerController->GetPosition();
-                        trace_events.observe<Luminumbra::Components::CreatureComponent>(
-                            gameSession->GetRegistry(), tick, feet);
+                        if (use_simulated_traces && gameSession->SimulatedTracesEnabled() &&
+                            feet.has_value()) {
+                            const std::array<std::pair<std::uint64_t, Luminumbra::Vec3>, 1>
+                                local_mover{{{1u, *feet}}};
+                            gameSession->ObserveSimulatedTraces(local_mover);
+                        } else {
+                            trace_events.observe<Luminumbra::Components::CreatureComponent>(
+                                gameSession->GetRegistry(), tick, feet);
+                        }
                         trace_events.mirror.publish(tick);
                         renderPipeline.UpdateGroundTraces(trace_events.mirror);
                     }
