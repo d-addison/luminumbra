@@ -205,6 +205,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTI
         target_sources(kit_turntable PRIVATE
             ../src/luminumbra_common/authoring/PrefabScene.cpp
             ../src/luminumbra_client/rendering/static_scene/StaticScene.cpp
+            ../src/luminumbra_client/rendering/rhi/gl/StaticPreview.cpp
             ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
         target_link_libraries(kit_turntable PRIVATE luminumbra_client kit_texture ${CMAKE_DL_LIBS})
     endif()

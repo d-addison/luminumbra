@@ -796,6 +796,7 @@ add_test(NAME SurfaceWeather COMMAND surface_weather_test)
 set(_browser_fixture "${CMAKE_CURRENT_BINARY_DIR}/kit-browser")
 add_executable(kit_browser_test client/kit_browser_test.cpp
     rendering/cluster_lod_test.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/StaticPreview.cpp
     ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
 target_include_directories(kit_browser_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(kit_browser_test PRIVATE

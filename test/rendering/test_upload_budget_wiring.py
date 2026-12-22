@@ -3450,8 +3450,7 @@ class UploadBudgetWiring(unittest.TestCase):
             (RENDERING / 'rhi/gl/ReadPixels.cpp', 'bool read_pixels('),
             (RENDERING / 'TerrainCoverageCapture.cpp',
              'bool RenderPipeline::capture_terrain_coverage('),
-            (RENDERING / 'static_preview/StaticRenderer.cpp',
-             'StaticFrame StaticRenderer::Render('),
+            (RENDERING / 'rhi/gl/StaticPreview.cpp', 'void StaticPreview::read_frame('),
         ]
         for name in ('capture_frame_parity', 'capture_upscale_seam_parity',
                      'capture_ssao_parity'):

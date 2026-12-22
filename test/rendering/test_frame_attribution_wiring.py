@@ -6662,7 +6662,11 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn("ctx.exposure = m_frame_lighting_ctx.exposure;", final)
         self.assertIn("m_bloom_quality", final)
         preview = read(CLIENT / "rendering/static_preview/StaticRenderer.cpp")
-        self.assertLess(preview.index("impl.post.execute("), preview.index("glReadPixels("))
+        self.assertLess(preview.index("impl.post.execute("), preview.index("impl.host.read_frame("))
+        adapter = read(CLIENT / "rendering/rhi/gl/StaticPreview.cpp")
+        capture = block(adapter, "void StaticPreview::read_frame(")
+        self.assertLess(capture.index("glReadBuffer(GL_COLOR_ATTACHMENT0)"),
+                        capture.index("glReadPixels("))
 
     def test_display_probes_run_the_production_post_shader(self):
         directory = ROOT / "test/rendering"

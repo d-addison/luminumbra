@@ -4,7 +4,9 @@
 #include "rendering/GBufferTargets.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/passes/LightingPass.h"
+#include "rendering/rhi/StaticPreview.h"
 #include "rhi_7a_fixture.h"
+#include "rhi_migration_capture.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -14,6 +16,8 @@
 #include <gtest/gtest.h>
 #include <luminumbra/rendering/StaticRenderer.h>
 #include <numeric>
+#include <span>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -137,8 +141,10 @@ public:
             Luminumbra::Core::ReadEnvironment("LUMINUMBRA_PREVIEW_EXPECT_NATIVE_RENDERER");
         const bool native = expected_vendor.has_value() || expected_renderer.has_value();
         if (native) {
-            ASSERT_TRUE(expected_vendor && !expected_vendor->empty());
-            ASSERT_TRUE(expected_renderer && !expected_renderer->empty());
+            ASSERT_TRUE(expected_vendor.has_value());
+            ASSERT_TRUE(expected_renderer.has_value());
+            ASSERT_FALSE(expected_vendor->empty());
+            ASSERT_FALSE(expected_renderer->empty());
         }
         output = std::make_unique<StaticRenderer>(STATIC_PREVIEW_RESOURCE_ROOT, !native);
         const auto* vendor = glGetString(GL_VENDOR);
@@ -238,6 +244,65 @@ TEST(StaticPreviewRendererProfile, NativeRequiresExactPinsAndRefusesSoftwareIden
     EXPECT_TRUE(RendererMatches(false, "", "", "Mesa", "llvmpipe (LLVM)"));
     EXPECT_FALSE(RendererMatches(false, "", "", vendor, gpu));
 }
+TEST_F(StaticPreviewRender, AdapterRoundTrip) {
+    const auto view = View();
+    const auto scene = Scene();
+    const auto before = renderer->Render(view, scene);
+    const auto width = view.description().width;
+    const auto height = view.description().height;
+    const auto pixels = static_cast<std::size_t>(width) * height;
+    ASSERT_EQ(before.rgba8.size(), pixels * 4);
+    ASSERT_EQ(before.depth32f.size(), pixels);
+    ASSERT_GT(Coverage(before), 0u);
+    ASSERT_LT(Coverage(before), pixels);
+    ASSERT_GT(Sum(before, 0), 0u);
+    ASSERT_EQ(before.draw_count, 1u);
+    const auto module = StaticRenderer::ModulePath();
+    ASSERT_FALSE(module.empty());
+    // Refusing another owner must leave the live context exclusive.
+    ASSERT_THROW(StaticRenderer(STATIC_PREVIEW_RESOURCE_ROOT), std::runtime_error);
+    ASSERT_THROW(Rhi::StaticPreview(false), std::runtime_error);
+    renderer.reset();
+
+    // Reject a real context after loading the driver, even on the software profile.
+    try {
+        const Rhi::StaticPreview rejected(false, before.renderer + " (mismatch)");
+        FAIL() << "Context setup accepted a different renderer";
+    } catch (const std::runtime_error& error) {
+        ASSERT_STREQ(error.what(), "Static preview renderer does not match the requested adapter");
+    }
+    ASSERT_NO_FATAL_FAILURE(OpenPreview(renderer, false));
+    EXPECT_EQ(StaticRenderer::ModulePath(), module);
+    EXPECT_EQ(glIsEnabled(GL_FRAMEBUFFER_SRGB), GL_FALSE);
+    EXPECT_EQ(glIsEnabled(GL_DITHER), GL_FALSE);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    GLboolean double_buffered = GL_TRUE;
+    glGetBooleanv(GL_DOUBLEBUFFER, &double_buffered);
+    EXPECT_EQ(double_buffered, GL_FALSE);
+    glEnable(GL_FRAMEBUFFER_SRGB);
+    glEnable(GL_DITHER);
+    const auto after = renderer->Render(view, scene);
+    EXPECT_EQ(glIsEnabled(GL_FRAMEBUFFER_SRGB), GL_FALSE);
+    EXPECT_EQ(glIsEnabled(GL_DITHER), GL_FALSE);
+    EXPECT_EQ(after.sequence, 1u);
+    EXPECT_EQ(after.draw_count, before.draw_count);
+    EXPECT_STREQ(after.vendor.c_str(), reinterpret_cast<const char*>(glGetString(GL_VENDOR)));
+    EXPECT_STREQ(after.renderer.c_str(), reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    EXPECT_STREQ(after.version.c_str(), reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+    EXPECT_EQ(after.vendor, before.vendor);
+    EXPECT_EQ(after.renderer, before.renderer);
+    EXPECT_EQ(after.version, before.version);
+    EXPECT_EQ(after.rgba8, before.rgba8);
+    const auto depth = std::as_bytes(std::span(after.depth32f));
+    EXPECT_TRUE(std::ranges::equal(depth, std::as_bytes(std::span(before.depth32f))));
+
+    Luminumbra::TestSupport::MigrationCapture capture(after.renderer, after.version);
+    capture.plane(
+        "display", width, height, "RGBA8", width * 4, std::as_bytes(std::span(after.rgba8)));
+    capture.plane("depth", width, height, "D32F", width * sizeof(float), depth);
+    capture.finish(static_cast<unsigned>(after.draw_count), 0, "read-gbuffer", glGetError());
+}
+
 TEST_F(StaticPreviewRender, ProductionBackgroundDepthCoverageAndShaderBindingsAgree) {
     const auto frame = renderer->Render(View(), Scene());
     EXPECT_GT(Coverage(frame), 1000u);

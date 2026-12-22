@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "03918dc3de44da863a0157fc44784f35f7ef104028a1fcb5c91e5ab82822e480", "reason": "The static preview host changes CMake source lists for the standalone renderer, kit browser and turntable. These inputs select the full client tree for the strict compiler checks in CI."}
