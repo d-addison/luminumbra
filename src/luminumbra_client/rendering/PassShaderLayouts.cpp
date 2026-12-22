@@ -200,6 +200,18 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          };
                          return e;
                      }()});
+        v.push_back({"water_motion",
+                     "res/shaders/water_motion.vert",
+                     "res/shaders/water_motion.frag",
+                     [] {
+                         ExpectedLayout e;
+                         e.pass_name = "water_motion";
+                         e.samplers = {
+                             {"u_opaque_depth", SamplerType::Sampler2D, -1},
+                             {"u_flow_map", SamplerType::Sampler2D, -1},
+                         };
+                         return e;
+                     }()});
 
         // --- SkyboxPass -----------------------------------------------------
         v.push_back({"skybox", "res/shaders/skybox.vert", "res/shaders/skybox.frag", [] {

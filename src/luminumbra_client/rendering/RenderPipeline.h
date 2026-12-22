@@ -1649,6 +1649,7 @@ private:
     // Advanced at render_frame end; identity on frame 0 (the shader's w<=0 guard => zero motion).
     glm::mat4 m_prev_view_proj = glm::mat4(1.0f);
     float m_prev_time = 0.0f; //  TAAU: prev-frame wind wall-clock (instanced vert prev-pos)
+    bool m_prev_motion_valid = false;
     // Render-target reallocation counter. Bumped once per
     // real on_resize so the resize-stress gate can assert targets were rebuilt.
     u64 m_resize_generation = 0;
@@ -1783,6 +1784,7 @@ private:
     std::uint64_t m_far_world_epoch = 1;
     glm::mat4 m_far_world_pair_prev_view_proj{1.0f};
     float m_far_world_pair_prev_time = 0;
+    bool m_far_world_pair_prev_motion_valid = false;
     std::unique_ptr<GBufferPass> m_gbuffer_pass;
     std::unique_ptr<ShadowPass> m_shadow_pass;
     std::unique_ptr<SsaoPass> m_ssao_pass;
