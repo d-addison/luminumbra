@@ -3421,23 +3421,27 @@ class UploadBudgetWiring(unittest.TestCase):
                 found[path.relative_to(ROOT).as_posix()] = count
         for path, count in infrastructure.items():
             self.assertEqual(found.pop(path, None), count)
-        self.assertEqual(found, {'src/luminumbra_client/app/WindowModeControls.cpp': 1})
+        self.assertEqual(found, {'src/luminumbra_client/rendering/rhi/gl/ProgramInspection.cpp': 2})
         texture = body(read(ROOT / 'src/luminumbra_client/rendering/rhi/gl/Ui.cpp'),
                        'static GLuint CreateTexture(')
         self.assertIn('attempt < 16 && glGetError() != GL_NO_ERROR', texture)
         readback = body(read(ROOT / 'src/luminumbra_client/app/WindowModeControls.cpp'),
                         'bool ReadPhotoCapturePixels(')
-        self.assertEqual(readback.count('query < 8'), 2)
-        self.assertEqual(readback.count('glGetError()'), 2)
         self.assertLess(readback.index('CapturePixelBytes('), readback.index('readback(bytes)'))
-        self.assertLess(readback.index('++stale_errors'), readback.index('glReadBuffer(GL_BACK)'))
-        self.assertIn('if (stale_errors != 0)', readback)
-        self.assertEqual(readback.count('LUMINUMBRA_CORE_WARN('), 1)
-        self.assertLess(readback.index('LUMINUMBRA_CORE_WARN('), readback.index('glReadBuffer(GL_BACK)'))
-        self.assertLess(readback.index('glReadPixels('), readback.index('bool readback_ok = true'))
-        self.assertIn('if (glGetError() != GL_NO_ERROR) {\n            readback_ok = false;', readback)
-        self.assertIn('if (readback_ok)\n                pixels.swap(readback);', readback)
-        self.assertIn('return readback_ok;', readback)
+        self.assertIn('if (!Rendering::Rhi::read_photo_pixels(extent, readback)) return false; '
+                      'pixels.swap(readback); return true;', compact(readback))
+        photo = body(read(RENDERING / 'rhi/gl/ProgramInspection.cpp'), 'bool read_photo_pixels(')
+        self.assertEqual(photo.count('glGetError()'), 2)
+        self.assertEqual(photo.count('if (glGetError() == GL_NO_ERROR)'), 2)
+        self.assertIn('for (unsigned query = 0; query < 8; ++query)', photo)
+        self.assertLess(photo.index('++stale_errors'), photo.index('if (stale_errors != 0)'))
+        self.assertEqual(photo.count('LUMINUMBRA_CORE_WARN('), 1)
+        self.assertLess(photo.index('LUMINUMBRA_CORE_WARN('), photo.index('if (read_pixels('))
+        self.assertIn('if (read_pixels(WindowBackBuffer{extent}, {0, 0, extent}, '
+                      'PixelFormat::RGB8, destination)) return true;', compact(photo))
+        # The shared adapter makes the first post-read query. Only failures drain the rest.
+        self.assertLess(photo.index('return true;'), photo.index('for (unsigned query = 1; query < 8;'))
+        self.assertTrue(photo.strip().endswith('return false;'))
         native = read(ROOT / 'test/rendering/FarWorldWaterGl_test.cpp')
         for case in ('InteractivePhotoClearsStaleErrorsAndPublishesAllArtifacts',
                      'InteractivePhotoRefusesOwnReadbackErrorsWithoutPublishingOrDeleting'):
