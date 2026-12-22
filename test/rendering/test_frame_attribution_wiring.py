@@ -907,7 +907,7 @@ class NamedPassWiring(unittest.TestCase):
 
     def test_shader_program_names_survive_cache_hits_and_reload(self):
         shader = read(CLIENT / 'rendering/Shader.cpp')
-        build = block(shader, 'Rhi::Program Shader::buildProgram(')
+        build = block(shader, 'Shader::buildProgram(')
         self.assertIn('Filesystem::GenericPathString(std::filesystem::path(fragmentPath).stem())', build)
         self.assertIn('Rhi::Program::graphics(', build)
         build = block(read(CLIENT / 'rendering/rhi/gl/Program.cpp'), 'Program Program::graphics(')
@@ -2466,7 +2466,7 @@ class FrameAttributionWiring(unittest.TestCase):
         device = read(CLIENT / "rendering/rhi/gl/GraphicsDevice.cpp")
         self.assertRegex(block(device, "bool draw_ui("), r"AttributedGl::Submit\(\s*glDrawElements,")
         shader = read(CLIENT / "rendering/Shader.cpp")
-        self.assertIn("Phase::ShaderLoad", block(shader, "Rhi::Program Shader::buildProgram("))
+        self.assertIn("Phase::ShaderLoad", block(shader, "Shader::buildProgram("))
         self.assertIn("m_program.use();", block(shader, "void Shader::use()"))
         backend = read(CLIENT / "rendering/rhi/gl/Program.cpp")
         self.assertIn("bind_program(m_handle);", block(backend, "void Program::use()"))
@@ -6137,7 +6137,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
 
     def test_uninstrumented_capture_wraps_original_fragment_and_separates_cache_modes(self):
         shader = block(read(CLIENT / "rendering/Shader.cpp"),
-                       "Rhi::Program Shader::buildProgram(")
+                       "Shader::buildProgram(")
         self.assertIn('"LUMIN_DIAG_ZERO_IDS 1"', shader)
         rename = block(shader, "if (zero_ids && source == &fragmentCode)")
         self.assertIn('defines.emplace_back("main lumin_diagnostic_original_main")', rename)
