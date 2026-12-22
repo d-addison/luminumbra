@@ -172,6 +172,9 @@ TEST(AtlasLiquid, DeeperLakeTakesPrecedenceOnRiverCourse) {
     EXPECT_FALSE(body.immersed({42, 16}, lake.level - 200));
     const auto bank = body.nearest_bank({336, y + 1, 128}, 14);
     ASSERT_TRUE(bank.has_value());
+    if (!bank) {
+        return;
+    }
     EXPECT_EQ(bank->x, 332);
     EXPECT_EQ(bank->z, 128);
     EXPECT_NEAR(bank->y, y, .001);
@@ -401,10 +404,16 @@ TEST(AtlasLiquid, DeepResidentGridAndDrainedOwnerAgreeForImmersionAndWetFootstep
     EXPECT_EQ(Observe(world, -1, -1, 7).depth(), 0);
     const auto dry = world.ResidentWaterAt(-1, -1);
     ASSERT_TRUE(dry.has_value());
+    if (!dry) {
+        return;
+    }
     EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Soil, dry->wet()), "footstep_soil");
     owner->water_depth_mm.back() = 25;
     const auto film = world.ResidentWaterAt(-1, -1);
     ASSERT_TRUE(film.has_value());
+    if (!film) {
+        return;
+    }
     EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Soil, film->wet()), "footstep_water");
     EXPECT_FALSE(world.IsUnderwater({-1, -40, -1}));
     EXPECT_FALSE(Observe(world, -1, -1, 7).immersed(-40000));
