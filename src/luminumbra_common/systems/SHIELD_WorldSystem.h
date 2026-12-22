@@ -1354,6 +1354,9 @@ public:
     void forget_durable_chunks(const std::vector<IVec3>& coords);
     // Adopting another snapshot replaces the committed inventory instead of extending it.
     void replace_durable_chunks(const std::vector<IVec3>& coords);
+    std::size_t durable_chunk_count() const {
+        return m_durable_chunks.size();
+    }
     std::vector<IVec3> durable_chunk_inventory() const;
     // Owner-thread membership is maintained at adoption/parking/eviction, never rebuilt per probe.
     Persistence::RegionDigestInputs region_digest_inputs(i32 rx, i32 rz) const;
