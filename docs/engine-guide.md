@@ -1332,6 +1332,9 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
 - [Visual regression](visual-regression.md) for capture evidence.
 - [SHIELD SDF contract](shield/sdf-contract.md) for terrain invariants.
 - [Support and crash reporting](support-and-crash-reporting.md) for the crash report flow, local diagnostic log bundle layout, privacy guarantees, and `1.x` support/EOL policy.
+- [Security threat model](security-threat-model.md) for trust boundaries,
+  untrusted input mitigations, fuzzing coverage, third-party SBOM policy, and
+  crash-capture rules.
 
 ## Shipping defaults
 

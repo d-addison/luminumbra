@@ -39,6 +39,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/RuntimeScenarioConfig.cpp
 
     # Audio
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticMaterialTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioDeviceRecovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioManagerFactory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioPropagationSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioSpatialCluster.cpp
@@ -78,6 +80,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusteredLights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h
@@ -161,6 +164,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShaderReflection.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ShaderReflection.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PassShaderLayouts.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/SkyIrradiance.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WorldLoadingVisualizer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/AerialPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ChunkGeometryPool.cpp
@@ -280,6 +284,9 @@ endif()
 
 # GL-free temporal plan admission (shared by both client source sets).
 list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/TemporalAudit.cpp)
+
+# GL-free hardware capability and lighting tier model.
+list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.

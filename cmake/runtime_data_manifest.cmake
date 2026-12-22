@@ -5,6 +5,7 @@
 # captures and processed-model outputs no longer participate in Ninja's configure-time
 # glob scan on every build. Update with tools/check_runtime_data_manifest.py.
 set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
+    "audio/acoustic_materials.json"
     "audio/music.bank.json"
     "audio/sfx_main.bank.json"
     "audio/soundscape.json"

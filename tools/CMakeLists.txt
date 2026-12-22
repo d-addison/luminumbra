@@ -439,6 +439,12 @@ if(BUILD_TESTING)
     set_tests_properties(PublicTreeValidatorContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
+        NAME SecuritySbomAuditContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/security/test_audit_sbom.py")
+    set_tests_properties(SecuritySbomAuditContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
         NAME RepeatQualificationContract
         COMMAND "${Python3_EXECUTABLE}"
                 -I -u "${CMAKE_CURRENT_SOURCE_DIR}/qualify/test_repeat_qualification.py" -v)
@@ -2633,6 +2639,12 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_slowest_tests.py")
     set_tests_properties(SlowestTestsScriptContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME AcousticMaterialsContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_validate_acoustic_materials.py")
+    set_tests_properties(AcousticMaterialsContract
+        PROPERTIES LABELS "audio;tools" TIMEOUT 30)
     add_test(
         NAME UiLayoutSourceContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ui_layout_contract.py")

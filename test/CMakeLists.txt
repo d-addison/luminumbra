@@ -988,10 +988,27 @@ target_include_directories(sky_deck_metrics_test PRIVATE ../src)
 target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
+# GL-free hardware capability and lighting tier resolution contracts.
+add_executable(lighting_capabilities_test
+    rendering/lighting_capabilities_test.cpp
+    ../src/luminumbra_client/rendering/LightingCapabilities.cpp)
+target_include_directories(lighting_capabilities_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(lighting_capabilities_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(lighting_capabilities_test)
+
 add_executable(sky_band_metrics_test rendering/sky_band_metrics_test.cpp)
 target_include_directories(sky_band_metrics_test PRIVATE ../src)
 target_link_libraries(sky_band_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_band_metrics_test)
+
+# GL-free L2 spherical harmonics sky irradiance and camera-invariant cave indirect light.
+add_executable(sky_irradiance_test
+    rendering/sky_irradiance_test.cpp
+    ../src/luminumbra_client/rendering/SkyIrradiance.cpp)
+target_include_directories(sky_irradiance_test PRIVATE ../src)
+target_link_libraries(sky_irradiance_test PRIVATE gtest_main glm)
+luminumbra_configure_first_party_target(sky_irradiance_test)
+luminumbra_pin_fp_determinism(sky_irradiance_test)
 
 add_executable(water_mesh_audit_test rendering/water_mesh_audit_test.cpp)
 target_include_directories(water_mesh_audit_test PRIVATE ../src)
@@ -1070,6 +1087,16 @@ if(LUMINUMBRA_ENABLE_ASAN AND NOT MSVC)
     COMPILE_OPTIONS
     "$<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:GNU>>:-Wno-error=maybe-uninitialized>")
 endif()
+
+# GL-free clustered forward-plus local light assignment and reference shading.
+add_executable(clustered_lights_test
+    rendering/clustered_lights_test.cpp
+    ../src/luminumbra_client/rendering/ClusteredLights.cpp
+)
+target_include_directories(clustered_lights_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(clustered_lights_test PRIVATE gtest_main glm::glm)
+luminumbra_configure_first_party_target(clustered_lights_test)
+luminumbra_pin_fp_determinism(clustered_lights_test)
 
 #  far-field impostors: the hemi-octahedral view<->tile mapping math (GL-free,
 # the shared source of truth for the atlas bake + the impostor shader).
@@ -1175,6 +1202,25 @@ target_link_libraries(audio_loudness_spectral_regression_test PRIVATE
     nlohmann_json
 )
 luminumbra_configure_first_party_target(audio_loudness_spectral_regression_test)
+
+# GL-free, device-free acoustic material table and dynamic-body classification.
+add_executable(acoustic_material_table_test
+    audio/acoustic_material_table_test.cpp
+    ../src/luminumbra_client/audio/AcousticMaterialTable.cpp
+)
+target_compile_definitions(acoustic_material_table_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(acoustic_material_table_test PRIVATE ../include ../src)
+target_link_libraries(acoustic_material_table_test PRIVATE gtest_main nlohmann_json)
+luminumbra_configure_first_party_target(acoustic_material_table_test)
+
+# Truthful audio settings and device-change recovery without a client or audio device.
+add_executable(audio_device_recovery_test
+    audio/audio_device_recovery_test.cpp
+    ../src/luminumbra_client/audio/AudioDeviceRecovery.cpp
+)
+target_include_directories(audio_device_recovery_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(audio_device_recovery_test PRIVATE gtest_main nlohmann_json)
+luminumbra_configure_first_party_target(audio_device_recovery_test)
 
 # world-dressing placement determinism. Compiles the
 # extracted client-side WorldDressing.cpp directly (it depends only on
@@ -3515,15 +3561,18 @@ set(LUMINUMBRA_GTEST_TARGETS
     storm_reload_evidence_test
     tree_lod_test
     rendering_defaults_test
+    lighting_capabilities_test
     motion_history_test
     sky_deck_metrics_test
     sky_band_metrics_test
+    sky_irradiance_test
     water_mesh_audit_test
     capture_manifest_test
     capture_verdict_test
     frame_health_test
     diagnostic_bundle_test
     capture_feature_profile_test
+    clustered_lights_test
     temporal_sweep_test
     # the hemi-octa mapping test was built but never
     # registered — the atlas-bake/shader shared source of truth had zero
@@ -3540,6 +3589,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     accessibility_localization_test
     ecotope_graph_test
     effect_budgets_quotas_test
+    acoustic_material_table_test
+    audio_device_recovery_test
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).
