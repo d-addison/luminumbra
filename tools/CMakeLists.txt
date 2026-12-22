@@ -71,6 +71,7 @@ luminumbra_configure_first_party_target(luminumbra_matlib)
 luminumbra_pin_fp_determinism(luminumbra_matlib)
 
 add_library(kit_texture STATIC
+    ../src/luminumbra_client/rendering/kit/AtlasTexture.cpp
     ../src/luminumbra_client/rendering/kit/KitTexture.cpp
     ../src/luminumbra_common/authoring/PrefabDigest.cpp)
 target_include_directories(kit_texture PUBLIC ../include ../src/luminumbra_client PRIVATE ../src)

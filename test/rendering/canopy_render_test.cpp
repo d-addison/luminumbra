@@ -12,6 +12,7 @@
 #include "rendering/RenderPipeline.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
+#include "rendering/TreeAtlasBake.h"
 #include "rendering/passes/GBufferPass.h"
 #include "rendering/rhi/gl/Resources.h"
 
@@ -20,16 +21,32 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering {
 struct TextureFileTestPeer {
     static void AllocateTreeArrays(RenderPipeline& pipeline) {
         pipeline.init_static_model_texture_array();
+    }
+    static void BindFixtureMaterials(RenderPipeline& pipeline) {
+        AllocateTreeArrays(pipeline);
+        for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
+            auto& part = pipeline.m_staticModelTextures[Canopy::Key(role)];
+            part.albedoLayer = part.normalLayer = part.surfaceLayer = 3;
+            part.doubleSided = true;
+        }
+    }
+    static float Range(const RenderPipeline& pipeline) {
+        return pipeline.m_treeImpostorRange;
+    }
+    static const auto& Bakes(const RenderPipeline& pipeline) {
+        return pipeline.m_treeBakes;
     }
 };
 } // namespace Luminumbra::Rendering
@@ -203,6 +220,184 @@ struct Stand {
     }
 };
 
+std::vector<std::uint8_t> AtlasPixels(GLuint texture, std::size_t width) {
+    std::vector<std::uint8_t> rgba(width * width * 4);
+    glGetTextureImage(
+        texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, static_cast<GLsizei>(rgba.size()), rgba.data());
+    return rgba;
+}
+
+void CheckTierBake(bool smallGpu) {
+    Stand stand;
+    const auto tier = TreeAtlasFor({.small_gpu = smallGpu});
+    const auto bake = [&] {
+        return BakeRuntimeTreeAtlas({}, stand.materials, tier, stand.tree.get());
+    };
+    const auto first = bake();
+    auto second = bake();
+    ASSERT_TRUE(first.coverage.usable()) << first.error;
+    ASSERT_TRUE(second.coverage.usable()) << second.error;
+    EXPECT_EQ(first.coverage.cell_count, smallGpu ? 64u : 144u);
+    for (bool normal : {false, true}) {
+        const auto& a = normal ? first.normal : first.albedo;
+        const auto& b = normal ? second.normal : second.albedo;
+        EXPECT_EQ(a.storage, StaticStorage::Bc7);
+        ASSERT_EQ(a.mips.size(), smallGpu ? 11u : 12u);
+        ASSERT_EQ(a.mips.size(), b.mips.size());
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < a.mips.size(); ++i) {
+            EXPECT_EQ(a.mips[i].width, tier.side >> i);
+            EXPECT_EQ(a.mips[i].height, tier.side >> i);
+            EXPECT_EQ(a.mips[i].rgba8, b.mips[i].rgba8);
+            bytes += a.mips[i].rgba8.size();
+        }
+        EXPECT_EQ(bytes, smallGpu ? 1398128u : 5592432u);
+    }
+    second.normal.mips.back().rgba8.clear();
+    auto damaged = second.upload(1);
+    EXPECT_FALSE(damaged.drawable());
+    damaged.discard();
+
+    // Read the actual compressed texture through the sampler's RGBA format.
+    // Strip only the clear border before comparing all independent ray views.
+    auto uploaded = first.upload(0);
+    ASSERT_TRUE(uploaded.drawable()) << uploaded.error;
+    auto rgba = AtlasPixels(uploaded.albedoTex, tier.side);
+    stand.init();
+    stand.plant({});
+    Camera camera({0, 2, 110});
+    stand.input.tree_impostor_grid = first.grid;
+    for (unsigned mip : {0u, 1u}) {
+        if (mip)
+            uploaded = first.upload(mip);
+        ASSERT_TRUE(uploaded.drawable()) << uploaded.error;
+        stand.input.tree_impostor_images.retire(stand.resources);
+        stand.input.tree_impostor_images = uploaded.adopt(stand.resources, tier.side >> mip);
+        EXPECT_EQ(stand.draw(camera).quads, 1u);
+    }
+    auto reference = *stand.tree;
+    reference.grid = tier.grid;
+    const auto masks = Read(directory / (smallGpu ? "views-8.alpha" : "views-12.alpha"));
+    reference.reference.assign(masks.begin(), masks.end());
+    const std::size_t width = smallGpu ? 1024u : 2040u;
+    for (std::size_t y = 0; y < tier.side; ++y) {
+        for (std::size_t x = y < width ? width : 0; x < tier.side; ++x)
+            ASSERT_EQ(rgba[(y * tier.side + x) * 4 + 3], 0);
+        if (y < width && width < tier.side && y)
+            std::memmove(rgba.data() + y * width * 4, rgba.data() + y * tier.side * 4, width * 4);
+    }
+    rgba.resize(width * width * 4);
+    EXPECT_GE(reference.CheckViews(rgba, 3), .90);
+}
+
+TEST_F(CanopyRender, FloorTierRepeatsEveryMipAndMatchesReferenceViews) {
+    CheckTierBake(true);
+}
+
+TEST_F(CanopyRender, UpperTierRepeatsEveryMipAndMatchesReferenceViews) {
+    CheckTierBake(false);
+}
+
+void CheckTierResidency(bool smallGpu) {
+    // Use independent fixture keys so installed game assets cannot override
+    // the solid material used to generate the reference masks.
+    struct RestoreName {
+        std::string name = TreeImpostorAtlasName();
+        ~RestoreName() {
+            SetTreeImpostorAtlasName(std::move(name));
+        }
+    } restore;
+    SetTreeImpostorAtlasName("fixture_oak/test");
+    auto pipeline = std::make_unique<RenderPipeline>();
+    WorldContentKit kit;
+    kit.speciesVariants["oak"] = {"oak_a", "oak_b", "oak_c"};
+    std::vector<Canopy> trees(3, Load());
+    for (std::size_t i = 0; i < trees.size(); ++i) {
+        trees[i].part = kit.speciesVariants.at("oak")[i];
+        trees[i].impostorRange = 2200.f;
+        // Distinct shading with the same pinned silhouettes.
+        const auto offset = glm::vec3(.25f * static_cast<float>(i), 0, 0);
+        for (auto& mesh : trees[i].meshes.front())
+            for (auto& vertex : mesh.vertices)
+                vertex.norm = glm::normalize(vertex.norm + offset);
+    }
+    trees.back().impostorRange = 2600.f;
+    EXPECT_THROW(pipeline->set_canopy_variants(kit, "oak", trees), std::invalid_argument);
+    trees.back().impostorRange = 2200.f;
+    pipeline->set_canopy_variants(kit, "oak", std::move(trees));
+    TextureFileTestPeer::BindFixtureMaterials(*pipeline);
+    pipeline->set_texture_memory(0, false, smallGpu);
+    EXPECT_EQ(pipeline->texture_pool_meter().config.small_gpu, smallGpu);
+    pipeline->set_texture_memory((smallGpu ? 6144u : 12288u) * kTextureMiB, false);
+    luminumbra::core::ResolvedGraphics settings;
+    settings.values.texture_pool_mib = 512;
+    ASSERT_FALSE(settings.values.shared_tree_impostors);
+    ASSERT_TRUE(pipeline->apply_graphics(settings));
+    ASSERT_TRUE(pipeline->startup(32, 24, root));
+    ASSERT_TRUE(pipeline->tree_impostor_enabled());
+    EXPECT_EQ(pipeline->tree_impostor_grid(), smallGpu ? 8 : 12);
+    EXPECT_FLOAT_EQ(TextureFileTestPeer::Range(*pipeline), smallGpu ? 1500.f : 2200.f);
+    const Camera camera({0, 2, 110});
+    const auto meshBias = pipeline->lod_view(camera).policy.bias;
+    const auto& bakes = TextureFileTestPeer::Bakes(*pipeline);
+    ASSERT_EQ(bakes.size(), 3u);
+    for (std::size_t i = 0; i < bakes.size(); ++i)
+        for (std::size_t j = 0; j < i; ++j)
+            EXPECT_NE(bakes[i]->normal.mips.front().rgba8, bakes[j]->normal.mips.front().rgba8);
+    const auto primary = bakes.front();
+
+    const auto check = [&](std::size_t sets, unsigned first) {
+        const auto stats = pipeline->get_runtime_render_stats();
+        const auto meter = pipeline->texture_pool_meter();
+        const std::size_t full = smallGpu ? 1398128u : 5592432u;
+        const auto image = first ? full - (smallGpu ? 1048576u : 4194304u) : full;
+        std::set<unsigned> names;
+        std::size_t pinned = 0;
+        for (const auto& entry : pipeline->allocation_ledger()) {
+            if (entry.name.starts_with("tree_impostor_")) {
+                EXPECT_EQ(entry.bytes, image);
+                EXPECT_NE(entry.gl_id, 0u);
+                EXPECT_TRUE(names.insert(entry.gl_id).second);
+                pinned += entry.bytes;
+            } else if (entry.name == "terrain_albedo" || entry.name == "terrain_normal" ||
+                       entry.name == "terrain_roughness" ||
+                       entry.name.starts_with("static_model_") || entry.name == "material_lut" ||
+                       entry.name == "skinned_array") {
+                pinned += entry.bytes;
+            }
+        }
+        EXPECT_EQ(names.size(), 2 * sets);
+        ASSERT_EQ(bakes.size(), sets);
+        EXPECT_EQ(bakes.front(), primary);
+        EXPECT_EQ(stats.tree_impostor_texture_bytes, image * 2 * sets);
+        EXPECT_EQ(meter.used(), pinned);
+        EXPECT_LE(meter.used(), meter.config.budget);
+        EXPECT_EQ(meter.resident.dropped, first);
+        EXPECT_EQ(meter.resident.bias, 0u);
+        EXPECT_FLOAT_EQ(pipeline->lod_view(camera).policy.bias, meshBias);
+    };
+    check(3, 0);
+    settings.values.texture_pool_mib = 64;
+    ASSERT_TRUE(pipeline->apply_graphics(settings));
+    check(3, 1);
+    settings.values.texture_pool_mib = 512;
+    ASSERT_TRUE(pipeline->apply_graphics(settings));
+    check(3, 0);
+    settings.values.shared_tree_impostors = true;
+    ASSERT_TRUE(pipeline->apply_graphics(settings));
+    check(1, 0);
+    pipeline->shutdown();
+    EXPECT_EQ(pipeline->texture_pool_meter().used(), 0u);
+}
+
+TEST_F(CanopyRender, FloorTierLoadsVariantsAndResizesResidentStorage) {
+    CheckTierResidency(true);
+}
+
+TEST_F(CanopyRender, UpperTierLoadsVariantsAndResizesResidentStorage) {
+    CheckTierResidency(false);
+}
+
 TEST_F(CanopyRender, BakeChecksEveryLevelAgainstIndependentViews) {
     Stand stand;
     ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
@@ -212,12 +407,7 @@ TEST_F(CanopyRender, BakeChecksEveryLevelAgainstIndependentViews) {
               << stand.atlas.max_switch_pixels << '\n';
     const auto tile = static_cast<std::size_t>(stand.tree->grid.tileResolution);
     const auto width = tile * static_cast<std::size_t>(stand.atlas.grid);
-    const auto pixels = [&](GLuint texture) {
-        std::vector<std::uint8_t> rgba(width * width * 4);
-        glGetTextureImage(
-            texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, static_cast<GLsizei>(rgba.size()), rgba.data());
-        return rgba;
-    };
+    const auto pixels = [width](GLuint texture) { return AtlasPixels(texture, width); };
     const auto retained = pixels(stand.atlas.albedoTex);
     const auto normals = pixels(stand.atlas.normalTex);
     EXPECT_NE(normals, retained);
@@ -380,6 +570,33 @@ TEST_F(CanopyRender, SpeciesVariantsBatchEachMeshChainAndAtlasSeparately) {
     EXPECT_FALSE(far.atlases.contains(0));
     for (auto& images : extra)
         images.retire(stand.resources);
+    stand.input.tree_variant_images = {};
+    stand.input.shared_tree_impostors = true;
+    const auto shared = stand.draw(farCamera);
+    EXPECT_EQ(shared.quads, 121u);
+    EXPECT_EQ(shared.draws, 1u);
+    EXPECT_EQ(shared.atlases.size(), 1u);
+    EXPECT_FALSE(shared.atlases.contains(0));
+    stand.ctx.temporal_resolve = true;
+    stand.ctx.lod_crossfade_all = false;
+    EXPECT_EQ(stand.draw(nearCamera).parts, 121u * 3);
+    for (int step = 1; step < LodFade::steps; ++step) {
+        const auto mixed = stand.draw(farCamera);
+        EXPECT_EQ(mixed.parts, 121u * 3);
+        EXPECT_EQ(mixed.quads, 121u);
+        EXPECT_EQ(mixed.atlases, shared.atlases);
+    }
+    EXPECT_EQ(stand.draw(farCamera).parts, 0u);
+    const auto returning = stand.draw(nearCamera);
+    EXPECT_EQ(returning.parts, 121u * 3);
+    EXPECT_EQ(returning.quads, 121u);
+    EXPECT_EQ(returning.atlases, shared.atlases);
+    stand.ctx.temporal_resolve = false;
+    stand.input.tree_impostor_range = 100.f;
+    const auto outside = stand.draw(farCamera);
+    EXPECT_EQ(outside.quads, 0u);
+    EXPECT_EQ(outside.parts, 0u);
+    EXPECT_EQ(stand.draw(nearCamera).parts, 121u * 3);
 }
 
 TEST_F(CanopyRender, LeafRampTracksTheClockOnRetainedMeshesAndImpostors) {

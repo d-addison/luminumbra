@@ -13,6 +13,27 @@
 #include <limits>
 
 namespace Luminumbra::Rendering::Rhi {
+bool Gl::UploadSampledTexture(const StaticTexture& texture,
+                              const StaticSampler& sampler,
+                              GLuint& name,
+                              const char* label,
+                              unsigned first) {
+    GLint previous = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+    glGenTextures(1, &name);
+    if (!name)
+        return false;
+    glBindTexture(GL_TEXTURE_2D, name);
+    Gl::label_gl_object(GL_TEXTURE, name, label);
+    Gl::UploadStaticTexture(texture, first);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(sampler.wrap_s));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, static_cast<GLint>(sampler.wrap_t));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(sampler.min_filter));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(sampler.mag_filter));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
+    return glGetError() == GL_NO_ERROR;
+}
+
 namespace {
 
 constexpr u32 max_count = std::numeric_limits<GLsizei>::max();
@@ -85,20 +106,7 @@ bool upload_map(const StaticTextureBinding& binding, GLuint& name, const char* l
          (sampler.min_filter < GL_NEAREST_MIPMAP_NEAREST ||
           sampler.min_filter > GL_LINEAR_MIPMAP_LINEAR)))
         return false;
-    GLint previous = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
-    glGenTextures(1, &name);
-    if (!name)
-        return false;
-    glBindTexture(GL_TEXTURE_2D, name);
-    Gl::label_gl_object(GL_TEXTURE, name, label);
-    Gl::UploadStaticTexture(texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(sampler.wrap_s));
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, static_cast<GLint>(sampler.wrap_t));
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(sampler.min_filter));
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(sampler.mag_filter));
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
-    return glGetError() == GL_NO_ERROR;
+    return Gl::UploadSampledTexture(texture, sampler, name, label);
 }
 
 struct Geometry {
