@@ -81,6 +81,7 @@ protected:
     }
     struct MappedStorage {
         std::array<ParticlePass::InstanceRecord, ParticlePass::kMaxInstances> records{};
+        std::array<ParticlePass::HistoryRecord, ParticlePass::kMaxInstances> history{};
     };
     static MappedStorage& Mapping() {
         // One bounded CPU mapping suffices: update writes only one ring per call.
@@ -89,8 +90,18 @@ protected:
     }
     static void* GLAPIENTRY MapInstances(GLenum, GLintptr offset, GLsizeiptr bytes, GLbitfield) {
         EXPECT_EQ(offset, 0);
-        EXPECT_EQ(bytes, static_cast<GLsizeiptr>(sizeof(MappedStorage)));
-        return Mapping().records.data();
+        constexpr auto kInstanceBytes =
+            static_cast<GLsizeiptr>(sizeof(MappedStorage::records));
+        constexpr auto kHistoryBytes =
+            static_cast<GLsizeiptr>(sizeof(MappedStorage::history));
+        if (bytes == kInstanceBytes) {
+            return Mapping().records.data();
+        }
+        if (bytes == kHistoryBytes) {
+            return Mapping().history.data();
+        }
+        ADD_FAILURE() << "unexpected particle mapping size: " << bytes;
+        return nullptr;
     }
 
     ParticlePass pass;

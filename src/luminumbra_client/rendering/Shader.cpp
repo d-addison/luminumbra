@@ -84,11 +84,15 @@ void LogShaderCacheSummary() {
     }
 }
 
-Rhi::Program Shader::buildProgram(const char* vertexPath, const char* fragmentPath) {
+Rhi::Program Shader::buildProgram(const char* vertexPath,
+                                  const char* fragmentPath,
+                                  const char* geometryPath) {
     const Luminumbra::Client::Attribution::PhaseScope phase_scope(
         Luminumbra::Client::Attribution::Phase::ShaderLoad);
-    std::string vertexCode, fragmentCode;
+    std::string vertexCode, geometryCode, fragmentCode;
+    const bool has_geometry = geometryPath != nullptr && geometryPath[0] != '\0';
     if (!LoadShaderSource(vertexPath, vertexCode, m_diagnostic) ||
+        (has_geometry && !LoadShaderSource(geometryPath, geometryCode, m_diagnostic)) ||
         !LoadShaderSource(fragmentPath, fragmentCode, m_diagnostic)) {
         LUMINUMBRA_CORE_ERROR(
             "SHADER IO ERROR ({} / {}): {}", vertexPath, fragmentPath, m_diagnostic);
@@ -98,7 +102,9 @@ Rhi::Program Shader::buildProgram(const char* vertexPath, const char* fragmentPa
     const bool zero_ids =
         std::find(m_defines.begin(), m_defines.end(), "LUMIN_DIAG_ZERO_IDS 1") != m_defines.end();
     // The same lexer and retained defines apply to initial link and every reload.
-    for (auto* source : {&vertexCode, &fragmentCode}) {
+    for (auto* source : {&vertexCode, has_geometry ? &geometryCode : nullptr, &fragmentCode}) {
+        if (!source)
+            continue;
         auto defines = m_defines;
         if (zero_ids && source == &fragmentCode) {
             defines.emplace_back("main lumin_diagnostic_original_main");
@@ -121,7 +127,8 @@ Rhi::Program Shader::buildProgram(const char* vertexPath, const char* fragmentPa
     const auto label =
         "shader." + Filesystem::GenericPathString(std::filesystem::path(fragmentPath).stem());
     return Rhi::Program::graphics(
-        {vertexCode, fragmentCode, m_feedback_varyings, label, m_debug_name}, m_diagnostic);
+        {vertexCode, fragmentCode, m_feedback_varyings, label, m_debug_name, geometryCode},
+        m_diagnostic);
 }
 
 Shader::Shader(const char* vertexPath,
@@ -140,6 +147,31 @@ Shader::Shader(const char* vertexPath,
         (void)m_program.reflected();
         ++m_program_generation;
     }
+}
+
+Shader::Shader(const char* vertexPath,
+               const char* geometryPath,
+               const char* fragmentPath,
+               std::vector<std::string> defines)
+    : m_defines(std::move(defines)) {
+    m_debug_name = std::string(vertexPath) + " | " + geometryPath + " | " + fragmentPath;
+    m_vertex_path = vertexPath;
+    m_geometry_path = geometryPath;
+    m_fragment_path = fragmentPath;
+
+    m_program = buildProgram(vertexPath, fragmentPath, geometryPath);
+    if (m_program) {
+        (void)m_program.reflected();
+        ++m_program_generation;
+    }
+}
+
+std::unique_ptr<Shader> Shader::WithGeometry(const char* vertexPath,
+                                             const char* geometryPath,
+                                             const char* fragmentPath,
+                                             std::vector<std::string> defines) {
+    return std::unique_ptr<Shader>(
+        new Shader(vertexPath, geometryPath, fragmentPath, std::move(defines)));
 }
 
 Shader::~Shader() = default;
@@ -170,7 +202,11 @@ bool Shader::Reload() {
         return false;
     }
 
-    auto candidate = buildProgram(m_vertex_path.c_str(), m_fragment_path.c_str());
+    auto candidate =
+        m_geometry_path.empty()
+            ? buildProgram(m_vertex_path.c_str(), m_fragment_path.c_str())
+            : buildProgram(
+                  m_vertex_path.c_str(), m_fragment_path.c_str(), m_geometry_path.c_str());
     if (!candidate) {
         LUMINUMBRA_CORE_ERROR("[shader-reload] {} recompile FAILED; keeping previous program. {}",
                               m_debug_name,

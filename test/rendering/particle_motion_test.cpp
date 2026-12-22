@@ -1,0 +1,541 @@
+#include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/GhostingMetrics.h"
+#include "luminumbra_client/rendering/MotionFixtures.h"
+#include "luminumbra_client/rendering/MotionVectors.h"
+#include "luminumbra_client/rendering/RenderContext.h"
+#include "luminumbra_client/rendering/RenderResourceRegistry.h"
+#include "luminumbra_client/rendering/Shader.h"
+#include "luminumbra_client/rendering/passes/ParticlePass.h"
+#include "luminumbra_client/rendering/rhi/DrawResources.h"
+#include "luminumbra_client/rendering/rhi/GraphicsDevice.h"
+#include "luminumbra_client/rendering/rhi/ParticleDraw.h"
+
+#include "../performance/shieldrt_gl_harness.h"
+#include "../support/AllocationScope.h"
+#include "../support/UniqueTempPath.h"
+
+#include <glad/glad.h>
+#include <glm/common.hpp>
+#include <glm/gtc/packing.hpp>
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using Luminumbra::Rendering::Camera;
+using Luminumbra::Rendering::FboHandle;
+using Luminumbra::Rendering::ParticlePass;
+using Luminumbra::Rendering::PointLight;
+using Luminumbra::Rendering::RenderContext;
+using Luminumbra::Rendering::RenderResourceRegistry;
+using Luminumbra::Rendering::ReversedZPerspective;
+using Luminumbra::Rendering::TextureHandle;
+namespace Motion = Luminumbra::Rendering::Motion;
+namespace Rhi = Luminumbra::Rendering::Rhi;
+
+constexpr int kBurstWidth = 40;
+constexpr int kBurstHeight = 24;
+constexpr float kBurstPlaneZ = -12.0f;
+constexpr float kBurstDt = 0.125f;
+constexpr float kMotionTolerancePx = 1.0f / 16.0f;
+
+Motion::GhostingMetrics ParticleLimits() {
+    const auto manifest = nlohmann::json::parse(
+        std::ifstream(LUMINUMBRA_SOURCE_ROOT "/test/rendering/fixtures/motion_reference.json"));
+    const auto& row = manifest.at("fixtures").at("particles");
+    return {row.at("trail_px").get<int>(), row.at("max_error").get<int>()};
+}
+
+void WriteBurstEmitterJson(const std::filesystem::path& path,
+                           glm::vec3 velocity,
+                           float size_world) {
+    const nlohmann::json doc{
+        {"name", "burst_particle"},
+        {"type", 0u},
+        {"spawn_rate", 1.0f / kBurstDt},
+        {"lifetime", 2.0f},
+        {"origin", {0.0f, 0.0f, 0.0f}},
+        {"origin_extent", {0.0f, 0.0f, 0.0f}},
+        {"base_velocity", {velocity.x, velocity.y, velocity.z}},
+        {"velocity_jitter", 0.0f},
+        {"size_curve", {size_world, size_world, size_world, size_world, size_world}},
+        {"color_r_curve", {1.0f, 1.0f, 1.0f, 1.0f, 1.0f}},
+        {"color_g_curve", {1.0f, 1.0f, 1.0f, 1.0f, 1.0f}},
+        {"color_b_curve", {1.0f, 1.0f, 1.0f, 1.0f, 1.0f}},
+        {"color_a_curve", {1.0f, 1.0f, 1.0f, 1.0f, 1.0f}},
+        {"atlas_layer", 0u},
+        {"blend", "alpha"},
+        {"wind_response", 0.0f},
+        {"streak_aspect", 1.0f},
+        {"impact_splash", false},
+    };
+    std::ofstream output(path);
+    output << doc.dump();
+    output.close();
+    ASSERT_TRUE(output);
+}
+
+struct ParticleMotionRig {
+    ParticlePass pass;
+    Camera camera;
+    RenderResourceRegistry registry;
+    RenderContext ctx;
+    std::vector<PointLight> lights;
+    GLuint fbo = 0;
+    GLuint color = 0;
+    GLuint depth = 0;
+    GLuint sampled_depth = 0;
+    GLuint motion = 0;
+    int width = kBurstWidth;
+    int height = kBurstHeight;
+
+    ParticleMotionRig(int render_w, int render_h)
+        : camera({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, -90.0f, 0.0f)
+        , width(render_w)
+        , height(render_h) {
+        camera.Zoom = 90.0f;
+        glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        glCreateFramebuffers(1, &fbo);
+        const auto allocate = [&](GLuint& name, GLenum format) {
+            glCreateTextures(GL_TEXTURE_2D, 1, &name);
+            glTextureStorage2D(
+                name, 1, format, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+            glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        };
+        allocate(color, GL_RGBA16F);
+        allocate(depth, GL_DEPTH_COMPONENT32F);
+        allocate(sampled_depth, GL_DEPTH_COMPONENT32F);
+        allocate(motion, GL_RG16F);
+        glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, color, 0);
+        glNamedFramebufferTexture(fbo, GL_DEPTH_ATTACHMENT, depth, 0);
+        EXPECT_EQ(glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+
+        ctx.registry = &registry;
+        ctx.screen_width = static_cast<Luminumbra::u32>(width);
+        ctx.screen_height = static_cast<Luminumbra::u32>(height);
+        ctx.internal_width = ctx.screen_width;
+        ctx.internal_height = ctx.screen_height;
+        ctx.lit_scene = FboHandle{fbo};
+        ctx.gbuffer_depth = TextureHandle{sampled_depth};
+        ctx.motion_vectors = TextureHandle{motion};
+        ctx.point_lights = &lights;
+        ctx.sky_ambient_color = glm::vec3(1.0f);
+        ctx.sun.direction = {0.0f, -1.0f, 0.0f};
+        ctx.sun.color = glm::vec3(1.0f);
+        ctx.sun.intensity = 1.0f;
+
+        pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        pass.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
+        pass.init_buffers();
+    }
+
+    ~ParticleMotionRig() {
+        pass.destroy_buffers();
+        pass.reset_shader();
+        registry.reset();
+        glDeleteFramebuffers(1, &fbo);
+        for (GLuint tex : {color, depth, sampled_depth, motion}) {
+            glDeleteTextures(1, &tex);
+        }
+    }
+
+    glm::mat4 UnjitteredViewProj() const {
+        const glm::mat4 proj = ReversedZPerspective(glm::radians(camera.Zoom),
+                                                    static_cast<float>(width) /
+                                                        static_cast<float>(height),
+                                                    camera.GetNearPlane(),
+                                                    camera.GetFarPlane());
+        return proj * camera.GetViewMatrix();
+    }
+
+    void ClearTargets() {
+        constexpr std::array<float, 4> kZeroColor{0.0f, 0.0f, 0.0f, 1.0f};
+        constexpr float kZeroDepth = 0.0f;
+        constexpr std::array<float, 2> kZeroMotion{0.0f, 0.0f};
+        glClearTexImage(color, 0, GL_RGBA, GL_FLOAT, kZeroColor.data());
+        glClearTexImage(depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &kZeroDepth);
+        glClearTexImage(sampled_depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &kZeroDepth);
+        glClearTexImage(motion, 0, GL_RG, GL_FLOAT, kZeroMotion.data());
+    }
+
+    std::vector<glm::vec2> ReadMotionTopDown() const {
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        std::vector<std::uint32_t> packed(static_cast<std::size_t>(width * height), 0u);
+        glGetTextureImage(motion,
+                          0,
+                          GL_RG,
+                          GL_HALF_FLOAT,
+                          static_cast<GLsizei>(packed.size() * sizeof(std::uint32_t)),
+                          packed.data());
+        std::vector<glm::vec2> result(packed.size(), glm::vec2(0.0f));
+        for (int y = 0; y < height; ++y) {
+            const int gl_y = height - 1 - y;
+            for (int x = 0; x < width; ++x) {
+                const auto src_idx = static_cast<std::size_t>(gl_y * width + x);
+                const auto dst_idx = static_cast<std::size_t>(y * width + x);
+                result[dst_idx] = glm::unpackHalf2x16(packed[src_idx]);
+            }
+        }
+        return result;
+    }
+};
+
+// Mirrors TAAU's 3x3 neighborhood AABB clamp with history reprojection driven by
+// the GPU-emitted motion plane and frame disocclusion mask.
+Motion::LumaSequence ResolveWithGpuMotion(
+    const Motion::Reference& truth,
+    const std::array<std::vector<glm::vec2>, Motion::kFrameCount>& gpu_motion) {
+    Motion::LumaSequence resolved;
+    for (std::size_t i = 0; i < truth.size(); ++i) {
+        const auto& frame = truth[i];
+        auto& out = resolved[i];
+        out.resize(frame.pixels.size(), 0u);
+        const bool valid = i > 0 && !frame.reset;
+        for (int y = 0; y < frame.size.y; ++y) {
+            for (int x = 0; x < frame.size.x; ++x) {
+                const glm::ivec2 p(x, y);
+                const auto idx = frame.index(p);
+                const auto& pixel = frame.pixels[idx];
+                int luma = pixel.luma;
+                if (valid && !pixel.disoccluded) {
+                    const glm::ivec2 prev = p + glm::ivec2(glm::round(gpu_motion[i][idx]));
+                    if (truth[i - 1].contains(prev)) {
+                        int low = pixel.luma;
+                        int high = pixel.luma;
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const glm::ivec2 q = p + glm::ivec2(dx, dy);
+                                if (frame.contains(q)) {
+                                    const int sample = frame.pixels[frame.index(q)].luma;
+                                    low = std::min(low, sample);
+                                    high = std::max(high, sample);
+                                }
+                            }
+                        }
+                        const int prior = std::clamp(
+                            static_cast<int>(resolved[i - 1][truth[i - 1].index(prev)]), low, high);
+                        luma = (prior + pixel.luma + 1) / 2;
+                    }
+                }
+                out[idx] = static_cast<std::uint8_t>(luma);
+            }
+        }
+    }
+    return resolved;
+}
+
+float MaxBurstVectorError(
+    const Motion::Reference& truth,
+    const std::array<std::vector<glm::vec2>, Motion::kFrameCount>& gpu_motion,
+    bool assert_exact_stationary) {
+    float max_error = 0.0f;
+    for (std::size_t i = 0; i < truth.size(); ++i) {
+        const auto& frame = truth[i];
+        for (std::size_t idx = 0; idx < frame.pixels.size(); ++idx) {
+            const glm::vec2 expected = frame.pixels[idx].motion;
+            const glm::vec2 actual = gpu_motion[i][idx];
+            if (assert_exact_stationary && expected == glm::vec2(0.0f)) {
+                EXPECT_EQ(actual, glm::vec2(0.0f)) << "frame " << i << " pixel " << idx;
+            }
+            max_error = std::max(max_error, std::abs(actual.x - expected.x));
+            max_error = std::max(max_error, std::abs(actual.y - expected.y));
+        }
+    }
+    return max_error;
+}
+
+std::array<std::vector<glm::vec2>, Motion::kFrameCount>
+RunBurstSequence(ParticleMotionRig& rig, bool geometry_expanded, bool emit_particle_motion) {
+    rig.pass.clear_emitters();
+    rig.pass.set_geometry_expansion(geometry_expanded);
+    const Luminumbra::TestSupport::ScopedTempFile emitter_file("burst-motion-", ".json");
+    std::array<std::uint32_t, 4> emitter_ids{};
+    std::size_t emitter_slot = 0;
+    for (int dx : {-2, 2}) {
+        for (int dy : {-1, 1}) {
+            const glm::vec3 vel(
+                static_cast<float>(dx) / kBurstDt, static_cast<float>(-dy) / kBurstDt, 0.0f);
+            WriteBurstEmitterJson(emitter_file.Path(), vel, 1.0f);
+            const glm::vec3 spawn_origin(
+                static_cast<float>(-dx), static_cast<float>(dy), kBurstPlaneZ);
+            emitter_ids[emitter_slot++] = rig.pass.add_emitter(emitter_file.Path(), spawn_origin);
+        }
+    }
+    for (std::uint32_t id : emitter_ids) {
+        EXPECT_NE(id, ParticlePass::kInvalidEmitter);
+    }
+    rig.pass.rebuild_emitter_descriptors(2454u, 0u);
+
+    std::array<std::vector<glm::vec2>, Motion::kFrameCount> captured;
+    const glm::mat4 vp = rig.UnjitteredViewProj();
+    const ParticlePass::CallerState caller{.cull_enabled = GL_FALSE};
+    for (std::size_t frame = 0; frame < Motion::kFrameCount; ++frame) {
+        rig.pass.update(kBurstDt);
+        if (frame == 0) {
+            for (std::uint32_t id : emitter_ids) {
+                rig.pass.set_emitter_spawn_scale(id, 0.0f);
+            }
+        }
+        EXPECT_EQ(rig.pass.frame_instance_count(), 4u);
+        rig.ClearTargets();
+        rig.ctx.motion_vectors = emit_particle_motion ? TextureHandle{rig.motion} : TextureHandle{};
+        rig.ctx.prev_view_proj = vp;
+        rig.ctx.prev_view_proj_valid = frame > 0;
+        rig.ctx.taau_jitter_ndc = glm::vec2(0.0f);
+        const std::size_t drawn = rig.pass.execute(rig.ctx, rig.camera, caller);
+        EXPECT_EQ(drawn, 4u);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        captured[frame] = rig.ReadMotionTopDown();
+    }
+    return captured;
+}
+
+TEST(ParticleMotionGl, ParticleBurstVectorsAndTrailMatchReferenceOnBothPipelines) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-motion-burst");
+    ASSERT_TRUE(context.ready()) << context.error();
+
+    ParticleMotionRig rig(kBurstWidth, kBurstHeight);
+    ASSERT_TRUE(rig.pass.shader() && rig.pass.shader()->IsValid());
+    ASSERT_TRUE(rig.pass.geometry_shader() && rig.pass.geometry_shader()->IsValid());
+
+    const auto truth = Motion::Rasterize(Motion::MakeScript({"particles", Motion::Scene::Particles}));
+    const auto limits = ParticleLimits();
+
+    for (const bool geometry_expanded : {false, true}) {
+        SCOPED_TRACE(geometry_expanded ? "geometry_expanded" : "billboard_strip");
+        const auto gpu_motion = RunBurstSequence(rig, geometry_expanded, true);
+        const float max_vec_err = MaxBurstVectorError(truth, gpu_motion, true);
+        EXPECT_LE(max_vec_err, kMotionTolerancePx);
+
+        const auto resolved = ResolveWithGpuMotion(truth, gpu_motion);
+        const auto metrics = Motion::MeasureGhosting(truth, resolved);
+        ASSERT_TRUE(metrics.has_value());
+        if (!metrics) {
+            return;
+        }
+        EXPECT_TRUE(metrics->within(limits))
+            << "trail_px=" << metrics->trail_px << " limit=" << limits.trail_px
+            << " max_error=" << metrics->max_error << " limit=" << limits.max_error;
+
+        // Also confirm the CPU reference Resolve stays within limits with GPU vectors.
+        auto gpu_truth = truth;
+        for (std::size_t frame = 0; frame < truth.size(); ++frame) {
+            for (std::size_t idx = 0; idx < truth[frame].pixels.size(); ++idx) {
+                gpu_truth[frame].pixels[idx].motion = gpu_motion[frame][idx];
+            }
+        }
+        const auto cpu_resolved_metrics = Motion::MeasureGhosting(truth, Motion::Resolve(gpu_truth));
+        ASSERT_TRUE(cpu_resolved_metrics.has_value());
+        if (!cpu_resolved_metrics) {
+            return;
+        }
+        EXPECT_TRUE(cpu_resolved_metrics->within(limits));
+
+        // Negative control: excluding particle motion vectors breaches both vector
+        // tolerance and the committed trail/error thresholds.
+        const auto excluded_motion = RunBurstSequence(rig, geometry_expanded, false);
+        const float excluded_vec_err = MaxBurstVectorError(truth, excluded_motion, false);
+        EXPECT_GT(excluded_vec_err, 1.0f);
+
+        const auto excluded_resolved = ResolveWithGpuMotion(truth, excluded_motion);
+        const auto excluded_metrics = Motion::MeasureGhosting(truth, excluded_resolved);
+        ASSERT_TRUE(excluded_metrics.has_value());
+        if (!excluded_metrics) {
+            return;
+        }
+        EXPECT_GT(excluded_metrics->trail_px, limits.trail_px);
+        EXPECT_GT(excluded_metrics->max_error, limits.max_error);
+        EXPECT_FALSE(excluded_metrics->within(limits));
+    }
+}
+
+TEST(ParticleMotionGl, StationaryParticleIsExactZeroAcrossHaltonJitterWrap) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-motion-jitter");
+    ASSERT_TRUE(context.ready()) << context.error();
+
+    ParticleMotionRig rig(kBurstWidth, kBurstHeight);
+    ASSERT_TRUE(rig.pass.shader() && rig.pass.shader()->IsValid());
+    ASSERT_TRUE(rig.pass.geometry_shader() && rig.pass.geometry_shader()->IsValid());
+
+    const Luminumbra::TestSupport::ScopedTempFile stationary_file("stationary-particle-", ".json");
+    WriteBurstEmitterJson(stationary_file.Path(), glm::vec3(0.0f), 3.0f);
+
+    const glm::mat4 vp = rig.UnjitteredViewProj();
+    const ParticlePass::CallerState caller{.cull_enabled = GL_FALSE};
+    const auto center_idx =
+        static_cast<std::size_t>((kBurstHeight / 2) * kBurstWidth + (kBurstWidth / 2));
+
+    for (const bool geometry_expanded : {false, true}) {
+        SCOPED_TRACE(geometry_expanded ? "geometry_expanded" : "billboard_strip");
+        rig.pass.clear_emitters();
+        rig.pass.set_geometry_expansion(geometry_expanded);
+        const std::uint32_t id =
+            rig.pass.add_emitter(stationary_file.Path(), glm::vec3(0.0f, 0.0f, kBurstPlaneZ));
+        ASSERT_NE(id, ParticlePass::kInvalidEmitter);
+        rig.pass.rebuild_emitter_descriptors(2454u, 1u);
+
+        for (unsigned frame = 0; frame <= Motion::kJitterPeriod; ++frame) {
+            rig.pass.update(kBurstDt);
+            if (frame == 0) {
+                rig.pass.set_emitter_spawn_scale(id, 0.0f);
+            }
+            rig.ClearTargets();
+            const glm::dvec2 jitter_px = Motion::JitterPixels(frame);
+            rig.ctx.motion_vectors = TextureHandle{rig.motion};
+            rig.ctx.prev_view_proj = vp;
+            rig.ctx.prev_view_proj_valid = frame > 0;
+            rig.ctx.taau_jitter_ndc =
+                glm::vec2(static_cast<float>(-jitter_px.x * 2.0 / kBurstWidth),
+                          static_cast<float>(jitter_px.y * 2.0 / kBurstHeight));
+            ASSERT_EQ(rig.pass.execute(rig.ctx, rig.camera, caller), 1u);
+            const auto motion = rig.ReadMotionTopDown();
+            EXPECT_EQ(motion[center_idx], glm::vec2(0.0f, 0.0f)) << "jitter frame " << frame;
+        }
+    }
+
+    // Negative control: a moving particle under jitter emits non-zero exact displacement.
+    const Luminumbra::TestSupport::ScopedTempFile moving_file("moving-jitter-", ".json");
+    WriteBurstEmitterJson(
+        moving_file.Path(), glm::vec3(2.0f / kBurstDt, -1.0f / kBurstDt, 0.0f), 3.0f);
+    rig.pass.clear_emitters();
+    rig.pass.set_geometry_expansion(false);
+    const std::uint32_t moving_id =
+        rig.pass.add_emitter(moving_file.Path(), glm::vec3(-2.0f, 1.0f, kBurstPlaneZ));
+    ASSERT_NE(moving_id, ParticlePass::kInvalidEmitter);
+    rig.pass.rebuild_emitter_descriptors(2454u, 2u);
+    rig.pass.update(kBurstDt);
+    rig.pass.set_emitter_spawn_scale(moving_id, 0.0f);
+    rig.pass.update(kBurstDt);
+    rig.ClearTargets();
+    const glm::dvec2 jitter_px = Motion::JitterPixels(5);
+    rig.ctx.motion_vectors = TextureHandle{rig.motion};
+    rig.ctx.prev_view_proj = vp;
+    rig.ctx.prev_view_proj_valid = true;
+    rig.ctx.taau_jitter_ndc = glm::vec2(static_cast<float>(-jitter_px.x * 2.0 / kBurstWidth),
+                                        static_cast<float>(jitter_px.y * 2.0 / kBurstHeight));
+    ASSERT_EQ(rig.pass.execute(rig.ctx, rig.camera, caller), 1u);
+    const auto moving_motion = rig.ReadMotionTopDown();
+    const auto moved_idx =
+        static_cast<std::size_t>((kBurstHeight / 2 + 1) * kBurstWidth + (kBurstWidth / 2 + 2));
+    EXPECT_NEAR(moving_motion[moved_idx].x, -2.0f, kMotionTolerancePx);
+    EXPECT_NEAR(moving_motion[moved_idx].y, -1.0f, kMotionTolerancePx);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(ParticleMotionGl, ParticleHistoryAllocationCounterAndHeapStayFlatAcrossFrames) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-motion-budget");
+    ASSERT_TRUE(context.ready()) << context.error();
+
+    ParticleMotionRig rig(kBurstWidth, kBurstHeight);
+    ASSERT_TRUE(rig.pass.shader() && rig.pass.shader()->IsValid());
+    const std::uint64_t baseline_gpu_allocs = rig.pass.history_allocations();
+    EXPECT_EQ(baseline_gpu_allocs, ParticlePass::kRingFrames);
+    EXPECT_EQ(rig.pass.history_storage_bytes(),
+              ParticlePass::kRingFrames * ParticlePass::kMaxInstances *
+                  sizeof(ParticlePass::HistoryRecord));
+
+    const Luminumbra::TestSupport::ScopedTempFile emitter_file("budget-particle-", ".json");
+    WriteBurstEmitterJson(
+        emitter_file.Path(), glm::vec3(1.0f / kBurstDt, 0.0f, 0.0f), 1.0f);
+    ASSERT_NE(rig.pass.add_emitter(emitter_file.Path(), glm::vec3(0.0f, 0.0f, kBurstPlaneZ)),
+              ParticlePass::kInvalidEmitter);
+    rig.pass.rebuild_emitter_descriptors(2454u, 3u);
+
+    const glm::mat4 vp = rig.UnjitteredViewProj();
+    const ParticlePass::CallerState caller{.cull_enabled = GL_FALSE};
+    for (int frame = 0; frame < 16; ++frame) {
+        std::size_t heap_allocs = 0;
+        {
+            const Luminumbra::TestSupport::AllocationScope allocations;
+            rig.pass.update(kBurstDt);
+            heap_allocs = allocations.calls();
+        }
+        EXPECT_EQ(heap_allocs, 0u) << "frame " << frame;
+        EXPECT_EQ(rig.pass.history_allocations(), baseline_gpu_allocs) << "frame " << frame;
+        EXPECT_EQ(rig.pass.history_storage_bytes(), Rhi::ParticleBuffers::kTotalHistoryBytes);
+
+        rig.ClearTargets();
+        rig.ctx.motion_vectors = TextureHandle{rig.motion};
+        rig.ctx.prev_view_proj = vp;
+        rig.ctx.prev_view_proj_valid = frame > 0;
+        ASSERT_GT(rig.pass.execute(rig.ctx, rig.camera, caller), 0u);
+        EXPECT_EQ(rig.pass.history_allocations(), baseline_gpu_allocs) << "frame " << frame;
+    }
+
+    // Negative controls: both allocation probes observe real allocations.
+    std::size_t probe_allocs = 0;
+    {
+        const Luminumbra::TestSupport::AllocationScope allocations;
+        ::operator delete(::operator new(32));
+        probe_allocs = allocations.calls();
+    }
+    EXPECT_GT(probe_allocs, 0u);
+
+    rig.pass.init_buffers();
+    EXPECT_EQ(rig.pass.history_allocations(), baseline_gpu_allocs + ParticlePass::kRingFrames);
+    rig.pass.destroy_buffers();
+    EXPECT_EQ(rig.pass.history_storage_bytes(), 0u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(ParticleMotionGl, ParticleDrawRefusesInvalidMotionTargetBeforeBinding) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-motion-refusal");
+    ASSERT_TRUE(context.ready()) << context.error();
+
+    ParticleMotionRig rig(kBurstWidth, kBurstHeight);
+    ASSERT_TRUE(rig.pass.shader() && rig.pass.shader()->IsValid());
+    const Luminumbra::TestSupport::ScopedTempFile emitter_file("refusal-particle-", ".json");
+    WriteBurstEmitterJson(emitter_file.Path(), glm::vec3(0.0f), 1.0f);
+    ASSERT_NE(rig.pass.add_emitter(emitter_file.Path(), glm::vec3(0.0f, 0.0f, kBurstPlaneZ)),
+              ParticlePass::kInvalidEmitter);
+    rig.pass.rebuild_emitter_descriptors(2454u, 4u);
+    rig.pass.update(kBurstDt);
+    ASSERT_EQ(rig.pass.frame_instance_count(), 1u);
+
+    GLuint wrong_format = 0;
+    GLuint wrong_extent = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &wrong_format);
+    glTextureStorage2D(wrong_format, 1, GL_RGBA16F, kBurstWidth, kBurstHeight);
+    glCreateTextures(GL_TEXTURE_2D, 1, &wrong_extent);
+    glTextureStorage2D(wrong_extent, 1, GL_RG16F, kBurstWidth + 1, kBurstHeight);
+
+    const auto check_refused = [&](TextureHandle bad_motion) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glUseProgram(0);
+        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_CULL_FACE);
+        rig.ctx.motion_vectors = bad_motion;
+        rig.ctx.prev_view_proj = rig.UnjitteredViewProj();
+        rig.ctx.prev_view_proj_valid = true;
+        const ParticlePass::CallerState caller{.cull_enabled = GL_TRUE};
+        EXPECT_EQ(rig.pass.execute(rig.ctx, rig.camera, caller), 0u);
+        GLint bound_fbo = -1;
+        GLint bound_program = -1;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &bound_fbo);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &bound_program);
+        EXPECT_EQ(bound_fbo, 0);
+        EXPECT_EQ(bound_program, 0);
+        EXPECT_FALSE(glIsEnabled(GL_DEPTH_TEST));
+        EXPECT_TRUE(glIsEnabled(GL_CULL_FACE));
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+
+    check_refused(TextureHandle{wrong_format});
+    check_refused(TextureHandle{wrong_extent});
+    check_refused(TextureHandle{rig.color});
+    check_refused(TextureHandle{rig.sampled_depth});
+
+    glDeleteTextures(1, &wrong_format);
+    glDeleteTextures(1, &wrong_extent);
+}
+
+} // namespace

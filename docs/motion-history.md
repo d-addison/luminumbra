@@ -95,6 +95,27 @@ and slot updates. The software-GL `HistoryStorageGl` tests check the counters,
 actual formats and sizes, target reuse and temporary allocation detection.
 Frame-time deltas are record-only evidence for v0.8.0. No timing threshold applies.
 
+## Particle motion vectors
+
+`ParticlePass` pairs each 24-byte `Rhi::ParticleInstance` with a 16-byte
+`Rhi::ParticleMotionHistory` record (`prev_pos` and validity flag) in a
+double-buffered persistent-mapped ring owned by `Rhi::ParticleBuffers`. Both
+history rings are reserved once at `init_buffers()` (`2 × 65,536 × 16` bytes)
+and reused in place across frames with zero per-frame heap or GPU allocations.
+Ring slot reuse and newly spawned particles clear their history flag so
+previous positions never leak across generations.
+
+Both the instanced billboard path (`Rhi::ParticleTopology::BillboardStrip`,
+`magical_particles.vert` + `magical_particles.frag`) and the geometry-expanded
+magical particles path (`Rhi::ParticleTopology::GeometryPoints`,
+`magical_particles.vert` + `magical_particles.geom` + `magical_particles.frag`)
+compute unjittered current and previous clip positions per corner and write
+v1 render-pixel motion vectors (`previous - current`, top-left right/down) to
+the render-sized `RG16F` motion attachment with blending disabled on that
+attachment. Build `particle_motion_test` and run `^ParticleMotionGl[.]` under
+software GL to verify vector accuracy against the `particles` burst reference,
+ghosting trail thresholds, Halton jitter invariance, and flat allocation counters.
+
 ## Reconstruction inputs
 
 The JSON Schema in `docs/schemas/motion-vectors.v1.schema.json` uses a single

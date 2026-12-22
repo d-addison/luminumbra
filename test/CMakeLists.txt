@@ -950,23 +950,59 @@ target_include_directories(rendering_defaults_test PRIVATE ../src)
 target_link_libraries(rendering_defaults_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
+# Shared CPU motion reference and ghosting metrics (single compilation owner).
+add_library(motion_reference_test_support STATIC
+    ../src/luminumbra_client/rendering/MotionFixtures.cpp
+    ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
+target_include_directories(motion_reference_test_support PUBLIC ../src)
+target_link_libraries(motion_reference_test_support PUBLIC glm::glm)
+luminumbra_configure_first_party_target(motion_reference_test_support)
+
 # Render-owned history and reconstruction contracts need no client or graphics device.
 add_executable(motion_history_test
     support/AllocationScope.cpp
     rendering/render_history_test.cpp
     rendering/motion_vectors_test.cpp
     rendering/motion_fixtures_test.cpp
-    ../src/luminumbra_client/rendering/MotionFixtures.cpp
-    rendering/ghosting_metrics_test.cpp
-    ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
+    rendering/ghosting_metrics_test.cpp)
 target_include_directories(motion_history_test PRIVATE ../src)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
+target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json asset_import_test_support motion_reference_test_support)
 luminumbra_configure_first_party_target(motion_history_test)
 add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
 add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_motion_thresholds.py")
+add_test(NAME ParticleMotionWiring COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_particle_motion_wiring.py")
+set_tests_properties(ParticleMotionWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
+
+# Software-GL particle motion vector and zero-allocation history tests.
+add_executable(particle_motion_test
+    support/AllocationScope.cpp
+    rendering/particle_motion_test.cpp)
+target_compile_definitions(particle_motion_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(particle_motion_test PRIVATE
+    ../src
+    ../src/luminumbra_client)
+target_link_libraries(particle_motion_test PRIVATE
+    gtest_main
+    luminumbra_client
+    motion_reference_test_support
+    nlohmann_json::nlohmann_json
+    glfw
+    glad)
+if(WIN32)
+    target_link_libraries(particle_motion_test PRIVATE opengl32)
+elseif(APPLE)
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(particle_motion_test PRIVATE ${OPENGL_LIBRARIES})
+else()
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(particle_motion_test PRIVATE OpenGL::GL)
+endif()
+luminumbra_configure_first_party_target(particle_motion_test)
 
 # Native sweep deck scoring uses display pixels without a client or GL link.
 add_executable(sky_deck_metrics_test rendering/sky_deck_metrics_test.cpp)
@@ -3481,6 +3517,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     rhi_backend_test
     waterfall_visual_test
     particle_determinism_test
+    particle_motion_test
     far_lod_worker_test
     ui_smoke_test
     ui_layout_test
@@ -3550,6 +3587,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
     shader_reflection_test
     waterfall_visual_test
     particle_determinism_test
+    particle_motion_test
     far_lod_worker_test
     ui_smoke_test
     ui_page_load_test
@@ -3629,6 +3667,13 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             NO_PRETTY_VALUES
             TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS
             PROPERTIES TIMEOUT 1800)
+    elseif(_lum_gtest_target STREQUAL particle_motion_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            ${_lum_discovery_filter}
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES RESOURCE_LOCK luminumbra_gl_context
+                       ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0"
+                       TIMEOUT 30)
     elseif(_lum_gtest_target IN_LIST LUMINUMBRA_GL_GTEST_TARGETS)
         # GL tests read attached shader sources and inject link failures, which a
         # program binary cache hit skips, and must not write the user's cache
