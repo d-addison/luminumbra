@@ -4,6 +4,7 @@
 #include "../components/CreatureComponents.h"
 #include "../components/SimulationIdentityComponent.h"
 #include "../containers/ContainerPersistence.h"
+#include "../core/EngineVersion.h"
 #include "../core/IntegerPrimitives.h"
 #include "../persistence/DestructionPersistence.h"
 #include "../persistence/PlantPersistence.h"
@@ -15,9 +16,8 @@
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../systems/WaterSystem.h"
 #include "../systems/WeatherSystem.h"
-#include "AuthorityHashState.h"
-#include "MarchingCubes.h"
-#include "core/EngineVersion.h"
+#include "../world/AuthorityHashState.h"
+#include "../world/MarchingCubes.h"
 
 #include <algorithm>
 #include <array>

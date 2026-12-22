@@ -3,8 +3,8 @@
 
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/fields/EnergyFieldState.h"
+#include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
-#include "luminumbra_common/world/RuntimeCheckpoint.h"
 
 #include <gtest/gtest.h>
 
