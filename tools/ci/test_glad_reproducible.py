@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_workflow_trusted_checkout import load_yaml, workflow_files  # noqa: E402
+from hang_guard import CMAKE_CONFIGURE_GUARD_SECONDS, HANG_GUARD_SECONDS  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -65,13 +66,17 @@ class GladReproducibleContract(unittest.TestCase):
             for index, cached in enumerate((sys.executable, root / "stale")):
                 build = root / f"build{index}"
                 with self.subTest(cached=cached):
-                    for command in (
-                            ["cmake", "-S", str(root), "-B", str(build), "-G", "Ninja",
-                             f"-DPython3_EXECUTABLE={sys.executable}", f"-DPython_EXECUTABLE={cached}"],
-                            ["cmake", "--build", str(build), "--target", "glad-generate-files", "--parallel", "1"]):
-                        result = subprocess.run(command, env={**os.environ, "PYTHONUTF8": "0",
-                                                "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0"},
-                                                capture_output=True, text=True, encoding="utf-8", timeout=30)
+                    configure = ["cmake", "-S", str(root), "-B", str(build), "-G", "Ninja",
+                                 f"-DPython3_EXECUTABLE={sys.executable}",
+                                 f"-DPython_EXECUTABLE={cached}"]
+                    generate = ["cmake", "--build", str(build), "--target",
+                                "glad-generate-files", "--parallel", "1"]
+                    for command, timeout in ((configure, CMAKE_CONFIGURE_GUARD_SECONDS),
+                                             (generate, HANG_GUARD_SECONDS)):
+                        result = subprocess.run(
+                            command, env={**os.environ, "PYTHONUTF8": "0", "LC_ALL": "C",
+                                          "PYTHONCOERCECLOCALE": "0"},
+                            capture_output=True, text=True, encoding="utf-8", timeout=timeout)
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_effective_setting_overrides_stale_cache(self):
@@ -98,7 +103,7 @@ class GladReproducibleContract(unittest.TestCase):
                         ["cmake", "-G", "Ninja", *arguments, "-S", str(root),
                          "-B", str(root / str(cached))],
                         capture_output=True, text=True, encoding="utf-8", check=False,
-                        timeout=120)
+                        timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 

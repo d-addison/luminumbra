@@ -213,6 +213,10 @@ public:
     PlayAmbientLoop(const AudioEventID& eventID, const glm::vec3& position, float radius) override;
     void StopAmbientLoop(const AudioEventID& eventID) override;
     void SetAmbientVolume(const AudioEventID& eventID, float scale) override;
+    AudioEventHandle UpdateBiomeLoop(const AudioEventID& eventID,
+                                     AudioEventHandle handle,
+                                     const glm::vec3& position,
+                                     float scale) override;
 
     // Spatial Audio Clustering Integration
     void SetPhysicsSystem(::Luminumbra::Systems::PhysicsSystem* physics_system);

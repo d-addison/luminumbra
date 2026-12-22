@@ -12,6 +12,10 @@ struct LuaApiManifestEntry {
     std::string kind;
     std::string signature;
     std::string description;
+    // Announce all three together while the original binding is still callable.
+    std::string deprecated_since{};
+    std::string replacement{};
+    std::string removal_version{};
 };
 
 struct LuaApiManifest {

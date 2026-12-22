@@ -848,7 +848,31 @@ lane with software GL and Vulkan device bring-up and calibration-cube parity;
 they do not provide a shipping second renderer. The G-buffer already supplies
 camera reprojection and instanced foliage wind-sway motion to TAAU. Previous
 rigid-object transforms and previous skinned bone poses remain missing.
-Far-tree impostors are enabled at startup by default when atlas baking succeeds.
+
+Far-tree impostors are enabled by default. At load, the renderer selects an
+atlas tier from detected VRAM capacity. Changing the texture pool adjusts
+resident mips within that tier. A species can set a shorter
+[draw distance](@ref parts-canopy).
+
+| Hardware tier | Views | Image side | Bytes per BC7 image with mips | Maximum range | Atlas share of texture pool |
+| --- | --- | --- | --- | --- | --- |
+| GTX 1060 (up to 6 GiB) | 8 × 8 at 128 px | 1024 px | 1,398,128 | 1500 m | 1/8 |
+| RTX 4070 (above 6 GiB) | 12 × 12 at 170 px | 2048 px | 5,592,432 | 3000 m | 1/4 |
+
+If the driver omits capacity, a recognized Low GPU model selects the smaller
+tier. Other models use the larger tier subject to the pool cap.
+
+Each mesh variant gets its own albedo and surface image pair. Enable **Share
+tree impostors per species** (`shared_tree_impostors`) in graphics settings
+to keep only the first variant's pair per species. Nearby trees retain their
+mesh variants. Temporal antialiasing dithers the handover in both directions.
+
+The pool meter counts both images and every resident mip. The renderer also
+limits atlas memory to the space below 90% of the pool after material arrays
+and the lookup table. Under pressure it drops the largest mip across the
+species until the set fits. If even 256 px images exceed the cap, it releases
+the set and uses the mesh fallback. Mesh LOD policy stays independent.
+Packed chains in CPU memory allow detail to return when the pool grows.
 
 Scene depth uses `GL_DEPTH_COMPONENT32F` with reversed-Z and
 `glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE)`: the 0.1 m near plane maps to 1,
@@ -875,6 +899,19 @@ the terrain image. Ground snow cover samples weather at the terrain elevation.
 The weather fog layer activates for fog weather; clear-air haze belongs to the
 aerial pass. Both layers account for how much of an elevated sightline passes
 through air near the ground.
+
+Live thunder and lightning consume the same visible weather events, including
+the strike tick, storm salt, position and magnitude. The terrain height sampled
+at impact fixes both the listener distance and the base of the bolt. Thunder
+travels at 343 m/s. The renderer keeps the eight strongest flashes, resolving
+ties in schedule order. Each flash reserves one of the 32 point-light slots
+for its lower channel, leaving the remaining slots for the nearest scene lights.
+Clipping the bolt out of view still lets it light nearby ground.
+
+The moving cloud field can screen up to 35% of the flash even at night.
+The point light uses the same rain-darkened albedo and film-dependent roughness
+as other lights. The weather capture checks the light count, cloud shadows and
+wetness alongside the measured pulse, bolt shape and contrast.
 
 Underwater effects require the camera to be between a water bed and its surface.
 Dry underground space below sea level remains air. Underground streaming retains
@@ -1345,6 +1382,8 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
   compatibility charter covering saves, modding surfaces, native ABI, network
   protocol, release platforms, stability tiers, deprecations, and CLI/config
   contracts.
+- [Public API compatibility checks](public-api-compatibility.md) for the SDK
+  snapshot, native ABI layouts, mod manifests and Lua deprecation workflow.
 - [Architecture](architecture.md) for dependency boundaries.
 - [Development and testing](development.md) for builds and CI tiers.
 - [Performance measurement](performance.md) for relative regression gates.
@@ -1530,6 +1569,48 @@ maps through `data/common/atlas_content.json` to a scatter part, which selects
 the cover profile by part ID. Keep the ordered part lists in the scatter set
 consistent with these bindings. Both rows share one candidate budget and
 the same ground, spawn clearance and landmark checks.
+
+### Local climate and sound
+
+Each row in the biome table (`docs/schemas/biome-table.v1.schema.json`) can include
+an optional `environment` object alongside `climate` and `surface`. The climate
+ranges select the row. The environment changes how the camera and listener
+experience the current weather. This example gives a sheltered basin a cooler
+daylight colour and a stronger rain response.
+
+```json
+{
+  "wetness_bias": 0.15,
+  "wind_strength": 0.65,
+  "gust_scale": 0.8,
+  "weather_weights": {"rain": 1.2, "fog": 1.5},
+  "day_tint": [0.88, 0.96, 1.0],
+  "night_tint": [0.9, 1.0, 1.1],
+  "ambient_sounds": ["basin_frogs", "reed_rustle"]
+}
+```
+
+All multipliers accept 0 to 2 and default to 1.
+
+- `wetness_bias` accepts −1 to 1 and defaults to 0. It adds to surface film,
+  pore moisture and cloud coverage. Results stay in [0, 1].
+- `wind_strength` scales wind for foliage, particles, cloud drift and audio.
+  A second multiplier varies from 1 in calm air to `gust_scale` at full storm strength.
+- `weather_weights` scales precipitation, storm intensity, fog and cloud coverage
+  for the current category. Keys are `clear`, `overcast`, `rain`, `snow` and `fog`.
+  The simulation schedule stays unchanged.
+- `day_tint` and `night_tint` are RGB multipliers. The sky daylight factor
+  interpolates between the colours for the dome, sunlight and ambient light.
+- `ambient_sounds` adds up to eight unique sound bank event IDs as looping layers
+  over the global soundscape. It defaults to an empty list. Supply the example
+  IDs in your bank or substitute existing events. Missing events stay silent.
+
+Numeric values and loop gains follow the same `blend_width_m` as vegetation.
+A sound present on both sides keeps one voice at full gain. Leaving the band
+stops sounds exclusive to the other side. Unmatched columns use global settings.
+The table hash includes effective environment values and sorted sound IDs.
+Omitted and explicitly neutral environments preserve the original table hash.
+The preset dependency manifest still tracks the exact file bytes.
 
 ### Compatibility
 

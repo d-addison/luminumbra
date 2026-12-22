@@ -15,6 +15,10 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
+
 CLIENT = ROOT / "src/luminumbra_client"
 
 
@@ -446,10 +450,13 @@ class GameplayPhotoRelease(unittest.TestCase):
             self.player = False
             return
         owner = compact(block(self.main, "auto release_player_controller ="))
-        # Frame-audio bookkeeping resets first; it owns no photo or renderer state.
+        # Frame-audio and biome-atmosphere resets run first; neither owns photo or exposure state.
         audio_reset = "g_app.audio.Reset(audioManager.get()); "
         self.assertTrue(owner.startswith(audio_reset), owner)
         owner = owner[len(audio_reset):]
+        biome_reset = "renderPipeline.set_biome_atmosphere({}); "
+        if owner.startswith(biome_reset):
+            owner = owner[len(biome_reset):]
         self.assertEqual(owner, "if (g_playerController) { "
                          "ReleasePhotoModeAndHud(g_app, renderPipeline); "
                          "g_playerController.reset(); }")
@@ -4717,14 +4724,18 @@ class StormLightningWiring(unittest.TestCase):
 
     def test_live_strike_visibility_gates_thunder_and_sets_ground_flash(self):
         live = read(CLIENT / "main_client.cpp")
-        evaluate = "Luminumbra::Rendering::EvaluateLiveStrike("
-        self.assertIn(evaluate, live)
+        bridge = read(CLIENT / "app/StrikePresentation.h")
+        self.assertIn("ConsumeStrikeSchedule( live_weather->StrikeSchedule(),", compact(live))
+        self.assertIn("g_app.audio.pendingThunder);", live)
         self.assertIn("g_app.weather.liveBolt.ground_flash = ground_flash;", live)
         self.assertIn("g_app.weather.liveBolt.ground_ndc = ground_ndc;", live)
-        self.assertIn("continue;", block(live, "if (!view.visible)"))
-        self.assertLess(live.index(evaluate), live.index("if (!view.visible)"))
-        self.assertLess(live.index("if (!view.visible)"),
-                        live.index("g_app.audio.pendingThunder.push_back"))
+        self.assertIn("continue;", block(bridge, "if (!view.visible)"))
+        gate = bridge.index("if (!view.visible)")
+        self.assertLess(bridge.index("Rendering::EvaluateLiveStrike("), gate)
+        self.assertLess(gate, bridge.index("thunder.push_back({strike, now_seconds, distance})"))
+        self.assertLess(gate, bridge.index("frame.strikes.push_back({strike, ground_y})"))
+        self.assertIn("flash_only.source = consumed[index];", live)
+        self.assertIn("BuildLightningBolt( consumed[index])", compact(live))
 
     def test_live_ground_bloom_carries_touchdown_depth(self):
         live = read(CLIENT / "main_client.cpp")
@@ -4750,7 +4761,8 @@ class StormLightningWiring(unittest.TestCase):
         self.assertNotIn("lweather->SampleAt", live)
         self.assertEqual(weather.count("GetWeatherSystem()"), 1)
         self.assertEqual(weather.count("const Luminumbra::Vec3 cam_pos("), 1)
-        self.assertIn("const auto wsample = live_weather->SampleAt(cam_pos);", weather)
+        self.assertIn("const auto wsample = Luminumbra::Rendering::WeatherBridge::LocalSample("
+                      " live_weather->SampleAt(cam_pos), biome);", compact(weather))
         self.assertIn(".category = wsample.category", weather)
         self.assertIn(".precip_intensity = wsample.precip_intensity", weather)
         self.assertIn(".storm_intensity = wsample.storm_intensity", weather)
@@ -5819,8 +5831,11 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
     def test_runtime_impostor_ownership_follows_registry_generations(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         startup = block(pipeline, "bool RenderPipeline::startup(")
-        self.assertIn("ia.discard();", block(startup, "if (!requested)"))
-        self.assertIn("ia.adopt(", block(startup, "if (ia.drawable())"))
+        self.assertIn("ia.discard();", block(startup, "for (const auto& tree : m_canopies)"))
+        self.assertIn("refresh_tree_atlases(", block(startup, "if (requested)"))
+        refresh = block(pipeline, "void RenderPipeline::refresh_tree_atlases(")
+        self.assertIn("ia.adopt(", block(refresh, "if (ia.drawable())"))
+        self.assertLess(refresh.index("ia.adopt("), refresh.index("m_treeImpostorImages.retire("))
         cleanup = block(pipeline, "void RenderPipeline::cleanup_gpu_resources(")
         self.assertLess(cleanup.index("m_treeImpostorImages.retire(m_render_registry)"),
                         cleanup.index("m_render_registry.reset()"))
@@ -5833,8 +5848,10 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         header = read(CLIENT / "rendering/RenderPipeline.h")
         self.assertIn("m_treeImpostorCoverage = ia.alpha_coverage;", pipeline)
-        enable = block(pipeline, "if (ia.drawable())")
-        self.assertIn("m_treeImpostorsEnabled = true;", enable)
+        refresh = block(pipeline, "void RenderPipeline::refresh_tree_atlases(")
+        self.assertIn("m_treeImpostorsEnabled = !m_treeBakes.empty();", refresh)
+        self.assertIn("m_treeImpostorCoverage = first.coverage;", refresh)
+        self.assertLess(refresh.index("if (ia.drawable())"), refresh.index("m_treeBakes = "))
         enabled = block(header, "bool tree_impostor_enabled() const")
         self.assertIn("m_treeImpostorsEnabled && m_treeImpostorCoverage.usable()", enabled)
         self.assertIn("gbuffer_input.tree_impostor_enabled = tree_impostor_enabled();", pipeline)
@@ -6748,7 +6765,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x2203abaac558c6a7)
+                         0x47a605b4c7cb8fe1)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0x0f7921ec948dd851)
 
@@ -8683,7 +8700,7 @@ class IsolationBackdropCoverageTests(unittest.TestCase):
         process = subprocess.run(
             [sys.executable, "-I", "-B", str(ROOT / "tools/gates/check-isolation-backdrop.py"),
              "greenscreen", str(output), str(expect_geometry).lower(), str(path)],
-            capture_output=True, text=True, check=False, timeout=5)
+            capture_output=True, text=True, check=False, timeout=HANG_GUARD_SECONDS)
         result = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(process.returncode, 0 if result["passed"] else 1, process.stderr)
         return result

@@ -1376,6 +1376,11 @@ jobs:
         env:
           BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
         run: python3 -I -B tools/ci/check_literal_arrays.py --base-ref "$BASE"
+      - name: Compare public API and native ABI against the integration base
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+        env:
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
+        run: python3 -I -B tools/ci/check_public_api.py --base-ref "$BASE"
       - name: Validate publishable tree
         shell: python3 -I -B tools/ci/image/runner.py run {0}
         run: |

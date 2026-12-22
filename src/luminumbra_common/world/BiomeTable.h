@@ -18,7 +18,7 @@
 //     falls back to the legacy single-material classifier.
 //
 // Determinism: ComputeContentHash is an fnv1a64 over the CANONICALIZED table
-// (id, climate ranges quantized to a fixed integer grid, palette material ids)
+// (id, quantized climate ranges, palette material ids, optional environment)
 // in declaration order, followed by any positive blend width. The world
 // mixes this hash into ComputeTerrainParamsHash so
 // pristine far-LOD tiles self-invalidate when the table content changes.
@@ -35,6 +35,7 @@
 #include <string>
 #include <vector>
 
+#include "BiomeAtmosphere.h"
 #include "WorldgenFileReader.h"
 
 namespace Luminumbra::World {
@@ -127,6 +128,8 @@ struct BiomeDefinition {
     BiomeSurfacePalette palette;
     BiomeReverb reverb;
     BiomeVegetation vegetation;
+    BiomeAtmosphere atmosphere;
+    std::set<std::string> ambient_sounds;
 };
 
 class BiomeTable {
@@ -194,6 +197,12 @@ public:
     BiomeBlend blend(const BiomeClimateSample& climate) const;
     u8 surface_biome(const BiomeBlend& sample, int seed, float x, float z) const;
 
+    bool has_environment() const {
+        return m_has_environment;
+    }
+    BiomeAtmosphere atmosphere(const BiomeBlend& sample) const;
+    std::map<std::string, float> ambient_mix(const BiomeBlend& sample) const;
+
     // Palette for a biome id; returns the default palette for kNoBiome / any
     // unknown id so callers never need a separate guard.
     const BiomeSurfacePalette& palette_for(u8 biome_id) const;
@@ -223,6 +232,8 @@ private:
     std::shared_ptr<const Cultures> m_cultures;
     std::vector<BiomeDefinition> m_biomes;
     float m_blend_width_m = 0;
+    bool m_has_environment = false;
+    const BiomeDefinition* definition(u8 id) const;
     // id -> index into m_biomes (255 entries, kNoBiome means absent). Built at
     // load time so palette_for is O(1).
     std::array<u8, 256> m_id_to_index{};

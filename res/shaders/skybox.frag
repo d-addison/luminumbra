@@ -21,6 +21,7 @@ uniform float u_time;
 uniform float u_atmosDensity = 1.0;
 uniform float u_cloudCoverage = 0.5;
 uniform vec3 u_skyTint = vec3(1.0, 0.95, 0.8);
+uniform vec3 u_biomeTint = vec3(1.0);
 
 // wind-advected 2.5D cloud coverage field. The coverage is a pure
 // function of world XZ position, a wind-driven scroll offset, the weather-derived
@@ -847,6 +848,7 @@ void main()
 
     // --- 4. CLOUDS WITH ATMOSPHERIC LIGHTING ---
     skyColor = renderClouds(viewDir, skyColor, dayFactor);
+    skyColor *= u_biomeTint;
 
     // --- 7. FILMIC CURVE AND COLOR GRADE ---
     // The dome authors its display appearance on the same fitted curve that

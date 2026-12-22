@@ -111,6 +111,13 @@ inline Vec3f OctaTileDirection(int i, int j, const OctaImpostorGrid& grid) {
     return OctaDecode(uv);
 }
 
+// Match the billboard's cross-product threshold. Near-pole cells of the
+// twelve-view grid still have a well-defined horizontal camera direction.
+inline Vec3f OctaTileUp(Vec3f direction) {
+    const auto horizontal = direction.x * direction.x + direction.z * direction.z;
+    return horizontal < .01f * .01f ? Vec3f{0, 0, 1} : Vec3f{0, 1, 0};
+}
+
 // Continuous tile coordinate for a view direction (in [0, gridResolution]); the
 // integer part is the tile, the fractional part is the blend toward the next tile.
 inline Vec2f OctaTileCoord(Vec3f viewDir, const OctaImpostorGrid& grid) {

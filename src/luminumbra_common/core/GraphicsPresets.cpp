@@ -57,6 +57,7 @@ constexpr GraphicsValues kUltraRevision1{
     .texture_pool_mib = 0,
     .texture_overlay = false,
     .mip_debug = false,
+    .shared_tree_impostors = false,
     .terrain_near_refinement = false,
 };
 
@@ -152,6 +153,7 @@ auto GraphicsValueMembers(const GraphicsValues& values) {
                     values.texture_pool_mib,
                     values.texture_overlay,
                     values.mip_debug,
+                    values.shared_tree_impostors,
                     values.terrain_near_refinement);
 }
 
@@ -167,6 +169,11 @@ bool ApplyGraphicsOverrides(const GraphicsOverrides& overrides,
         } else if (key == "terrain_near_refinement") {
             if (const auto* enabled = std::get_if<bool>(&value)) {
                 values.terrain_near_refinement = *enabled;
+                continue;
+            }
+        } else if (key == "shared_tree_impostors") {
+            if (const auto* enabled = std::get_if<bool>(&value)) {
+                values.shared_tree_impostors = *enabled;
                 continue;
             }
         } else if (key == "texture_overlay" || key == "mip_debug") {
