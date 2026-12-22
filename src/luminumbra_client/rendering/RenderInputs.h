@@ -14,6 +14,7 @@
 #include "HeldItemBudget.h"
 #include "InstanceSubmissionStats.h"
 #include "ModelDetail.h"
+#include "RenderResourceHandles.h"
 #include "StaticModelTex.h" // namespace-scope StaticModelTex (the lookup return)
 #include "TerrainSubmit.h"  // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "TexturePool.h"
@@ -146,6 +147,12 @@ constexpr bool LadderWaterPassEligible(u32 snapshot_version,
 }
 struct WaterPassInput {
     std::vector<WaterDrawItem> draw_items;
+    bool emit_motion_vectors = true;
+    bool surface_servable = true;
+    float wave_scale = 1.0f;
+    float flow_scale = 0.35f;
+    glm::vec2 flow_velocity{0.0f};
+    Rhi::TextureHandle flow_map{};
 };
 
 // Returned by WaterPass::execute so the call site applies '+=' for both counters

@@ -912,6 +912,7 @@ std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
         {"post", "ssao.vert", "post.frag"},
         {"ssao_blur", "ssao.vert", "ssao_blur.frag"},
         {"water", "water.vert", "water.frag"},
+        {"water_motion", "water_motion.vert", "water_motion.frag"},
         {"rml_ui", "rml.vert", "rml.frag"},
         {"loading_hologram", "loading_hologram.vert", "loading_hologram.frag"},
         {"loading_visual", "loading_visual.vert", "loading_visual.frag"},
@@ -12679,6 +12680,10 @@ void CheckPassLayoutAdoptionWith(const fs::path& root,
                 if (name == "weather_overlay")
                     shader = pass.weather_shader().get();
             }
+            if constexpr (requires { pass.motion_shader(); }) {
+                if (name == "water_motion")
+                    shader = pass.motion_shader().get();
+            }
             EXPECT_EQ(shader && shader->IsValid(), !rejects);
         }
         if constexpr (requires { pass.ssao(); }) {
@@ -14267,6 +14272,7 @@ TEST(RenderSmokeTest, PassesDiscardLayoutMismatchesAndKeepCompatiblePrograms) {
     CheckPassLayoutAdoption(root, "skybox", &SkyboxPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "weather_overlay", &SkyboxPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "water", &WaterPass::init_shader, 1);
+    CheckPassLayoutAdoption(root, "water_motion", &WaterPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "aerial_perspective", &AerialPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "god_rays", &GodRaysPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "magical_particles", &ParticlePass::init_shader, 1);

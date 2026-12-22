@@ -204,6 +204,50 @@ WaterVisibilityMask capture_visibility(const WaterDraw& draw, GLuint depth, GLin
     return complete ? WaterVisibilityMask::FromRgba(width, height, rgba) : WaterVisibilityMask{};
 }
 
+bool emit_water_motion(const WaterDraw& draw,
+                       GLuint depth,
+                       GLuint motion_fbo,
+                       GLuint motion_tex,
+                       GLint motion_model_location,
+                       std::span<const Gl::TextureBinding> motion_inputs) {
+    GLint previous_fbo = 0;
+    GLint previous_active = GL_TEXTURE0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_fbo);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &previous_active);
+
+    glNamedFramebufferTexture(motion_fbo, GL_COLOR_ATTACHMENT0, motion_tex, 0);
+    glNamedFramebufferRenderbuffer(motion_fbo, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+    constexpr GLenum color0 = GL_COLOR_ATTACHMENT0;
+    glNamedFramebufferDrawBuffers(motion_fbo, 1, &color0);
+
+    bool complete = false;
+    if (glCheckNamedFramebufferStatus(motion_fbo, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, motion_fbo);
+        glViewport(0,
+                   0,
+                   static_cast<GLsizei>(draw.extent.width),
+                   static_cast<GLsizei>(draw.extent.height));
+        glDisable(GL_BLEND);
+        bind_program(draw.motion.program);
+        draw.motion.write(draw.motion.program);
+        for (std::size_t i = 0; i < motion_inputs.size(); ++i) {
+            const auto& binding = motion_inputs[i];
+            glActiveTexture(GL_TEXTURE0 + binding.unit);
+            glBindTexture(binding.target, binding.image);
+            set_uniform(
+                draw.motion.program, draw.motion.textures[i].name, static_cast<int>(binding.unit));
+        }
+        (void)submit(draw.items, motion_model_location, nullptr);
+        glEnable(GL_BLEND);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_fbo));
+        complete = true;
+    }
+    glNamedFramebufferTexture(motion_fbo, GL_COLOR_ATTACHMENT0, 0, 0);
+    glNamedFramebufferRenderbuffer(motion_fbo, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+    glActiveTexture(static_cast<GLenum>(previous_active));
+    return complete;
+}
+
 void begin_water() {
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_GREATER);
@@ -227,6 +271,7 @@ WaterTextures create_water_textures(RenderResourceRegistry& registry, u32 resolu
     result.flow = solid(registry, {128, 128, 0, 0}, "water.fallback.neutral_flow");
     result.black = solid(registry, {0, 0, 0, 255}, "water.fallback.black");
     result.underwater = solid(registry, {5, 28, 48, 255}, "water.fallback.underwater");
+    result.motion_target = create_dynamic_target(registry, "water.motion.fbo");
 
     TextureDesc caustics;
     caustics.width = caustics.height = resolution;
@@ -271,6 +316,7 @@ void destroy_water_textures(RenderResourceRegistry& registry, WaterTextures& tex
     }
     (void)registry.release(textures.generator);
     (void)registry.release(textures.pattern);
+    destroy_dynamic_target(registry, textures.motion_target);
     textures = {};
 }
 
@@ -279,7 +325,9 @@ void water_shader_unavailable() {
     end_water();
 }
 
-WaterResult Gl::draw_water(const WaterDraw& draw, std::span<const TextureBinding> inputs) {
+WaterResult Gl::draw_water(const WaterDraw& draw,
+                           std::span<const TextureBinding> inputs,
+                           std::span<const TextureBinding> motion_inputs) {
     const auto scene = Resources::name(draw.resources, draw.target);
     const auto depth = Resources::name(draw.resources, draw.depth);
     const auto& generation = draw.caustics;
@@ -305,6 +353,30 @@ WaterResult Gl::draw_water(const WaterDraw& draw, std::span<const TextureBinding
             !color_attachment(generator, 0, size, pattern) || pattern != inputs[4].image ||
             !valid_image(pattern, size, GL_RGBA8) || generator == scene ||
             size.width != generation.resolution || size.height != generation.resolution)
+            return {};
+    }
+    GLuint motion_fbo = 0;
+    GLuint motion_tex = 0;
+    GLint motion_model_location = -1;
+    if (draw.motion.program || draw.motion.motion_vectors) {
+        motion_fbo = Resources::name(draw.resources, draw.motion.target);
+        motion_tex = Resources::name(draw.resources, draw.motion.motion_vectors);
+        const auto motion_program = program_name(draw.motion.program);
+        if (!motion_program || !motion_fbo || !motion_tex || motion_fbo == scene ||
+            motion_inputs.size() != 2 || !valid_image(motion_tex, draw.extent, GL_RG16F))
+            return {};
+        for (const auto& binding : motion_inputs) {
+            if (binding.image == motion_tex)
+                return {};
+        }
+        static thread_local ProgramHandle previous_motion;
+        static thread_local GLint cached_motion_model = -1;
+        if (previous_motion != draw.motion.program) {
+            cached_motion_model = glGetUniformLocation(motion_program, "u_model");
+            previous_motion = draw.motion.program;
+        }
+        motion_model_location = cached_motion_model;
+        if (motion_model_location < 0)
             return {};
     }
     // Cache against the selected generation, including a diagnostic variant.
@@ -334,6 +406,9 @@ WaterResult Gl::draw_water(const WaterDraw& draw, std::span<const TextureBinding
     result.stats = submit(draw.items, model_location, draw.attribute);
     if (draw.capture_visibility)
         result.visibility = capture_visibility(draw, depth, model_location);
+    if (active && motion_tex)
+        result.motion_written = emit_water_motion(
+            draw, depth, motion_fbo, motion_tex, motion_model_location, motion_inputs);
     glBindVertexArray(0);
     end_water();
     return result;

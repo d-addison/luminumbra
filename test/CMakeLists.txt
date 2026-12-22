@@ -1000,7 +1000,8 @@ add_executable(motion_history_test
     rendering/motion_vectors_test.cpp
     rendering/motion_fixtures_test.cpp
     rendering/ghosting_metrics_test.cpp
-    rendering/foliage_sway_test.cpp)
+    rendering/foliage_sway_test.cpp
+    rendering/water_motion_test.cpp)
 target_include_directories(motion_history_test PRIVATE ../src)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json asset_import_test_support motion_history_test_support)
@@ -1657,6 +1658,7 @@ endif()
 add_executable(pass_context_test
     rendering/pass_context_test.cpp
     rendering/draw_history_test.cpp
+    rendering/water_motion_gl_test.cpp
     rendering/rhi_fullscreen_test.cpp
     rendering/rhi_compute_test.cpp
     rendering/rhi_draw_test.cpp
@@ -1717,6 +1719,7 @@ target_link_libraries(pass_context_test PRIVATE
     gtest_main
     luminumbra_client
     motion_history_test_support
+    nlohmann_json::nlohmann_json
 )
 
 if(WIN32)

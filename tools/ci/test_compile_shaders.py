@@ -74,7 +74,7 @@ class ShaderInventoryTests(unittest.TestCase):
         sources = shaders.inventory(ROOT / "res/shaders")
         self.assertEqual(len(sources), 76)
         units = shaders.compile_units(sources)
-        self.assertEqual(len(units), 114)
+        self.assertEqual(len(units), 116)
         self.assertEqual({unit.name for unit in units}, sources.keys() - shaders.INCLUDES - shaders.EXCLUDED)
         self.assertEqual({(unit.name, unit.variant) for unit in units}, set(shaders.variant_keys(manifest)))
         self.assertEqual({unit.name for unit in units if unit.defines},
@@ -99,7 +99,7 @@ class ShaderInventoryTests(unittest.TestCase):
             else:
                 self.assertEqual(unit.defines, ())
         by_stage = {stage: sum(unit.stage == stage for unit in units) for stage in shaders.STAGES}
-        self.assertEqual(by_stage, {"vert": 52, "frag": 52, "comp": 9, "geom": 1})
+        self.assertEqual(by_stage, {"vert": 53, "frag": 53, "comp": 9, "geom": 1})
 
     def test_enumeration_is_sorted_and_refuses_growth_deletion_and_unknown_extensions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -572,7 +572,7 @@ class DualShaderTests(unittest.TestCase):
                     patch.object(shaders, "link_program", return_value="") as link_one, \
                     redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(shaders.main(), 0)
-                for call, desktop_count in ((compile_one, 114), (link_one, 75)):
+                for call, desktop_count in ((compile_one, 116), (link_one, 76)):
                     self.assertEqual([c.kwargs["target"] for c in call.call_args_list if "target" in c.kwargs], targets)
                     self.assertEqual(call.call_count, len(targets) + (desktop_count if target == "dual" else 0))
                 self.assertIn("dual_compute for vulkan1.3", output.getvalue())

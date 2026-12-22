@@ -225,6 +225,7 @@ struct RenderContext {
     glm::mat4 prev_view_proj = glm::mat4(1.0f);  // <- prev_view_proj()
     bool prev_view_proj_valid = false;           // true after first frame and outside resets
     float prev_time = 0.0f;                      // <- prev_time()
+    bool motion_history_valid = false;           // previous frame view/time valid for motion
     const Client::ScenarioHarness::IsolationConfig* isolation = nullptr; // <- &m_isolation_config
 
     // Group M — stat out-pointers (passes that mutate stats in-place).

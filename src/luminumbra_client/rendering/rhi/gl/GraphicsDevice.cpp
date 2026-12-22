@@ -581,7 +581,20 @@ private:
             !resolve_textures(
                 command.resources, declared_layout(command.program), command.textures, bindings))
             return {};
-        return Gl::draw_water(command, std::span(bindings).first(command.textures.size()));
+        Bindings motion_bindings{};
+        std::span<const Gl::TextureBinding> motion_inputs{};
+        if (command.motion.program || command.motion.motion_vectors) {
+            if (!command.motion.program || !command.motion.target ||
+                !command.motion.motion_vectors ||
+                !resolve_textures(command.resources,
+                                  declared_layout(command.motion.program),
+                                  command.motion.textures,
+                                  motion_bindings))
+                return {};
+            motion_inputs = std::span(motion_bindings).first(command.motion.textures.size());
+        }
+        return Gl::draw_water(
+            command, std::span(bindings).first(command.textures.size()), motion_inputs);
     }
     BakedAtlas bake_atlas(const AtlasBake& command, std::string& error) override {
         return Gl::bake_atlas(command, error);

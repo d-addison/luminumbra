@@ -154,6 +154,38 @@ offsets, exposure and validity travel with each frame.
 DLSS, FSR and XeSS adapters can map units, signs, masks and jitter at the
 wrapper boundary. This contract makes no claim of SDK or device qualification.
 
+## Water motion vectors and reject-history fallback
+
+`WaterPass` emits render-resolution RG16F motion vectors for live chunk water
+directly through `Rhi::WaterMotionDraw` (`res/shaders/water_motion.vert` and
+`res/shaders/water_motion.frag`) into the existing `gbuffer_motion` attachment,
+adding no extra history texture allocation.
+
+- **Wave displacement and flow.** `water_motion.vert` evaluates the same three
+  Gerstner swells as `water.vert` at `u_time` and `u_prev_time` (mirrored in
+  `WaterMotion.h`). `water_motion.frag` applies the flow-map advection
+  (`u_flow_map`, matching `water.frag`'s `0.35` ripple drift scale) and any
+  explicit world-space surface velocity, then projects current and previous
+  world points through the unjittered view-projection matrices so Halton jitter
+  cancels to exact zero on calm stationary water. Submerged triangles under dry
+  terrain execute the same depth discard as `water.frag`, and depth testing
+  against the shared reversed-Z depth buffer protects foreground occluders.
+- **Documented reject-history rule (never a silent default).** Whenever a water
+  surface cannot be served with valid correspondence, it writes the finite
+  binary16 sentinel `kWaterRejectHistoryNdc = (4.0, 4.0)` in NDC motion space
+  (`curr_ndc - prev_ndc`) rather than leaving the underlying bed's vector or
+  emitting `(0, 0)`. In `taau_resolve.frag` that maps `histUV = TexCoords -
+  (2.0, 2.0)` strictly below zero, and in the v1 pixel wrapper contract
+  `PreviousUv` lands outside `[0, 1)^2`, forcing unconditional history
+  rejection without producing non-finite texels. `EvaluateWaterMotionPolicy`
+  triggers reject-history on first visibility or any history reset, invalid or
+  zero previous view-projection, non-finite/negative/`> 1.0 s` time steps,
+  non-finite transforms or flow parameters, points behind the camera
+  (`w <= 1e-5`), and surfaces explicitly marked unservable (such as turbulent
+  waterfall veils that have no single-point surface correspondence). Distant
+  far-world water sheets remain flat static surfaces handled by G-buffer camera
+  reprojection.
+
 ## Shared fixtures and CPU reference
 
 `MotionFixtures.h` lists the scenarios. `MakeScript` produces seven ordered
