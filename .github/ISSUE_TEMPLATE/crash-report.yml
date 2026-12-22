@@ -1,0 +1,132 @@
+name: Crash Report
+description: Report a Luminumbra client, server, or SDK crash with sanitized local diagnostics.
+title: "[Crash]: "
+labels: ["bug", "crash"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a crash. Luminumbra **never** uploads crash reports or
+        logs automatically; submission is strictly opt-in.
+
+        Review [docs/support-and-crash-reporting.md](https://github.com/d-addison/luminumbra/blob/main/docs/support-and-crash-reporting.md)
+        before posting. Do **not** attach raw memory dumps (`.dmp`), core files,
+        credentials, PII, or unredacted local filesystem paths to public issues.
+
+        For security vulnerabilities, use GitHub Private Vulnerability Reporting as
+        described in `SECURITY.md` instead of opening a public issue.
+
+  - type: checkboxes
+    id: privacy_and_redaction
+    attributes:
+      label: Privacy and redaction check
+      description: Confirm before submitting a public crash report.
+      options:
+        - label: I reviewed and sanitized all pasted text (removed PII, credentials, tokens, private server addresses, and personal filesystem paths).
+          required: true
+        - label: I did not attach raw `.dmp` files, core dumps, or full binaries to this public issue.
+          required: true
+        - label: This is not a security vulnerability (security issues belong in Private Vulnerability Reporting per `SECURITY.md`).
+          required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Luminumbra version or release tag
+      description: Example `1.0.0` or commit SHA if built from source. Note older EOL versions should be retested on the latest supported `1.x` release.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Client (`luminumbra_client_app`)
+        - Dedicated server (`luminumbra_server_app`)
+        - SDK / headless session host (`Luminumbra::SessionHost`)
+        - Tooling / build / qualification harness
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform and toolchain
+      options:
+        - Windows x86_64 (MSVC)
+        - Windows x86_64 (MinGW UCRT64)
+        - Linux x86_64 (GCC)
+        - Linux x86_64 (Clang)
+        - Linux aarch64
+        - macOS
+        - Other (specify in Environment below)
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment details
+      description: OS version, GPU/driver (if client), CPU architecture, and build configuration (Release/Debug). Omit usernames and machine paths.
+      placeholder: |
+        OS:
+        GPU / Driver:
+        Build type: Release
+        Relevant CLI flags (sanitized):
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal steps from launch to crash. Mention world preset/seed if relevant.
+      placeholder: |
+        1. Launch ...
+        2. Load / create world ...
+        3. Trigger ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: Describe what you expected and what happened (crash, hang, exit code, signal, or exception code).
+    validations:
+      required: true
+
+  - type: textarea
+    id: crash_report_excerpt
+    attributes:
+      label: Sanitized crash report excerpt
+      description: |
+        Paste the sanitized contents of `crash-<pid>.txt` (`luminumbra-crash-report v1`),
+        `crash-<timestamp>.txt` (symbolize on Windows MinGW via `tools/gates/symbolize-crash.ps1`),
+        or `hang-<ts>.txt`. Redact user-specific paths before pasting.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: log_excerpt
+    attributes:
+      label: Sanitized session log excerpt
+      description: Paste the last relevant lines of `logs/luminumbra.log` leading up to the crash. Redact user paths, secrets, and private addresses.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostic_bundle_summary
+    attributes:
+      label: Optional diagnostic bundle summary
+      description: |
+        If you ran with `--capture-diagnostics` / `LUMIN_CAPTURE_DIAGNOSTICS=1` or captured
+        a `luminumbra.render_crash.v1` bundle, paste only the sanitized `.diagnostics.json`
+        or `manifest.json` summary (do not upload raw dumps or binaries publicly).
+      render: json
+    validations:
+      required: false

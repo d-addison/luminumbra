@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra biome culture table",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "cultures", "bindings"],
+  "properties": {
+    "schema": {"const": "luminumbra.culture_table.v1"},
+    "cultures": {
+      "type": "array", "minItems": 1, "maxItems": 255,
+      "items": {"$ref": "#/$defs/culture"}
+    },
+    "bindings": {
+      "type": "array", "minItems": 1, "maxItems": 255,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["biome", "culture"],
+        "properties": {
+          "biome": {"type": "string", "minLength": 1},
+          "culture": {"$ref": "#/$defs/id"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "culture": {
+      "type": "object", "additionalProperties": false,
+      "required": ["key", "structures", "props", "items"],
+      "properties": {
+        "key": {"$ref": "#/$defs/id"},
+        "structures": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array", "uniqueItems": true,
+            "items": {"type": "string", "minLength": 1}
+          }
+        },
+        "kit": {"type": "string", "minLength": 1},
+        "props": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "items": {
+          "type": "array", "uniqueItems": true,
+          "items": {"type": "string", "maxLength": 64, "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"}
+        }
+      },
+      "if": {"properties": {"props": {"minItems": 1}}},
+      "then": {"required": ["kit"]}
+    }
+  }
+}

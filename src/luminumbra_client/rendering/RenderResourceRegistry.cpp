@@ -157,6 +157,17 @@ HistoryStorage RenderResourceRegistry::history_storage() const {
     return result;
 }
 
+std::size_t RenderResourceRegistry::tracked_texture_bytes() const {
+    // External material arrays and the lookup table. Render targets and
+    // transient attachments have their own budget.
+    std::size_t total = 0;
+    for (const auto& [name, allocation] : m_tracked_allocations) {
+        if (allocation.kind == AllocationKind::Texture)
+            total = add_allocation_bytes(total, allocation.current_bytes());
+    }
+    return total;
+}
+
 std::size_t RenderResourceRegistry::allocated_bytes() const {
     std::size_t total = m_palette_bytes;
     for (const auto& [name, texture] : m_owned_textures) {

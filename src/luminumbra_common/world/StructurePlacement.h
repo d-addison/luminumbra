@@ -27,7 +27,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -128,15 +130,18 @@ LoadStructureTemplatePool(const std::filesystem::path& type_dir,
 std::optional<StructureSite>
 SiteInCell(const StructureTemplatePool& pool, int world_seed, int cell_x, int cell_z);
 
+using StructureSiteFilter = std::function<bool(const StructureSite&)>;
+
 // O(1) nearest-site query: scans the cells within `search_radius_cells` of the
-// cell containing (near_x, near_z) and returns the nearest hosted site, or
+// cell containing (near_x, near_z) and returns the nearest eligible site, or
 // nullopt if none. Deterministic.
 // Radius must be in [0,31] (at most 3969 cells). Invalid inputs return nullopt.
 std::optional<StructureSite> LocateNearestSite(const StructureTemplatePool& pool,
                                                int world_seed,
                                                int near_x,
                                                int near_z,
-                                               int search_radius_cells = 2);
+                                               int search_radius_cells = 2,
+                                               const StructureSiteFilter& eligible = {});
 
 // All sites whose grid cell centre falls inside [min, max) on X/Z (half-open),
 // in deterministic cell-scan order. Used to enumerate sites overlapping a
@@ -150,11 +155,12 @@ std::vector<StructureSite> SitesInArea(
 // Assembles the site's voxel set: a deterministic root piece, then attaches
 // pieces at matching sockets (a socket on the placed set joins a socket on a
 // candidate piece). Returns voxels in world coordinates relative to site.origin.
-// Pure function of (pool, site.site_seed).
+// The optional piece allowlist applies to the root and every socket draw.
 // Invalid coordinates, metadata or expansion beyond 262144 voxels refuse with an
 // empty result, never a truncated structure. Validates every piece before expansion.
 std::vector<StructureVoxel> AssembleStructure(const StructureTemplatePool& pool,
-                                              const StructureSite& site);
+                                              const StructureSite& site,
+                                              const std::set<std::string>* allowed = nullptr);
 
 // fnv1a64 over a canonicalized assembled voxel set (sorted by position then
 // material). Gate snapshot of the assembled fixture.

@@ -1,6 +1,7 @@
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_client/app/TraceEvents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
+#include "luminumbra_common/fields/SimulatedTraceField.h"
 #include "rendering/passes/GroundDecalPass.h"
 #include "rhi_7nl_gbuffer.h"
 
@@ -155,6 +156,73 @@ TEST_F(FoliageRebuildTest, TraceDecalScorchesUntilExpiryAndPreservesOtherChannel
     auto recovered = scorched;
     recovered.front() = base;
     EXPECT_EQ(render(2 + TraceFieldRenderMirror::regrowth_ticks), recovered);
+    decals.destroy_buffers();
+}
+
+TEST_F(FoliageRebuildTest, SimulatedTraceFieldDrivesRenderMirrorAndDecalsWithFallback) {
+    Luminumbra::world::SimulatedTraceField simulated;
+    ASSERT_TRUE(simulated.stamp_burn({-.5f, 2, -.5f}, 1, 0));
+    ASSERT_TRUE(simulated.stamp_spill({.5f, 2, -.5f}, 1));
+    ASSERT_TRUE(simulated.seed_road({1.5f, 2, -.5f}, 1));
+
+    Luminumbra::TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                                     luminumbra_shieldrt::GlString(GL_VERSION));
+    Luminumbra::TestSupport::MigrationGBuffer scene(output, false);
+    ASSERT_NE(scene.target.fbo_id, 0u);
+    scene.camera.Position = glm::vec3(0);
+    GroundDecalPass decals;
+    decals.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    decals.init_buffers();
+
+    TraceEvents events;
+    events.bind_simulated(&simulated);
+    std::vector<glm::vec3> position;
+    for (unsigned z = 0; z < scene.h; ++z) {
+        for (unsigned x = 0; x < scene.w; ++x) {
+            position.emplace_back(static_cast<float>(x) - .5f, 2, static_cast<float>(z) - .5f);
+        }
+    }
+    const auto render = [&](std::uint64_t tick) {
+        events.mirror.publish(tick);
+        decals.update_traces(events.mirror);
+        scene.reset(true, false);
+        glTextureSubImage2D(scene.target.position_texture,
+                            0,
+                            0,
+                            0,
+                            static_cast<GLsizei>(scene.w),
+                            static_cast<GLsizei>(scene.h),
+                            GL_RGB,
+                            GL_FLOAT,
+                            position.data());
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+        decals.execute(scene.ctx, true);
+        return scene.read_pixels().albedo;
+    };
+
+    const auto rendered = render(1);
+    const auto base = scene.base;
+    ASSERT_GE(rendered.size(), 4u);
+    // Scorched cell darkens albedo; spill reddens; road alters albedo; untouched stays base.
+    EXPECT_LT(rendered[0][0], base[0]);
+    EXPECT_GT(rendered[1][0], base[0]);
+    EXPECT_NE(rendered[2], base);
+    EXPECT_EQ(rendered[3], base);
+
+    // Expiring the simulated burn clears pixel 0 while preserving spill and road.
+    const std::uint64_t expiry = 1 + Luminumbra::world::SimulatedTraceField::kDefaultRegrowthTicks;
+    ASSERT_EQ(simulated.advance(expiry), 1u);
+    auto recovered = rendered;
+    recovered.front() = base;
+    EXPECT_EQ(render(expiry), recovered);
+
+    // Unbinding restores render-only fallback cleanly.
+    events.bind_simulated(nullptr);
+    const auto cleared = render(expiry + 1);
+    ASSERT_GE(cleared.size(), 4u);
+    EXPECT_EQ(cleared[0], base);
+    EXPECT_EQ(cleared[1], base);
+    EXPECT_EQ(cleared[2], base);
     decals.destroy_buffers();
 }
 

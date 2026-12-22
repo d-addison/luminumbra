@@ -157,4 +157,13 @@ inline ReverbProxyParams ReverbProxyFromParams(float wet, float dry, float decay
     return p;
 }
 
+// Advances one sample through the feedback delay-line reverb proxy. Shared
+// between MiniaudioManager::ReverbNode and the offline audio regression engine
+// so both execute identical DSP math.
+inline float StepReverbProxySample(float input, float& echoState, const ReverbProxyParams& params) {
+    const float output = input * params.dry + echoState * params.wet;
+    echoState = input + echoState * params.feedback;
+    return output;
+}
+
 } // namespace Luminumbra::Client::AudioModel

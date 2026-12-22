@@ -114,7 +114,8 @@ GroundCover GroundCover::Compile(const Json& document,
                                  const World::BiomeTable* biomes,
                                  int world_seed,
                                  std::optional<glm::vec2> route,
-                                 const Client::App::WorldContentKit* kit) {
+                                 const Client::App::WorldContentKit* kit,
+                                 const Client::App::BiomeScatterBindings* bindings) {
     GroundCover table;
     // Standalone previews without a biome table retain their explicit palette.
     if (!biomes) {
@@ -138,6 +139,9 @@ GroundCover GroundCover::Compile(const Json& document,
     Require(biomes->ok() && !biomes->empty() && cover.at("schema") == "luminumbra.cover.v1",
             "invalid cover or biome table");
     table.keyed = true;
+    if (biomes->blend_width_m() > 0) {
+        table.blend_table = std::make_shared<const World::BiomeTable>(*biomes);
+    }
     // Reserve zero for the unseeded, standalone palette.
     table.seed = (1ull << 32) | static_cast<std::uint32_t>(world_seed);
     table.spawn = route;
@@ -200,6 +204,10 @@ GroundCover GroundCover::Compile(const Json& document,
         groups.emplace(key, group);
     }
     if (kit) {
+        if (!bindings && !kit->scatterBindings.parts.empty()) {
+            bindings = &kit->scatterBindings;
+        }
+        Require(!bindings || bindings->kitId == kit->kitId, "cover kit_id mismatch");
         // Resolve the part layer once. Each selected part keeps its own cards and rustle.
         for (const auto& [key, pool] : kit->variations.cover) {
             Require(groups.contains(key), "unknown cover profile " + key);
@@ -223,10 +231,30 @@ GroundCover GroundCover::Compile(const Json& document,
         Require(approved.is_array() && !approved.empty() &&
                     approved.size() == biome.vegetation.scatter.size(),
                 "cover key count " + biome.name);
+        const Client::App::BiomeContent* admitted = nullptr;
+        if (kit && !kit->biomes.empty()) {
+            const auto found =
+                std::find_if(kit->biomes.begin(), kit->biomes.end(), [&](const auto& entry) {
+                    return entry.id == biome.id;
+                });
+            Require(found != kit->biomes.end() && found->name == biome.name &&
+                        found->scatterParts.size() == approved.size(),
+                    "cover kit row mismatch " + biome.name);
+            admitted = &*found;
+        }
+        std::set<std::string> seen;
         for (const auto& name : biome.vegetation.scatter) {
-            const auto& group = groups.at(name);
-            Require(approved.at(row.keys.size()) == table.cards[group.first].part,
+            Require(seen.insert(name).second, "duplicate cover key " + name);
+            const auto index = row.keys.size();
+            if (bindings) {
+                Require(bindings->parts.contains(name), "unmapped cover key " + name);
+            }
+            const auto& anchor =
+                bindings ? bindings->parts.at(name) : table.cards.at(groups.at(name).first).part;
+            Require(approved.at(index) == anchor && profilesByPart.contains(anchor) &&
+                        (!admitted || admitted->scatterParts.at(index) == anchor),
                     "wrong-biome plant " + name + " in " + biome.name);
+            const auto& group = groups.at(profilesByPart.at(anchor));
             for (const auto& member : group.members) {
                 const auto& part = table.cards.at(member.first).part;
                 Require(std::find(approved.begin(), approved.end(), part) != approved.end(),

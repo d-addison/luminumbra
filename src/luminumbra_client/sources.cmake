@@ -39,10 +39,13 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/RuntimeScenarioConfig.cpp
 
     # Audio
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticMaterialTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioDeviceRecovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioManagerFactory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioPropagationSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioSpatialCluster.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/HrtfSpatializer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/Soundscape.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioManager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/PropAudio.cpp
@@ -78,6 +81,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusteredLights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h
@@ -150,6 +154,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ParticleDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterfallDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/RasterReflections.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Program.cpp
@@ -161,6 +166,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShaderReflection.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ShaderReflection.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PassShaderLayouts.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/SkyIrradiance.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WorldLoadingVisualizer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/AerialPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ChunkGeometryPool.cpp
@@ -168,8 +174,10 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/StaticDrawPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/HierarchicalCuller.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/HizPyramidPass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/InstanceCullPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/LightingPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/LuminanceMeterPass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ShadowAtlasBudget.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ShadowPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/SkyboxPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ParticlePass.cpp
@@ -279,6 +287,9 @@ endif()
 
 # GL-free temporal plan admission (shared by both client source sets).
 list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/TemporalAudit.cpp)
+
+# GL-free hardware capability and lighting tier model.
+list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.

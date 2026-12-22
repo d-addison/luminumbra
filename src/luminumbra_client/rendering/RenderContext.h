@@ -48,6 +48,8 @@ struct RenderContext {
     bool frozen_replay = false; // No queries, readbacks or evidence publication.
     const Camera* camera = nullptr;
     LodView lod_view{};
+    bool temporal_resolve = false;
+    bool lod_crossfade_all = false;
     // Validated neutral view used verbatim by the static geometry/lighting path.
     const RenderView* render_view = nullptr;
     bool static_studio = false;

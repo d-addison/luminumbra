@@ -101,9 +101,18 @@ containing spaces. There is no scripting language or arbitrary simulation setter
 | `shader reload [all\|name]`, `shader watch <bool>` | Queue shader work or enable the independent watcher |
 | `render debug <mode>`, `render debug-cycle` | Select or cycle off/albedo/normal/depth/material/position |
 | `render wireframe <bool>`, `render wireframe-toggle` | Set or toggle the rendering effect |
+| `render lod-crossfade-all <bool>` | Extend temporal LOD fades to all mesh levels |
 | `time scale <value>`, `time slower/faster/reset` | Explicit runtime time control |
 | `settings save`, `settings defaults developer` | Retry saving or reset developer preferences only |
 | `log clear`, `log level <level>` | Clear or filter the console display |
+
+With `render.taau` enabled, hero props and trees switching to or from impostors
+share pixel coverage between two levels for up to seven frames. Shadows use a
+single level throughout. Use `render lod-crossfade-all true` to compare that
+behavior on ordinary props, intermediate tree levels and skinned meshes too.
+Use `false` to restore the default. The preference is `user.video.lod_crossfade_all`
+and can be saved with `settings save`. With temporal resolve off, every change
+is immediate.
 
 For example, `widget hide perf.hud`, `bind perf.gpu Ctrl+F3` and `shader reload all`
 use the same operations as UI buttons and shortcuts. Shader reload executes on
@@ -200,7 +209,9 @@ when selected. Glass needs a transparent mesh draw to preserve its blending.
 
 In a loaded world, open F1 and enter `widget show assets.kits`. Choose a
 bundle and a part, for example **atlas-fixture-v1** and **fern**.
-**Reload pinned kits** rescans the cache. Select an LOD to force it at any
+**Reload pinned kits** rescans the cache. The [session limits](@ref parts-kit-residency)
+apply before selection. The panel lists refused keys and shows the selected
+bundle's GLB and texture bytes. Select an LOD to force it at any
 distance. Drag **Rotation** to turn the part in front of the camera under
 the current lighting. **Finish classes** colours material slots to match the
 legend. **Bounds and pivot** draws a cyan world-space box and an orange

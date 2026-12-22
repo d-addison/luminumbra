@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -150,6 +151,96 @@ def glass_fixture(directory, refractive=False, mixed=False):
     return path
 
 
+class TurntableMetrics(unittest.TestCase):
+    def test_frame_contract(self):
+        stats = dict(min=.1, mean=.3, max=.6)
+        frames = [dict(rig=r, elevation=e, azimuth=a, coverage=.02, covered_pixels=2,
+                       luminance=stats, saturation=stats, specular_peak=.2)
+                  for r, e, a in turntable.VIEWS]
+        frames[0] = dict(frames[0], coverage=0, covered_pixels=0, luminance=None,
+                         saturation=None, specular_peak=0)
+        turntable.check_frames(frames, 10)
+        for field, value in (("coverage", .03), ("covered_pixels", -1),
+                             ("specular_peak", float("nan")), ("luminance", None),
+                             ("luminance", dict(stats, min=0)),
+                             ("saturation", dict(stats, mean=.7)),
+                             ("saturation", dict(stats, max=float("inf")))):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "frame"):
+                turntable.check_frames([*frames[:-1], {**frames[-1], field: value}], 10)
+        with self.assertRaisesRegex(ValueError, "dawn"):
+            turntable.check_frames([dict(f, coverage=.01, covered_pixels=1)
+                                    if f["rig"] == "dawn" else f for f in frames], 10)
+        with self.assertRaisesRegex(ValueError, "views"):
+            turntable.check_frames([*frames[:-1], frames[0]], 10)
+
+    def test_material_binding(self):
+        with tempfile.TemporaryDirectory() as temp:
+            doc, _ = turntable.read_source(fixture(Path(temp)))
+        # Leave a third slot unused and bind two materials in the active scene.
+        doc["materials"] = [copy.deepcopy(doc["materials"][0]) for _ in range(3)]
+        primitives = doc["meshes"][0]["primitives"]
+        primitives.append(dict(primitives[0], material=1))
+        materials = turntable.prepare(doc)
+        response = dict(draw_finish="legacy", texture_roles=["baseColorTexture"],
+                        sample_roughness=.45, specular_peak=.5, specular_off_axis=.01)
+        result = turntable.check_materials(doc, materials, {"material0": response,
+                                                            "material1": response})
+        self.assertEqual([m["index"] for m in result], [0, 1])
+        with self.assertRaisesRegex(ValueError, "material binding"):
+            turntable.check_materials(doc, materials, {"material0": response})
+        for change, reason in ((dict(texture_roles=[]), "texture binding"),
+                               (dict(draw_finish="sheen"), "draw finish")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
+                turntable.check_materials(doc, materials, {
+                    "material0": response, "material1": {**response, **change}})
+
+    def test_glossy_map(self):
+        response = dict(finish="glossy_dielectric", name="glaze", roughness_factor=.6,
+                        sample_roughness=.6, specular_peak=.03, specular_off_axis=.01)
+        turntable.check_response(response)
+        for roughness in (.3, None, float("nan")):
+            with self.subTest(value=roughness), self.assertRaisesRegex(ValueError, "finish"):
+                turntable.check_response(dict(response, sample_roughness=roughness))
+
+    def test_source_refusals(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            turntable.read_source(fixture(root))
+            with self.assertRaisesRegex(ValueError, "missing texture"):
+                turntable.read_source(fixture(root, "missing"))
+            with self.assertRaisesRegex(ValueError, "Nonfinite JSON number"):
+                turntable.read_source(fixture(root, "nan"))
+
+    def test_implicit_scene_at_rest(self):
+        doc, _ = make_document(skinned=False)
+        for key in ("nodes", "scenes", "scene"):
+            del doc[key]
+        attributes = doc["meshes"][0]["primitives"][0]["attributes"]
+        attributes.update(_WIND=4, TANGENT=5, COLOR_0=6)
+        materials = turntable.prepare(doc)
+        self.assertEqual(doc["scenes"], [{"nodes": [0]}])
+        self.assertEqual(set(attributes), {"POSITION", "NORMAL", "TEXCOORD_0"})
+        self.assertEqual(materials["material0"]["finish"], "matte_dielectric")
+
+    def test_selected_ktx_overrides_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = fixture(Path(temp))
+            doc, binary = turntable.read_source(path)
+        extension = turntable.kit_finish.DIRECT
+        doc["extensionsUsed"] = [extension]
+        doc["textures"][0]["extensions"] = {extension: {"source": 1}}
+        # Supply the result of the validator's native BC decode. Verify all
+        # channels, including a nonuniform alpha mask, survive the PNG bridge.
+        validator = turntable.validate_glb.Validator(path, doc, binary, "kit")
+        pixels = bytes(range(16))
+        validator.ktx_images[0] = (2, 2, 4, pixels)
+        result = turntable.prefab_images(validator)
+        self.assertNotIn(extension, doc.get("extensionsUsed", []))
+        image = doc["images"][doc["textures"][0]["source"]]
+        view = doc["bufferViews"][image["bufferView"]]
+        self.assertEqual(turntable.kit_finish.png(result[view["byteOffset"]:]), (2, 2, 4, pixels))
+
+
 class Turntable(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -210,12 +301,12 @@ class Turntable(unittest.TestCase):
         for peak in (0, 0.01, 0.015, float("nan")):
             with self.subTest(peak=peak), self.assertRaisesRegex(ValueError, "missing finish"):
                 turntable.check_response({"finish": "painted_worn_metal", "name": "metal",
-                                          "roughness_factor": .45,
+                                          "roughness_factor": .45, "sample_roughness": .45,
                                           "specular_peak": peak, "specular_off_axis": .01})
 
         with self.assertRaisesRegex(ValueError, "excessive matte"):
             turntable.check_response({"finish": "matte_dielectric", "name": "chalk",
-                                      "roughness_factor": .8,
+                                      "roughness_factor": .8, "sample_roughness": .8,
                                       "specular_peak": .24, "specular_off_axis": .01})
 
     def test_glass_response(self):
@@ -273,47 +364,77 @@ class Turntable(unittest.TestCase):
                                   *self.tools())
 
     def test_good_repeat(self):
-        # Exercise the v2 prop catalog, archive verifier and the actual output
-        # directory twice, including all digests, labels and metadata.
+        # Use fresh output directories so no frame can survive from the first run.
+        from test_kit_textures import DIRECT, twin
+        processor, renderer = self.tools()
         key = "brass-v2"
         source = self.root / "source"
         source.mkdir()
-        path = fixture(self.root, "cutout").rename(source / "hinge.glb")
+        path = source / "hinge.glb"
+        original = turntable.read_source(fixture(self.root, "cutout"))
+        color = self.root / "color.ktx2"
+        subprocess.run([processor, "--encode-ktx2", "color", self.root / "color.png", color],
+                       check=True)
+        textured = self.root / "textured.glb"
+        twin(original, [color.read_bytes()], textured, fallback=True, extension=DIRECT)
+        subprocess.run([processor, textured, path, "--encode-kit"], check=True)
         manifest = json.loads((parts.ROOT / "test/fixtures/world_content/prop_kit.json").read_bytes())
         manifest["glbs"] = {path.name: identity(path)["sha256"]}
         part = manifest["parts"][0]
         del part["prop"]["fracture"]
         del manifest["fracture_sidecars"]
+        part["prop"]["material_slots"] = {"brass": "steel"}
         part["lods"] = [{"level": 0, "glb": path.name}]
         document = source / parts.MANIFEST
-        document.write_text(json.dumps(manifest), encoding="utf-8")
+        document.write_bytes(turntable.contracts.canonical(manifest))
         archive = self.root / "kit.zip"
         parts.pack(source, archive)
         catalog = self.root / "library"
         (catalog / "manifests").mkdir(parents=True)
         (catalog / "manifests" / (key + ".json")).write_bytes(document.read_bytes())
         bundles = {key: dict(identity(archive), url=parts.release_url(key))}
-        pins = {key: {"world_content_sha256": "0" * 64,
+        pins = {key: {"world_content_sha256": identity(document)["sha256"],
                       "members": {p.name: identity(p) for p in (document, path)}}}
         for name, contents in (("pins", pins), ("bundles", bundles)):
             (catalog / (name + ".json")).write_text(json.dumps(contents), encoding="utf-8")
         kit = parts.catalog(catalog)[key]
-        directory = parts.fetch(kit, self.root / "root", self.root / "cache", archive=archive)
+        directory = parts.fetch(kit, self.root / "root", self.root / "cache", archive=archive,
+                                processor=processor)
         output = self.root / "output"
-        turntable.render_kit(kit, directory, output, *self.tools())
+        turntable.render_kit(kit, directory, output, processor, renderer)
         expected = hashes(output)
         self.assertEqual(len(expected), 34)
-        turntable.render_kit(kit, directory, output, *self.tools())
-        self.assertEqual(expected, hashes(output))
+        repeat = self.root / "repeat"
+        turntable.render_kit(kit, directory, repeat, processor, renderer)
+        self.assertEqual(expected, hashes(repeat))
         first = output / part["id"]
         result = json.loads((first / "part.json").read_bytes())
-        for frame in result["frames"]:
+        self.assertEqual([row["triangles"] for row in result["lods"]], [1] * 5)
+        self.assertEqual([row["generated"] for row in result["lods"]], [False] + [True] * 4)
+        for row in result["lods"]:
+            self.assertEqual(row["sha256"], identity(path)["sha256"])
+            self.assertRegex(row["mesh_sha256"], "^[a-f0-9]{64}$")
+        contact = (output / "contact.png").read_bytes()
+        width, height, channels, sheet = turntable.kit_finish.png(contact)
+        self.assertEqual((width, height, channels), (900, 448, 3))
+        for number, frame in enumerate(result["frames"]):
             self.assertEqual(frame["sha256"], expected[Path(part["id"]) / frame["file"]])
+            _, _, _, image = turntable.kit_finish.png((first / frame["file"]).read_bytes())
+            row, column = divmod(number, 8)
+            # Match the entire thumbnail to its source, including the vertical orientation.
+            for line in range(96):
+                start = 3 * ((48 + row * 100 + line) * width + 100 + column * 100)
+                source_row = 3 * 192 * 2 * line
+                for channel in range(3):
+                    self.assertEqual(sheet[start+channel:start+288:3],
+                                     image[source_row+channel:source_row+576:6])
         self.assertIn("llvmpipe", result["renderer"])
         self.assertEqual(result["bounds"]["min"], [2, 0, 0])
         self.assertEqual(result["bounds"]["max"], [3, 1, 0])
         self.assertEqual(result["materials"][0]["finish"], "painted_worn_metal")
         metal = result["materials"][0]
+        self.assertEqual(metal["texture_roles"], ["baseColorTexture"])
+        self.assertAlmostEqual(metal["sample_roughness"], .45, delta=.01)
         self.assertGreater(metal["specular_peak"], 4 * metal["specular_off_axis"])
         self.assertGreater(metal["specular_peak"], 0.18)
         self.assertEqual({(f["rig"], f["elevation"], f["azimuth"]) for f in result["frames"]},
@@ -323,6 +444,17 @@ class Turntable(unittest.TestCase):
             self.assertGreater(max(f["coverage"] for f in result["frames"] if f["rig"] == rig), 0.1)
         self.assertNotEqual((first / "studio-15-000.png").read_bytes(),
                             (first / "dawn-15-000.png").read_bytes())
+
+    def test_default_morph_pose(self):
+        from test_validate_glb_kit import with_targets
+        doc, binary = with_targets(1, ("POSITION",))
+        doc["nodes"][0].update(weights=[.5], scale=[-1, 1, 1])
+        path = self.root / "pose.glb"
+        write_glb(path, doc, binary)
+        result = turntable.capture(path, self.root / "pose", *self.tools(), morph=True)
+        self.assertEqual(result["pose"], "default_weights")
+        self.assertAlmostEqual(result["bounds"]["min"][0], -1.005, places=5)
+        self.assertAlmostEqual(result["bounds"]["max"][2], .005, places=5)
 
     def test_pin(self):
         kit = parts.catalog()[parts.FIXTURE]
@@ -353,7 +485,11 @@ class Turntable(unittest.TestCase):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--processor", type=Path, required=True)
-    parser.add_argument("--renderer", type=Path, required=True)
+    parser.add_argument("--processor", type=Path)
+    parser.add_argument("--renderer", type=Path)
     args, rest = parser.parse_known_args()
+    if bool(args.processor) != bool(args.renderer):
+        parser.error("supply both --processor and --renderer")
+    if not args.processor:
+        args = None
     unittest.main(argv=[sys.argv[0], *rest], verbosity=2)

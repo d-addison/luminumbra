@@ -403,6 +403,83 @@ new simulation writes or normal-play provenance work. Null shader/world identiti
 mean these sidecars are partial provenance, not proof of identical render inputs
 or visual approval. Compare timestamps separately when diffing independent runs.
 
+## Lighting visual baseline and night-readability metrics
+
+The machine-readable lighting baseline manifest lives at
+`tools/rendering/acceptance/lighting_baseline_scenes.json` (schema
+`luminumbra.lighting_visual_baseline.v1`, documented in
+`docs/schemas/lighting-visual-baseline.v1.schema.json`) and is driven by
+`tools/rendering/acceptance/lighting_baseline.py`.
+
+It defines ten lighting scenes covering the primary daylight, twilight,
+moonless night, storm, subterranean, foliage, water, snow, and interior
+emissive regimes: `dawn`, `noon`, `dusk`, `night`, `overcast_storm`,
+`cave_mouth`, `forest_canopy`, `water_edge`, `snow`, and `interior_lamp`.
+Each scene specifies its verified world preset, deterministic `--scene-config`
+camera and atmosphere inputs, per-backend (`flip`, `ssim`, `luma`, `stdlib`)
+perceptual diff thresholds for both `software_gl` and `native` capture
+profiles, tint-regression bounds, and moonless night-readability floors.
+
+### Hidden-window capture plans (software-GL and native)
+
+Emit per-scene `--scene-config` files and reproducible command recipes with
+`--hidden-window` and `--no-audio` for either profile:
+
+```sh
+python3 tools/rendering/acceptance/lighting_baseline.py emit-plan --profile software_gl --out out/lighting-swgl --build-dir build/rel
+python3 tools/rendering/acceptance/lighting_baseline.py emit-plan --profile native --out out/lighting-native --build-dir build/rel
+```
+
+The `software_gl` profile pins Mesa llvmpipe (`LIBGL_ALWAYS_SOFTWARE=1`,
+`GALLIUM_DRIVER=llvmpipe`, `MESA_LOADER_DRIVER_OVERRIDE=swrast`,
+`__GLX_VENDOR_LIBRARY_NAME=mesa`, `LP_NUM_THREADS=2`, `MESA_GLTHREAD=false`,
+`LUMINUMBRA_SHADER_CACHE=0`) under `xvfb-run` at `1280x720`; the `native`
+profile captures at `1920x1080`. Both profiles require `--hidden-window` and
+`--no-audio`.
+
+### Deterministic lighting detectors
+
+Two deterministic detectors gate every lighting baseline run and are also
+wired into `tools/visual_critique.py scene`:
+
+- **Tint-regression detector (`TINT_REGRESSION`):** measures luminance-decoupled
+  RGB chromaticity shift `(R - L, G - L, B - L)` between candidate and baseline
+  over lit pixels (`L >= 16.0`), asserting `global_tint_delta`,
+  `mean_chroma_delta`, and `p95_chroma_delta` bounds on every scene outside
+  explicitly approved tint-change scenes (`--approved-tint-scenes`).
+- **Night-readability metric (`NIGHT_READABILITY_FLOOR`):** enforces luminance
+  and authored-emission floors on moonless night scenes (`moon <= 0.05` with
+  `authored_emission: true`, such as `night` and `interior_lamp`): mean display
+  luma floor, p90 luma floor, p99.5 emissive peak floor, minimum emissive pixel
+  coverage, and maximum crushed-black pixel fraction (`luma <= 6.0`).
+
+### Evaluating and updating baselines
+
+Evaluate candidate captures against blessed baselines:
+
+```sh
+python3 tools/rendering/acceptance/lighting_baseline.py evaluate \
+  --candidates captures/lighting --baselines goldens/lighting \
+  --profile software_gl --heatmaps artifacts/lighting-heatmaps \
+  --json artifacts/lighting-report.json --markdown artifacts/lighting-report.md
+```
+
+Promote reviewed candidates through the explicit approval workflow (which wraps
+`tools/flip_diff.py` / `tools/golden_update.py`, refuses overwriting existing
+baselines without `--force`, refuses blessing any moonless-night capture that
+fails `NIGHT_READABILITY_FLOOR`, and pins exact SHA-256 hashes into the updated
+manifest):
+
+```sh
+python3 tools/rendering/acceptance/lighting_baseline.py update-baseline \
+  --candidates captures/lighting --baselines goldens/lighting \
+  --profile software_gl --approved-by maintainers --diff --force \
+  --out-manifest artifacts/lighting_baseline_scenes.approved.json
+```
+
+Checked-in scenes remain `pending_capture` until host captures are produced and
+reviewed; failing evaluations never auto-rebless baselines.
+
 ## Determinism note
 
 This harness is **render-only tooling** — it touches no sim/worldgen code and

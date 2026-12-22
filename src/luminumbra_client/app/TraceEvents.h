@@ -3,12 +3,14 @@
 #include "../rendering/TraceFieldRenderMirror.h"
 #include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/props/Vignette.h"
 
 #include <cmath>
 #include <cstdint>
 #include <entt/entity/registry.hpp>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,7 +23,13 @@ namespace Luminumbra::Client {
 struct TraceEvents {
     Rendering::TraceFieldRenderMirror mirror;
 
+    void bind_simulated(const world::SimulatedTraceField* field) {
+        mirror.bind_simulated(field);
+    }
+
     void seed(const nlohmann::json& ecotope) {
+        if (mirror.simulated_source() != nullptr)
+            return;
         const auto roads = ecotope.find("old_roads");
         if (roads == ecotope.end() || !roads->is_array())
             return;
@@ -33,8 +41,32 @@ struct TraceEvents {
         }
     }
 
+    void apply_storyline_stamps(std::span<const Props::StorylineTraceStamp> stamps,
+                                std::uint64_t tick = 0) {
+        for (const auto& entry : stamps) {
+            const glm::vec3 at(static_cast<float>(entry.position[0]) * 0.001f,
+                               static_cast<float>(entry.position[1]) * 0.001f,
+                               static_cast<float>(entry.position[2]) * 0.001f);
+            if (entry.stamp == "scorch" || entry.stamp == "burn" || entry.stamp == "ash" ||
+                entry.stamp == "char") {
+                mirror.burn(at, tick);
+            } else if (entry.stamp == "stain" || entry.stamp == "blood" || entry.stamp == "spill" ||
+                       entry.stamp == "oil") {
+                mirror.stain(at);
+            } else if (entry.stamp == "road" || entry.stamp == "rut" || entry.stamp == "wheel") {
+                mirror.seed_road(at);
+            } else {
+                mirror.step(at);
+            }
+        }
+    }
+
     template<typename Creature = void>
     void observe(const entt::registry& registry, std::uint64_t tick, std::optional<Vec3> feet) {
+        if (mirror.simulated_source() != nullptr) {
+            last_tick_ = tick;
+            return;
+        }
         if (last_tick_ == tick)
             return;
         last_tick_ = tick;

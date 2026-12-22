@@ -37,8 +37,13 @@ property to JSON like the following.
 
 The service publishes `vignette.json` with the prefab and pins both in the
 generation manifest. Pool membership, culture filtering and loot references
-are checked when the kit is available. See `docs/schemas/vignette.v1.schema.json`
-and `docs/prop-kit-contract.md` for the placement contract.
+are checked when the kit is available. Collections participating in a linked
+storyline may also set `vignette_storyline` (JSON object with `story_seed`,
+`order`, and optional `previous`, `next`, `trace_stamps`, `story`, and
+`story_jitter`) to emit the closed `storyline` section validated by
+`luminumbra_author.vignette.link_storyline`. See
+`docs/schemas/vignette.v1.schema.json` and `docs/prop-kit-contract.md` for
+the placement contract.
 
 ## Geometry and placement
 

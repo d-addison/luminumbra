@@ -69,6 +69,11 @@ struct InstanceBatch {
     std::span<const Mat4> matrices;
 };
 
+struct InstanceIndirect {
+    BufferHandle items, commands, counts;
+    u32 instances = 0, first = 0, capacity = 0, bin = 0;
+};
+
 struct InstanceDraw {
     HistoryClass history_class() const {
         return wind > 0.0f ? HistoryClass::Foliage : HistoryClass::Rigid;
@@ -83,6 +88,7 @@ struct InstanceDraw {
     int alpha_test;
     bool flat, leaf_surface, cull, split_ids;
     ParameterWriter identity;
+    const InstanceIndirect* indirect = nullptr;
     Authoring::LMeshMaterial compiled_material{};
 };
 

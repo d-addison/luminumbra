@@ -242,6 +242,9 @@ struct EcotopePlacement::State {
     }
 
     bool accepts(const Rule& rule, int x, int z, std::uint64_t draw) const {
+        if (rule.variations->pool.empty()) {
+            return false;
+        }
         const auto local = sample(x + bounds.cellX * cell, z + bounds.cellZ * cell);
         if (local.biome != rule.biome ||
             (!rule.cultures.empty() &&

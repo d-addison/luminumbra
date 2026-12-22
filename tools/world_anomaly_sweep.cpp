@@ -72,9 +72,7 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
         return world.StructureOccupiesSurfaceCell(x, z);
     };
     callbacks.vegetation_density = [&world](float x, float z) {
-        return world.biomes_enabled()
-                   ? world.biome_table().vegetation_for(world.BiomeIdAt(x, z)).density
-                   : 0.3f;
+        return world.biomes_enabled() ? world.BiomeBlendAt(x, z).density : 0.3f;
     };
     const auto placements = Client::ComputeWorldDressing(params, callbacks);
     // Check each addend before summing; the output vector is bounded to 65536 props.

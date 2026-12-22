@@ -1,0 +1,320 @@
+{
+  "schema": "luminumbra.transparency_motion_plan.v1",
+  "decision_record": "docs/transparency-motion.md",
+  "motion_vectors_schema": "docs/schemas/motion-vectors.v1.schema.json",
+  "motion_reference_manifest": "test/rendering/fixtures/motion_reference.json",
+  "draw_history_inventory": "test/rendering/test_draw_history_inventory.py",
+  "technique": {
+    "id": "underlying_motion_with_reactive_and_composition_masks",
+    "history_class": "transparent",
+    "oit_algorithm": "weighted_blended_oit",
+    "retains_underlying_opaque_motion": true,
+    "writes_scene_depth": false,
+    "writes_motion_vectors": false,
+    "rejected_alternatives": [
+      {
+        "id": "per_layer_motion_vectors",
+        "reason": "Incompatible with single-pass WBOIT accumulation without K-buffer storage and exceeds HistoryStorageBound."
+      },
+      {
+        "id": "overwrite_opaque_motion_with_frontmost_glass",
+        "reason": "Corrupts reprojection of moving opaque geometry seen through stationary or slowly moving glass."
+      }
+    ]
+  },
+  "upscaler_inputs": {
+    "motion_vectors_schema_id": "luminumbra.motion_vectors.v1",
+    "motion_format": "RG16F",
+    "motion_extent": "render",
+    "motion_units": "pixels",
+    "motion_direction": "previous_minus_current",
+    "jitter_in_vectors": false,
+    "depth_space": "device",
+    "depth_reversed_z": true,
+    "exposure_format": "R32F",
+    "exposure_extent": [1, 1],
+    "masks": {
+      "format": "R8_UNORM",
+      "extent": "render",
+      "reactive": ["stable", "reject_history"],
+      "transparency_composition": ["opaque", "fully_composited"],
+      "disocclusion": ["correspondence", "reject_history"]
+    }
+  },
+  "depth_discontinuity_handling": {
+    "strategy": "underlying_opaque_depth_reprojection_and_reactive_escalation",
+    "opaque_depth_retained": true,
+    "disocclusion_on_depth_mismatch": true,
+    "disocclusion_on_out_of_bounds_reprojection": true,
+    "sky_clear_depth_rejects_history": true,
+    "refractive_edge_crossing_action": "reject_history_via_full_reactive",
+    "max_refractive_offset_px_before_reject": 1.0
+  },
+  "fallback": {
+    "mode": "reject_history",
+    "reactive_u8": 255,
+    "reactive_normalized": 1.0,
+    "disocclusion_flag": 1,
+    "history_weight": 0.0,
+    "triggers": [
+      "history_invalid_or_reset",
+      "opaque_depth_disocclusion_behind_glass",
+      "out_of_bounds_reprojection",
+      "cleared_sky_depth_behind_glass",
+      "refraction_offset_exceeds_threshold_or_crosses_depth_edge",
+      "moving_glass_velocity_divergence",
+      "multi_layer_oit_divergent_refraction_or_high_opacity",
+      "rapid_untracked_pre_resolve_overlay",
+      "post_taau_transient_overlay_excluded_from_history"
+    ]
+  },
+  "fixture_requirements": {
+    "fixture_name": "glass",
+    "source_header": "src/luminumbra_client/rendering/MotionFixtures.h",
+    "frame_count": 7,
+    "render_size": [40, 24],
+    "output_size": [40, 24],
+    "reset_frame": 0,
+    "scenario": "moving_striped_opaque_object_behind_stationary_glass_pane",
+    "retains_underlying_motion": true,
+    "expected_fnv1a64": "2fc5f5c8201e6a24",
+    "reference_masks_u8": {
+      "reactive": 128,
+      "transparency_composition": 128
+    },
+    "shadow_tint_analog_fixture": "occluder"
+  },
+  "thresholds": {
+    "glass_max_error": 2,
+    "glass_trail_px": 0,
+    "shadow_tint_max_error": 8,
+    "shadow_tint_trail_px": 0,
+    "stationary_vector_tolerance_px": 0.0,
+    "moving_vector_tolerance_px": 0.0625,
+    "temporal_trail_diff_cutoff_luma": 8,
+    "history_clamp_excursion_luma": 16,
+    "neighborhood_clamp_kernel": [3, 3],
+    "history_blend_formula": "(1 - reactive) / 2",
+    "mask_invariants": {
+      "format": "R8_UNORM",
+      "opaque_composition_u8": 0,
+      "translucent_requires_nonzero_reactive": true,
+      "reject_history_reactive_u8": 255,
+      "min_glass_reactive_u8": 1,
+      "max_glass_reactive_u8": 255
+    }
+  },
+  "inventory_mapping": {
+    "stages": {
+      "shadow": {
+        "pipeline_phase": "pre_resolve_light_space",
+        "writes_motion_vectors": false,
+        "writes_scene_depth": false,
+        "motion_policy": "light_space_shadow_tint_cascade_no_screen_motion_write",
+        "mask_policy": "receiver_clamp_and_reactive_boost_on_moving_tint_shadow",
+        "fallback": "reject_history",
+        "draw_classes": ["ShadowDraw", "GlassPaneItem"]
+      },
+      "glass_oit_accum": {
+        "pipeline_phase": "pre_resolve",
+        "writes_motion_vectors": false,
+        "writes_scene_depth": false,
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "accumulate_oit_reveal_and_divergence_for_resolve_masks",
+        "fallback": "reject_history",
+        "draw_classes": ["GlassAccum", "GlassPaneItem", "StaticGlass", "RuntimeGlassBatch"]
+      },
+      "glass_oit_resolve": {
+        "pipeline_phase": "pre_resolve",
+        "writes_motion_vectors": false,
+        "writes_scene_depth": false,
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "emit_composition_one_minus_reveal_and_reactive_r8_unorm",
+        "fallback": "reject_history",
+        "draw_classes": ["GlassResolve"]
+      },
+      "god_rays": {
+        "pipeline_phase": "pre_resolve",
+        "writes_motion_vectors": false,
+        "writes_scene_depth": false,
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "emit_additive_ray_composition_and_intensity_scaled_reactive",
+        "fallback": "reject_history",
+        "draw_classes": ["Blend"]
+      },
+      "weather_overlay": {
+        "pipeline_phase": "pre_resolve",
+        "writes_motion_vectors": false,
+        "writes_scene_depth": false,
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "emit_weather_overlay_composition_and_precipitation_reactive",
+        "fallback": "reject_history",
+        "draw_classes": ["Overlay"]
+      },
+      "aerial": {
+        "pipeline_phase": "pre_resolve",
+        "writes_motion_vectors": false,
+        "writes_scene_depth": false,
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "emit_optical_depth_composition_and_volumetric_reactive",
+        "fallback": "reject_history",
+        "draw_classes": ["Blend"]
+      },
+      "lightning_overlay": {
+        "pipeline_phase": "post_resolve",
+        "writes_motion_vectors": false,
+        "writes_scene_depth": false,
+        "motion_policy": "post_taau_no_history_feedback",
+        "mask_policy": "excluded_from_temporal_history_accumulation",
+        "fallback": "post_resolve_excluded",
+        "draw_classes": ["Overlay"]
+      }
+    },
+    "draw_classes": {
+      "GlassAccum": {
+        "kind": "fixed_command",
+        "stages": ["glass_oit_accum"],
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "accumulate_oit_reveal_and_divergence_for_resolve_masks",
+        "fallback": "reject_history"
+      },
+      "GlassResolve": {
+        "kind": "fixed_command",
+        "stages": ["glass_oit_resolve"],
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "emit_composition_one_minus_reveal_and_reactive_r8_unorm",
+        "fallback": "reject_history"
+      },
+      "GlassPaneItem": {
+        "kind": "fixed_command",
+        "stages": ["shadow", "glass_oit_accum"],
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "accumulate_oit_reveal_and_shadow_tint_cascades",
+        "fallback": "reject_history"
+      },
+      "StaticGlass": {
+        "kind": "fixed_command",
+        "stages": ["glass_oit_accum"],
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "accumulate_authored_glass_oit_reveal_and_refraction_reactivity",
+        "fallback": "reject_history"
+      },
+      "RuntimeGlassBatch": {
+        "kind": "fixed_command",
+        "stages": ["glass_oit_accum"],
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "accumulate_runtime_glass_oit_reveal_and_velocity_divergence_reactivity",
+        "fallback": "reject_history"
+      },
+      "Overlay": {
+        "kind": "fixed_draw_state",
+        "stages": ["weather_overlay", "lightning_overlay"],
+        "motion_policy": "retain_underlying_opaque_motion_pre_resolve_or_exclude_post_resolve",
+        "mask_policy": "emit_overlay_composition_and_reactive_pre_resolve_exclude_post_resolve",
+        "fallback": "reject_history"
+      },
+      "ShadowDraw": {
+        "kind": "fixed_command",
+        "stages": ["shadow"],
+        "motion_policy": "light_space_shadow_tint_cascade_no_screen_motion_write",
+        "mask_policy": "receiver_clamp_and_reactive_boost_on_moving_tint_shadow",
+        "fallback": "reject_history"
+      },
+      "Blend": {
+        "kind": "draw_state_variant",
+        "stages": ["god_rays", "aerial"],
+        "motion_policy": "retain_underlying_opaque_motion",
+        "mask_policy": "emit_fullscreen_blend_composition_and_reactive_r8_unorm",
+        "fallback": "reject_history"
+      }
+    },
+    "producers": [
+      {
+        "file": "passes/AerialPass.cpp",
+        "method": "draw_fullscreen",
+        "owner": "Blend",
+        "stage": "aerial"
+      },
+      {
+        "file": "passes/GlassOitPass.cpp",
+        "method": "draw_glass",
+        "owner": "GlassAccum",
+        "stage": "glass_oit_accum"
+      },
+      {
+        "file": "passes/GlassOitPass.cpp",
+        "method": "resolve_glass",
+        "owner": "GlassResolve",
+        "stage": "glass_oit_resolve"
+      },
+      {
+        "file": "passes/GodRaysPass.cpp",
+        "method": "draw_fullscreen",
+        "owner": "Blend",
+        "stage": "god_rays"
+      },
+      {
+        "file": "passes/LightingPass.cpp",
+        "method": "draw_fullscreen",
+        "owner": "Overlay",
+        "stage": "lightning_overlay"
+      },
+      {
+        "file": "passes/ShadowPass.cpp",
+        "method": "draw_shadow",
+        "owner": "ShadowDraw",
+        "stage": "shadow"
+      },
+      {
+        "file": "passes/SkyboxPass.cpp",
+        "method": "draw_fullscreen",
+        "owner": "Overlay",
+        "stage": "weather_overlay"
+      }
+    ],
+    "submissions": [
+      {
+        "file": "rhi/gl/GlassDraw.cpp",
+        "call": "glDrawElements",
+        "owner": "RuntimeGlassBatch",
+        "transparent_owners": ["RuntimeGlassBatch"],
+        "stages": ["glass_oit_accum"]
+      },
+      {
+        "file": "rhi/gl/GlassDraw.cpp",
+        "call": "glDrawArrays",
+        "owner": "GlassAccum",
+        "transparent_owners": ["GlassAccum"],
+        "stages": ["glass_oit_accum"]
+      },
+      {
+        "file": "rhi/gl/GlassDraw.cpp",
+        "call": "glDrawArrays",
+        "owner": "GlassResolve",
+        "transparent_owners": ["GlassResolve"],
+        "stages": ["glass_oit_resolve"]
+      },
+      {
+        "file": "rhi/gl/GraphicsDevice.cpp",
+        "call": "glDrawArrays",
+        "owner": "Draw",
+        "transparent_owners": ["Blend", "Overlay"],
+        "stages": ["god_rays", "weather_overlay", "aerial", "lightning_overlay"]
+      },
+      {
+        "file": "rhi/gl/ShadowDraw.cpp",
+        "call": "glDrawArrays",
+        "owner": "GlassPaneItem",
+        "transparent_owners": ["GlassPaneItem"],
+        "stages": ["shadow"]
+      },
+      {
+        "file": "rhi/gl/StaticDraw.cpp",
+        "call": "glDrawElements",
+        "owner": "StaticGlass",
+        "transparent_owners": ["StaticGlass"],
+        "stages": ["glass_oit_accum"]
+      }
+    ]
+  }
+}

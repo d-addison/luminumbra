@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra thunder profile",
+  "description": "Client-cosmetic thunder propagation, ducking and distance-band variant profile.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "tier",
+    "bus",
+    "speed_of_sound_mps",
+    "attenuation_distance_m",
+    "duck_ambient_floor",
+    "variants"
+  ],
+  "properties": {
+    "schema": {"const": "luminumbra.thunder_profile.v1"},
+    "id": {"$ref": "#/$defs/id"},
+    "tier": {"const": "client_cosmetic"},
+    "description": {"type": "string", "minLength": 1, "maxLength": 512},
+    "bus": {"$ref": "#/$defs/bus"},
+    "speed_of_sound_mps": {"type": "number", "minimum": 250, "maximum": 400},
+    "attenuation_distance_m": {"type": "number", "minimum": 1, "maximum": 10000},
+    "duck_ambient_floor": {"type": "number", "minimum": 0, "maximum": 1},
+    "max_delay_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 120},
+    "distance_lowpass_min_hz": {"type": "number", "minimum": 20, "maximum": 24000},
+    "distance_lowpass_max_hz": {"type": "number", "minimum": 20, "maximum": 24000},
+    "variants": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "asset", "gain", "min_distance_m", "max_distance_m"],
+        "properties": {
+          "id": {"$ref": "#/$defs/id"},
+          "asset": {"$ref": "#/$defs/relative_path"},
+          "gain": {"type": "number", "minimum": 0, "maximum": 2},
+          "min_distance_m": {"type": "number", "minimum": 0, "maximum": 50000},
+          "max_distance_m": {"type": "number", "minimum": 0, "maximum": 50000},
+          "weight": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000},
+          "pitch_variation": {"type": "number", "minimum": 0, "maximum": 1},
+          "acoustic_profile_id": {"$ref": "#/$defs/id"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "bus": {"enum": ["master", "music", "sfx", "ambient", "events", "ui"]},
+    "relative_path": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[a-z0-9_][a-z0-9_./-]{0,254}$"}
+  }
+}

@@ -142,8 +142,13 @@ uint64_t scatter_signature(const FoliagePass::ChunkScatter& chunk) {
     mix(chunk.extent_m);
     mix(chunk.biome_id);
     mix(chunk.density);
-    if (chunk.density_corners.has_value())
-        mix(*chunk.density_corners);
+    if (chunk.climate) {
+        mix(chunk.climate->signature);
+    }
+    if (!chunk.density_corners) {
+        return hash;
+    }
+    mix(*chunk.density_corners);
     return hash;
 }
 
@@ -433,7 +438,8 @@ bool FoliagePass::contributes_to_scatter(const ChunkScatter& chunk,
         if (!ecotopes->contains({chunk.chunk_xz.x, chunk.chunk_xz.y})) {
             return false;
         }
-    } else if (!(chunk.density > 0.0f) || m_cover->row(chunk.biome_id).keys.empty()) {
+    } else if (!(chunk.density > 0.0f) ||
+               (!chunk.climate && m_cover->row(chunk.biome_id).keys.empty())) {
         return false;
     }
     // Preserve the CPU/GPU admission arithmetic and conservative footprint.
@@ -595,7 +601,8 @@ bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
                                    int seed,
                                    std::optional<glm::vec2> spawn,
                                    const Client::App::WorldContentKit* kit,
-                                   const World::EcotopeResult* ecotopes) {
+                                   const World::EcotopeResult* ecotopes,
+                                   const std::filesystem::path& bindings_path) {
     invalidate_placement();
     m_palette_dirty = true;
     m_palette_uploaded = false;
@@ -635,7 +642,19 @@ bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
         return fail();
     }
     try {
-        auto cover = GroundCover::Compile(nlohmann::json::parse(in), biomes, seed, spawn, kit);
+        Client::App::BiomeScatterBindings bindings;
+        const bool bound = biomes && !bindings_path.empty();
+        if (bound) {
+            Filesystem::ContentInput mapping(bindings_path);
+            if (!mapping) {
+                throw std::invalid_argument("cannot open " + bindings_path.string());
+            }
+            const std::string bytes(std::istreambuf_iterator<char>{mapping},
+                                    std::istreambuf_iterator<char>{});
+            bindings = Client::App::LoadBiomeScatterBindings(bytes);
+        }
+        auto cover = GroundCover::Compile(
+            nlohmann::json::parse(in), biomes, seed, spawn, kit, bound ? &bindings : nullptr);
         if (ecotopes) {
             cover.bindEcotopes(*ecotopes);
         }
@@ -1087,11 +1106,15 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
         samples = &surface->second.samples;
 
     const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale, m_landmarks.get());
-    if (Attribution::foliage_frame_active())
+    const bool collect_attribution = Attribution::foliage_frame_active();
+    if (collect_attribution && !chunk.climate)
         m_rebuild_attribution.surface_samples += placement_data.count;
     for (std::uint32_t idx = 0; idx < placement_data.count; ++idx) {
         const auto sample =
             samples ? (*samples)[idx] : placement_data.sample(chunk, idx, [&](float x, float z) {
+                if (collect_attribution && chunk.climate) {
+                    ++m_rebuild_attribution.surface_samples;
+                }
                 return sample_ground(chunk, query, query_ctx, x, z);
             });
         if (sample.w == 0)
@@ -1263,11 +1286,14 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
                 ++m_surface_scratch_allocations;
             }
             grid.clear();
-            if (collect_attribution)
+            if (collect_attribution && !chunk.climate)
                 m_rebuild_attribution.surface_samples +=
                     m_cover->keyed ? placement_data.count : kMaxCandidatesPerChunk;
             auto& cached = m_surf_grid_cache[surface_key];
             cached.first_sample = placement_data.fill(grid, chunk, [&](float x, float z) {
+                if (collect_attribution && chunk.climate) {
+                    ++m_rebuild_attribution.surface_samples;
+                }
                 return sample_ground(chunk, query, query_ctx, x, z);
             });
             cached.samples.swap(grid);

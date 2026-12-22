@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra acoustic profile",
+  "description": "Client-cosmetic acoustic environment profile. Reserves a validated impulse_response slot so convolution reverb can be combined with algorithmic reverb without breaking the schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "tier", "reverb"],
+  "properties": {
+    "schema": {"const": "luminumbra.acoustic_profile.v1"},
+    "id": {"$ref": "#/$defs/id"},
+    "tier": {"const": "client_cosmetic"},
+    "description": {"type": "string", "minLength": 1, "maxLength": 512},
+    "reverb": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wet", "dry", "decay_seconds"],
+      "properties": {
+        "wet": {"type": "number", "minimum": 0, "maximum": 1},
+        "dry": {"type": "number", "minimum": 0, "maximum": 1},
+        "decay_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 30},
+        "pre_delay_ms": {"type": "number", "minimum": 0, "maximum": 500},
+        "damping": {"type": "number", "minimum": 0, "maximum": 1},
+        "diffusion": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "impulse_response": {
+      "description": "Reserved convolution impulse response slot validated inside the pack root.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sample_rate", "channels"],
+      "properties": {
+        "path": {"$ref": "#/$defs/relative_path"},
+        "sample_rate": {"$ref": "#/$defs/sample_rate"},
+        "channels": {"type": "integer", "minimum": 1, "maximum": 8},
+        "gain_db": {"type": "number", "minimum": -60, "maximum": 24},
+        "blend_mode": {"enum": ["replace", "combine", "early_only"]}
+      }
+    },
+    "lowpass_hz": {"type": "number", "minimum": 20, "maximum": 24000},
+    "occlusion_gain": {"type": "number", "minimum": 0, "maximum": 1}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "relative_path": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[a-z0-9_][a-z0-9_./-]{0,254}$"},
+    "sample_rate": {"enum": [8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000]}
+  }
+}

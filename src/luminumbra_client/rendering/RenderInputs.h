@@ -12,9 +12,11 @@
 #include "FarWorldSelection.h"
 #include "GBufferInstanceData.h"
 #include "HeldItemBudget.h"
+#include "InstanceSubmissionStats.h"
 #include "ModelDetail.h"
-#include "StaticModelTex.h"        // namespace-scope StaticModelTex (the lookup return)
-#include "TerrainSubmit.h"         // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "StaticModelTex.h" // namespace-scope StaticModelTex (the lookup return)
+#include "TerrainSubmit.h"  // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TexturePool.h"
 #include "luminumbra/core/Types.h" // u32
 
 #include <cstddef>     // std::size_t
@@ -47,6 +49,7 @@ struct GBufferPassInput {
     std::shared_ptr<const StaticDrawSnapshot> authored_draws;
     const RenderView* authored_view = nullptr;
     bool authored_temporal_enabled = false;
+    TexturePoolConfig texture_pool{};
     // Live-terrain submit seam: wraps CullHierarchical + draw_chunks_mdi and
     // returns counts (NOT mutated inside the seam). The pass copies
     // ctx.frustum_planes into a local glm::vec4 fp[6] before calling this
@@ -82,6 +85,8 @@ struct GBufferPassInput {
     // The primary pair above is variant zero. Additional pairs follow manifest order.
     std::span<const Rhi::ImpostorImages> tree_variant_images{};
     int tree_impostor_grid = 0;
+    bool gpu_instances = true;
+    bool capture_instance_counts = false; // synchronous diagnostic capture only
     float tree_impostor_radius = 0.0f;
     glm::vec3 tree_impostor_center{0.0f};
 };
@@ -101,9 +106,12 @@ struct GBufferDrawStats {
     std::size_t skinned_draws = 0;          // call site: '+=' (skinned_draws)
     std::size_t skinned_indices = 0;        // call site: '+=' (skinned_indices_drawn)
     std::uint64_t far_water_indices = 0;    // actual combined G-buffer submission
+    std::size_t static_prop_draws = 0;
+    std::uint64_t static_prop_triangles = 0;
     std::size_t authored_draws = 0;
     std::size_t authored_indices = 0;
     HeldItemStats held_items{};
+    InstanceSubmissionStats instances{};
     ModelDetailStats model_detail;
 };
 

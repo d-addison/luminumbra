@@ -3,6 +3,7 @@
 #include "core/FramePacing.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <string>
@@ -53,6 +54,9 @@ constexpr GraphicsValues kUltraRevision1{
     .gpu_sky_lut = true,
     .exposure_meter = false,
     .live_menu_preview = true,
+    .texture_pool_mib = 0,
+    .texture_overlay = false,
+    .mip_debug = false,
     .terrain_near_refinement = false,
 };
 
@@ -145,6 +149,9 @@ auto GraphicsValueMembers(const GraphicsValues& values) {
                     values.gpu_sky_lut,
                     values.exposure_meter,
                     values.live_menu_preview,
+                    values.texture_pool_mib,
+                    values.texture_overlay,
+                    values.mip_debug,
                     values.terrain_near_refinement);
 }
 
@@ -162,6 +169,14 @@ bool ApplyGraphicsOverrides(const GraphicsOverrides& overrides,
                 values.terrain_near_refinement = *enabled;
                 continue;
             }
+        } else if (key == "texture_overlay" || key == "mip_debug") {
+            if (const auto* enabled = std::get_if<bool>(&value)) {
+                if (key == "texture_overlay")
+                    values.texture_overlay = *enabled;
+                else
+                    values.mip_debug = *enabled;
+                continue;
+            }
         } else if (key == "ui_blur") {
             if (const auto* quality = std::get_if<std::string>(&value)) {
                 if (*quality == "off" || *quality == "half" || *quality == "full") {
@@ -174,6 +189,13 @@ bool ApplyGraphicsOverrides(const GraphicsOverrides& overrides,
         } else if (const auto* number = std::get_if<double>(&value);
                    number && std::isfinite(*number)) {
             // Explicit supported ranges, validated before any runtime conversion.
+            if (key == "texture_pool_mib" &&
+                (*number == 0 ||
+                 (*number >= 64 && *number <= 16384 && std::floor(*number) == *number &&
+                  std::has_single_bit(static_cast<unsigned>(*number))))) {
+                values.texture_pool_mib = static_cast<int>(*number);
+                continue;
+            }
             if (key == "render_scale" && *number >= 0.5 && *number <= 1.0) {
                 values.render_scale = *number;
                 continue;

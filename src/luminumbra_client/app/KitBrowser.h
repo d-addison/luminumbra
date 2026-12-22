@@ -23,6 +23,25 @@ struct BrowserKit {
     WorldContentKit manifest;
     std::string pin; // SHA-256 of the pinned manifest.json member.
     std::map<std::string, BrowserLod> lods;
+    std::uint64_t glbBytes = 0;
+    std::uint64_t textureBytes = 0;
+};
+
+struct KitTotals {
+    std::size_t kits = 0;
+    std::uint64_t bytes = 0;
+};
+
+// One complete scan in bundle key order. Only peak carries across refreshes.
+struct KitResidency {
+    static constexpr std::size_t maxKits = 16;
+    static constexpr std::uint64_t maxKitBytes = 512ull << 20;
+    static constexpr std::uint64_t maxBytes = 1ull << 30;
+
+    KitTotals attempted, loaded, refused, peak;
+    std::map<std::string, std::string> diagnostics;
+
+    [[nodiscard]] bool Admit(const std::string& key, const BrowserKit& kit);
 };
 
 struct KitViewControls {
@@ -59,6 +78,9 @@ public:
     const auto& Kits() const {
         return kits;
     }
+    const KitResidency& Residency() const {
+        return residency;
+    }
     void Select(const std::string& key,
                 const std::string& part,
                 std::size_t level = 0,
@@ -89,6 +111,7 @@ private:
     std::filesystem::path project, registry;
     std::map<std::string, std::shared_ptr<const Rendering::MaterialLibrary>> libraries;
     std::map<std::string, BrowserKit> kits;
+    KitResidency residency;
     std::string selectedKit, selectedPart;
     std::size_t selectedLevel = 0;
     std::shared_ptr<const Rendering::StaticDrawSnapshot> local;

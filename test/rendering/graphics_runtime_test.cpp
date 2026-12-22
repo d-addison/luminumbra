@@ -8,6 +8,7 @@
 #include "luminumbra_client/rendering/RenderPipeline.h"
 #include "luminumbra_client/rendering/RenderResourceRegistry.h"
 #include "luminumbra_client/rendering/SceneRenderScale.h"
+#include "luminumbra_client/rendering/TexturePool.h"
 #include "luminumbra_client/rendering/passes/FoliagePass.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
@@ -39,6 +40,69 @@ using namespace Luminumbra::Rendering;
 using namespace luminumbra::core;
 
 namespace GlRuntime = Luminumbra::Client::ScenarioHarness;
+
+TEST(TexturePool, ReducesMipsBeforeBiasAndRecoversWithoutOscillation) {
+    TextureDemand map{.bytes = {256, 64, 16, 4}, .levels = 4, .edge = 8, .visible = true};
+    std::array requests{&map};
+    const TexturePoolConfig tight{.budget = 100, .pinned = 10};
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        const auto trimmed = PlanTexturePool(tight, requests, false);
+        EXPECT_TRUE(trimmed.loading_stopped);
+        EXPECT_EQ(trimmed.bytes, 20u);
+        EXPECT_EQ(trimmed.dropped, 2u);
+        EXPECT_EQ(trimmed.bias, 0u);
+        const auto sustained = PlanTexturePool(tight, requests, true);
+        EXPECT_EQ(sustained.bytes, trimmed.bytes);
+        EXPECT_EQ(sustained.bias, 1u);
+        EXPECT_EQ(map.first, 2u);
+        const auto restored = PlanTexturePool({.budget = 1024}, requests, true);
+        EXPECT_EQ(restored.bytes, 340u);
+        EXPECT_EQ(restored.dropped, 0u);
+        EXPECT_EQ(restored.bias, 0u);
+        EXPECT_FALSE(restored.loading_stopped);
+    }
+}
+
+TEST(TexturePool, HalfBudgetDropsUnusedDetailAndHighWaterProtectsHeldMaps) {
+    TextureDemand idle{.bytes = {16, 4}, .levels = 2, .edge = 512};
+    TextureDemand visible = idle;
+    visible.visible = true;
+    TextureDemand held = visible;
+    held.hero_held = true;
+    std::array requests{&held, &visible, &idle};
+    EXPECT_EQ(PlanTexturePool({.budget = 124}, requests, false).bytes, 60u);
+    const auto half = PlanTexturePool({.budget = 120}, requests, false);
+    EXPECT_EQ(half.bytes, 44u);
+    EXPECT_EQ(idle.first, 1u);
+    EXPECT_EQ(visible.first, 0u);
+    EXPECT_EQ(held.first, 0u);
+    const auto high = PlanTexturePool({.budget = 40}, requests, false);
+    EXPECT_TRUE(high.loading_stopped);
+    EXPECT_EQ(visible.first, 1u);
+    EXPECT_EQ(held.first, 0u);
+    EXPECT_EQ(high.bytes, 28u);
+}
+
+TEST(TexturePool, HardwareTierAndMeterUseTheSameResidentBytes) {
+    auto pool = TexturePoolFor(6144 * kTextureMiB, 4096 * kTextureMiB, 0);
+    EXPECT_EQ(pool.budget, 2048 * kTextureMiB);
+    EXPECT_EQ(TexturePoolFor(0, 0, 0).budget, 512 * kTextureMiB);
+    pool.pinned = 32 * kTextureMiB;
+    TextureDemand hero{.bytes = {64 * kTextureMiB, 16 * kTextureMiB},
+                       .levels = 2,
+                       .edge = 4096,
+                       .visible = true,
+                       .hero_held = true};
+    std::array requests{&hero};
+    const auto result = PlanTexturePool(pool, requests, false);
+    EXPECT_EQ(hero.edge >> hero.first, 2048u);
+    const TexturePoolMeter meter{pool, result};
+    EXPECT_EQ(meter.used(), pool.pinned + result.bytes);
+    EXPECT_EQ(meter.text(), "Texture VRAM 48.0 / 2048.0 MiB | Mip +1");
+    pool = TexturePoolFor(8192 * kTextureMiB, 4096 * kTextureMiB, 1024);
+    EXPECT_EQ(pool.budget, 1024 * kTextureMiB);
+    EXPECT_EQ(PlanTexturePool(pool, requests, false).dropped, 0u);
+}
 
 class GLDebugRuntime : public ::testing::Test {
 protected:
