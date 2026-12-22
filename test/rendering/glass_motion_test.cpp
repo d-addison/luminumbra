@@ -216,6 +216,9 @@ TEST_F(GlassMotion, GlassOverMovingObject) {
     ASSERT_NO_FATAL_FAILURE(render(opaque, true, capture));
     const auto measured = Motion::MeasureGhosting(truth, capture);
     ASSERT_TRUE(measured);
+    if (!measured) {
+        return;
+    }
     EXPECT_LE(measured->max_error, limits.max_error);
     EXPECT_LE(measured->trail_px, limits.trail_px);
 
@@ -224,6 +227,9 @@ TEST_F(GlassMotion, GlassOverMovingObject) {
     ASSERT_NO_FATAL_FAILURE(render(opaque, false, control));
     const auto disabled = Motion::MeasureGhosting(truth, control);
     ASSERT_TRUE(disabled);
+    if (!disabled) {
+        return;
+    }
     EXPECT_FALSE(disabled->within(limits));
     RecordProperty("max_error", measured->max_error);
     RecordProperty("trail_px", measured->trail_px);
