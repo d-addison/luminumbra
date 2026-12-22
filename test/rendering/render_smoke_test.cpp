@@ -16654,6 +16654,8 @@ TEST(BiomeEnvironment, CapturedDomeAndGroundChangeOnlyOnAuthoredSide) {
     const auto basin = site(3);
     const auto plain = site(7);
     ASSERT_TRUE(basin && plain);
+    if (!basin || !plain)
+        return;
     const auto wet = world.BiomeAtmosphereAt(basin->x, basin->y);
     const auto dry = world.BiomeAtmosphereAt(plain->x, plain->y);
     HiddenGlContext context;

@@ -170,6 +170,13 @@
                                         <label for="graphics_far_terrain_radius_m">Far terrain distance (m) <span id="graphics_far_terrain_radius_m_value" class="settings-value"></span><span id="graphics_far_terrain_radius_m_session"></span></label>
                                         <input type="range" id="graphics_far_terrain_radius_m" data-key="far_terrain_radius_m" min="768" max="3000" step="1" class="form-control settings-slider graphics-control" />
                                     </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_shared_tree_impostors">Share tree impostors per species<span id="graphics_shared_tree_impostors_session"></span></label>
+                                        <select id="graphics_shared_tree_impostors" data-key="shared_tree_impostors" class="form-control graphics-control">
+                                            <option value="on">On</option>
+                                            <option value="off">Off</option>
+                                        </select>
+                                    </div>
                                 </div>
                                 <div class="settings-column">
                                     <div class="form-group settings-row">
@@ -215,13 +222,6 @@
                                             <option value="off">Off</option>
                                             <option value="half">Half</option>
                                             <option value="full">Full</option>
-                                        </select>
-                                    </div>
-                                    <div class="form-group settings-row">
-                                        <label for="graphics_shared_tree_impostors">Share tree impostors per species<span id="graphics_shared_tree_impostors_session"></span></label>
-                                        <select id="graphics_shared_tree_impostors" data-key="shared_tree_impostors" class="form-control graphics-control">
-                                            <option value="on">On</option>
-                                            <option value="off">Off</option>
                                         </select>
                                     </div>
                                     <div class="form-group settings-row">

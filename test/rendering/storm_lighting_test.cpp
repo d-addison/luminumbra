@@ -104,11 +104,15 @@ TEST(StormLighting, ScriptedWeatherDeliversOneIdenticalRecordThroughTheGraceWind
     ASSERT_EQ(lightning.flashes.count, 1u);
     const auto& flash = lightning.flashes.entries.front();
     ASSERT_TRUE(flash.source);
+    if (!flash.source)
+        return;
     const auto& cue = thunder.front();
     EXPECT_TRUE(SameRecord(scheduled, cue.event));
     EXPECT_TRUE(SameRecord(cue.event, flash.source->event));
     const auto light = Render::StrikeLight(flash, lightning.pulse_color);
     ASSERT_TRUE(light);
+    if (!light)
+        return;
     EXPECT_EQ(light->position.x, cue.event.world_x);
     EXPECT_EQ(light->position.z, cue.event.world_z);
     EXPECT_GT(light->position.y, flash.source->ground_y);
@@ -139,6 +143,8 @@ TEST(StormLighting, ConsumerComparisonRejectsEachDivergentField) {
     ASSERT_EQ(state.flashes.count, 1u);
     const auto& source = state.flashes.entries.front().source;
     ASSERT_TRUE(source);
+    if (!source)
+        return;
     const auto& audio = thunder.front().event;
     ASSERT_TRUE(SameRecord(audio, source->event));
     auto changed = source->event;
@@ -192,6 +198,8 @@ TEST(StormLighting, BudgetPressureKeepsStrongestFlashesAndNearestSceneLights) {
     for (std::size_t i = 0; i < lightning.flashes.count; ++i) {
         const auto& flash = lightning.flashes.entries[i];
         ASSERT_TRUE(flash.source);
+        if (!flash.source)
+            return;
         EXPECT_TRUE(SameRecord(thunder[thunder.size() - 1 - i].event, flash.source->event));
         EXPECT_FLOAT_EQ(lights[i].intensity, 3.0f * flash.source->event.magnitude);
     }
@@ -217,6 +225,8 @@ TEST(StormLighting, ClusteredPointSourceLightsTheImpactAndFallsOffOutsideItsRadi
     ASSERT_EQ(composed.flashes.count, 1u);
     const auto source = Render::StrikeLight(composed.flashes.entries.front(), glm::vec3(1));
     ASSERT_TRUE(source);
+    if (!source)
+        return;
     ASSERT_EQ(source->kind, Render::LocalLightKind::Point);
     Render::ClusterGridConfig config;
     config.max_scene_lights = 1;
