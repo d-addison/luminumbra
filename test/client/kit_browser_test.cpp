@@ -679,11 +679,8 @@ TEST(KitBrowserCapture, PlacedLibraryStripsShareOnePairOfArrays) {
     Client::App::KitGroundDraws placed;
     KitBrowser browser([&](const auto& request) {
         const std::uint64_t id = ground.size() + 1;
-        if (!ground.insert({.id = id,
-                            .type = 1,
-                            .x_mm = id == 1 ? -1000 : 0,
-                            .y_mm = -500,
-                            .z_mm = -3000}))
+        if (!ground.insert(
+                {.id = id, .type = 1, .x_mm = id == 1 ? -1000 : 0, .y_mm = -500, .z_mm = -3000}))
             return false;
         placed.Track(id, request);
         return true;

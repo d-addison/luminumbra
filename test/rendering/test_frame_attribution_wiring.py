@@ -8340,7 +8340,8 @@ class GlassRevealTargetWiring(unittest.TestCase):
 class GlassUniformLocationWiring(unittest.TestCase):
     def test_glass_resolves_the_selected_generation_once_before_the_pane_loop(self):
         adapter = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
-        draw = compact(block(adapter, "bool Gl::draw_glass("))
+        raw_draw = block(adapter, "bool Gl::draw_glass(")
+        draw = compact(re.sub(r"//[^\n]*", "", raw_draw))
         loop = "for (const GlassPaneItem& pane : draw.panes)"
         self.assertLess(draw.index("capture->variant(draw.diagnostic_source, false)->handle()"),
                         draw.index("bind_program(program);"))
