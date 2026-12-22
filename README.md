@@ -28,7 +28,9 @@ and content schemas may evolve between minor releases.
 | **In preparation** | `v0.3.3` | Distant creatures, active-region authority (`authorityRulesRevision: 24`), far-world binding |
 | **Upcoming** | `v0.3.4` -> `v1.0.0` | Distant-world hardening, engine/SDK separation, multiplayer, environmental audio, motion history, lighting, and 1.0 stability ([Roadmap](docs/roadmap.md) · [Dependency graph](docs/roadmap-generated.md)) |
 
-Release verification, signing, and automated publication gates are documented in
+Release verification validates ruleset and classic branch-protection gates (offline via `--branch`),
+stages signed artifacts into a draft release for owner evidence review before manually publishing
+or cutting scheduled releases, and runs post-publication download checks. Full details live in
 [tools/release/README.md](tools/release/README.md).
 
 ---
