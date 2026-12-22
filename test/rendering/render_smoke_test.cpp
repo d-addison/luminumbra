@@ -14095,8 +14095,31 @@ TEST(RenderSmokeTest, ColdAndWarmCacheFailuresCannotReplaceLiveProgram) {
     Test::ScopedCacheEnvironment environment("1", cache.path.string());
     GLint count = 0;
     glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &count);
-    if (count == 0)
-        GTEST_SKIP() << "driver has no program binary format";
+    if (count == 0) {
+        // Drivers without program binary formats (for example Mesa3D llvmpipe on Windows)
+        // still exercise live-program preservation across failed and recovered reloads.
+        const auto vertex = sources.path / "reload_layout.vert";
+        const auto fragment = sources.path / "reload_layout.frag";
+        const auto good = LayoutFragment("u_probe", false);
+        ASSERT_TRUE(WriteLayoutShader(vertex, kLayoutVertex));
+        ASSERT_TRUE(WriteLayoutShader(fragment, good));
+        Test::TakeCounters();
+        Shader shader(vertex.string().c_str(), fragment.string().c_str());
+        ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+        const ExpectedLayout expected{"cache", {{"u_probe", SamplerType::Sampler2D, -1}}, {}, {}};
+        ASSERT_TRUE(shader.ValidateLayout(expected));
+        EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
+        const GLuint live_id = shader.ID();
+        ASSERT_TRUE(WriteLayoutShader(fragment, "not valid glsl"));
+        EXPECT_FALSE(shader.ReloadFromFiles());
+        EXPECT_TRUE(shader.IsValid());
+        EXPECT_EQ(shader.ID(), live_id);
+        ASSERT_TRUE(WriteLayoutShader(fragment, good));
+        EXPECT_TRUE(shader.ReloadFromFiles());
+        EXPECT_TRUE(shader.IsValid());
+        EXPECT_TRUE(shader.ValidateLayout(expected));
+        return;
+    }
     ASSERT_GT(count, 0);
     ASSERT_LE(count, 64);
     std::vector<GLint> formats(static_cast<std::size_t>(count));
@@ -18257,9 +18280,6 @@ TEST(RenderSmokeTest, DiagnosticReservationRefusesCaptureSidecarsBeforeAnyWriter
 }
 
 TEST(RenderSmokeTest, DiagnosticRollbackAcquisitionFailureRetractsPublishedManifest) {
-#if defined(_WIN32)
-    GTEST_SKIP() << "requires a symbolic link that the rollback refuses to follow";
-#else
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     Luminumbra::TestSupport::ScopedTempFile temporary("diagnostic-rollback-", ".ppm");
@@ -18284,22 +18304,25 @@ TEST(RenderSmokeTest, DiagnosticRollbackAcquisitionFailureRetractsPublishedManif
         return image.good();
     }));
     ASSERT_EQ(nlohmann::json::parse(ReadTextFile(manifest)).at("status"), "complete");
-    // The rollback cannot take ownership of a manifest it may not open without
-    // following links, standing in for any failure while acquiring its resources.
+    // Force rollback acquisition failure without depending on symlink privilege on Windows:
+    // on POSIX a symlink cannot be opened with O_NOFOLLOW; on Windows a directory at the
+    // manifest path cannot be opened by CreateFileW without FILE_FLAG_BACKUP_SEMANTICS.
     const auto complete_bytes = ReadTextFile(manifest);
     fs::rename(manifest, preserved);
+#if defined(_WIN32)
+    ASSERT_TRUE(fs::create_directory(manifest));
+#else
     std::error_code link_error;
     fs::create_symlink(preserved, manifest, link_error);
     if (link_error) {
-        fs::rename(preserved, manifest);
-        GTEST_SKIP() << "symbolic links are unavailable";
+        ASSERT_TRUE(fs::create_directory(manifest));
     }
+#endif
     EXPECT_FALSE(pipeline.capture_diagnostics(capture));
     // No complete manifest may remain published without diagnostics behind it.
     EXPECT_EQ(fs::symlink_status(manifest).type(), fs::file_type::not_found);
     EXPECT_EQ(ReadTextFile(preserved), complete_bytes);
     EXPECT_EQ(ReadTextFile(capture), "completed image");
-#endif
 }
 
 TEST(RenderSmokeTest, DiagnosticRefusalPrecedesManifestAndRetractsLateCompletion) {
