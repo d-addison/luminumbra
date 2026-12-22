@@ -7372,22 +7372,25 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
     def setUp(self):
         self.source = read(CLIENT / "rendering/TerrainCoverageCapture.cpp")
         self.capture = block(self.source, "bool RenderPipeline::capture_terrain_coverage(")
-        self.replay = block(self.source, "bool CaptureFog(")
+        self.adapter = read(CLIENT / "rendering/rhi/gl/CoverageCapture.cpp")
+        self.sources = block(self.adapter, "bool capture_coverage_sources(")
+        self.replay = block(self.adapter, "bool CaptureFog(")
+        self.writer = block(self.source, "bool WriteCoveragePlane(")
 
     def test_manifest_retains_lighting_sources_and_uploaded_uniform_snapshots(self):
-        capture = compact(self.capture)
+        capture = re.sub(r"\(\s+", "(", compact(self.capture))
         records = (
             'receipt["lighting_sources"] = std::move(sources);',
-            'receipt["lighting_uniforms"] = CaptureUniforms('
-            'm_lighting_pass ? m_lighting_pass->shader().get() : nullptr);',
-            'receipt["fog_uniforms"] = CaptureUniforms('
-            'm_aerial_pass ? m_aerial_pass->shader().get() : nullptr);',
+            'receipt["lighting_uniforms"] = Rhi::capture_coverage_uniforms('
+            'ProgramOf(m_lighting_pass ? m_lighting_pass->shader().get() : nullptr));',
+            'const auto aerial = ProgramOf(m_aerial_pass ? m_aerial_pass->shader().get() : nullptr);',
+            'receipt["fog_uniforms"] = Rhi::capture_coverage_uniforms(aerial);',
         )
         for record in records:
             with self.subTest(record=record):
                 self.assertIn(record, capture)
                 self.assertLess(capture.index(record), capture.index('receipt["complete"] = true'))
-        uniforms = block(self.source, "Json CaptureUniforms(")
+        uniforms = block(self.adapter, "Json capture_coverage_uniforms(")
         for readback in ("glGetActiveUniform(", "glGetUniformfv(", "glGetUniformiv("):
             self.assertIn(readback, uniforms)
         refusal = block(self.capture, 'if (receipt["lighting_uniforms"].contains("status")')
@@ -7409,14 +7412,16 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertEqual(assignments.get(field), expression)
                 self.assertLess(self.capture.index(f"context.{field} ="),
-                                self.capture.index("CaptureTexture("))
+                                self.capture.index("Rhi::capture_coverage_sources("))
                 self.assertGreater(cpp_expression(assignments[field], **{expression: handle}), 0)
         for name, field in (("lit-scene", "lit_scene_color"), ("opaque-scene", "opaque_scene"),
                             ("sky-view", "sky_view_lut"), ("transmittance", "transmittance_lut")):
-            self.assertIn(f'"{name}", context.{field}.id', compact(self.capture))
-        texture = block(self.source, "bool CaptureTexture(")
-        self.assertIn('{"texture", texture}', texture)
-        self.assertIn('{"status", "captured"}', texture)
+            self.assertIn(f'"{name}", context.{field}.id', compact(self.sources))
+        texture = block(self.adapter, "bool CaptureTexture(")
+        self.assertIn("!write({name, texture, extent,", compact(texture))
+        self.assertIn("WriteCoveragePlane(out_dir, plane, sources)", self.capture)
+        self.assertIn('{"texture", plane.texture}', self.writer)
+        self.assertIn('{"status", "captured"}', self.writer)
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         lighting = block(pipeline, "RenderContext RenderPipeline::make_lighting_context(")
         for field in owners:
@@ -7424,7 +7429,7 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
         self.assertIn("m_frame_lighting_ctx = make_lighting_context(camera);", pipeline)
 
     def has_storage(self, texture, allocated=True, width=8, height=8, depth=1, error=0):
-        helper = block(self.source, "bool HasTextureStorage(")
+        helper = block(self.adapter, "bool HasTextureStorage(")
         guard = re.search(r"if \((.*?)\) \{", compact(helper)).group(1)
         self.assertIn("return false;", block(helper, "if ("))
         if cpp_expression(guard, texture=texture, **{
@@ -7447,11 +7452,13 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
                         self.replay.index("FogReadback restore;"))
         self.assertLess(self.replay.index("FogReadback restore;"),
                         self.replay.index("AttributedGl::Submit("))
-        self.assertIn("if (!m_sky_lut.ready() || !CaptureFog(", compact(self.capture))
-        refusal = block(self.capture, "if (!m_sky_lut.ready()")
-        self.assertEqual(compact(refusal), "return false;")
-        self.assertLess(self.capture.index("if (!m_sky_lut.ready()"),
-                        self.capture.index('receipt["complete"] = true'))
+        capture = compact(self.capture)
+        self.assertIn("if (aerial_available && !m_sky_lut.ready()) return false;", capture)
+        self.assertLess(capture.index("!m_sky_lut.ready()"), capture.index("Rhi::capture_coverage_sources("))
+        self.assertIn("if (program && !CaptureFog(write, program, context, froxel)) return false;",
+                      compact(self.sources))
+        self.assertLess(capture.index("if (!Rhi::capture_coverage_sources("),
+                        capture.index('receipt["complete"] = true'))
         available = re.search(r"const bool aerial_available =\s*(.*?);", self.capture, re.S).group(1)
         self.assertNotIn("m_sky_lut.ready()", available)
         # Each required slot: zero name, generated/deleted name, or empty storage.
@@ -7466,8 +7473,8 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
         self.assertTrue(all(self.has_storage(handle) for handle in (11, 13, 14)))
 
     def test_volume_is_required_only_when_uploaded_shader_mode_samples_it(self):
-        self.assertIn('glGetUniformLocation(shader.Id(), "u_volumetricMode")', self.replay)
-        self.assertRegex(compact(self.replay), r"glGetUniformiv\(\s*shader.Id\(\), .*?&volumetric_mode\);")
+        self.assertIn('glGetUniformLocation(program, "u_volumetricMode")', self.replay)
+        self.assertIn("glGetUniformiv(program, location, &volumetric_mode);", self.replay)
         guard = re.search(r"if \((glGetError\(\).*?)\) \{", compact(self.replay)).group(1)
         self.assertEqual(compact(block(self.replay, "if (glGetError()")), "return false;")
         self.assertLess(self.replay.index(guard), self.replay.index("FogReadback restore;"))
@@ -7494,13 +7501,14 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
         self.assertNotIn("screen_quad_vao", available)
 
     def test_optional_absence_stays_unavailable(self):
-        texture = block(self.source, "bool CaptureTexture(")
-        absent = compact(block(texture, "if (texture == 0)"))
-        self.assertEqual(absent, 'sources[name] = {{"status", "unavailable"}}; return true;')
+        texture = block(self.adapter, "bool CaptureTexture(")
+        self.assertEqual(compact(block(texture, "if (texture == 0)")), "return write({name});")
+        absent = compact(block(self.writer, "if (!plane.texture)"))
+        self.assertEqual(absent, 'source = {{"status", "unavailable"}}; return true;')
         self.assertLess(texture.index("if (texture == 0)"), texture.index("glGetTextureLevelParameteriv("))
-        unavailable = block(self.capture, "if (aerial_available)")
-        self.assertIn("CaptureFog(", unavailable)
-        self.assertIn('sources["aerial"] = {{"status", "unavailable"}};', self.capture)
+        self.assertIn("aerial_available ? aerial : Rhi::ProgramHandle{}", self.capture)
+        self.assertIn('if (!aerial_available) sources["aerial"] = {{"status", "unavailable"}};',
+                      compact(self.capture))
         available = re.search(r"const bool aerial_available =\s*(.*?);", self.capture, re.S).group(1)
         for mask in range(16):
             flags = [bool(mask & (1 << bit)) for bit in range(4)]
@@ -7519,10 +7527,18 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
         self.assertIn(".preserve_for_replay = true", integrate)
         adapter = compact(read(CLIENT / "rendering/rhi/gl/Compute.cpp"))
         self.assertIn("if (uses(view.after, NextUse::Sample)) out.barriers |= GL_TEXTURE_FETCH_BARRIER_BIT;", adapter)
-        barrier = self.capture.index("glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT)")
+        self.assertIn("m_froxel_pass->integrated_texture()", self.capture)
+        self.assertIn("Gl::copy_image_name(integrated, ViewDimension::Volume3D, ImageFormat::Rgba16Float)",
+                      compact(self.sources))
+        self.assertIn("if (integrated && !froxel) return false;", compact(self.sources))
+        copy = block(read(CLIENT / "rendering/rhi/gl/Compute.cpp"), "u32 Gl::copy_image_name(")
+        self.assertLess(copy.index("images().find(handle)"), copy.index("glMemoryBarrier("))
+        self.assertLess(copy.index("glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT)"),
+                        copy.index("return slot->object;"))
+        barrier = self.sources.index("Gl::copy_image_name(")
         for name in ("fog-inscatter", "fog-transmittance"):
-            self.assertLess(barrier, self.capture.index(f'"{name}"'))
-        self.assertLess(barrier, self.capture.index("CaptureFog("))
+            self.assertLess(barrier, self.sources.index(f'"{name}"'))
+        self.assertLess(barrier, self.sources.index("CaptureFog("))
         # The capture hook is after the finished render, before presentation.
         hook = block(read(CLIENT / "core/ScenarioRunnerCapture.cpp"),
                      "void ScenarioRunnerImpl::onPreRenderWorldSweep()")

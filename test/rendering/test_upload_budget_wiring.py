@@ -1762,7 +1762,12 @@ class UploadBudgetWiring(unittest.TestCase):
         for key in ("lod", "sample_step_m", "mesh_path", "terrain_owner",
                     "mesh_metadata_status", "far_mode", "far_draws"):
             self.assertIn('"' + key + '"', diagnostic)
-        self.assertIn("const ReadbackState restore(gbuffer().fbo_id);", diagnostic)
+        self.assertIn("Rhi::read_coverage_peak(gbuffer(),", diagnostic)
+        peak = body(read(RENDERING / "rhi/gl/CoverageCapture.cpp"), "void read_coverage_peak(")
+        self.assertIn("const Gl::ScopedPack pack;", peak)
+        self.assertIn("const Gl::ScopedReadBuffer read(target, GL_NONE);", peak)
+        self.assertIn("1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth", compact(peak))
+        self.assertNotIn("glGetError(", peak)
         self.assertNotIn("glGetError(", diagnostic)
         self.assertIn("static_cast<double>(pixel_x) + 0.5", diagnostic)
         self.assertIn("projection[2][0] += m_taau_jitter_ndc.x;", diagnostic)
@@ -3448,8 +3453,10 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(adapter.index('glReadPixels('), adapter.index('glGetError()'))
         scopes = [
             (RENDERING / 'rhi/gl/ReadPixels.cpp', 'bool read_pixels('),
-            (RENDERING / 'TerrainCoverageCapture.cpp',
-             'bool RenderPipeline::capture_terrain_coverage('),
+            (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'bool capture_coverage_sources('),
+            (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'bool CaptureTexture('),
+            (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'bool CaptureFog('),
+            (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'Json capture_coverage_uniforms('),
             (RENDERING / 'static_preview/StaticRenderer.cpp',
              'StaticFrame StaticRenderer::Render('),
         ]
@@ -4053,25 +4060,36 @@ class DuskAttributionWiring(unittest.TestCase):
     def test_sources_are_bounded_and_completion_follows_every_readback(self):
         source = read(RENDERING / "TerrainCoverageCapture.cpp")
         capture = body(source, "bool RenderPipeline::capture_terrain_coverage(")
+        adapter = read(RENDERING / "rhi/gl/CoverageCapture.cpp")
+        sources = body(adapter, "bool capture_coverage_sources(")
         for name in ("lit-scene", "opaque-scene", "sky-view", "transmittance", "ambient-ssao",
                      "shadow-depth", "shadow-tint", "fog-inscatter", "fog-transmittance"):
-            self.assertIn('"' + name + '"', capture)
+            self.assertIn('"' + name + '"', sources)
         for key in ("lighting_uniforms", "fog_uniforms", "ambient_color", "clouds", "weather",
                     "volumetric_quality", "unavailable_terms", "lighting_source_scope"):
             self.assertIn('"' + key + '"', capture)
-        self.assertLess(capture.index("CaptureFog("), capture.index('receipt["complete"] = true'))
+        self.assertIn("!CaptureFog(", sources)
+        for call in ("!Rhi::read_pixels(", "!CaptureGBuffer(", "!Rhi::capture_coverage_sources("):
+            self.assertLess(capture.index(call), capture.index('receipt["complete"] = true'))
         self.assertLess(capture.index('receipt["complete"] = true'), capture.index("receipt.dump(2)"))
-        self.assertLess(capture.index("max_pixels / m_internal_height"), capture.index("create_directory("))
-        texture = compact(body(source, "bool CaptureTexture("))
-        for guard in ("texture == 0", "width <= 0", "height <= 0", "layers < 1", "layers > 64",
-                      "max_pixels / static_cast<std::size_t>(height)", "channels != 1",
-                      "glGetError() != GL_NO_ERROR", "!WriteFloatPlane("):
+        for extent in ("internal", "output"):
+            self.assertLess(capture.index(f"!Rhi::coverage_extent_supported({extent})"),
+                            capture.index("create_directory("))
+        bounds = body(read(RENDERING / "rhi/CoverageCapture.h"), "bool coverage_extent_supported(")
+        for guard in ("16u * 1024u * 1024u", "extent.width <= max_pixels / extent.height", "layers <= 64"):
+            self.assertIn(guard, bounds)
+        texture = compact(body(adapter, "bool CaptureTexture("))
+        for guard in ("texture == 0", "width <= 0", "height <= 0", "layers < 1",
+                      "channels != 1", "glGetError() != GL_NO_ERROR", "!write("):
             self.assertIn(guard, texture)
-        self.assertLess(texture.index("max_pixels /"), texture.index("std::vector<float> values(count)"))
+        self.assertIn("!WriteFloatPlane(", body(source, "bool WriteCoveragePlane("))
+        self.assertLess(texture.index("!coverage_extent_supported("), texture.index("std::vector<float> values(count)"))
+        self.assertIn("const Gl::ScopedPack pack;", sources)
+        packing = read(RENDERING / "rhi/gl/ReadPixels.h") + read(RENDERING / "rhi/gl/ReadPixels.cpp")
         for field in ("GL_PACK_IMAGE_HEIGHT", "GL_PACK_SKIP_IMAGES", "GL_PIXEL_PACK_BUFFER_BINDING",
                       "GL_PACK_SWAP_BYTES"):
-            self.assertIn(field, source)
-        replay = body(source, "bool CaptureFog(")
+            self.assertIn(field, packing)
+        replay = body(adapter, "bool CaptureFog(")
         self.assertIn('"aerial-inscatter"', replay)
         self.assertIn('"aerial-opacity"', replay)
         self.assertIn("glCheckNamedFramebufferStatus(", replay)
@@ -4079,7 +4097,7 @@ class DuskAttributionWiring(unittest.TestCase):
         self.assertNotIn("render_frame(", replay)
         for state in ("GL_DRAW_FRAMEBUFFER_BINDING", "GL_CURRENT_PROGRAM", "GL_VERTEX_ARRAY_BINDING",
                       "GL_VIEWPORT", "GL_COLOR_WRITEMASK", "GL_POLYGON_MODE", "GL_ACTIVE_TEXTURE"):
-            self.assertIn(state, body(source, "struct FogReadback"))
+            self.assertIn(state, body(adapter, "struct FogReadback"))
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
         fixture = body(native, "TEST_F(FarWorldFogGl, DuskAuditFogIsContinuousAcrossDistanceAndHeightBoundaries)")
         for pin in ("ComputeSunGeometry(.25f, kSeasonalTiltAmplitude)", "{0.0f, 240.0f}",
