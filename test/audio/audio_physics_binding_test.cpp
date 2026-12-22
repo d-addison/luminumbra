@@ -594,3 +594,30 @@ TEST(AudioPhysicsBinding, DetachPhysicsSystemIsIdempotentAndUnbindsOnce) {
     iface.DetachPhysicsSystem(); // virtual dispatch reaches the override
     EXPECT_EQ(manager.physics_binding_changes(), 2u);
 }
+
+TEST(AudioPhysicsBinding, SetGlobalReverbAcceptsAcousticReverbParameters) {
+    Luminumbra::Client::MiniaudioManager manager(".");
+    ASSERT_TRUE(manager.Init(InitSilentAudio));
+
+    Luminumbra::Client::Audio::AcousticReverbParameters params;
+    params.wet = 0.44f;
+    params.dry = 0.56f;
+    params.decay = 2.4f;
+    params.rt60_bands = {2.8f, 2.4f, 1.9f};
+    params.pre_delay_ms = 28.0f;
+    params.hf_damping = 0.35f;
+    params.diffusion = 0.72f;
+    params.from_override = false;
+
+    manager.SetGlobalReverb(params);
+    const auto& applied = manager.CurrentReverbParameters();
+    EXPECT_FLOAT_EQ(applied.wet, 0.44f);
+    EXPECT_FLOAT_EQ(applied.dry, 0.56f);
+    EXPECT_FLOAT_EQ(applied.decay, 2.4f);
+    EXPECT_FLOAT_EQ(applied.rt60_bands[0], 2.8f);
+    EXPECT_FLOAT_EQ(applied.pre_delay_ms, 28.0f);
+    EXPECT_FLOAT_EQ(applied.hf_damping, 0.35f);
+    EXPECT_FLOAT_EQ(applied.diffusion, 0.72f);
+
+    manager.Shutdown();
+}

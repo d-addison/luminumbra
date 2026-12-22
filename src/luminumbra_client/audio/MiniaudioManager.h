@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio/AcousticEnvironmentEstimator.h"
 #include "audio/AudioAcceptance.h"
 #include "audio/IAudioManager.h"
 #include "audio/MixerModel.h"
@@ -207,6 +208,10 @@ public:
     void SetWindParameters(const glm::vec3& direction, float strength);
     void UpdateAudioOcclusion(AudioEventHandle handle, float occlusion_factor);
     void SetGlobalReverb(float wet, float dry, float decay);
+    void SetGlobalReverb(const Audio::AcousticReverbParameters& params);
+    [[nodiscard]] const Audio::AcousticReverbParameters& CurrentReverbParameters() const {
+        return m_reverbParameters;
+    }
 
     // Environmental Audio
     void
@@ -382,6 +387,7 @@ private:
 
     struct ReverbNode;
     std::unique_ptr<ReverbNode> m_reverbNode;
+    Audio::AcousticReverbParameters m_reverbParameters{};
 
     // For random selection in banks
     std::mt19937 m_rng;

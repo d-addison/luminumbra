@@ -1196,6 +1196,9 @@ void MiniaudioManager::UpdateAudioOcclusion(AudioEventHandle handle, float occlu
 }
 
 void MiniaudioManager::SetGlobalReverb(float wet, float dry, float decay) {
+    m_reverbParameters.wet = std::clamp(wet, 0.0f, 1.0f);
+    m_reverbParameters.dry = std::clamp(dry, 0.0f, 1.0f);
+    m_reverbParameters.decay = std::max(0.0f, decay);
     if (!m_engine || !m_ambientGroup)
         return;
     const auto params = AudioModel::ReverbProxyFromParams(wet, dry, decay);
@@ -1215,6 +1218,11 @@ void MiniaudioManager::SetGlobalReverb(float wet, float dry, float decay) {
     if (ma_node_attach_output_bus(&room->node, 0, downstream, 0) == MA_SUCCESS &&
         ma_node_attach_output_bus(m_ambientGroup.get(), 0, &room->node, 0) == MA_SUCCESS)
         m_reverbNode = std::move(room);
+}
+
+void MiniaudioManager::SetGlobalReverb(const Audio::AcousticReverbParameters& params) {
+    m_reverbParameters = params;
+    SetGlobalReverb(params.wet, params.dry, params.decay);
 }
 
 void MiniaudioManager::PlayAmbientLoop(const AudioEventID& eventID,
