@@ -4,6 +4,7 @@
 #include "../../GBuffer.h"
 #include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
+#include "../../static_scene/StaticFinishLod.h"
 #include "../Program.h"
 #include "../RasterState.h"
 #include "KitTexture.h"
@@ -580,6 +581,7 @@ void glass_parameters(ProgramHandle program, const StaticMaterial& material) {
 void submit(const auto& batch,
             const StaticDraw& draw,
             const Prepared& prepared,
+            StaticFinishLod finish,
             std::uint64_t world_tick = 0) {
     const auto program = batch.program;
     const auto& material = *draw.material;
@@ -601,9 +603,11 @@ void submit(const auto& batch,
         set_uniform(program, "u_glowResponse", Value(material.glow_response));
         set_uniform(program, "u_metallicFactor", Value(material.metallic));
         set_uniform(program, "u_roughnessFactor", Value(material.roughness));
-        set_uniform(program, "u_finishKind", static_cast<int>(material.finish.kind));
+        auto layer = prepared.finish;
+        layer.x *= finish.layer_scale;
+        set_uniform(program, "u_finishKind", static_cast<int>(finish.kind));
         set_uniform(program, "u_finishF0", Value(material.finish.dielectric_f0));
-        set_uniform(program, "u_finishLayer", prepared.finish);
+        set_uniform(program, "u_finishLayer", layer);
         set_uniform(program, "u_normalScale", Value(material.normal_scale));
         set_uniform(program, "u_occlusionStrength", Value(material.occlusion_strength));
         set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
@@ -1072,7 +1076,11 @@ bool Gl::draw_static(const StaticBatch& batch) {
             glBindSampler(data_unit, 0);
             bound = library;
         }
-        submit(batch, draws[i], storage.prepared[i], batch.caller ? batch.caller->world_tick : 0);
+        submit(batch,
+               draws[i],
+               storage.prepared[i],
+               SelectStaticFinish(draws[i], view.eye()),
+               batch.caller ? batch.caller->world_tick : 0);
         ++batch.stats.draws;
         batch.stats.indices += draws[i].mesh->indices.size();
     }
@@ -1115,6 +1123,6 @@ void Gl::draw_static_glass(const StaticGlass& glass, ProgramHandle program) {
     };
     const GlassSubmission batch{program, StaticIdentity(glass.write_identity)};
     for (const auto index : storage->blended)
-        submit(batch, snapshot->draws[index], storage->prepared[index]);
+        submit(batch, snapshot->draws[index], storage->prepared[index], {});
 }
 } // namespace Luminumbra::Rendering::Rhi
