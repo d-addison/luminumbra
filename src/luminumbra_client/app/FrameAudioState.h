@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -31,6 +32,34 @@ struct PendingThunder {
 // App-owned history for one world presentation. Reset on replacement, clear or menu exit.
 struct FrameAudioState {
     AudioModel::SoundscapeState soundscape;
+    struct BiomeBed {
+        AudioEventHandle handle = 0;
+        float gain = 0;
+    };
+    std::map<AudioEventID, BiomeBed> biomeBeds;
+
+    void UpdateBiomeBeds(IAudioManager& audio,
+                         const glm::vec3& listener,
+                         const std::map<AudioEventID, float>& mix) {
+        std::erase_if(biomeBeds, [&](const auto& bed) {
+            if (mix.contains(bed.first))
+                return false;
+            if (bed.second.handle)
+                audio.StopEvent(bed.second.handle);
+            return true;
+        });
+        for (const auto& [id, gain] : mix) {
+            auto [it, added] = biomeBeds.try_emplace(id);
+            auto& bed = it->second;
+            // A missing bank event stays silent until the next entry.
+            if (added || (bed.handle && bed.gain != gain)) {
+                bed.handle = audio.UpdateBiomeLoop(id, bed.handle, listener, gain);
+                bed.gain = gain;
+            }
+            if (bed.handle && !added)
+                audio.SetEventPosition(bed.handle, listener);
+        }
+    }
     PropAudio::Queue props;
     Rendering::LandmarkHum hum;
     float traversalCue = 0;
@@ -84,6 +113,7 @@ struct FrameAudioState {
     // Stop owned loops before forgetting their flags. Null audio needs only the state reset.
     void Reset(Luminumbra::Client::IAudioManager* audioManager = nullptr) {
         if (audioManager) {
+            UpdateBiomeBeds(*audioManager, {}, {});
             hum.update(*audioManager, {}, false);
             audioManager->ClearPropVoices();
             if (canopyHandle)

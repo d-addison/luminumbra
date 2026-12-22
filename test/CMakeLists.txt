@@ -389,6 +389,11 @@ target_compile_definitions(creature_continuation_test PRIVATE LUMINUMBRA_SOURCE_
 target_link_libraries(creature_continuation_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(creature_continuation_test)
 
+add_executable(biome_environment_test common/BiomeEnvironment_test.cpp)
+target_include_directories(biome_environment_test PRIVATE ../src)
+target_link_libraries(biome_environment_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(biome_environment_test)
+
 add_executable(common_tests
     ${_authority_profile_test_seam}
     ${MATERIAL_REGISTRY_TEST_SOURCES}
@@ -3631,6 +3636,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     morph_asset_test
     client_body_kit_test
     game_assets_test
+    biome_environment_test
     common_tests
     creature_continuation_test
     net_sockets_transport_test
@@ -3838,7 +3844,8 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         # Keep every case in the required suite and give its measurement the CPU.
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES RUN_SERIAL TRUE)
-    elseif(_lum_gtest_target STREQUAL render_history_ownership_test)
+    elseif(_lum_gtest_target STREQUAL render_history_ownership_test OR
+           _lum_gtest_target STREQUAL biome_environment_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES TIMEOUT 30)

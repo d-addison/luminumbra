@@ -1520,6 +1520,48 @@ the cover profile by part ID. Keep the ordered part lists in the scatter set
 consistent with these bindings. Both rows share one candidate budget and
 the same ground, spawn clearance and landmark checks.
 
+### Local climate and sound
+
+Each row in the [biome table](schemas/biome-table.v1.schema.json) can include
+an optional `environment` object alongside `climate` and `surface`. The climate
+ranges select the row. The environment changes how the camera and listener
+experience the current weather. This example gives a sheltered basin a cooler
+daylight colour and a stronger rain response.
+
+```json
+{
+  "wetness_bias": 0.15,
+  "wind_strength": 0.65,
+  "gust_scale": 0.8,
+  "weather_weights": {"rain": 1.2, "fog": 1.5},
+  "day_tint": [0.88, 0.96, 1.0],
+  "night_tint": [0.9, 1.0, 1.1],
+  "ambient_sounds": ["basin_frogs", "reed_rustle"]
+}
+```
+
+All multipliers accept 0 to 2 and default to 1.
+
+- `wetness_bias` accepts −1 to 1 and defaults to 0. It adds to surface film,
+  pore moisture and cloud coverage. Results stay in [0, 1].
+- `wind_strength` scales wind for foliage, particles, cloud drift and audio.
+  A second multiplier varies from 1 in calm air to `gust_scale` at full storm strength.
+- `weather_weights` scales precipitation, storm intensity, fog and cloud coverage
+  for the current category. Keys are `clear`, `overcast`, `rain`, `snow` and `fog`.
+  The simulation schedule stays unchanged.
+- `day_tint` and `night_tint` are RGB multipliers. The sky daylight factor
+  interpolates between the colours for the dome, sunlight and ambient light.
+- `ambient_sounds` adds up to eight unique sound bank event IDs as looping layers
+  over the global soundscape. It defaults to an empty list. Supply the example
+  IDs in your bank or substitute existing events. Missing events stay silent.
+
+Numeric values and loop gains follow the same `blend_width_m` as vegetation.
+A sound present on both sides keeps one voice at full gain. Leaving the band
+stops sounds exclusive to the other side. Unmatched columns use global settings.
+The table hash includes effective environment values and sorted sound IDs.
+Omitted and explicitly neutral environments preserve the original table hash.
+The preset dependency manifest still tracks the exact file bytes.
+
 ### Compatibility
 
 Schema 9 gates sampling revisions 3 and 4. Creation selects 3 for an omitted selector.
