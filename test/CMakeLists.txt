@@ -1029,6 +1029,15 @@ add_executable(lighting_capabilities_test rendering/lighting_capabilities_test.c
 target_link_libraries(lighting_capabilities_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(lighting_capabilities_test)
 
+add_executable(dlss_ray_reconstruction_test rendering/dlss_ray_reconstruction_test.cpp)
+target_compile_definitions(dlss_ray_reconstruction_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(dlss_ray_reconstruction_test PRIVATE
+    gtest_main luminumbra_hybrid_lighting raster_reflections_test_support
+    motion_fixture_support nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(dlss_ray_reconstruction_test)
+luminumbra_pin_fp_determinism(dlss_ray_reconstruction_test)
+
 add_executable(rhi_acceleration_structure_test rendering/rhi_acceleration_structure_test.cpp)
 target_link_libraries(rhi_acceleration_structure_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(rhi_acceleration_structure_test)
@@ -3718,6 +3727,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     rendering_defaults_test
     look_model_test
     lighting_capabilities_test
+    dlss_ray_reconstruction_test
     rhi_acceleration_structure_test
     hybrid_rt_shadows_test
     hybrid_rt_gi_test
