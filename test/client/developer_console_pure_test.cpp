@@ -4,6 +4,8 @@
 #include "app/MenuPreviewInput.h"
 #include "app/RegisterDeveloperWidgets.h"
 #include "app/UiInputRouter.h"
+#include "core/Behavior.h"
+#include "core/Crc32.h"
 #include "core/LogDispatcherSink.h"
 #include "debug/DeveloperConsole.h"
 
@@ -724,6 +726,281 @@ TEST_F(EngineCommandsFixture, CommandCountAndHistoryPayloadsStayBounded) {
     EXPECT_EQ(registry.History().back().name, "test.command1");
 }
 
+TEST_F(EngineCommandsFixture, ReplayingOldestEntryCopiesArgumentsBeforeEviction) {
+    ASSERT_TRUE(registry.Register(Definition()));
+    registry.Seal();
+    const std::string label(1024, 'x');
+    ASSERT_EQ(registry.Dispatch("test.adjust", {"true", "4", "on", label}).status,
+              Engine::Status::Ok);
+    for (std::size_t i = 1; i < Engine::Registry::MaxHistory; ++i)
+        ASSERT_EQ(registry.Submit("test.adjust false 2 off").status, Engine::Status::Ok);
+    const auto& first = registry.History().front();
+    ASSERT_EQ(registry.Dispatch(first.name, first.arguments, first.context).status,
+              Engine::Status::Ok);
+    EXPECT_EQ(registry.History().back().arguments,
+              (std::vector<std::string>{"true", "4", "on", label}));
+}
+
+TEST_F(EngineCommandsFixture, AmbiguousSchemasAndInvalidPermissionsLeaveNoRegistration) {
+    auto def = Definition();
+    def.arguments[2].choices.push_back("off");
+    EXPECT_FALSE(registry.Register(def));
+    def = Definition();
+    def.arguments[1].name = "enabled";
+    EXPECT_FALSE(registry.Register(def));
+    def = Definition();
+    def.permission = static_cast<Engine::Permission>(99);
+    EXPECT_FALSE(registry.Register(def));
+    def.permission = Engine::Permission::ReadOnly;
+    def.authority = Engine::Authority::Authoritative;
+    EXPECT_FALSE(registry.Register(def));
+    EXPECT_TRUE(registry.Complete("").empty());
+    ASSERT_TRUE(registry.Register(Definition()));
+    registry.Seal();
+    EXPECT_FALSE(registry.SealForTicks());
+    EXPECT_EQ(registry
+                  .Submit("test.adjust true 1 on",
+                          {Engine::EntryPoint::Panel,
+                           Engine::Authority::Local,
+                           static_cast<Engine::Permission>(99)})
+                  .status,
+              Engine::Status::Denied);
+    EXPECT_EQ(availability_queries, 0);
+    EXPECT_EQ(effects, 0);
+}
+
+TEST_F(EngineCommandsFixture, TickQueueRefusesOverflowAndRechecksAvailabilityAtTheBoundary) {
+    auto def = Definition("world.adjust");
+    def.authority = Engine::Authority::Authoritative;
+    ASSERT_TRUE(registry.Register(def));
+    constexpr auto last = std::numeric_limits<std::uint64_t>::max();
+    EXPECT_FALSE(registry.SealForTicks(last));
+    ASSERT_TRUE(registry.SealForTicks(last - 1));
+    const Engine::Context host{Engine::EntryPoint::Headless, Engine::Authority::Authoritative};
+    for (std::size_t i = 0; i < Engine::Registry::MaxPending; ++i)
+        ASSERT_EQ(registry.Submit("world.adjust true 1 on", host).status, Engine::Status::Queued);
+    EXPECT_EQ(registry.Submit("world.adjust true 2 on", host).status, Engine::Status::Unavailable);
+    EXPECT_FALSE(registry.ApplyTick(0).accepted);
+    EXPECT_EQ(registry.PendingCount(), Engine::Registry::MaxPending);
+    EXPECT_EQ(effects, 0);
+    enabled = false;
+    const auto batch = registry.ApplyTick(last);
+    ASSERT_TRUE(batch.accepted);
+    ASSERT_EQ(batch.entries.size(), Engine::Registry::MaxPending);
+    for (const auto& entry : batch.entries) {
+        EXPECT_EQ(entry.result.status, Engine::Status::Unavailable);
+        EXPECT_EQ(entry.result.message, reason);
+        EXPECT_EQ(entry.result.tick, last);
+    }
+    EXPECT_EQ(effects, 0);
+    EXPECT_EQ(registry.PendingCount(), 0u);
+    enabled = true;
+    EXPECT_EQ(registry.Submit("world.adjust true 1 on", host).status, Engine::Status::Denied);
+    EXPECT_FALSE(registry.ApplyTick(0).accepted);
+}
+
+struct CommandBattery {
+    float charge = 1;
+    std::uint64_t last_tick = 0;
+    bool visible = false;
+
+    std::uint32_t AuthorityHash() const {
+        Luminumbra::Core::Crc32Accumulator hash;
+        hash.Update(&charge, sizeof(charge));
+        hash.Update(&last_tick, sizeof(last_tick));
+        return hash.Value();
+    }
+
+    bool Register(Engine::Registry& commands) {
+        Engine::Definition change;
+        change.name = "battery.adjust";
+        change.arguments = {{"delta", Engine::ArgumentType::Float, false, {}, -10, 10}};
+        change.authority = Engine::Authority::Authoritative;
+        change.state = this;
+        change.execute = [](void* state, const Engine::Invocation& invocation) {
+            auto& battery = *static_cast<CommandBattery*>(state);
+            constexpr luminumbra::core::Resource resource(&CommandBattery::charge, 0.0f, 10.0f);
+            resource.adjust(battery, std::get<float>(invocation.arguments.front()));
+            battery.last_tick = invocation.tick;
+            return Engine::Result{Engine::Status::Ok, std::to_string(battery.charge)};
+        };
+        Engine::Definition view;
+        view.name = "battery.show";
+        view.state = this;
+        view.execute = [](void* state, const Engine::Invocation&) {
+            static_cast<CommandBattery*>(state)->visible = true;
+            return Engine::Result{};
+        };
+        Engine::Definition read;
+        read.name = "battery.read";
+        read.permission = Engine::Permission::ReadOnly;
+        read.state = this;
+        read.execute = [](void* state, const Engine::Invocation&) {
+            return Engine::Result{
+                Engine::Status::Ok,
+                std::to_string(static_cast<const CommandBattery*>(state)->charge)};
+        };
+        return commands.Register(change) && commands.Register(view) && commands.Register(read) &&
+               commands.SealForTicks();
+    }
+};
+
+TEST(DeveloperCommands, OnlyTickChangesAffectAuthorityAndReplayMatchesEveryBoundary) {
+    CommandBattery live, replay;
+    Engine::Registry commands, playback;
+    ASSERT_TRUE(live.Register(commands));
+    ASSERT_TRUE(replay.Register(playback));
+    const Engine::Context reader{
+        Engine::EntryPoint::Panel, Engine::Authority::Local, Engine::Permission::ReadOnly};
+    const Engine::Context writer{Engine::EntryPoint::Console, Engine::Authority::Authoritative};
+    const Engine::Context headless{Engine::EntryPoint::Headless, Engine::Authority::Authoritative};
+    const auto initial = live.AuthorityHash();
+    EXPECT_EQ(commands.Submit("battery.read", reader).status, Engine::Status::Ok);
+    EXPECT_EQ(commands.Submit("battery.show", reader).status, Engine::Status::Denied);
+    EXPECT_FALSE(live.visible);
+    EXPECT_EQ(commands.Submit("battery.show").status, Engine::Status::Ok);
+    EXPECT_TRUE(live.visible);
+    EXPECT_EQ(commands.Submit("battery.adjust 2").status, Engine::Status::Denied);
+    EXPECT_EQ(commands.Submit("battery.adjust 11", writer).status, Engine::Status::InvalidInput);
+    EXPECT_EQ(commands.PendingCount(), 0u);
+    const auto queued = commands.Submit("battery.adjust 10", writer);
+    ASSERT_EQ(queued.status, Engine::Status::Queued);
+    EXPECT_EQ(queued.tick, 1u);
+    EXPECT_EQ(commands.Dispatch("battery.adjust", {"-4"}, headless), queued);
+    EXPECT_FALSE(commands.ApplyTick(2).accepted);
+    EXPECT_EQ(commands.PendingCount(), 2u);
+    EXPECT_EQ(live.AuthorityHash(), initial);
+    for (std::uint64_t tick = 1; tick <= 2; ++tick) {
+        if (tick == 2) {
+            const auto before = live.AuthorityHash();
+            EXPECT_EQ(commands.Submit("battery.adjust 3", writer).tick, tick);
+            EXPECT_EQ(commands.Submit("battery.read", reader).status, Engine::Status::Ok);
+            EXPECT_EQ(live.AuthorityHash(), before);
+        }
+        const auto batch = commands.ApplyTick(tick);
+        ASSERT_TRUE(batch.accepted);
+        ASSERT_EQ(batch.entries.size(), tick == 1 ? 2u : 1u);
+        EXPECT_FALSE(commands.ApplyTick(tick).accepted);
+        EXPECT_EQ(live.last_tick, tick);
+        EXPECT_FLOAT_EQ(live.charge, tick == 1 ? 6.0f : 9.0f);
+        EXPECT_NE(live.AuthorityHash(), initial);
+        for (const auto& entry : batch.entries) {
+            ASSERT_EQ(entry.result.status, Engine::Status::Ok);
+            ASSERT_EQ(entry.result.tick, tick);
+            EXPECT_EQ(playback.Dispatch(entry.name, entry.arguments, headless).tick, tick);
+        }
+        const auto repeated = playback.ApplyTick(tick);
+        ASSERT_TRUE(repeated.accepted);
+        ASSERT_EQ(repeated.entries.size(), batch.entries.size());
+        for (std::size_t i = 0; i < batch.entries.size(); ++i)
+            EXPECT_EQ(repeated.entries[i].result, batch.entries[i].result);
+        EXPECT_EQ(replay.AuthorityHash(), live.AuthorityHash());
+        EXPECT_FALSE(replay.visible);
+    }
+}
+
+TEST_F(ConsoleFixture, CanonicalAndSpacedCommandsShareContextValidationAndResults) {
+    const auto& commands = console.Commands();
+    const Engine::Context reader{
+        Engine::EntryPoint::Headless, Engine::Authority::Local, Engine::Permission::ReadOnly};
+    EXPECT_TRUE(commands.Dispatch("console.help", {"time.scale"}, reader).success);
+    EXPECT_EQ(commands.Dispatch("render.debug", {"depth"}, reader).status, Engine::Status::Denied);
+    EXPECT_EQ(commands.Dispatch("widget.hide", {"perf.hud"}, reader).status,
+              Engine::Status::Denied);
+    EXPECT_EQ(commands.Dispatch("bind", {"perf.gpu", "F12"}, reader).status,
+              Engine::Status::Denied);
+    EXPECT_EQ(commands
+                  .Dispatch("time scale",
+                            {"1"},
+                            {Engine::EntryPoint::Panel, Engine::Authority::Authoritative})
+                  .status,
+              Engine::Status::Denied);
+    EXPECT_EQ(commands.Dispatch("render.debug", {"depth\n"}).status, Engine::Status::InvalidInput);
+    EXPECT_EQ(commands.Dispatch("widget hide", {"absent"}).status, Engine::Status::InvalidInput);
+    EXPECT_TRUE(console.Widgets().Visible("perf.hud"));
+    EXPECT_EQ(effects, 0);
+    EXPECT_EQ(saves, 0);
+    const auto text = console.Submit("render debug-cycle");
+    ASSERT_TRUE(text.success);
+    EXPECT_EQ(commands.Dispatch("render.debug-cycle"), text);
+    EXPECT_EQ(console.InvokeAction("render.debug-cycle"), text);
+    EXPECT_EQ(commands.Dispatch("render.debug-cycle", {}, {Engine::EntryPoint::Headless}), text);
+    EXPECT_EQ(effects, 4);
+    EXPECT_EQ(last_effect, "render debug-cycle");
+    const auto& history = commands.LocalCommands().History();
+    ASSERT_GE(history.size(), 4u);
+    auto record = history.end() - 4;
+    for (const auto entry : {Engine::EntryPoint::Console,
+                             Engine::EntryPoint::Panel,
+                             Engine::EntryPoint::Shortcut,
+                             Engine::EntryPoint::Headless}) {
+        EXPECT_EQ(record->context.entry, entry);
+        EXPECT_EQ(record->name, "render.debug-cycle");
+        EXPECT_EQ(record->result, history.back().result);
+        ++record;
+    }
+}
+
+TEST(DeveloperCommands, InvalidAndDeniedRequestsSkipServiceQueriesAndUnavailableReportsWhy) {
+    int probes = 0;
+    DeveloperHost host;
+    host.renderer_available = [&] {
+        ++probes;
+        return Availability{false, "No renderer"};
+    };
+    DeveloperConsole shell;
+    shell.Initialize(std::move(host));
+    const auto& commands = shell.Commands();
+    EXPECT_EQ(commands.Submit("render wireframe").status, Engine::Status::InvalidInput);
+    EXPECT_EQ(commands.Submit("render wireframe yes").status, Engine::Status::InvalidInput);
+    EXPECT_EQ(commands
+                  .Dispatch("render.wireframe",
+                            {"true"},
+                            {Engine::EntryPoint::Headless,
+                             Engine::Authority::Local,
+                             Engine::Permission::ReadOnly})
+                  .status,
+              Engine::Status::Denied);
+    EXPECT_EQ(probes, 0);
+    const auto refused = commands.Submit("render wireframe true");
+    EXPECT_EQ(refused.status, Engine::Status::Unavailable);
+    EXPECT_EQ(refused.message, "No renderer");
+    EXPECT_EQ(probes, 1);
+    EXPECT_NE(commands.Help("render.wireframe").find(refused.message), std::string::npos);
+    const auto action = commands.Submit("widget show shader.reload");
+    EXPECT_EQ(action.status, Engine::Status::Unavailable);
+    EXPECT_FALSE(action.message.empty());
+}
+
+TEST_F(ConsoleFixture, CompletionIsSortedAndDoesNotExecuteOrWriteHistory) {
+    const auto& commands = console.Commands();
+    EXPECT_EQ(commands.Complete("log "), (std::vector<std::string>{"log clear", "log level"}));
+    EXPECT_EQ(commands.Complete("log.l"), (std::vector<std::string>{"log.level"}));
+    EXPECT_EQ(commands.Complete("render debug "),
+              (std::vector<std::string>{"render debug albedo",
+                                        "render debug depth",
+                                        "render debug material",
+                                        "render debug normal",
+                                        "render debug off",
+                                        "render debug position"}));
+    EXPECT_EQ(commands.Complete("shader.watch t"), (std::vector<std::string>{"shader.watch true"}));
+    EXPECT_EQ(commands.Complete("shader reload "),
+              (std::vector<std::string>{"shader reload all", "shader reload terrain"}));
+    EXPECT_EQ(commands.Complete("help time.sc"), (std::vector<std::string>{"help time.scale"}));
+    EXPECT_EQ(commands.Complete("widget show perf."),
+              (std::vector<std::string>{"widget show perf.gpu", "widget show perf.hud"}));
+    EXPECT_EQ(commands.Complete("unbind time."),
+              (std::vector<std::string>{
+                  "unbind time.faster", "unbind time.reset", "unbind time.slower"}));
+    EXPECT_TRUE(commands.Complete("render debug bad ").empty());
+    EXPECT_TRUE(commands.Complete(std::string(4097, 'x')).empty());
+    EXPECT_NE(commands.Help("time.scale").find("float 0..16"), std::string::npos);
+    EXPECT_NE(commands.Help("help").find("read-only"), std::string::npos);
+    EXPECT_TRUE(commands.LocalCommands().History().empty());
+    EXPECT_EQ(effects, 0);
+    EXPECT_EQ(saves, 0);
+}
+
 TEST_F(ConsoleFixture, LogCommandsUseEngineValidationHistoryAndPreserveConsoleResults) {
     const auto& local = console.Commands().LocalCommands();
     EXPECT_EQ(local.Complete("log."), (std::vector<std::string>{"log.clear", "log.level"}));
@@ -816,6 +1093,95 @@ TEST(DeveloperHistory, BoundariesDuplicatesBlankAndEditedDraftRestoration) {
     EXPECT_EQ(history.Entries().front(), "12");
     history.Submit(std::string(4097, 'x'));
     EXPECT_EQ(history.Entries().back(), "139");
+}
+
+TEST(DeveloperHistory, SuccessfulLinesSurviveRestartWithoutRunningOnLoad) {
+    std::string saved;
+    int calls = 0;
+    DeveloperHost host;
+    host.save_history = [&](const std::string& bytes) {
+        saved = bytes;
+        return true;
+    };
+    host.load_history = [&](std::string& bytes) {
+        bytes = saved;
+        return true;
+    };
+    host.execute = [&](const std::string&, const CommandArguments&) {
+        ++calls;
+        return CommandResult{};
+    };
+    DeveloperConsole first;
+    first.Initialize(host);
+    ASSERT_TRUE(first.Submit("time scale 2").success);
+    ASSERT_FALSE(first.Submit("invalid command").success);
+    ASSERT_TRUE(first.Submit("help \"time scale\"").success);
+    ASSERT_TRUE(first.Submit("help \"time scale\"").success);
+    EXPECT_EQ(first.History().Entries().size(), 3u);
+    first.Shutdown();
+    EXPECT_EQ(saved, "time scale 2\nhelp \"time scale\"\n");
+    DeveloperConsole second;
+    second.Initialize(host);
+    EXPECT_EQ(second.History().Entries(),
+              (std::vector<std::string>{"time scale 2", "help \"time scale\""}));
+    EXPECT_TRUE(second.Commands().LocalCommands().History().empty());
+    EXPECT_EQ(calls, 1);
+    second.Shutdown();
+}
+
+TEST(DeveloperHistory, FileAndDraftAreBoundedAndMalformedLoadsAreAtomic) {
+    DeveloperHistory history;
+    constexpr auto width = DeveloperCommandRegistry::kInputLimit;
+    for (std::size_t i = 0; i < DeveloperHistory::kLimit + 3; ++i)
+        history.Submit(std::string(width, i % 2 == 0 ? 'a' : 'b'));
+    EXPECT_EQ(history.RetainedBytes(), width * DeveloperHistory::kLimit);
+    const auto bytes = history.Serialize();
+    ASSERT_EQ(bytes.size(), DeveloperHistory::kFileLimit);
+    DeveloperHistory loaded;
+    ASSERT_TRUE(loaded.Restore(bytes));
+    EXPECT_EQ(loaded.Up(std::string(width * 3, 'd')), history.Entries().back());
+    EXPECT_EQ(loaded.RetainedBytes(), width * (DeveloperHistory::kLimit + 1));
+    EXPECT_EQ(loaded.Down(), std::string(width, 'd'));
+    EXPECT_FALSE(loaded.Restore(bytes + "x"));
+    EXPECT_FALSE(loaded.Restore("valid\npartial"));
+    EXPECT_FALSE(loaded.Restore(std::string("a\0b\n", 4)));
+    EXPECT_FALSE(loaded.Restore(std::string(width + 1, 'a') + "\n"));
+    std::string excess;
+    for (std::size_t i = 0; i <= DeveloperHistory::kLimit; ++i)
+        excess += "same\n";
+    EXPECT_FALSE(loaded.Restore(excess));
+    EXPECT_EQ(loaded.Serialize(), bytes);
+}
+
+TEST(DeveloperLog, RingWrapRetainsOnlyLivePayloadAndReportsIndividualTruncations) {
+    DeveloperLogSink log;
+    for (std::size_t i = 0; i < DeveloperLogSink::kRecordLimit * 2 + 5; ++i)
+        log.Push(LogSeverity::Info, "a");
+    const auto evicted = log.Evictions();
+    EXPECT_EQ(evicted, DeveloperLogSink::kRecordLimit + 5);
+    const std::string large(DeveloperLogSink::kMessageLimit + 1, 'x');
+    constexpr auto count = DeveloperLogSink::kByteLimit / DeveloperLogSink::kMessageLimit;
+    for (std::size_t i = 0; i < count; ++i)
+        log.Push(LogSeverity::Warning, large);
+    ASSERT_EQ(log.RetainedBytes(), DeveloperLogSink::kByteLimit);
+    EXPECT_EQ(log.Evictions(), evicted + DeveloperLogSink::kRecordLimit);
+    EXPECT_EQ(log.Truncations(), count);
+    log.Push(LogSeverity::Error, "newest");
+    const auto records = log.Snapshot();
+    ASSERT_EQ(records.size(), count);
+    EXPECT_TRUE(records.front().truncated);
+    EXPECT_FALSE(records.back().truncated);
+    EXPECT_EQ(records.back().message, "newest");
+    EXPECT_EQ(records.back().sequence - records.front().sequence, count - 1);
+    EXPECT_EQ(log.RetainedBytes(), (count - 1) * DeveloperLogSink::kMessageLimit + 6);
+    EXPECT_LE(log.RetainedCapacity(), 2 * DeveloperLogSink::kByteLimit);
+    log.Clear();
+    EXPECT_EQ(log.RetainedCapacity(), 0u);
+    EXPECT_EQ(log.RetainedBytes(), 0u);
+    log.Push(LogSeverity::Info, "after clear");
+    const auto after = log.Snapshot();
+    ASSERT_EQ(after.size(), 1u);
+    EXPECT_EQ(after.front().sequence, records.back().sequence + 1);
 }
 
 TEST(DeveloperLog, CountBytesTruncationSeverityTimestampSequenceAndNewestRetention) {

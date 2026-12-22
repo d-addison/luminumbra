@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <sstream>
+#include <utility>
 
 namespace Luminumbra::Commands {
 namespace {
@@ -42,6 +44,25 @@ bool ValidArgument(const Argument& argument) {
     }
     return false;
 }
+Result CheckAvailability(const Definition& definition) {
+    if (definition.available) {
+        const auto availability = definition.available(definition.state);
+        if (!availability.available) {
+            return {Status::Unavailable,
+                    availability.reason.empty()
+                        ? "Command unavailable"
+                        : availability.reason.substr(0, Registry::MaxInput)};
+        }
+    }
+    return {};
+}
+Result BoundedResult(const Definition& definition, Result result) {
+    const auto limit = definition.extended_output ? Registry::MaxOutput : Registry::MaxInput;
+    if (result.message.size() > limit) {
+        result.message = result.message.substr(0, limit);
+    }
+    return result;
+}
 Result Parse(const Argument& argument, const std::string& text, std::vector<Value>& values) {
     switch (argument.type) {
         case ArgumentType::Bool:
@@ -77,7 +98,10 @@ Result Parse(const Argument& argument, const std::string& text, std::vector<Valu
 
 bool Registry::Register(const Definition& definition) {
     if (m_sealed || m_definitions.size() == MaxCommands || !definition.execute ||
-        !ValidName(definition.name, true) || definition.description.size() > MaxInput ||
+        !ValidName(definition.name, true) || !ValidText(definition.description) ||
+        (definition.permission != Permission::Modify &&
+         (definition.permission != Permission::ReadOnly ||
+          definition.authority != Authority::Local)) ||
         definition.arguments.size() > MaxArguments || Find(definition.name) ||
         (definition.authority != Authority::Local &&
          definition.authority != Authority::Authoritative)) {
@@ -87,19 +111,25 @@ bool Registry::Register(const Definition& definition) {
     if (bytes > MaxInput) {
         return false;
     }
+    std::vector<std::string_view> names;
     bool optional = false;
     for (const auto& argument : definition.arguments) {
-        if (!ValidArgument(argument) || (optional && !argument.optional)) {
+        if (!ValidArgument(argument) || (optional && !argument.optional) ||
+            std::find(names.begin(), names.end(), argument.name) != names.end()) {
             return false;
         }
         if (argument.name.size() > MaxInput - bytes) {
             return false;
         }
+        names.emplace_back(argument.name);
         bytes += argument.name.size();
+        std::vector<std::string_view> choices;
         for (const auto& choice : argument.choices) {
-            if (choice.size() > MaxInput - bytes) {
+            if (choice.size() > MaxInput - bytes ||
+                std::find(choices.begin(), choices.end(), choice) != choices.end()) {
                 return false;
             }
+            choices.emplace_back(choice);
             bytes += choice.size();
         }
         optional |= argument.optional;
@@ -110,6 +140,42 @@ bool Registry::Register(const Definition& definition) {
 void Registry::Seal() {
     m_sealed = true;
 }
+bool Registry::SealForTicks(std::uint64_t completed_tick) {
+    if (m_sealed || completed_tick == std::numeric_limits<std::uint64_t>::max()) {
+        return false;
+    }
+    m_completedTick = completed_tick;
+    m_ticksEnabled = true;
+    Seal();
+    return true;
+}
+std::size_t Registry::PendingCount() const {
+    return m_pending.size();
+}
+TickResults Registry::ApplyTick(std::uint64_t tick) {
+    if (!m_ticksEnabled || tick == 0 || tick != m_completedTick + 1) {
+        return {};
+    }
+    TickResults batch;
+    batch.entries.reserve(m_pending.size());
+    for (auto& pending : m_pending) {
+        const auto& definition = m_definitions[pending.definition];
+        auto result = CheckAvailability(definition);
+        if (result.status == Status::Ok) {
+            result = BoundedResult(
+                definition,
+                definition.execute(definition.state, {pending.values, pending.context, tick}));
+        }
+        result.tick = tick;
+        batch.entries.push_back(
+            {definition.name, std::move(pending.arguments), pending.context, std::move(result)});
+    }
+    m_pending.clear();
+    m_completedTick = tick;
+    m_ticksEnabled = tick != std::numeric_limits<std::uint64_t>::max();
+    batch.accepted = true;
+    return batch;
+}
 const Definition* Registry::Find(std::string_view name) const {
     const auto found = std::find_if(m_definitions.begin(),
                                     m_definitions.end(),
@@ -118,7 +184,7 @@ const Definition* Registry::Find(std::string_view name) const {
 }
 Result Registry::Execute(const Definition& definition,
                          const std::vector<std::string>& arguments,
-                         Context context) const {
+                         Context context) {
     const auto required =
         static_cast<std::size_t>(std::count_if(definition.arguments.begin(),
                                                definition.arguments.end(),
@@ -134,20 +200,32 @@ Result Registry::Execute(const Definition& definition,
             return result;
         }
     }
-    if (definition.authority != Authority::Local || context.authority != Authority::Local ||
+    if (context.authority != definition.authority ||
+        (context.permission != Permission::Modify &&
+         (context.permission != Permission::ReadOnly ||
+          definition.permission != Permission::ReadOnly)) ||
         (context.entry != EntryPoint::Console && context.entry != EntryPoint::Panel &&
          context.entry != EntryPoint::Shortcut && context.entry != EntryPoint::Headless)) {
-        return {Status::Denied, "Authoritative execution or invalid context is unavailable"};
+        return {Status::Denied, "Command not permitted in this context"};
     }
-    if (definition.available) {
-        const auto availability = definition.available(definition.state);
-        if (!availability.available) {
-            return {Status::Unavailable,
-                    availability.reason.empty() ? "Command unavailable"
-                                                : availability.reason.substr(0, MaxInput)};
+    if (definition.authority == Authority::Authoritative) {
+        if (!m_ticksEnabled) {
+            return {Status::Denied, "Authoritative execution requires a tick host"};
+        }
+        if (m_pending.size() == MaxPending) {
+            return {Status::Unavailable, "Command queue full"};
         }
     }
-    return definition.execute(definition.state, {values, context});
+    auto availability = CheckAvailability(definition);
+    if (availability.status != Status::Ok) {
+        return availability;
+    }
+    if (definition.authority == Authority::Local) {
+        return definition.execute(definition.state, {values, context});
+    }
+    const auto index = static_cast<std::size_t>(&definition - m_definitions.data());
+    m_pending.push_back({index, arguments, std::move(values), context});
+    return {Status::Queued, "Queued", m_completedTick + 1};
 }
 Result Registry::Dispatch(std::string_view name,
                           const std::vector<std::string>& arguments,
@@ -169,21 +247,25 @@ Result Registry::Dispatch(std::string_view name,
     if (!definition) {
         return {Status::UnknownCommand, "Unknown command: " + std::string(name)};
     }
-    auto result = Execute(*definition, arguments, context);
-    if (result.message.size() > MaxInput) {
-        result.message.resize(MaxInput);
-    }
+    auto result = BoundedResult(*definition, Execute(*definition, arguments, context));
+    // Replay may borrow the oldest entry. Finish copying before evicting it.
+    HistoryEntry entry{definition->name,
+                       arguments,
+                       context,
+                       {result.status, result.message.substr(0, MaxInput), result.tick}};
     if (m_history.size() == MaxHistory) {
         m_history.pop_front();
     }
-    m_history.push_back({std::string(name), arguments, context, result});
+    m_history.push_back(std::move(entry));
     return result;
 }
-Result Registry::Submit(std::string_view line, Context context) {
+Result Registry::Tokenize(std::string_view line, std::vector<std::string>& tokens) {
+    tokens.clear();
+    // Spaced client aliases may have one word per namespace component.
+    constexpr std::size_t max_tokens = MaxName / 2 + MaxArguments;
     if (!ValidText(line)) {
         return {Status::InvalidInput, "Submit one command line of at most 4 KiB"};
     }
-    std::vector<std::string> tokens;
     std::string token;
     bool quoted = false;
     bool started = false;
@@ -202,7 +284,7 @@ Result Registry::Submit(std::string_view line, Context context) {
             started = true;
         } else if ((character == ' ' || character == '\t') && !quoted) {
             if (started) {
-                if (tokens.size() == MaxArguments + 1) {
+                if (tokens.size() == max_tokens) {
                     return {Status::InvalidInput, "Too many arguments"};
                 }
                 tokens.push_back(std::move(token));
@@ -218,17 +300,25 @@ Result Registry::Submit(std::string_view line, Context context) {
         return {Status::InvalidInput, "Unterminated quoted argument"};
     }
     if (started) {
-        if (tokens.size() == MaxArguments + 1) {
+        if (tokens.size() == max_tokens) {
             return {Status::InvalidInput, "Too many arguments"};
         }
         tokens.push_back(std::move(token));
+    }
+    return {};
+}
+Result Registry::Submit(std::string_view line, Context context) {
+    std::vector<std::string> tokens;
+    const auto parsed = Tokenize(line, tokens);
+    if (parsed.status != Status::Ok) {
+        return parsed;
     }
     if (tokens.empty()) {
         return {};
     }
     return Dispatch(tokens.front(), {tokens.begin() + 1, tokens.end()}, context);
 }
-std::string Registry::Help(std::string_view name) const {
+std::string Registry::Help(std::string_view name, bool query_availability) const {
     const auto* definition = Find(name);
     if (!definition) {
         return {};
@@ -256,15 +346,14 @@ std::string Registry::Help(std::string_view name) const {
         out << (argument.optional ? ']' : '>');
     }
     out << " — " << definition->description;
-    if (definition->authority == Authority::Authoritative) {
-        out << " (unavailable: Authoritative execution is unavailable)";
-    } else if (definition->available) {
-        const auto availability = definition->available(definition->state);
-        if (!availability.available) {
-            out << " (unavailable: "
-                << (availability.reason.empty() ? "Command unavailable"
-                                                : availability.reason.substr(0, MaxInput))
-                << ')';
+    out << (definition->authority == Authority::Local ? " (local" : " (authoritative")
+        << (definition->permission == Permission::ReadOnly ? ", read-only)" : ", modify)");
+    if (definition->authority == Authority::Authoritative && !m_ticksEnabled) {
+        out << " (unavailable: Authoritative execution requires a tick host)";
+    } else if (query_availability) {
+        const auto availability = CheckAvailability(*definition);
+        if (availability.status != Status::Ok) {
+            out << " (unavailable: " << availability.message << ')';
         }
     }
     return out.str();
@@ -279,6 +368,22 @@ std::vector<std::string> Registry::Complete(std::string_view prefix) const {
             matches.push_back(definition.name);
         }
     }
+    std::sort(matches.begin(), matches.end());
+    return matches;
+}
+std::vector<std::string> Registry::CompleteArgument(std::string_view name,
+                                                    std::size_t index,
+                                                    std::string_view prefix) const {
+    const auto* definition = Find(name);
+    if (!definition || index >= definition->arguments.size() || !ValidText(prefix)) {
+        return {};
+    }
+    const auto& argument = definition->arguments[index];
+    auto matches = argument.choices;
+    if (argument.type == ArgumentType::Bool) {
+        matches = {"false", "true"};
+    }
+    std::erase_if(matches, [&](const auto& choice) { return !choice.starts_with(prefix); });
     std::sort(matches.begin(), matches.end());
     return matches;
 }
