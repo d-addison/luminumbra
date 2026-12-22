@@ -3461,13 +3461,10 @@ class UploadBudgetWiring(unittest.TestCase):
             (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'bool CaptureTexture('),
             (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'bool CaptureFog('),
             (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'Json capture_coverage_uniforms('),
+            (RENDERING / 'rhi/gl/ParityTargets.cpp', 'bool ParityTargets::clean('),
             (RENDERING / 'static_preview/StaticRenderer.cpp',
              'StaticFrame StaticRenderer::Render('),
         ]
-        for name in ('capture_frame_parity', 'capture_upscale_seam_parity',
-                     'capture_ssao_parity'):
-            scopes.append((RENDERING / 'RenderPipeline.cpp',
-                           'bool RenderPipeline::' + name + '('))
         for path, signature in scopes:
             with self.subTest(path=path.name, signature=signature):
                 scope = body(read(path), signature)
@@ -3486,15 +3483,30 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertRegex(compact(regression), r'EXPECT_FALSE\(\s*pipeline\.' + name + r'\(')
 
     def test_parity_captures_refuse_frame_errors_before_allocations_can_consume_them(self):
+        adapter = read(RENDERING / "rhi/gl/ParityTargets.cpp")
+        self.assertEqual(compact(body(adapter, "bool ParityTargets::clean(")),
+                         "return glGetError() == GL_NO_ERROR;")
+        allocation = body(adapter, "TargetHandle ParityTargets::create_rgba(")
+        self.assertLess(allocation.index("!clean()"), allocation.index("resources_.create_texture("))
         for name in ("frame", "upscale_seam", "ssao"):
             capture = body(self.pipeline, "bool RenderPipeline::capture_" + name + "_parity(")
-            check = capture.index("if (glGetError() != GL_NO_ERROR)")
-            refusal = body(capture, "if (glGetError() != GL_NO_ERROR)")
+            self.assertNotIn("glGetError()", capture)
+            check = capture.index("if (!Rhi::ParityTargets::clean())")
+            refusal = body(capture, "if (!Rhi::ParityTargets::clean())")
             self.assertEqual(compact(refusal), "return false;")
             self.assertLess(capture.index("CapturePixelBytes("), check)
-            first_work = "RenderContext ctx" if name == "ssao" else "auto make_target"
+            self.assertLess(check, capture.index("Rhi::ParityTargets targets("))
+            first_work = "RenderContext ctx" if name == "ssao" else "targets.create_rgba("
             self.assertLess(check, capture.index(first_work))
             self.assertLess(check, capture.index("std::filesystem::create_directories("))
+            if name == "ssao":
+                self.assertEqual(capture.count("!targets.read_ao(blur, internal,"), 2)
+            elif name == "upscale_seam":
+                for leg in ("reference", "scale1", "scale067"):
+                    self.assertIn(f"targets.read_rgba({leg}, output, px_{leg})", capture)
+            else:
+                for leg in ("a", "b"):
+                    self.assertIn(f"!targets.read_rgba({leg}, output, px{leg.upper()})", capture)
         resize = body(self.pipeline, "bool RenderPipeline::resize_graphics_targets(")
         self.assertIn("m_render_registry.replace_targets(", resize)
         registry = read(RENDERING / "rhi/gl/ResourceStorage.cpp")

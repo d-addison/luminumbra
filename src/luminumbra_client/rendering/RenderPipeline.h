@@ -1423,6 +1423,8 @@ private:
                                    UploadPresentation presentation,
                                    double preparation_ms = 0);
 
+    class ParityDispatch;
+
     // build the SSAO pass contract from pipeline state.
     // Shared by the render_frame call site and capture_ssao_parity so the gated
     // ctx is exactly the production ctx.
