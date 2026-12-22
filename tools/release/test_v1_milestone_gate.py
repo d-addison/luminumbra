@@ -16,6 +16,7 @@ from unittest import mock
 # Resolve sibling tooling from this trusted script directory even under python -I.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import v1_milestone_gate as gate
+from test_cross_platform_determinism import make_bundles
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -56,6 +57,8 @@ def make_green_gate_receipts(*, commit: str | None = SAMPLE_SHA) -> list[dict]:
             "status": "passed",
             "evidence": f"{SAMPLE_SHA} https://github.com/d-addison/luminumbra/actions/runs/{1000 + index}",
         }
+        if gate_id == "cross-platform-determinism":
+            entry["evidence"] = make_bundles(commit or SAMPLE_SHA)
         if commit is not None:
             entry["commit"] = commit
         receipts.append(entry)
@@ -123,7 +126,7 @@ def make_changes_spec(*, changes: list[dict] | None = None, compatibility: dict 
     default_compat = {
         "world_format": "LMR1 v2 / indexed metadata v3",
         "save_migration": "No automatic migration from obsolete pre-v0.3 formats",
-        "network_protocol": "Hello v4 and authority rules revision 24",
+        "network_protocol": "Hello v4 and authority rules revision 25",
     }
     return {
         "schema_version": 1,

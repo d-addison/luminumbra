@@ -389,6 +389,11 @@ target_compile_definitions(creature_continuation_test PRIVATE LUMINUMBRA_SOURCE_
 target_link_libraries(creature_continuation_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(creature_continuation_test)
 
+add_executable(biome_environment_test common/BiomeEnvironment_test.cpp)
+target_include_directories(biome_environment_test PRIVATE ../src)
+target_link_libraries(biome_environment_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(biome_environment_test)
+
 add_executable(common_tests
     ${_authority_profile_test_seam}
     ${MATERIAL_REGISTRY_TEST_SOURCES}
@@ -711,7 +716,8 @@ add_custom_command(
     DEPENDS "${kit_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
             "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
     VERBATIM)
-set(canopy_files "${kit_fixture_dir}/canopy/views.alpha")
+set(canopy_files "${kit_fixture_dir}/canopy/views.alpha"
+    "${kit_fixture_dir}/canopy/views-8.alpha" "${kit_fixture_dir}/canopy/views-12.alpha")
 foreach(role stem wood crown)
     foreach(level RANGE 0 2)
         list(APPEND canopy_files "${kit_fixture_dir}/canopy/${role}_${level}.lmesh")
@@ -778,6 +784,7 @@ target_include_directories(world_content_kit_test SYSTEM PRIVATE ../vendor/cgltf
 target_link_libraries(world_content_kit_test PRIVATE gtest luminumbra_client)
 luminumbra_configure_first_party_target(world_content_kit_test)
 add_test(NAME WorldContentKit COMMAND world_content_kit_test)
+set_tests_properties(WorldContentKit PROPERTIES TIMEOUT 30)
 
 add_executable(surface_weather_test common/SurfaceWeather_test.cpp)
 target_include_directories(surface_weather_test PRIVATE ../src)
@@ -800,10 +807,12 @@ luminumbra_configure_first_party_target(kit_browser_test)
 add_test(NAME KitBrowserFixture COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/kit_browser.py"
     "${_browser_fixture}" "$<TARGET_FILE:asset_processor>")
-set_tests_properties(KitBrowserFixture PROPERTIES FIXTURES_SETUP kit_browser)
+set_tests_properties(KitBrowserFixture PROPERTIES FIXTURES_SETUP kit_browser
+    LABELS "assets;tools" TIMEOUT 30)
 add_test(NAME KitBrowserModel COMMAND kit_browser_test --gtest_filter=KitBrowser.*)
 add_test(NAME ClusterLod COMMAND kit_browser_test --gtest_filter=ClusterLod.*)
-set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser)
+set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser
+    LABELS "assets;rendering" TIMEOUT 30)
 if(UNIX AND NOT APPLE)
     find_program(KIT_BROWSER_XVFB_RUN xvfb-run)
     if(KIT_BROWSER_XVFB_RUN)
@@ -812,6 +821,7 @@ if(UNIX AND NOT APPLE)
             -s "-screen 0 640x480x24 -noreset"
             "$<TARGET_FILE:kit_browser_test>" --gtest_filter=KitBrowserCapture.*)
         set_tests_properties(KitBrowserCapture PROPERTIES FIXTURES_REQUIRED kit_browser
+            LABELS "rendering;software-gl" TIMEOUT 30
             ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe;LP_NUM_THREADS=2"
             RESOURCE_LOCK luminumbra_gl_context)
     endif()
@@ -972,17 +982,22 @@ target_link_libraries(raster_reflections_test PRIVATE gtest_main glm::glm)
 luminumbra_configure_first_party_target(raster_reflections_test)
 
 # Render-owned history and reconstruction contracts need no client or graphics device.
+add_library(motion_fixture_support STATIC
+    ../src/luminumbra_client/rendering/MotionFixtures.cpp
+    ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
+target_include_directories(motion_fixture_support PUBLIC ../src)
+target_link_libraries(motion_fixture_support PUBLIC glm::glm)
+luminumbra_configure_first_party_target(motion_fixture_support)
+
 add_executable(motion_history_test
     support/AllocationScope.cpp
     rendering/render_history_test.cpp
     rendering/motion_vectors_test.cpp
     rendering/motion_fixtures_test.cpp
-    ../src/luminumbra_client/rendering/MotionFixtures.cpp
-    rendering/ghosting_metrics_test.cpp
-    ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
+    rendering/ghosting_metrics_test.cpp)
 target_include_directories(motion_history_test PRIVATE ../src)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(motion_history_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
+target_link_libraries(motion_history_test PRIVATE gtest_main motion_fixture_support glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
 luminumbra_configure_first_party_target(motion_history_test)
 add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
@@ -990,6 +1005,7 @@ add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_motion_thresholds.py")
 add_test(NAME TransparencyMotionPlan COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_transparency_motion_plan.py")
+set_tests_properties(TransparencyMotionPlan PROPERTIES TIMEOUT 30)
 
 # Render-owned history isolation proof against simulation, replay, and lockstep hashes.
 add_executable(render_history_ownership_test
@@ -1116,6 +1132,12 @@ target_include_directories(clustered_lights_test PRIVATE ../src ../src/luminumbr
 target_link_libraries(clustered_lights_test PRIVATE gtest_main glm::glm)
 luminumbra_configure_first_party_target(clustered_lights_test)
 luminumbra_pin_fp_determinism(clustered_lights_test)
+
+add_executable(storm_lighting_test rendering/storm_lighting_test.cpp)
+target_include_directories(storm_lighting_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(storm_lighting_test PRIVATE gtest_main luminumbra_client_qa)
+luminumbra_configure_first_party_target(storm_lighting_test)
+luminumbra_pin_fp_determinism(storm_lighting_test)
 
 #  far-field impostors: the hemi-octahedral view<->tile mapping math (GL-free,
 # the shared source of truth for the atlas bake + the impostor shader).
@@ -1596,6 +1618,26 @@ elseif(APPLE)
 else()
     target_link_libraries(decal_box_gl_test PRIVATE OpenGL::GL)
 endif()
+
+add_executable(glass_motion_test rendering/glass_motion_test.cpp)
+target_compile_definitions(glass_motion_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(glass_motion_test PRIVATE ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(glass_motion_test PRIVATE gtest_main luminumbra_client motion_fixture_support)
+if(WIN32)
+    target_link_libraries(glass_motion_test PRIVATE opengl32)
+elseif(APPLE)
+    target_link_libraries(glass_motion_test PRIVATE ${OPENGL_LIBRARIES})
+else()
+    target_link_libraries(glass_motion_test PRIVATE OpenGL::GL)
+endif()
+luminumbra_configure_first_party_target(glass_motion_test)
+add_test(NAME glass-over-moving-object COMMAND glass_motion_test
+    --gtest_filter=GlassMotion.GlassOverMovingObject)
+add_test(NAME glass-history-rejection COMMAND glass_motion_test
+    --gtest_filter=GlassMotion.StableWeightAndRejectionAtOpaqueDepthEdges)
+set_tests_properties(glass-over-moving-object glass-history-rejection PROPERTIES TIMEOUT 30
+    RESOURCE_LOCK luminumbra_gl_context
+    ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0;LIBGL_ALWAYS_SOFTWARE=1")
 
 # the pilot-pass seam contract — DebugView + GroundDecal
 # execute(RenderContext&) active paths against a real hidden GL context (both are
@@ -2390,14 +2432,17 @@ luminumbra_configure_first_party_target(far_ladder_oracle_writer_fixture)
 
 if(WIN32)
     target_link_libraries(runtime_world_visual_validation_test PRIVATE opengl32)
+    target_link_libraries(storm_lighting_test PRIVATE opengl32)
     target_link_libraries(far_ladder_oracle_writer_fixture PRIVATE opengl32)
 elseif(APPLE)
     find_package(OpenGL REQUIRED)
     target_link_libraries(runtime_world_visual_validation_test PRIVATE ${OPENGL_LIBRARIES})
+    target_link_libraries(storm_lighting_test PRIVATE ${OPENGL_LIBRARIES})
     target_link_libraries(far_ladder_oracle_writer_fixture PRIVATE ${OPENGL_LIBRARIES})
 else()
     find_package(OpenGL REQUIRED)
     target_link_libraries(runtime_world_visual_validation_test PRIVATE OpenGL::GL)
+    target_link_libraries(storm_lighting_test PRIVATE OpenGL::GL)
     target_link_libraries(far_ladder_oracle_writer_fixture PRIVATE OpenGL::GL)
 endif()
 
@@ -3632,6 +3677,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     morph_asset_test
     client_body_kit_test
     game_assets_test
+    biome_environment_test
     common_tests
     creature_continuation_test
     net_sockets_transport_test
@@ -3655,6 +3701,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     diagnostic_bundle_test
     capture_feature_profile_test
     clustered_lights_test
+    storm_lighting_test
     temporal_sweep_test
     # the hemi-octa mapping test was built but never
     # registered — the atlas-bake/shader shared source of truth had zero
@@ -3839,7 +3886,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         # Keep every case in the required suite and give its measurement the CPU.
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES RUN_SERIAL TRUE)
-    elseif(_lum_gtest_target STREQUAL render_history_ownership_test)
+    elseif(_lum_gtest_target STREQUAL render_history_ownership_test OR
+           _lum_gtest_target STREQUAL biome_environment_test OR
+           _lum_gtest_target STREQUAL storm_lighting_test OR
+           _lum_gtest_target STREQUAL octa_impostor_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES TIMEOUT 30)
@@ -3864,6 +3914,12 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES LABELS "audio" TIMEOUT 30)
+    elseif(_lum_gtest_target STREQUAL canopy_render_test OR _lum_gtest_target STREQUAL ui_smoke_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            ${_lum_discovery_filter}
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES TIMEOUT 30 RESOURCE_LOCK luminumbra_gl_context
+                       ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0")
     elseif(_lum_gtest_target IN_LIST LUMINUMBRA_GL_GTEST_TARGETS)
         # GL tests read attached shader sources and inject link failures, which a
         # program binary cache hit skips, and must not write the user's cache

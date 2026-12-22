@@ -1,0 +1,4319 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="twilight" data-posture="studio" data-density="standard">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Luminumbra Studio — Hybrid Engine Workstation &amp; In-Game Dev Overlay</title>
+<style>
+  /* ==========================================================================
+     LUMINUMBRA STUDIO — EDITORIAL-LUMINOUS TOKEN SYSTEM (EVOLVED FROM THEME C)
+     Zero-CDN · Crisp 1px Warm Rules · Dual Polarity + Translucent Game Overlay
+     ========================================================================== */
+  :root,
+  [data-theme="twilight"] {
+    --canvas-abyss: #060d0e;
+    --paper: #091415;
+    --panel: #102021;
+    --panel-elevated: #15292a;
+    --panel-header: #0d1a1b;
+    --field: #1b2f30;
+    --field-deep: #0b1718;
+    --hover: #26433e;
+    --ink: #fff3dc;
+    --ink-soft: #e8dec8;
+    --muted: #b6bfae;
+    --muted-dim: #7e8c82;
+    --accent: #8af0d1;
+    --accent-dim: rgba(138, 240, 209, 0.14);
+    --accent-border: rgba(138, 240, 209, 0.45);
+    --highlight: #ffda92;
+    --highlight-dim: rgba(255, 218, 146, 0.13);
+    --inverse: #082021;
+    --rule: rgba(111, 104, 81, 0.52);
+    --rule-strong: #877e61;
+    --rule-subtle: rgba(111, 104, 81, 0.26);
+    --rail: #46615a;
+
+    --status-admitted: #6ee7b7;
+    --status-admitted-bg: rgba(16, 68, 53, 0.65);
+    --status-staged: #ffda92;
+    --status-staged-bg: rgba(78, 58, 20, 0.65);
+    --status-refused: #ff8a7a;
+    --status-refused-bg: rgba(82, 26, 23, 0.72);
+    --status-authority: #c4b5fd;
+    --status-authority-bg: rgba(48, 36, 86, 0.68);
+
+    --shadow-elevated: 0 14px 38px rgba(0, 0, 0, 0.62);
+    --overlay-panel: rgba(13, 26, 27, 0.84);
+    --overlay-paper: rgba(9, 20, 21, 0.88);
+    --code-key: #8af0d1;
+    --code-str: #ffda92;
+    --code-num: #c4b5fd;
+    --code-comment: #76887e;
+  }
+
+  [data-theme="daylight"] {
+    --canvas-abyss: #dfd5c2;
+    --paper: #f4eee1;
+    --panel: #eae2d0;
+    --panel-elevated: #fcf9f2;
+    --panel-header: #e2d8c3;
+    --field: #fbf8f1;
+    --field-deep: #efe8d8;
+    --hover: #d5e7e0;
+    --ink: #122324;
+    --ink-soft: #243738;
+    --muted: #4d5d58;
+    --muted-dim: #6e7c76;
+    --accent: #0c745f;
+    --accent-dim: rgba(12, 116, 95, 0.12);
+    --accent-border: rgba(12, 116, 95, 0.42);
+    --highlight: #965d0e;
+    --highlight-dim: rgba(150, 93, 14, 0.12);
+    --inverse: #fcf9f2;
+    --rule: rgba(156, 143, 116, 0.58);
+    --rule-strong: #9a8c6f;
+    --rule-subtle: rgba(156, 143, 116, 0.3);
+    --rail: #9ab0a7;
+
+    --status-admitted: #086647;
+    --status-admitted-bg: rgba(13, 138, 96, 0.15);
+    --status-staged: #8a5206;
+    --status-staged-bg: rgba(184, 115, 18, 0.16);
+    --status-refused: #b42318;
+    --status-refused-bg: rgba(217, 45, 32, 0.14);
+    --status-authority: #5b21b6;
+    --status-authority-bg: rgba(109, 40, 217, 0.13);
+
+    --shadow-elevated: 0 14px 34px rgba(26, 22, 14, 0.2);
+    --overlay-panel: rgba(238, 230, 213, 0.86);
+    --overlay-paper: rgba(244, 238, 225, 0.9);
+    --code-key: #0b6b58;
+    --code-str: #8f5608;
+    --code-num: #5b21b6;
+    --code-comment: #6c7973;
+  }
+
+  /* Density Configurability */
+  :root, [data-density="standard"] {
+    --row-h: 27px;
+    --font-ui: 12px;
+    --font-mono: 11.5px;
+    --pad-panel: 10px;
+  }
+  [data-density="compact"] {
+    --row-h: 23px;
+    --font-ui: 11px;
+    --font-mono: 10.5px;
+    --pad-panel: 7px;
+  }
+  [data-density="editorial"] {
+    --row-h: 33px;
+    --font-ui: 13.5px;
+    --font-mono: 12.5px;
+    --pad-panel: 13px;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    font-size: var(--font-ui);
+    line-height: 1.35;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  .serif {
+    font-family: "Lora", "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  }
+
+  .mono {
+    font-family: "JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    font-variant-numeric: tabular-nums;
+    font-size: var(--font-mono);
+  }
+
+  /* Scrollbars */
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--rule); border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--accent); }
+
+  /* ==========================================================================
+     APP SHELL & HYBRID POSTURE (STANDALONE STUDIO vs IN-GAME DEV OVERLAY)
+     ========================================================================== */
+  #app {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: grid;
+    grid-template-rows: 40px 32px 27px 1fr 26px;
+    background: var(--paper);
+  }
+
+  .hotreload-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px;
+    background: var(--field-deep);
+    border-bottom: 1px solid var(--rule);
+    gap: 8px;
+    z-index: 24;
+    overflow-x: auto;
+    font-size: 10.5px;
+  }
+  [data-posture="overlay"] .hotreload-strip {
+    background: var(--overlay-paper);
+    backdrop-filter: blur(14px);
+  }
+  .hr-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: 2px;
+    background: var(--panel);
+    border: 1px solid var(--rule-subtle);
+    color: var(--muted);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 0.14s, color 0.14s, background 0.14s;
+  }
+  .hr-pill:hover {
+    border-color: var(--accent);
+    color: var(--ink);
+  }
+  .hr-pill.flashing {
+    background: var(--status-admitted-bg);
+    border-color: var(--status-admitted);
+    color: var(--status-admitted);
+  }
+
+  /* Stream Deck MK.2 Mini Tactile Key Grid */
+  .sd-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 5px;
+  }
+  .sd-key {
+    height: 38px;
+    padding: 3px 4px;
+    border-radius: 4px;
+    background: linear-gradient(180deg, var(--field) 0%, var(--field-deep) 100%);
+    border: 1px solid var(--rule-strong);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.08), 0 2px 4px rgba(0,0,0,0.35);
+    color: var(--ink);
+    font-size: 9px;
+    font-family: "JetBrains Mono", monospace;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    cursor: pointer;
+    line-height: 1.15;
+    transition: transform 0.08s, border-color 0.12s;
+  }
+  .sd-key:hover {
+    border-color: var(--highlight);
+    color: var(--highlight);
+  }
+  .sd-key:active {
+    transform: translateY(1px) scale(0.98);
+  }
+  .sd-key.sd-active {
+    border-color: var(--accent);
+    background: var(--hover);
+    color: var(--accent);
+  }
+
+  /* Floating Spatial Pin Prompt Card in Viewport */
+  #spatial-pin-card {
+    position: absolute;
+    width: 318px;
+    background: var(--panel-elevated);
+    border: 1px solid var(--accent);
+    border-top: 2px solid var(--highlight);
+    border-radius: 4px;
+    box-shadow: var(--shadow-elevated);
+    padding: 9px 10px;
+    z-index: 20;
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+  }
+  #spatial-pin-card.open {
+    display: flex;
+  }
+
+  /* Background Full-Bleed Live Viewport Layer when in In-Game Overlay Posture */
+  #viewport-backdrop-slot {
+    display: none;
+  }
+
+  [data-posture="overlay"] #app {
+    background: transparent;
+  }
+
+  [data-posture="overlay"] .topbar {
+    background: var(--overlay-paper);
+    backdrop-filter: blur(16px);
+    border-bottom: 1px solid var(--rule);
+  }
+
+  [data-posture="overlay"] .subbar {
+    background: var(--overlay-panel);
+    backdrop-filter: blur(14px);
+  }
+
+  [data-posture="overlay"] .bottombar {
+    background: var(--overlay-paper);
+    backdrop-filter: blur(16px);
+  }
+
+  /* ==========================================================================
+     TOP HEADER & STUDIO MODE BAR (40px)
+     ========================================================================== */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px;
+    background: var(--panel-header);
+    border-bottom: 1px solid var(--rule);
+    gap: 8px;
+    z-index: 30;
+  }
+
+  .brand-cluster {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+
+  .lum-seal {
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+    color: var(--highlight);
+  }
+
+  .brand-title {
+    font-size: 15px;
+    letter-spacing: 0.03em;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .brand-title span {
+    color: var(--highlight);
+    font-style: italic;
+    font-size: 13px;
+    margin-left: 3px;
+  }
+
+  .target-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    background: var(--field);
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    color: var(--muted);
+    font-size: 11px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .target-pill:hover {
+    border-color: var(--accent);
+    color: var(--ink);
+  }
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--status-admitted);
+    display: inline-block;
+  }
+  .dot.amber { background: var(--status-staged); }
+  .dot.red { background: var(--status-refused); }
+  .dot.purple { background: var(--status-authority); }
+
+  /* 5 Primary Studio Mode Tabs */
+  .mode-tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 100%;
+  }
+
+  .mode-tab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    color: var(--muted);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.12s ease, border-color 0.14s ease;
+    white-space: nowrap;
+  }
+  .mode-tab:hover {
+    background: var(--field);
+    color: var(--ink);
+    border-color: var(--rule);
+  }
+  .mode-tab.active {
+    background: var(--hover);
+    color: var(--ink);
+    border-color: var(--accent-border);
+    border-top: 1px solid var(--highlight);
+  }
+  .mode-tab .mode-idx {
+    font-size: 10px;
+    color: var(--muted-dim);
+    padding: 1px 4px;
+    border-radius: 2px;
+    background: rgba(0, 0, 0, 0.18);
+  }
+  .mode-tab.active .mode-idx {
+    color: var(--accent);
+  }
+
+  /* Right Chrome Controls */
+  .chrome-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .cmd-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 26px;
+    padding: 0 9px;
+    background: var(--field-deep);
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 11.5px;
+    transition: border-color 0.14s ease, color 0.12s ease;
+  }
+  .cmd-trigger:hover {
+    border-color: var(--accent);
+    color: var(--ink);
+  }
+
+  .kbd {
+    display: inline-block;
+    padding: 1px 5px;
+    font-size: 10px;
+    line-height: 1.3;
+    border-radius: 2px;
+    background: var(--panel);
+    border: 1px solid var(--rule);
+    color: var(--highlight);
+    font-family: "JetBrains Mono", monospace;
+  }
+
+  .btn, .chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: var(--row-h);
+    padding: 0 9px;
+    background: var(--field);
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    color: var(--ink);
+    font-size: var(--font-ui);
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.12s ease;
+    white-space: nowrap;
+  }
+  .btn:hover, .chip:hover {
+    background: var(--hover);
+    border-color: var(--accent);
+    color: var(--highlight);
+  }
+  .btn.primary, .chip.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--inverse);
+    font-weight: 600;
+  }
+  .btn.primary:hover, .chip.active:hover {
+    background: var(--highlight);
+    border-color: var(--highlight);
+    color: var(--inverse);
+  }
+  .btn.posture-active {
+    background: var(--highlight-dim);
+    border-color: var(--highlight);
+    color: var(--highlight);
+  }
+  .btn-sm {
+    height: 23px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+
+  select.studio-select {
+    height: 24px;
+    padding: 0 6px;
+    background: var(--field);
+    color: var(--ink);
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    font-size: 11px;
+    cursor: pointer;
+    outline: none;
+  }
+  select.studio-select:hover {
+    border-color: var(--accent);
+  }
+
+  /* ==========================================================================
+     CONTEXTUAL VIEWPORT SUB-TOOLBAR (32px)
+     ========================================================================== */
+  .subbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--rule);
+    gap: 8px;
+    z-index: 25;
+    overflow-x: auto;
+  }
+
+  .sub-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .v-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--rule);
+    margin: 0 2px;
+  }
+
+  .eyebrow {
+    font-size: 10px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--highlight);
+    font-weight: 600;
+  }
+
+  .seg-group {
+    display: inline-flex;
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    overflow: hidden;
+    background: var(--field-deep);
+  }
+  .seg-btn {
+    height: 22px;
+    padding: 0 7px;
+    border: none;
+    border-right: 1px solid var(--rule-subtle);
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .seg-btn:last-child { border-right: none; }
+  .seg-btn:hover { background: var(--hover); color: var(--ink); }
+  .seg-btn.active {
+    background: var(--accent);
+    color: var(--inverse);
+    font-weight: 600;
+  }
+
+  /* ==========================================================================
+     TRUTH-FIRST CAPABILITY & AUTHORITY BADGES
+     ========================================================================== */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: 2px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    letter-spacing: 0.03em;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .badge-admitted {
+    color: var(--status-admitted);
+    background: var(--status-admitted-bg);
+    border-color: rgba(110, 231, 183, 0.35);
+  }
+  .badge-staged {
+    color: var(--status-staged);
+    background: var(--status-staged-bg);
+    border-color: rgba(255, 218, 146, 0.38);
+  }
+  .badge-refused {
+    color: var(--status-refused);
+    background: var(--status-refused-bg);
+    border-color: rgba(255, 138, 122, 0.45);
+  }
+  .badge-authority {
+    color: var(--status-authority);
+    background: var(--status-authority-bg);
+    border-color: rgba(196, 181, 253, 0.4);
+  }
+  .badge-cosmetic {
+    color: var(--accent);
+    background: var(--accent-dim);
+    border-color: var(--accent-border);
+  }
+
+  /* ==========================================================================
+     MAIN WORKSPACE GRID (LEFT DOCK | CENTER STAGE | RIGHT DOCK)
+     ========================================================================== */
+  .workspace {
+    position: relative;
+    display: grid;
+    grid-template-columns: 296px 1fr 344px;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--canvas-abyss);
+  }
+  .workspace.left-collapsed {
+    grid-template-columns: 32px 1fr 344px;
+  }
+  .workspace.right-collapsed {
+    grid-template-columns: 296px 1fr 32px;
+  }
+  .workspace.left-collapsed.right-collapsed {
+    grid-template-columns: 32px 1fr 32px;
+  }
+
+  /* In-Game Dev Overlay Posture transforms docks into floating translucent drawers over full-screen live game! */
+  [data-posture="overlay"] .workspace {
+    display: block;
+  }
+  [data-posture="overlay"] .center-stage {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+  }
+  [data-posture="overlay"] .dock-left {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    bottom: 10px;
+    width: 292px;
+    z-index: 10;
+    background: var(--overlay-panel);
+    backdrop-filter: blur(16px);
+    border: 1px solid var(--rule);
+    border-top: 1px solid var(--highlight);
+    border-radius: 4px;
+    box-shadow: var(--shadow-elevated);
+  }
+  [data-posture="overlay"] .dock-right {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    bottom: 10px;
+    width: 338px;
+    z-index: 10;
+    background: var(--overlay-panel);
+    backdrop-filter: blur(16px);
+    border: 1px solid var(--rule);
+    border-top: 1px solid var(--highlight);
+    border-radius: 4px;
+    box-shadow: var(--shadow-elevated);
+  }
+  [data-posture="overlay"] .workspace.left-collapsed .dock-left,
+  [data-posture="overlay"] .workspace.right-collapsed .dock-right {
+    width: 34px;
+    bottom: auto;
+    height: 180px;
+  }
+
+  .dock {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .dock-left { border-right: 1px solid var(--rule); }
+  .dock-right { border-left: 1px solid var(--rule); }
+
+  .collapsed-rail {
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    padding-top: 8px;
+    gap: 12px;
+    height: 100%;
+    cursor: pointer;
+    color: var(--muted);
+  }
+  .collapsed-rail:hover { color: var(--accent); background: var(--hover); }
+  .collapsed-rail .rail-label {
+    writing-mode: vertical-rl;
+    text-orientation: mixed;
+    font-size: 10.5px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+  .workspace.left-collapsed .dock-left .dock-inner { display: none; }
+  .workspace.left-collapsed .dock-left .collapsed-rail { display: flex; }
+  .workspace.right-collapsed .dock-right .dock-inner { display: none; }
+  .workspace.right-collapsed .dock-right .collapsed-rail { display: flex; }
+
+  .dock-inner {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .panel-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px var(--pad-panel);
+    background: var(--panel-header);
+    border-bottom: 1px solid var(--rule);
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .panel-hdr-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+  .icon-btn {
+    width: 22px;
+    height: 22px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .icon-btn:hover {
+    background: var(--hover);
+    border-color: var(--rule);
+    color: var(--highlight);
+  }
+
+  .panel-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: var(--pad-panel);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* ==========================================================================
+     REUSABLE INSPECTOR CARDS, LISTS, SLIDERS & METERS
+     ========================================================================== */
+  .section-card {
+    background: rgba(0, 0, 0, 0.12);
+    border: 1px solid var(--rule-subtle);
+    border-radius: 3px;
+    padding: 8px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  [data-theme="daylight"] .section-card {
+    background: rgba(255, 255, 255, 0.48);
+  }
+
+  .section-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--rule-subtle);
+  }
+
+  .prop-row {
+    display: grid;
+    grid-template-columns: 112px 1fr auto;
+    align-items: center;
+    gap: 7px;
+    min-height: 24px;
+  }
+  .prop-label {
+    color: var(--muted);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: ew-resize;
+  }
+  .prop-label:hover { color: var(--ink); }
+  .prop-val {
+    color: var(--accent);
+    text-align: right;
+    min-width: 52px;
+  }
+
+  input[type="range"].lum-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 5px;
+    background: var(--rail);
+    border-radius: 3px;
+    outline: none;
+    cursor: pointer;
+  }
+  input[type="range"].lum-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid var(--paper);
+    box-shadow: 0 0 0 1px var(--accent);
+    transition: transform 0.1s, background 0.12s;
+  }
+  input[type="range"].lum-slider::-webkit-slider-thumb:hover {
+    background: var(--highlight);
+    transform: scale(1.12);
+  }
+
+  .tree-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .tree-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 2px;
+    border: 1px solid transparent;
+    border-left: 2px solid var(--rule);
+    background: rgba(0, 0, 0, 0.08);
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  [data-theme="daylight"] .tree-item {
+    background: rgba(255, 255, 255, 0.55);
+  }
+  .tree-item:hover {
+    background: var(--hover);
+    border-left-color: var(--accent);
+  }
+  .tree-item.selected {
+    background: var(--hover);
+    border-color: var(--accent-border);
+    border-left: 3px solid var(--accent);
+  }
+  .tree-item.refused {
+    border-left-color: var(--status-refused);
+  }
+
+  .meter-track {
+    width: 100%;
+    height: 6px;
+    background: var(--field-deep);
+    border: 1px solid var(--rule-subtle);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .meter-fill {
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.2s ease;
+  }
+  .meter-fill.amber { background: var(--highlight); }
+  .meter-fill.red { background: var(--status-refused); }
+
+  .kv-grid {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 4px 8px;
+    font-size: 11.5px;
+  }
+  .kv-grid .k { color: var(--muted); }
+  .kv-grid .v { color: var(--ink); text-align: right; }
+
+  /* ==========================================================================
+     CENTER STAGE: 3D VIEWPORT + SPLIT DEBUG WIPE + MODE PANES (GRAPH / PROFILER)
+     ========================================================================== */
+  .center-stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--canvas-abyss);
+    overflow: hidden;
+  }
+
+  #viewport-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 200px;
+    overflow: hidden;
+  }
+
+  canvas#lum-viewport {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+  }
+  canvas#lum-viewport:active {
+    cursor: grabbing;
+  }
+
+  /* Split-Viewport Debug Wipe Handle */
+  #wipe-curtain {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 58%;
+    width: 2px;
+    background: var(--highlight);
+    box-shadow: 0 0 10px rgba(0, 0, 0, 0.7);
+    z-index: 12;
+    cursor: ew-resize;
+    display: none;
+  }
+  #wipe-curtain.visible {
+    display: block;
+  }
+  .wipe-knob {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 24px;
+    height: 40px;
+    border-radius: 3px;
+    background: var(--panel-elevated);
+    border: 1px solid var(--highlight);
+    color: var(--highlight);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    box-shadow: var(--shadow-elevated);
+  }
+  .wipe-tag {
+    position: absolute;
+    top: 10px;
+    padding: 3px 8px;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    background: var(--overlay-paper);
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+  .wipe-tag.left { right: 8px; color: var(--ink); }
+  .wipe-tag.right { left: 8px; color: var(--accent); border-color: var(--accent-border); }
+
+  /* Viewport HUD Overlays (Pixel Probe + In-Game Diegetic Reticle/Compass) */
+  .vp-hud-top {
+    position: absolute;
+    top: 10px;
+    left: 12px;
+    right: 12px;
+    display: flex;
+    justify-content: space-between;
+    pointer-events: none;
+    z-index: 8;
+  }
+  .vp-pill {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    background: var(--overlay-paper);
+    backdrop-filter: blur(10px);
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    font-size: 11px;
+    color: var(--ink-soft);
+  }
+
+  .vp-hud-bottom {
+    position: absolute;
+    bottom: 10px;
+    left: 12px;
+    right: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    pointer-events: none;
+    z-index: 8;
+  }
+
+  /* Diegetic Game HUD shown only in In-Game Dev Overlay mode to prove clear center sightline! */
+  #ingame-diegetic-hud {
+    display: none;
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 9;
+    pointer-events: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  [data-posture="overlay"] #ingame-diegetic-hud {
+    display: flex;
+  }
+  .compass-strip {
+    padding: 4px 18px;
+    background: rgba(9, 20, 21, 0.76);
+    border: 1px solid var(--highlight);
+    border-radius: 2px;
+    color: var(--ink);
+    font-size: 11px;
+    letter-spacing: 0.16em;
+  }
+  #ingame-reticle {
+    display: none;
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 14px;
+    height: 14px;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    z-index: 7;
+  }
+  [data-posture="overlay"] #ingame-reticle {
+    display: block;
+  }
+
+  /* ==========================================================================
+     MODE 2: ECOTOPE NODE GRAPH CANVAS & BIDIRECTIONAL IR / LUAU SPLIT
+     ========================================================================== */
+  #ecotope-workbench {
+    display: none;
+    height: 54%;
+    border-top: 1px solid var(--rule);
+    background: var(--paper);
+    grid-template-columns: 1fr 370px;
+    min-height: 240px;
+  }
+  #ecotope-workbench.active {
+    display: grid;
+  }
+
+  .graph-stage {
+    position: relative;
+    overflow: hidden;
+    background-color: var(--canvas-abyss);
+    background-image:
+      radial-gradient(circle, var(--rule) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
+
+  .graph-toolbar {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    z-index: 6;
+    pointer-events: none;
+  }
+  .graph-toolbar > * { pointer-events: auto; }
+
+  svg#graph-edges {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .graph-comment {
+    position: absolute;
+    border: 1px dashed var(--rule-strong);
+    background: rgba(138, 240, 209, 0.03);
+    border-radius: 4px;
+    padding: 5px 8px;
+    color: var(--muted-dim);
+    font-size: 10.5px;
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  .eco-node {
+    position: absolute;
+    width: 158px;
+    background: var(--panel-elevated);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+    z-index: 4;
+    cursor: move;
+    transition: border-color 0.12s;
+  }
+  .eco-node:hover {
+    border-color: var(--accent);
+  }
+  .eco-node.selected {
+    border-color: var(--accent);
+    border-top: 2px solid var(--highlight);
+    box-shadow: 0 0 0 2px var(--accent-dim), 0 10px 24px rgba(0, 0, 0, 0.5);
+  }
+  .eco-node.error-node {
+    border-color: var(--status-refused);
+    box-shadow: 0 0 0 2px var(--status-refused-bg);
+  }
+  .eco-node-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 7px;
+    background: rgba(0, 0, 0, 0.22);
+    border-bottom: 1px solid var(--rule-subtle);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .eco-node-body {
+    padding: 5px 7px;
+    font-size: 10.5px;
+    color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .port-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 1px solid var(--paper);
+    position: absolute;
+    top: 14px;
+  }
+  .port-dot.in { left: -5px; }
+  .port-dot.out { right: -5px; background: var(--highlight); }
+
+  .code-dock {
+    display: flex;
+    flex-direction: column;
+    border-left: 1px solid var(--rule);
+    background: var(--field-deep);
+    min-height: 0;
+  }
+  .code-pre {
+    flex: 1;
+    overflow: auto;
+    padding: 9px 11px;
+    white-space: pre;
+    line-height: 1.45;
+    color: var(--ink-soft);
+    user-select: text;
+  }
+
+  /* ==========================================================================
+     MODE 5: DECLARATIVE RENDERGRAPH PROFILER & LUAU CONSOLE DOCK
+     ========================================================================== */
+  #qual-workbench {
+    display: none;
+    height: 54%;
+    border-top: 1px solid var(--rule);
+    background: var(--paper);
+    grid-template-rows: auto 1fr;
+    min-height: 240px;
+  }
+  #qual-workbench.active {
+    display: grid;
+  }
+
+  .rg-strip {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--rule);
+    background: var(--panel);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .rg-nodes-scroll {
+    display: flex;
+    gap: 5px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+  .rg-stage-card {
+    flex-shrink: 0;
+    min-width: 112px;
+    padding: 5px 7px;
+    border-radius: 3px;
+    border: 1px solid var(--rule);
+    background: var(--field-deep);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .rg-stage-card.live {
+    border-top: 2px solid var(--status-admitted);
+  }
+  .rg-stage-card.idle {
+    opacity: 0.58;
+    border-style: dotted;
+  }
+  .rg-stage-card.pruned {
+    opacity: 0.48;
+    border: 1px dashed var(--status-staged);
+    background: transparent;
+  }
+  .rg-stage-card.selected {
+    outline: 1px solid var(--highlight);
+  }
+
+  .console-replay-split {
+    display: grid;
+    grid-template-columns: 1fr 340px;
+    min-height: 0;
+  }
+  .console-log {
+    flex: 1;
+    overflow-y: auto;
+    padding: 7px 10px;
+    font-size: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    background: var(--field-deep);
+  }
+  .console-input-row {
+    display: flex;
+    align-items: center;
+    border-top: 1px solid var(--rule);
+    background: var(--panel-header);
+    padding: 0 8px;
+    height: 28px;
+    gap: 6px;
+  }
+  .console-input-row input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: var(--ink);
+    outline: none;
+  }
+
+  /* ==========================================================================
+     BOTTOM DETERMINISM & TELEMETRY STRIP (26px)
+     ========================================================================== */
+  .bottombar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px;
+    background: var(--panel-header);
+    border-top: 1px solid var(--rule);
+    font-size: 11px;
+    gap: 10px;
+    z-index: 30;
+    overflow-x: auto;
+  }
+  .telem-cluster {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    white-space: nowrap;
+  }
+  .telem-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--muted);
+  }
+  .telem-item strong {
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  /* ==========================================================================
+     MODALS & POPOVERS: COMMAND PALETTE (Ctrl+K), EDIT LAYERS & TURNTABLE SHEET
+     ========================================================================== */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 11, 12, 0.62);
+    backdrop-filter: blur(5px);
+    display: none;
+    align-items: flex-start;
+    justify-content: center;
+    padding-top: 9vh;
+    z-index: 100;
+  }
+  .modal-backdrop.open {
+    display: flex;
+  }
+
+  .cmd-palette {
+    width: 620px;
+    max-width: 92vw;
+    background: var(--panel-elevated);
+    border: 1px solid var(--accent-border);
+    border-top: 2px solid var(--highlight);
+    border-radius: 5px;
+    box-shadow: var(--shadow-elevated);
+    overflow: hidden;
+  }
+  .cmd-search-wrap {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--rule);
+    background: var(--field-deep);
+  }
+  .cmd-search-wrap input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: var(--ink);
+    font-size: 14px;
+    outline: none;
+  }
+  .cmd-results {
+    max-height: 340px;
+    overflow-y: auto;
+    padding: 6px;
+  }
+  .cmd-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 10px;
+    border-radius: 3px;
+    cursor: pointer;
+    gap: 10px;
+  }
+  .cmd-row:hover, .cmd-row.active {
+    background: var(--hover);
+  }
+
+  /* Non-Destructive Edit Layer Popover & Extension Registry Drawer */
+  .floating-drawer {
+    position: fixed;
+    right: 16px;
+    bottom: 34px;
+    width: 390px;
+    background: var(--panel-elevated);
+    border: 1px solid var(--rule-strong);
+    border-top: 2px solid var(--highlight);
+    border-radius: 4px;
+    box-shadow: var(--shadow-elevated);
+    z-index: 60;
+    display: none;
+    flex-direction: column;
+  }
+  .floating-drawer.open {
+    display: flex;
+  }
+
+  /* Toast Notification (Theme C 7s Presentation Clock Heritage) */
+  #studio-toast {
+    position: fixed;
+    top: 82px;
+    right: 18px;
+    max-width: 360px;
+    padding: 9px 14px;
+    background: var(--panel-elevated);
+    border: 1px solid var(--rule);
+    border-left: 3px solid var(--accent);
+    border-radius: 3px;
+    box-shadow: var(--shadow-elevated);
+    z-index: 90;
+    opacity: 0;
+    transform: translateY(-6px);
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+  }
+  #studio-toast.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <!-- ========================================================================
+       1. PERSISTENT TOP HEADER & 5 STUDIO MODES BAR
+       ======================================================================== -->
+  <header class="topbar">
+    <div class="brand-cluster">
+      <!-- Drawn Luminumbra Geometric Seal -->
+      <svg class="lum-seal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+        <circle cx="12" cy="12" r="9.5" stroke-opacity="0.7"/>
+        <polygon points="12,4 19,12 12,20 5,12" stroke="var(--accent)" stroke-width="1.4"/>
+        <circle cx="12" cy="12" r="2.3" fill="currentColor"/>
+      </svg>
+      <div class="brand-title serif">Luminumbra <span>Studio</span></div>
+      <button class="target-pill mono" id="btn-package-target" title="Switch Engine-Only SDK vs Mounted Game Repository">
+        <span class="dot" id="pkg-dot"></span>
+        <span id="pkg-label">luminumbra-game @ devel</span>
+      </button>
+    </div>
+
+    <nav class="mode-tabs" aria-label="Primary Studio Modes">
+      <button class="mode-tab active" data-mode="world">
+        <span class="mode-idx mono">1</span> World &amp; Terrain
+      </button>
+      <button class="mode-tab" data-mode="ecotope">
+        <span class="mode-idx mono">2</span> Ecotope Graph
+      </button>
+      <button class="mode-tab" data-mode="kit">
+        <span class="mode-idx mono">3</span> Kit &amp; Lookdev
+      </button>
+      <button class="mode-tab" data-mode="atmosphere">
+        <span class="mode-idx mono">4</span> Atmosphere &amp; Acoustics
+      </button>
+      <button class="mode-tab" data-mode="mods">
+        <span class="mode-idx mono">5</span> Mods &amp; Qualification
+      </button>
+    </nav>
+
+    <div class="chrome-actions">
+      <button class="cmd-trigger" id="btn-open-cmd" title="Unified Command Palette (Ctrl+K)">
+        <span>Search commands, kits, pins…</span>
+        <span class="kbd">Ctrl+K</span>
+      </button>
+
+      <select class="studio-select" id="sel-workspace-preset" title="luminumbra.studio_workspace.v1 Layout Preset">
+        <option value="default">Preset: Default Authoring</option>
+        <option value="focus">Preset: Viewport Focus (Rails)</option>
+        <option value="ingame">Preset: In-Game Modder HUD</option>
+        <option value="compact_qa">Preset: High-Density QA</option>
+      </select>
+
+      <button class="btn btn-sm" id="btn-toggle-modules" title="Modular Plugin &amp; Extension Registry">
+        <span>Modules</span>
+        <span class="badge badge-cosmetic" id="ext-count-pill">2 EXT</span>
+      </button>
+
+      <button class="btn btn-sm" id="btn-toggle-posture" title="Switch Standalone Desktop Studio vs Shared In-Game Developer/Modder Overlay [F1]">
+        <span id="posture-label">In-Game Overlay [F1]</span>
+      </button>
+
+      <button class="btn btn-sm" id="btn-toggle-theme" title="Switch Obsidian Ink Twilight vs Warm Editorial Daylight">
+        <span id="theme-label">Daylight Draft</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ========================================================================
+       2. CONTEXTUAL VIEWPORT SUB-TOOLBAR
+       ======================================================================== -->
+  <div class="subbar">
+    <div class="sub-group">
+      <span class="eyebrow">Camera</span>
+      <div class="seg-group" id="cam-proj-group">
+        <button class="seg-btn active" data-proj="persp">Persp 60°</button>
+        <button class="seg-btn" data-proj="ortho">Ortho Rev-Z [1→0]</button>
+      </div>
+      <span class="mono" style="color:var(--muted); font-size:11px;" id="cam-coords">XZ +142.0, -64.0 m · Y +38.4 m</span>
+    </div>
+
+    <div class="v-sep"></div>
+
+    <!-- Split-Viewport Debug Wipe Control -->
+    <div class="sub-group">
+      <span class="eyebrow">Split Wipe</span>
+      <div class="seg-group" id="wipe-channel-group">
+        <button class="seg-btn" data-wipe="off">Off</button>
+        <button class="seg-btn active" data-wipe="normals">Normals</button>
+        <button class="seg-btn" data-wipe="finish">Finish-Class</button>
+        <button class="seg-btn" data-wipe="wireframe">Wire / FSV1</button>
+        <button class="seg-btn" data-wipe="heatmap">Ecotope / Overdraw</button>
+        <button class="seg-btn" data-wipe="agent_ab">Agent A/B</button>
+      </div>
+    </div>
+
+    <div class="v-sep"></div>
+
+    <!-- Forced LOD 0-4 Switcher -->
+    <div class="sub-group">
+      <span class="eyebrow">Force LOD</span>
+      <div class="seg-group" id="lod-force-group">
+        <button class="seg-btn" data-lod="auto">Auto</button>
+        <button class="seg-btn active" data-lod="0">0</button>
+        <button class="seg-btn" data-lod="1">1</button>
+        <button class="seg-btn" data-lod="2">2</button>
+        <button class="seg-btn" data-lod="3">3</button>
+        <button class="seg-btn" data-lod="4">4</button>
+      </div>
+      <span class="mono" id="lod-budget-pill" style="color:var(--accent);">11,840 tris · 0.42 px err</span>
+    </div>
+
+    <div class="v-sep"></div>
+
+    <!-- Quick Solar Time & Storm Pill -->
+    <div class="sub-group">
+      <span class="eyebrow">Sky</span>
+      <input type="range" class="lum-slider" id="quick-tod-slider" min="0" max="24" step="0.25" value="6.25" style="width:84px;" title="Solar / Lunar Time of Day" />
+      <span class="mono" id="quick-tod-val" style="min-width:42px; color:var(--highlight);">06:15</span>
+      <button class="btn btn-sm" id="btn-edit-layers" title="Inspect Non-Destructive Edit Layer Stack vs Saved World Hash">
+        <span class="dot amber"></span>
+        <span class="mono" id="layer-diff-label">Layers: +2 Staged</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       2B. LIVE HOT-RELOAD ENGINE STRIP & BANSO AGENTIC CO-CREATION BAR (27px)
+       ======================================================================== -->
+  <div class="hotreload-strip mono">
+    <div class="sub-group">
+      <span class="badge badge-admitted" id="banso-bridge-pill" onclick="cycleBridgeState()" style="cursor:pointer;" title="Click to test Bridge Connected / Offline states (outbound client -> :9617)">lum-studio.v1 → :9617 · rev #<span id="live-rev-num">43</span></span>
+      <span style="color:var(--muted-dim);">Targets (&lt;150ms swap):</span>
+      <span class="hr-pill" onclick="triggerHotReload(this, 'shader:froxel_inject', 'target <40ms')" title="Simulated preview: Shader::Reload() frame swap"><span class="dot"></span>Shaders (tgt &lt;40ms)</span>
+      <span class="hr-pill" onclick="triggerHotReload(this, 'script:prop_hooks.luau', 'target <34ms')" title="Simulated preview: Ecotope/PropMods tick swap"><span class="dot"></span>Luau (tgt &lt;34ms)</span>
+      <span class="hr-pill" onclick="triggerHotReload(this, 'ui:game_theme.rcss', 'target <25ms')" title="Simulated preview: pushed UIHotReload"><span class="dot"></span>RmlUi (tgt &lt;25ms)</span>
+      <span class="hr-pill" onclick="triggerHotReload(this, 'ecotope:highland_glade', '8×512 worker')" title="Simulated preview: 8 steps × 512 cand worker job"><span class="dot"></span>ecotope.v1</span>
+      <span class="hr-pill" onclick="triggerHotReload(this, 'physical_materials (cosmetic)', 'frame swap')" title="Simulated preview: optical/acoustic cosmetic generation"><span class="dot"></span>phys_mat</span>
+      <span class="hr-pill" onclick="triggerHotReload(this, 'asset:salvage-v1/lantern_beacon', 'bg compile · swap <6ms')" title="Simulated preview: async background compile + frame handle swap"><span class="dot"></span>Kit .glb (bg+swap)</span>
+      <span class="hr-pill" onclick="triggerHotReload(this, 'plugin:aether_solver (worker C-ABI)', 'forked tick')" title="Simulated preview: trusted worker-only C-ABI reload"><span class="dot"></span>Plugin (worker)</span>
+    </div>
+
+    <div class="sub-group">
+      <button class="btn btn-sm" id="btn-spatial-pin" onclick="toggleSpatialPinTool()" title="Click anywhere in 3D World to drop Spatial Pin &amp; direct Live Agent (P)">
+        <span>📍 Pin Target (P)</span>
+      </button>
+      <button class="btn btn-sm posture-active" id="btn-banso-agents" onclick="toggleDrawer('agents-drawer')" title="Open Live Agent Rail, Semantic Leases, Operational States &amp; Stream Deck MK.2 (Alt+A)">
+        <span class="dot"></span>
+        <span id="agents-btn-label">Banso Live (rev #43)</span>
+      </button>
+      <button class="btn btn-sm" onclick="rollbackLivePatch()" title="Publish rev+1 restoring prior generation / SessionCheckpoint #42">
+        <span>↶ Rollback #42</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       3. MAIN WORKSPACE (LEFT DOCK | CENTER VIEWPORT + WORKBENCHES | RIGHT DOCK)
+       ======================================================================== -->
+  <main class="workspace" id="workspace-grid">
+    <!-- LEFT DOCK -->
+    <aside class="dock dock-left">
+      <div class="collapsed-rail" onclick="toggleDock('left')" title="Expand Left Dock">
+        <span>▸</span>
+        <span class="rail-label" id="left-rail-title">Outliner &amp; Browser</span>
+      </div>
+      <div class="dock-inner">
+        <div class="panel-hdr">
+          <div class="panel-hdr-title serif">
+            <span id="left-dock-title">World, Regions &amp; Far Ladder</span>
+          </div>
+          <div style="display:flex; gap:3px; align-items:center;">
+            <span class="badge badge-cosmetic" id="left-dock-badge">SHIELD · FSV1</span>
+            <button class="icon-btn" onclick="toggleDock('left')" title="Collapse Left Dock to Rail">◂</button>
+          </div>
+        </div>
+        <div class="panel-body" id="left-dock-body">
+          <!-- Populated dynamically per active Studio Mode -->
+        </div>
+      </div>
+    </aside>
+
+    <!-- CENTER STAGE -->
+    <section class="center-stage">
+      <div id="viewport-wrap">
+        <canvas id="lum-viewport"></canvas>
+
+        <!-- Diegetic HUD elements visible ONLY in In-Game Developer/Modder Overlay Posture -->
+        <div id="ingame-diegetic-hud">
+          <div class="compass-strip mono">NW · 310° · HIGHLAND GLADE · LIVE GAME SESSION (INPUT QUARANTINED)</div>
+          <span class="badge badge-admitted">IN-GAME STUDIO OVERLAY · SAVES &amp; WORLD_HASH ISOLATED</span>
+        </div>
+        <svg id="ingame-reticle" viewBox="0 0 16 16" fill="none" stroke="rgba(255,243,220,0.6)" stroke-width="1.2">
+          <circle cx="8" cy="8" r="4.5" />
+          <line x1="8" y1="0" x2="8" y2="3" /><line x1="8" y1="13" x2="8" y2="16" />
+          <line x1="0" y1="8" x2="3" y2="8" /><line x1="13" y1="8" x2="16" y2="8" />
+        </svg>
+
+        <!-- Viewport Floating Context Pills -->
+        <div class="vp-hud-top">
+          <div class="vp-pill">
+            <span class="serif" id="vp-scene-label" style="color:var(--highlight);">Mountains Preset · Seed 424242</span>
+            <span class="badge badge-admitted" id="vp-worker-badge" onclick="cycleWorkerState()" style="cursor:pointer;" title="Supervised luminumbra_studio_worker (studio_ipc.v1) — click to test worker states">● WORKER: CONNECTED</span>
+            <span class="badge badge-cosmetic" id="vp-rig-badge">Equinox Dawn LUT</span>
+          </div>
+          <div class="vp-pill mono" id="vp-budget-hud">
+            <span class="badge badge-staged" id="vp-op-state-pill">SIMULATED PREVIEW</span>
+            <span>Draws: <strong style="color:var(--ink)" id="hud-draws">142</strong></span>
+            <span>·</span>
+            <span>VRAM: <strong style="color:var(--accent)" id="hud-vram">≈612.8 / 1024 MiB</strong></span>
+          </div>
+        </div>
+
+        <!-- Draggable Split-Viewport Debug Wipe Curtain -->
+        <div id="wipe-curtain" class="visible" style="left: 56%;">
+          <div class="wipe-tag left" id="wipe-left-label">Lit · final_blit</div>
+          <div class="wipe-tag right" id="wipe-right-label">gbuffer.normal_material</div>
+          <div class="wipe-knob" title="Drag Split-Viewport Debug Wipe">⇔</div>
+        </div>
+
+        <!-- Spatial Pin ("Click World -> Direct Agent") Floating Prompt Card -->
+        <div id="spatial-pin-card" style="left: 38%; top: 22%;">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span class="eyebrow" id="pin-card-title">📍 studio.pin.created · #PIN-04</span>
+            <button class="icon-btn" onclick="closeSpatialPinCard()">✕</button>
+          </div>
+          <div class="mono" style="font-size:10px; color:var(--accent); background:var(--field-deep); padding:4px 6px; border-radius:2px;" id="pin-card-context">
+            XZ (+46.2, -18.4m) · chunk:(-1,+1) · biome:Highland · CAS:frame_9a4c.rgba8
+          </div>
+          <input type="text" id="pin-prompt-input" style="height:26px; padding:0 7px; background:var(--field); border:1px solid var(--rule); border-radius:3px; color:var(--ink); font-size:11.5px; outline:none;"
+                 value="Place a luminous crystal shrine here & boost dawn god-rays (keep GPU <= 0.5ms)" />
+          <div style="display:flex; gap:5px; justify-content:space-between;">
+            <select class="studio-select mono" id="pin-agent-target" style="flex:1;">
+              <option value="Opus 5.6">Route -> Banso · Opus 5.6</option>
+              <option value="Carbon">Route -> Banso · Carbon</option>
+              <option value="Blender 5.2.5">Route -> Blender 5.2.5 Lane</option>
+            </select>
+            <button class="btn btn-sm primary" onclick="dispatchSpatialPin()">Dispatch Live</button>
+          </div>
+        </div>
+
+        <div class="vp-hud-bottom">
+          <div class="vp-pill mono" id="vp-pixel-probe">
+            Probe: rev-Z 0.0842 · Y_lin 0.24 · mat: soil (byte 1) · FSV1: Near SDF
+          </div>
+          <div class="vp-pill" style="gap:5px;">
+            <button class="btn btn-sm" id="btn-turntable-spin" onclick="toggleSpin()">⟳ Orbit: On</button>
+            <button class="btn btn-sm" onclick="resetCamera()">Frame (F)</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODE 2 WORKBENCH: INTERACTIVE ECOTOPE.V1 NODE GRAPH + LIVE IR / LUAU -->
+      <div id="ecotope-workbench">
+        <div class="graph-stage" id="eco-graph-canvas">
+          <div class="graph-toolbar">
+            <div style="display:flex; gap:6px; align-items:center;">
+              <span class="badge badge-authority">luminumbra.ecotope_graph.v1</span>
+              <span class="badge badge-admitted" id="eco-ir-hash-badge">IR SHA-256: 7d41e9b0…8c12</span>
+              <span class="badge badge-cosmetic" id="eco-layout-status">Layout Sidecar Synced</span>
+            </div>
+            <div style="display:flex; gap:5px;">
+              <button class="btn btn-sm" onclick="addFollowupFieldNode()">+ Add Falloff Node</button>
+              <button class="btn btn-sm" id="btn-sim-cycle" onclick="toggleCycleTest()">Test Cycle Refusal</button>
+            </div>
+          </div>
+
+          <div class="graph-comment" style="left:22px; top:48px; width:430px; height:172px;">
+            // EcotopeGraphComment (ignored by compileToIr): Canopy &amp; Moonpetal Shade Rule
+          </div>
+
+          <svg id="graph-edges"></svg>
+          <div id="graph-nodes-layer"></div>
+        </div>
+
+        <div class="code-dock">
+          <div class="panel-hdr">
+            <div class="seg-group" id="eco-code-tabs">
+              <button class="seg-btn active" data-codetab="ir" onclick="switchCodeTab('ir')">ecotope.v1 IR (DAG ↔ JSON)</button>
+              <button class="seg-btn" data-codetab="luau" onclick="switchCodeTab('luau')">.luau → IR (One-Way LowerLuau)</button>
+            </div>
+            <span class="badge badge-admitted" id="eco-compile-verdict">ADMITTED · 0 CYCLES</span>
+          </div>
+          <pre class="code-pre mono" id="eco-code-output"></pre>
+        </div>
+      </div>
+
+      <!-- MODE 5 WORKBENCH: 28-NODE RENDERGRAPH PROFILER + LUAU CONSOLE & REPLAY -->
+      <div id="qual-workbench">
+        <div class="rg-strip">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span class="eyebrow">BuildLuminumbraFrameGraph() · 28 Declared Nodes</span>
+              <span class="badge badge-admitted" id="rg-summary-pill">26 LIVE · 2 IDLE · 0 PRUNED</span>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <span style="color:var(--muted); font-size:11px;">FrameGraphFacts:</span>
+              <button class="chip active btn-sm" id="fact-water" onclick="toggleRgFact('water')">water_has_draws</button>
+              <button class="chip btn-sm" id="fact-glass" onclick="toggleRgFact('glass')">glass_has_work</button>
+              <button class="chip active btn-sm" id="fact-froxel" onclick="toggleRgFact('froxel')">froxel_quality &gt; 0</button>
+              <button class="chip active btn-sm" id="fact-weather" onclick="toggleRgFact('weather')">weather_overlay</button>
+            </div>
+          </div>
+          <div class="rg-nodes-scroll" id="rg-nodes-container"></div>
+        </div>
+
+        <div class="console-replay-split">
+          <div style="display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--rule);">
+            <div class="panel-hdr">
+              <span class="panel-hdr-title">Developer &amp; Luau Command Console <span class="mono" style="color:var(--muted); font-size:10.5px;">(4 KiB cap · 2,048 ring)</span></span>
+              <div style="display:flex; gap:4px;">
+                <button class="btn btn-sm" onclick="runConsoleCmd('shader reload all')">shader reload</button>
+                <button class="btn btn-sm" onclick="runConsoleCmd('render lod-crossfade-all true')">lod-crossfade</button>
+              </div>
+            </div>
+            <div class="console-log mono" id="console-log-list"></div>
+            <div class="console-input-row mono">
+              <span style="color:var(--accent);">lum&gt;</span>
+              <input type="text" id="console-input" class="mono" placeholder="Type command (help, widgets, render debug finish, time scale 0.5, shader reload all)…" />
+              <span class="kbd">Enter</span>
+            </div>
+          </div>
+
+          <div style="display:flex; flex-direction:column; padding:8px 10px; gap:8px; background:var(--panel); overflow-y:auto;">
+            <div class="section-hdr">
+              <span class="eyebrow">Deterministic Replay Scrubber</span>
+              <span class="badge badge-admitted" id="replay-parity-badge">BIT-EXACT PARITY</span>
+            </div>
+            <div class="prop-row" style="grid-template-columns: 74px 1fr auto;">
+              <span class="prop-label">Tick (30 Hz)</span>
+              <input type="range" class="lum-slider" id="replay-tick-slider" min="0" max="18000" step="30" value="14820" />
+              <span class="prop-val mono" id="replay-tick-val">14,820</span>
+            </div>
+            <div class="kv-grid mono" id="subhash-table">
+              <span class="k">sub_hashes.regions</span><span class="v" id="sh-regions">0x94a1…c08e ✓</span>
+              <span class="k">sub_hashes.creatures</span><span class="v" id="sh-creatures">0x31f0…77b2 ✓</span>
+              <span class="k">sub_hashes.items</span><span class="v" id="sh-items">0xe82d…19a4 ✓</span>
+              <span class="k">sub_hashes.pages</span><span class="v" id="sh-pages">0x55c9…04d1 ✓</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT DOCK -->
+    <aside class="dock dock-right">
+      <div class="collapsed-rail" onclick="toggleDock('right')" title="Expand Right Dock">
+        <span>◂</span>
+        <span class="rail-label" id="right-rail-title">Inspector</span>
+      </div>
+      <div class="dock-inner">
+        <div class="panel-hdr">
+          <div class="panel-hdr-title serif">
+            <span id="right-dock-title">SHIELD Layer &amp; Landmark Inspector</span>
+          </div>
+          <div style="display:flex; gap:3px; align-items:center;">
+            <span class="badge badge-staged" id="right-dock-badge">STAGED · DRAFT</span>
+            <button class="icon-btn" onclick="toggleDock('right')" title="Collapse Right Dock to Rail">▸</button>
+          </div>
+        </div>
+        <div class="panel-body" id="right-dock-body">
+          <!-- Populated dynamically per active Studio Mode -->
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- ========================================================================
+       4. PERSISTENT BOTTOM DETERMINISM & TELEMETRY STRIP
+       ======================================================================== -->
+  <footer class="bottombar mono">
+    <div class="telem-cluster">
+      <span class="telem-item"><span class="dot"></span> SEED: <strong id="strip-seed">424242</strong></span>
+      <span>·</span>
+      <span class="telem-item">TICK: <strong id="strip-tick">14,820</strong> (30 Hz · <span id="strip-tscale">1.0x</span>)</span>
+      <span>·</span>
+      <span class="telem-item" title="Authoritative simulation digest — never affected by cosmetic previews, wipe, or forced LODs">
+        WORLD_HASH: <strong style="color:var(--accent)" id="strip-world-hash">8f3a91c4…e201</strong>
+      </span>
+      <span>·</span>
+      <span class="telem-item">MOD_SET: <strong id="strip-mod-hash">0x84222325</strong></span>
+    </div>
+
+    <div class="telem-cluster">
+      <span class="badge badge-staged" id="strip-fsv1-badge" title="Computed via pure ComputeFarEditedAffectedSet (upper-bound bricks &amp; tiles)">FSV1: up to 1,840 bricks in 3 tiles</span>
+      <span class="telem-item">CPU p95: <strong id="strip-cpu">~4.18 ms</strong></span>
+      <span>·</span>
+      <span class="telem-item">GPU p95: <strong style="color:var(--status-admitted)" id="strip-gpu">~10.84 / 16.67 ms</strong></span>
+      <span>·</span>
+      <span class="telem-item">AUDIO: <strong id="strip-voices">18/64</strong> (48 kHz · 0 alloc)</span>
+    </div>
+  </footer>
+</div>
+
+<!-- ==========================================================================
+     UNIFIED COMMAND PALETTE MODAL (Ctrl+K)
+     ========================================================================== -->
+<div class="modal-backdrop" id="cmd-modal">
+  <div class="cmd-palette" role="dialog" aria-label="Luminumbra Studio Command Palette">
+    <div class="cmd-search-wrap">
+      <span style="color:var(--accent); font-size:15px;">⌘</span>
+      <input type="text" id="cmd-input" placeholder="Run command, switch mode, inspect kit part, physical material, or debug wipe…" autocomplete="off" />
+      <span class="kbd">Esc</span>
+    </div>
+    <div class="cmd-results" id="cmd-results-list"></div>
+  </div>
+</div>
+
+<!-- ==========================================================================
+     NON-DESTRUCTIVE EDIT LAYER STACK POPOVER
+     ========================================================================== -->
+<div class="floating-drawer" id="layers-drawer">
+  <div class="panel-hdr">
+    <span class="panel-hdr-title serif">Non-Destructive Edit Layer Stack</span>
+    <button class="icon-btn" onclick="toggleDrawer('layers-drawer')">✕</button>
+  </div>
+  <div class="panel-body" id="layers-drawer-body"></div>
+</div>
+
+<!-- ==========================================================================
+     MODULAR PLUGIN & EXTENSION REGISTRY DRAWER
+     ========================================================================== -->
+<div class="floating-drawer" id="modules-drawer" style="right: 110px;">
+  <div class="panel-hdr">
+    <span class="panel-hdr-title serif">Studio Module &amp; Extension Registry</span>
+    <button class="icon-btn" onclick="toggleDrawer('modules-drawer')">✕</button>
+  </div>
+  <div class="panel-body" id="modules-drawer-body"></div>
+</div>
+
+<!-- ==========================================================================
+     BANSO LIVE AGENT RAIL, SEMANTIC LEASES & STREAM DECK MK.2 DRAWER
+     ========================================================================== -->
+<div class="floating-drawer" id="agents-drawer" style="right: 18px; width: 418px; max-height: 80vh;">
+  <div class="panel-hdr">
+    <span class="panel-hdr-title serif">Banso Live Co-Creation <span class="mono" style="font-size:10.5px; color:var(--accent);">lum-studio.v1</span></span>
+    <div style="display:flex; gap:5px; align-items:center;">
+      <span class="badge badge-admitted" id="agent-checkpoint-pill" title="Design target: <5ms tick-boundary pause once COW page tracking lands">CHK #42 (tgt &lt;5ms)</span>
+      <button class="icon-btn" onclick="toggleDrawer('agents-drawer')">✕</button>
+    </div>
+  </div>
+  <div class="panel-body" id="agents-drawer-body"></div>
+</div>
+
+<!-- TOAST NOTICE -->
+<div id="studio-toast">
+  <div style="font-size:10px; text-transform:uppercase; letter-spacing:0.12em; color:var(--highlight);" id="toast-eyebrow">STUDIO TELEMETRY</div>
+  <div style="font-size:12px; color:var(--ink); margin-top:2px;" id="toast-msg">Ready.</div>
+</div>
+
+<script>
+/* ============================================================================
+   LUMINUMBRA STUDIO — SELF-CONTAINED INTERACTIVE ENGINE WORKSTATION PROTOTYPE
+   100% Real Engine Vocabulary · Zero CDN · Live Canvas Viewport + DAG Compiler
+   ============================================================================ */
+
+const STATE = {
+  mode: 'world',           // 'world' | 'ecotope' | 'kit' | 'atmosphere' | 'mods'
+  theme: 'twilight',       // 'twilight' | 'daylight'
+  posture: 'studio',       // 'studio' | 'overlay'
+  density: 'standard',     // 'compact' | 'standard' | 'editorial'
+  packageTarget: 'game',   // 'game' | 'engine'
+  projection: 'persp',
+  wipeMode: 'normals',     // 'off' | 'normals' | 'finish' | 'wireframe' | 'heatmap' | 'aether'
+  wipeSplit: 0.56,
+  forcedLod: '0',          // 'auto' | '0' | '1' | '2' | '3' | '4'
+  tod: 6.25,               // 0..24 hours (06:15 Equinox Dawn default)
+  storm: 0.18,             // 0..1 storm & cloud density
+  aurora: 0.15,            // 0..1 night aurora / aether response
+  froxelDensity: 0.45,
+  crystalIntensity: 4.5,   // luminumbra.emission.v1 [0..8]
+  showAcousticProbes: true,
+  spin: true,
+  yaw: 0.42,
+  seed: 424242,
+  tick: 14820,
+  timeScale: 1.0,
+  worldHashBase: '8f3a91c4…e201',
+
+  // Mode 1: World, Terrain & LandmarkVolumes
+  selectedWorldItem: 'fsv1_v2',
+  ridgeSharpness: 0.68,
+  waterTableM: 24.0,
+  caveCheeseScale: 0.52,
+  landmarks: {
+    protectCone: true,
+    protectRadius: true,
+    frameVista: true,
+    attractTrail: true
+  },
+
+  // Mode 2: Ecotope Graph (EcotopeGraph.h 9 node kinds -> ecotope.v1 IR)
+  selectedNodeId: 'n_density',
+  codeTab: 'ir',
+  cycleErrorActive: false,
+  ecoNodes: [
+    { id: 'n_pool_tree', kind: 'Pool', x: 34, y: 66, pool: 'atlas:oak_canopy', tier: 'sim_data' },
+    { id: 'n_density', kind: 'Density', x: 222, y: 62, density: 1.35, attempts: 4 },
+    { id: 'n_excludes', kind: 'Excludes', x: 222, y: 148, field: 'trail_corridor', radiusM: 6 },
+    { id: 'n_pass', kind: 'PassOrder', x: 416, y: 66, pass: 'Trees', passIdx: 2 },
+    { id: 'n_fwrite', kind: 'FieldWrite', x: 416, y: 150, fields: ['canopy_shade'] },
+    { id: 'n_out', kind: 'RuleOutput', x: 608, y: 104, ecotope: 'highland_glade', index: 0 }
+  ],
+  ecoEdges: [
+    { from: 'n_pool_tree', to: 'n_density' },
+    { from: 'n_density', to: 'n_excludes' },
+    { from: 'n_excludes', to: 'n_pass' },
+    { from: 'n_pass', to: 'n_fwrite' },
+    { from: 'n_fwrite', to: 'n_out' }
+  ],
+  lastValidIrHash: '7d41e9b0a34c8c12',
+
+  // Mode 3: Kit & Material Lookdev
+  selectedPartKey: 'salvage-v1:lantern_beacon',
+  selectedMaterialId: 'copper',
+  plantBand: 'healthy',    // 'grazed' | 'recovering' | 'healthy'
+  wetness: 0.25,           // 0..1 dynamic wetness preview
+  showBoundsPivot: true,
+  stageRig: 'dawn',        // 'studio' | 'dawn' | 'world' | 'night'
+  turntableCaptured: false,
+
+  // Mode 5: Mods & RenderGraph
+  rgFacts: { water: true, glass: false, froxel: true, weather: true },
+  selectedRgStage: 'god_rays',
+  mods: [
+    { id: 'luminumbra.base_world', ver: '0.3.3', tier: 'SimData', hash: 'c7f79e0a…b34', active: true },
+    { id: 'atlas.foliage_canopy', ver: '1.0.0', tier: 'SimData', hash: '4c453d31…9a6', active: true },
+    { id: 'atlas.storm_acoustics', ver: '1.1.2', tier: 'ClientCosmetic', hash: '91ab04e2…11f', active: true },
+    { id: 'mod.highland_ecotopes', ver: '0.4.0', tier: 'SimScript', hash: '62d9f81c…70a', active: true },
+    { id: 'sdk.aether_inspector', ver: '0.3.3', tier: 'ClientNative', hash: 'a82e104b…55c', active: true }
+  ],
+
+  // Non-Destructive Edit Layers
+  editLayers: [
+    { id: 'l_base', name: 'Base Preset: Mountains (Schema 9)', domain: 'AUTHORITY', active: true, locked: true, affectsHash: false },
+    { id: 'l_preset', name: 'exports/preset-changes.json (3 params)', domain: 'STAGED', active: true, locked: false, affectsHash: true },
+    { id: 'l_eco', name: 'highland_glade.ecotope_graph.json', domain: 'STAGED', active: true, locked: false, affectsHash: true },
+    { id: 'l_landmark', name: 'LandmarkVolumes Vista Cone (XZ)', domain: 'COSMETIC', active: true, locked: false, affectsHash: false }
+  ],
+
+  // Modular Third-Party / Game Extensions
+  extensions: [
+    { id: 'ext_aether', name: 'game.aether_field_monitor', owner: 'luminumbra-game', kind: 'Wipe Channel + Inspector', tier: 'ClientNative', enabled: true },
+    { id: 'ext_brain', name: 'game.creature_brain_inspector', owner: 'luminumbra-game', kind: 'Viewport Halo + Panel', tier: 'SimData', enabled: true },
+    { id: 'ext_battery', name: 'sdk.heat_battery_probe', owner: 'InstalledSdkSession', kind: 'Schema Property Drawer', tier: 'SimNative', enabled: false }
+  ],
+
+  // Banso Live Editing & Agentic Play-and-Build State (outbound lum-studio.v1 -> :9617)
+  liveRev: 43,
+  checkpointId: 42,
+  workerState: 'connected',   // 'connected' | 'restarting' | 'offline'
+  bridgeOnline: true,
+  localVlmAvailable: true,
+  liveOpState: 'staged',      // 'staged' | 'applying' | 'kept_previous' | 'tainted_fork' | 'lease_held'
+  physForkUnlocked: false,
+  showTerrainLayers: true,
+  spatialPinTool: false,
+  spatialPin: { active: true, xFrac: 0.50, yFrac: 0.64, id: 'PIN-04', coords: 'XZ (+46.2, -18.4m)' },
+  agentGhostActive: true,
+  agentPatchCommitted: false,
+  agentsPaused: false,
+  activeAgentIdx: 0,
+  critiqueTier: 2,
+  bansoAgents: [
+    { name: 'Banso · Opus 5.6', lease: 'shader:froxel_inject + chunk:(-1,+1)', state: 'studio.patch.stage (rev #43)', delta: 'sim tgt: GPU -0.24ms · Night 1.94x ✓' },
+    { name: 'Banso · Carbon', lease: 'ecotope:highland_glade + ui:hud.rml', state: 'LEASE HELD · ecotope:highland_glade', delta: 'world_hash: UNCHANGED' },
+    { name: 'Blender 5.2.5 Lane', lease: 'asset:salvage-v1/lantern_beacon', state: 'bg compile -> swap tgt <6ms', delta: 'LOD0-4 <= 1.86 px ✓' }
+  ],
+
+  consoleLogs: [
+    { lvl: 'INFO', msg: '[Studio] Worker connected over studio_ipc.v1 · 14 physical_materials.v1 entries verified.' },
+    { lvl: 'INFO', msg: '[KitResidency] Admitted 6/16 kits (≈612.8 MiB / 1024.0 MiB RGBA8 est.). Refused 1: quarry-heavy-v2 (>512 MiB cap).' },
+    { lvl: 'INFO', msg: '[CaveCollision] World::BuildTerrainLayers: 6/8 slabs, 9,412/16,384 facets active (3 SDF density mismatches flagged).' },
+    { lvl: 'OK',   msg: '[RenderGraph] Validated 28 declared nodes, 0 violations. debug_view: IDLE when off (root, never pruned).' }
+  ]
+};
+
+/* Authentic Engine Catalogs */
+const KIT_PARTS = {
+  'salvage-v1:lantern_beacon': {
+    kit: 'salvage-v1', part: 'lantern_beacon', kind: 'Prop v2 (5 LODs)', mat: 'copper',
+    pin: '8e41c209…f31', glbMiB: 18.4, texMiB: 42.0,
+    lods: [
+      { tris: 11840, dev: '0.000 m', ppm: 0, px: 0.00, src: 'authored LOD0' },
+      { tris: 5420,  dev: '0.004 m', ppm: 310, px: 0.42, src: 'gen_v3' },
+      { tris: 2380,  dev: '0.011 m', ppm: 840, px: 0.94, src: 'gen_v3' },
+      { tris: 980,   dev: '0.024 m', ppm: 1920, px: 1.48, src: 'gen_v3' },
+      { tris: 412,   dev: '0.048 m', ppm: 3800, px: 1.86, src: 'gen_v3 (<=600 gate ✓)' }
+    ]
+  },
+  'atlas-fixture-v1:oak_canopy': {
+    kit: 'atlas-fixture-v1', part: 'oak_canopy', kind: 'canopy.v1 + OctaImpostor', mat: 'fibre',
+    pin: 'c7f79e0a…b34', glbMiB: 34.2, texMiB: 96.0,
+    lods: [
+      { tris: 11920, dev: '0.000 m', ppm: 0, px: 0.00, src: 'authored <=12k ✓' },
+      { tris: 5840,  dev: '0.018 m', ppm: 620, px: 0.59, src: 'authored <=6k ✓' },
+      { tris: 1940,  dev: '0.049 m', ppm: 1580, px: 0.95, src: 'authored <=2k ✓' },
+      { tris: 2,     dev: '0.082 m', ppm: 2900, px: 0.96, src: 'OctaImpostor IoU 0.94 ✓' },
+      { tris: 2,     dev: '0.082 m', ppm: 2900, px: 0.61, src: 'OctaImpostor Far Ring' }
+    ]
+  },
+  'salvage-v1:fired_amphora': {
+    kit: 'salvage-v1', part: 'fired_amphora', kind: 'Prop v2 + matlib.draws.v2', mat: 'fired_clay',
+    pin: '5b209a14…d08', glbMiB: 9.6, texMiB: 28.5,
+    lods: [
+      { tris: 6420, dev: '0.000 m', ppm: 0, px: 0.00, src: 'authored LOD0' },
+      { tris: 3100, dev: '0.003 m', ppm: 280, px: 0.36, src: 'gen_v3' },
+      { tris: 1420, dev: '0.009 m', ppm: 790, px: 0.81, src: 'gen_v3' },
+      { tris: 640,  dev: '0.019 m', ppm: 1640, px: 1.29, src: 'gen_v3' },
+      { tris: 284,  dev: '0.037 m', ppm: 3120, px: 1.72, src: 'gen_v3 (<=600 gate ✓)' }
+    ]
+  },
+  'lumin-v2:crystal_resonator': {
+    kit: 'lumin-v2', part: 'crystal_resonator', kind: 'Prop v2 + emission.v1 (glass OIT)', mat: 'glass',
+    pin: 'f19a773c…4e2', glbMiB: 14.8, texMiB: 36.0,
+    lods: [
+      { tris: 8960, dev: '0.000 m', ppm: 0, px: 0.00, src: 'authored OIT + mask' },
+      { tris: 4320, dev: '0.005 m', ppm: 410, px: 0.48, src: 'gen_v3 (<10% flux jump)' },
+      { tris: 1980, dev: '0.014 m', ppm: 980, px: 0.99, src: 'gen_v3' },
+      { tris: 820,  dev: '0.029 m', ppm: 2100, px: 1.54, src: 'gen_v3' },
+      { tris: 390,  dev: '0.052 m', ppm: 3950, px: 1.91, src: 'gen_v3 (<=600 gate ✓)' }
+    ]
+  }
+};
+
+/* Real physical_materials.json data from repository */
+const PHYS_MATERIALS = {
+  copper: {
+    cls: 'metal', finish: 'conductor_brushed', density: 8960, friction: 0.40, rest: 0.25,
+    breakJ: 15000, flammable: false, darken: 0.00, roughDelta: -0.30,
+    albedoBand: [0.35, 0.75], sampleY: 0.62, color: '#d88a5e',
+    abs: [0.02, 0.02, 0.02], scat: [0.05, 0.05, 0.05], trans: [0.20, 0.025, 0.01],
+    events: 'footstep_metal / impact_metal / scrape_metal'
+  },
+  fired_clay: {
+    cls: 'ceramic', finish: 'matte_porous', density: 1900, friction: 0.60, rest: 0.20,
+    breakJ: 20, flammable: false, darken: 0.25, roughDelta: -0.20,
+    albedoBand: [0.10, 0.40], sampleY: 0.26, color: '#b96949',
+    abs: [0.02, 0.03, 0.04], scat: [0.08, 0.08, 0.08], trans: [0.06, 0.044, 0.011],
+    events: 'footstep_ceramic / impact_ceramic / scrape_ceramic'
+  },
+  glass: {
+    cls: 'glass', finish: 'transmissive_oit', density: 2500, friction: 0.30, rest: 0.40,
+    breakJ: 15, flammable: false, darken: 0.00, roughDelta: -0.20,
+    albedoBand: [0.00, 0.30], sampleY: 0.14, color: '#7ce8df',
+    abs: [0.06, 0.03, 0.02], scat: [0.02, 0.02, 0.02], trans: [0.06, 0.044, 0.011],
+    events: 'footstep_glass / impact_glass / scrape_glass'
+  },
+  rusted_steel: {
+    cls: 'metal', finish: 'oxidized_metal', density: 6500, friction: 0.60, rest: 0.30,
+    breakJ: 4000, flammable: false, darken: 0.10, roughDelta: -0.10,
+    albedoBand: [0.04, 0.25], sampleY: 0.15, color: '#7a4b3a',
+    abs: [0.04, 0.04, 0.05], scat: [0.15, 0.20, 0.25], trans: [0.20, 0.025, 0.01],
+    events: 'footstep_metal / impact_metal / scrape_metal'
+  },
+  fibre: {
+    cls: 'soft_organic', finish: 'foliage_subsurface', density: 400, friction: 0.70, rest: 0.05,
+    breakJ: 5000, flammable: true, darken: 0.30, roughDelta: -0.05,
+    albedoBand: [0.20, 0.55], sampleY: 0.34, color: '#5ca36c',
+    abs: [0.20, 0.50, 0.65], scat: [0.25, 0.30, 0.35], trans: [0.30, 0.20, 0.12],
+    events: 'footstep_soft_organic / rustle_canopy'
+  },
+  soil: {
+    cls: 'earth', finish: 'terrain_matte', density: 1500, friction: 0.80, rest: 0.05,
+    breakJ: 20, flammable: false, darken: 0.45, roughDelta: -0.15,
+    albedoBand: [0.08, 0.28], sampleY: 0.17, color: '#6b5844',
+    abs: [0.15, 0.40, 0.55], scat: [0.30, 0.40, 0.50], trans: [0.031, 0.012, 0.008],
+    events: 'footstep_soil / impact_earth / dig_soil'
+  }
+};
+
+/* Real 28 Declared RenderGraph Nodes from BuildLuminumbraFrameGraph() in RenderGraph.h */
+const RENDER_GRAPH_STAGES = [
+  { id: 'shadow', ms: 1.12, writes: 'shadow.depth_array, tint_array' },
+  { id: 'gbuffer', ms: 2.34, writes: 'gbuffer.pos/norm/alb/orm/depth' },
+  { id: 'plant_procgen', ms: 0.14, cond: true, writes: 'gbuffer.*' },
+  { id: 'ground_decals', ms: 0.08, cond: true, writes: 'gbuffer.albedo' },
+  { id: 'ssao', ms: 0.62, writes: 'ssao.raw' },
+  { id: 'ssao_blur', ms: 0.28, writes: 'ssao.blur' },
+  { id: 'lighting', ms: 1.48, writes: 'lighting.color, depth' },
+  { id: 'depth_blit_to_lighting', ms: 0.09, writes: 'lighting.depth' },
+  { id: 'skybox', ms: 0.44, writes: 'lighting.color' },
+  { id: 'opaque_snapshot', ms: 0.11, writes: 'lighting.opaque_color', snap: 'water' },
+  { id: 'water', ms: 0.54, cond: true, fact: 'water', writes: 'lighting.color' },
+  { id: 'waterfall', ms: 0.18, cond: true, fact: 'water', writes: 'lighting.color' },
+  { id: 'glass_oit_accum', ms: 0.31, cond: true, fact: 'glass', writes: 'oit.accum, reveal' },
+  { id: 'glass_oit_resolve', ms: 0.14, cond: true, fact: 'glass', writes: 'lighting.color' },
+  { id: 'god_rays_opaque_snapshot', ms: 0.11, cond: true, writes: 'lighting.opaque_color' },
+  { id: 'god_rays', ms: 0.49, latest: 'lighting.opaque_color', writes: 'lighting.color' },
+  { id: 'foliage', ms: 0.56, cond: true, writes: 'lighting.color, depth' },
+  { id: 'weather_opaque_snapshot', ms: 0.10, cond: true, snap: 'weather', writes: 'lighting.opaque_color' },
+  { id: 'weather_overlay', ms: 0.33, fact: 'weather', writes: 'lighting.color' },
+  { id: 'froxel_inject', ms: 0.42, cond: true, fact: 'froxel', writes: 'froxel.scatter' },
+  { id: 'froxel_integrate', ms: 0.29, cond: true, fact: 'froxel', writes: 'froxel.integrated' },
+  { id: 'aerial', ms: 0.24, cond: true, writes: 'lighting.color' },
+  { id: 'taau_resolve', ms: 0.52, cond: true, writes: 'lighting.color' },
+  { id: 'luminance_meter', ms: 0.06, root: true, writes: 'exposure.meter' },
+  { id: 'particles', ms: 0.38, cond: true, writes: 'lighting.color' },
+  { id: 'lightning_overlay', ms: 0.05, cond: true, fact: 'weather', writes: 'lighting.color' },
+  { id: 'final_blit', ms: 0.09, root: true, writes: 'swapchain.color' },
+  { id: 'debug_view', ms: 0.12, root: true, debugOnly: true, writes: 'swapchain.color (scissored wipe)' }
+];
+
+/* ============================================================================
+   TOAST & UI HELPERS
+   ============================================================================ */
+let toastTimer = null;
+function showToast(eyebrow, msg) {
+  const el = document.getElementById('studio-toast');
+  document.getElementById('toast-eyebrow').textContent = eyebrow;
+  document.getElementById('toast-msg').textContent = msg;
+  el.classList.add('visible');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('visible'), 3400);
+}
+
+function toggleDock(side) {
+  const ws = document.getElementById('workspace-grid');
+  ws.classList.toggle(side + '-collapsed');
+  resizeCanvas();
+}
+
+function toggleDrawer(id) {
+  const el = document.getElementById(id);
+  const wasOpen = el.classList.contains('open');
+  document.querySelectorAll('.floating-drawer').forEach(d => d.classList.remove('open'));
+  if (!wasOpen) {
+    el.classList.add('open');
+    if (id === 'layers-drawer') renderLayersDrawer();
+    if (id === 'modules-drawer') renderModulesDrawer();
+    if (id === 'agents-drawer') renderAgentsDrawer();
+  }
+}
+
+/* ============================================================================
+   LIVE HOT-RELOAD, SPATIAL PINNING & BANSO AGENTIC PLAY-AND-BUILD
+   ============================================================================ */
+function triggerHotReload(pillEl, domain, latency) {
+  if (!STATE.bridgeOnline) {
+    showToast('BRIDGE OFFLINE', 'Outbound client -> :9617 is offline. Pushed patch refused; file watcher fallback active.');
+    return;
+  }
+  setLiveOpState('applying');
+  pillEl.classList.add('flashing');
+  setTimeout(() => {
+    pillEl.classList.remove('flashing');
+    STATE.liveRev++;
+    document.getElementById('live-rev-num').textContent = STATE.liveRev;
+    setLiveOpState(domain.includes('script:') || domain.includes('plugin:') ? 'tainted_fork' : 'staged');
+    STATE.consoleLogs.push({ lvl: 'OK', msg: `[studio.reload.ack] status=applied domain=${domain} live_rev=#${STATE.liveRev} (${latency}, simulated preview).` });
+    if (STATE.mode === 'mods') renderConsoleLogs();
+  }, 320);
+  showToast('HOT-RELOAD TRANSACTION', `stage -> validate -> prepare -> barrier (${domain}, ${latency}).`);
+}
+
+function cycleWorkerState() {
+  const order = ['connected', 'restarting', 'offline'];
+  STATE.workerState = order[(order.indexOf(STATE.workerState) + 1) % order.length];
+  const el = document.getElementById('vp-worker-badge');
+  if (STATE.workerState === 'connected') {
+    el.className = 'badge badge-admitted';
+    el.textContent = '● WORKER: CONNECTED';
+  } else if (STATE.workerState === 'restarting') {
+    el.className = 'badge badge-staged';
+    el.textContent = '⟳ WORKER RESTARTING (STALE REV HELD)';
+  } else {
+    el.className = 'badge badge-refused';
+    el.textContent = '○ WORKER OFFLINE (STATIC VIEWPORT ONLY)';
+  }
+  if (document.getElementById('agents-drawer').classList.contains('open')) renderAgentsDrawer();
+}
+
+function cycleBridgeState() {
+  STATE.bridgeOnline = !STATE.bridgeOnline;
+  const pill = document.getElementById('banso-bridge-pill');
+  if (STATE.bridgeOnline) {
+    pill.className = 'badge badge-admitted';
+    pill.innerHTML = `lum-studio.v1 → :9617 · rev #<span id="live-rev-num">${STATE.liveRev}</span>`;
+  } else {
+    pill.className = 'badge badge-refused';
+    pill.innerHTML = `○ BRIDGE OFFLINE (:9617 closed) · rev #<span id="live-rev-num">${STATE.liveRev}</span>`;
+  }
+  if (document.getElementById('agents-drawer').classList.contains('open')) renderAgentsDrawer();
+}
+
+function setLiveOpState(st) {
+  STATE.liveOpState = st;
+  const pill = document.getElementById('vp-op-state-pill');
+  const fsv  = document.getElementById('strip-fsv1-badge');
+  if (st === 'applying') {
+    pill.className = 'badge badge-staged';
+    pill.textContent = '⟳ APPLYING · BARRIER WAIT';
+  } else if (st === 'kept_previous') {
+    pill.className = 'badge badge-refused';
+    pill.textContent = '↺ KEPT PREVIOUS · REV #' + STATE.liveRev;
+  } else if (st === 'tainted_fork') {
+    pill.className = 'badge badge-refused';
+    pill.textContent = '⊘ TAINTED FORK · SAVE/NET/QUAL LOCKED';
+    fsv.className = 'badge badge-refused';
+    fsv.textContent = '⊘ TAINTED FORK · SAVE DISABLED';
+  } else if (st === 'lease_held') {
+    pill.className = 'badge badge-authority';
+    pill.textContent = '🔒 LEASE HELD BY CARBON (ecotope:highland_glade)';
+  } else {
+    pill.className = 'badge badge-staged';
+    pill.textContent = 'SIMULATED PREVIEW · REV #' + STATE.liveRev;
+  }
+  if (document.getElementById('agents-drawer').classList.contains('open')) renderAgentsDrawer();
+}
+
+function toggleSpatialPinTool() {
+  STATE.spatialPinTool = !STATE.spatialPinTool;
+  const btn = document.getElementById('btn-spatial-pin');
+  btn.classList.toggle('primary', STATE.spatialPinTool);
+  canvas.style.cursor = STATE.spatialPinTool ? 'crosshair' : 'grab';
+  if (STATE.spatialPinTool) {
+    showToast('SPATIAL PINNING ARMED (P)', 'Click anywhere in the 3D world to emit studio.pin.created + CAS frame capture to Banso.');
+  }
+}
+
+function closeSpatialPinCard() {
+  document.getElementById('spatial-pin-card').classList.remove('open');
+}
+
+function dispatchSpatialPin() {
+  const prompt = document.getElementById('pin-prompt-input').value;
+  const agent = document.getElementById('pin-agent-target').value;
+  closeSpatialPinCard();
+  STATE.liveRev++;
+  STATE.agentGhostActive = true;
+  STATE.agentPatchCommitted = false;
+  document.getElementById('live-rev-num').textContent = STATE.liveRev;
+  STATE.bansoAgents[0].state = `studio.patch.stage (rev #${STATE.liveRev})`;
+  STATE.consoleLogs.push({ lvl: 'OK', msg: `[lum-studio.v1 :9617] studio.pin.created (${STATE.spatialPin.id}) -> ${agent}: "${prompt}"` });
+  if (STATE.mode === 'mods') renderConsoleLogs();
+  if (document.getElementById('agents-drawer').classList.contains('open')) renderAgentsDrawer();
+  showToast('STUDIO.PATCH.STAGE READY', `${agent} passed T0 (42ms) & T1 (5070 Ti VLM 450ms) -> Ghost overlay staged at ${STATE.spatialPin.id}!`);
+}
+
+function toggleAgentGhost() {
+  STATE.agentGhostActive = !STATE.agentGhostActive;
+  if (document.getElementById('agents-drawer').classList.contains('open')) renderAgentsDrawer();
+  showToast('STUDIO.PATCH.STAGE GHOST', STATE.agentGhostActive
+    ? 'Ghost shadow overlay visible in 3D viewport (world_hash isolated).'
+    : 'Ghost shadow overlay hidden.');
+}
+
+function toggleAgentAbWipe() {
+  setWipeMode(STATE.wipeMode === 'agent_ab' ? 'off' : 'agent_ab');
+  if (document.getElementById('agents-drawer').classList.contains('open')) renderAgentsDrawer();
+  showToast('BANSO GHOST A/B WIPE', STATE.wipeMode === 'agent_ab'
+    ? `Comparing Checkpoint #${STATE.checkpointId} (Left) vs Agent live_rev #${STATE.liveRev} (Right).`
+    : 'Exited Agent A/B Wipe.');
+}
+
+function acceptLivePatch() {
+  STATE.agentPatchCommitted = true;
+  STATE.agentGhostActive = false;
+  STATE.checkpointId++;
+  document.getElementById('agent-checkpoint-pill').textContent = 'CHK #' + STATE.checkpointId + ' (tgt <5ms)';
+  if (!STATE.editLayers.some(l => l.id === 'l_banso')) {
+    STATE.editLayers.push({
+      id: 'l_banso',
+      name: `banso live_rev #${STATE.liveRev} (Crystal Shrine + Shafts)`,
+      domain: 'STAGED',
+      active: true,
+      locked: false,
+      affectsHash: false
+    });
+  }
+  const stagedCount = STATE.editLayers.filter(l => l.active && l.domain === 'STAGED').length;
+  document.getElementById('layer-diff-label').textContent = `Layers: +${stagedCount} Staged`;
+  if (document.getElementById('agents-drawer').classList.contains('open')) renderAgentsDrawer();
+  showToast('STUDIO.PATCH.COMMIT', `Operator accepted live_rev #${STATE.liveRev} (models never auto-accept). Checkpoint #${STATE.checkpointId} recorded.`);
+}
+
+function rollbackLivePatch() {
+  STATE.agentGhostActive = false;
+  STATE.agentPatchCommitted = false;
+  STATE.liveRev++; // Monotonic live_rev: rollback 43->42 creates rev 44 with 42's content!
+  document.getElementById('live-rev-num').textContent = STATE.liveRev;
+  if (STATE.wipeMode === 'agent_ab') setWipeMode('normals');
+  setLiveOpState('staged');
+  if (document.getElementById('agents-drawer').classList.contains('open')) renderAgentsDrawer();
+  showToast('STUDIO.PATCH.ROLLBACK', `Published monotonic live_rev #${STATE.liveRev} restoring Checkpoint #${STATE.checkpointId} (simulated target).`);
+}
+
+function run3TierCritique() {
+  STATE.critiqueTier = 2;
+  if (document.getElementById('agents-drawer').classList.contains('open')) renderAgentsDrawer();
+  showToast('3-TIER CRITIQUE (TARGETS)', STATE.localVlmAvailable
+    ? 'T0 Engine (tgt ~50ms ✓) -> T1 Local 5070 Ti VLM (tgt ~500ms ✓) -> T2 Advisory (consent granted)'
+    : 'T0 Engine (tgt ~50ms ✓) -> T1 SKIPPED (No Local Model / VRAM reserved) -> Awaiting Operator');
+}
+
+function promoteLiveToPr() {
+  showToast('VQ PROMOTION LANE', `Replaying accepted patch range onto clean worktree for rebuild & digest check (TaskGraph v3).`);
+}
+
+function renderAgentsDrawer() {
+  const body = document.getElementById('agents-drawer-body');
+  if (!body) return;
+  body.innerHTML = `
+    <div class="section-card">
+      <div class="section-hdr">
+        <span class="eyebrow">Operational &amp; Failure States (Click to Preview)</span>
+        <span class="mono" style="font-size:9.5px; color:var(--muted);">Section 1.8</span>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:4px;">
+        <button class="btn btn-sm ${STATE.liveOpState==='applying'?'posture-active':''}" onclick="setLiveOpState('applying')">⟳ Applying</button>
+        <button class="btn btn-sm ${STATE.liveOpState==='kept_previous'?'posture-active':''}" onclick="setLiveOpState('kept_previous')">↺ Kept Previous</button>
+        <button class="btn btn-sm ${STATE.liveOpState==='tainted_fork'?'posture-active':''}" onclick="setLiveOpState('tainted_fork')">⊘ Tainted Fork</button>
+        <button class="btn btn-sm ${STATE.liveOpState==='lease_held'?'posture-active':''}" onclick="setLiveOpState('lease_held')">🔒 Lease Held</button>
+        <button class="btn btn-sm ${STATE.workerState!=='connected'?'posture-active':''}" onclick="cycleWorkerState()">Worker: ${STATE.workerState}</button>
+        <button class="btn btn-sm ${!STATE.bridgeOnline?'posture-active':''}" onclick="cycleBridgeState()">${STATE.bridgeOnline?'Bridge: Online':'○ Bridge Offline'}</button>
+        <button class="btn btn-sm ${!STATE.localVlmAvailable?'posture-active':''}" onclick="STATE.localVlmAvailable=!STATE.localVlmAvailable; renderAgentsDrawer();">${STATE.localVlmAvailable?'T1 VLM: Ready':'— No Local Model'}</button>
+      </div>
+    </div>
+
+    <div class="section-card">
+      <div class="section-hdr">
+        <span class="eyebrow">Outbound Client → :9617 Leases</span>
+        <span class="badge ${!STATE.bridgeOnline ? 'badge-refused' : STATE.agentsPaused ? 'badge-staged' : 'badge-admitted'}">${!STATE.bridgeOnline ? 'BRIDGE OFFLINE' : STATE.agentsPaused ? 'PAUSED' : '3 ACTIVE'}</span>
+      </div>
+      <div class="tree-list">
+        ${STATE.bansoAgents.map((a, i) => `
+          <div class="tree-item ${STATE.activeAgentIdx === i ? 'selected' : ''}" onclick="STATE.activeAgentIdx=${i}; renderAgentsDrawer();">
+            <div>
+              <div style="color:var(--ink); font-size:11.5px; font-weight:600;">${a.name}</div>
+              <div class="mono" style="color:var(--accent); font-size:10px;">lease: ${a.lease}</div>
+              <div class="mono" style="color:var(--muted-dim); font-size:9.5px;">${a.state} · ${a.delta}</div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+
+    <div class="section-card" style="border-color:var(--accent-border);">
+      <div class="section-hdr">
+        <span class="eyebrow">Streaming Patch · live_rev #${STATE.liveRev}</span>
+        <span class="badge ${STATE.agentPatchCommitted ? 'badge-admitted' : 'badge-staged'}">${STATE.agentPatchCommitted ? 'COMMITTED' : 'SHADOW OVERLAY'}</span>
+      </div>
+      <div class="mono" style="font-size:10px; color:var(--muted);">
+        Critique Targets: <span style="color:var(--status-admitted)">T0 ~50ms ✓</span> ·
+        <span style="color:${STATE.localVlmAvailable?'var(--status-admitted)':'var(--status-staged)'}">${STATE.localVlmAvailable ? 'T1 5070Ti ~500ms ✓' : '— NO LOCAL MODEL (waiting)'}</span> ·
+        <span style="color:var(--highlight)">T2 Consent Req.</span>
+      </div>
+      <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:5px; margin-top:3px;">
+        <button class="btn btn-sm ${STATE.agentGhostActive ? 'posture-active' : ''}" onclick="toggleAgentGhost()">Ghost</button>
+        <button class="btn btn-sm ${STATE.wipeMode === 'agent_ab' ? 'posture-active' : ''}" onclick="toggleAgentAbWipe()">Ghost A/B</button>
+        <button class="btn btn-sm primary" onclick="acceptLivePatch()">Accept</button>
+      </div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:5px;">
+        <button class="btn btn-sm" onclick="rollbackLivePatch()">↶ Rollback (→rev #${STATE.liveRev+1})</button>
+        <button class="btn btn-sm" style="border-color:var(--highlight); color:var(--highlight);" onclick="promoteLiveToPr()">Promote → PR (Hold)</button>
+      </div>
+    </div>
+
+    <div class="section-card">
+      <div class="section-hdr">
+        <span class="eyebrow">Stream Deck MK.2 · "Studio Live" Page</span>
+        <span class="mono" style="font-size:9.5px; color:var(--muted);">USB HID Connected</span>
+      </div>
+      <div class="sd-grid">
+        <button class="sd-key ${STATE.spatialPinTool ? 'sd-active' : ''}" onclick="toggleSpatialPinTool()"><span>📍</span><span>PIN TARGET</span></button>
+        <button class="sd-key ${STATE.wipeMode === 'agent_ab' ? 'sd-active' : ''}" onclick="toggleAgentAbWipe()"><span>⇔</span><span>GHOST A/B</span></button>
+        <button class="sd-key" onclick="acceptLivePatch()"><span>✓</span><span>ACCEPT</span></button>
+        <button class="sd-key" onclick="rollbackLivePatch()"><span>↶</span><span>ROLLBACK</span></button>
+        <button class="sd-key" onclick="run3TierCritique()"><span>👁</span><span>CRITIQUE</span></button>
+        <button class="sd-key ${STATE.agentsPaused ? 'sd-active' : ''}" onclick="STATE.agentsPaused=!STATE.agentsPaused; renderAgentsDrawer(); showToast('BANSO SWARM', STATE.agentsPaused?'Paused live agent mutations.':'Resumed live agent stream.');"><span>⏸</span><span>PAUSE AGT</span></button>
+        <button class="sd-key" onclick="promoteLiveToPr()"><span>⬆</span><span>PROMOTE→PR</span></button>
+        <button class="sd-key" onclick="STATE.activeAgentIdx=(STATE.activeAgentIdx+1)%STATE.bansoAgents.length; renderAgentsDrawer();"><span>↻</span><span>CYCLE AGT</span></button>
+      </div>
+    </div>
+  `;
+}
+
+/* ============================================================================
+   MODE SWITCHING & CONTEXTUAL DOCK RENDERING
+   ============================================================================ */
+function setMode(mode) {
+  STATE.mode = mode;
+  document.querySelectorAll('.mode-tab').forEach(b => {
+    b.classList.toggle('active', b.dataset.mode === mode);
+  });
+
+  document.getElementById('ecotope-workbench').classList.toggle('active', mode === 'ecotope');
+  document.getElementById('qual-workbench').classList.toggle('active', mode === 'mods');
+
+  renderDocks();
+  if (mode === 'ecotope') {
+    renderEcotopeGraph();
+    compileEcotopePreview(false);
+  }
+  if (mode === 'mods') {
+    renderRenderGraphStrip();
+    renderConsoleLogs();
+  }
+  updateTopTelemetry();
+  setTimeout(resizeCanvas, 20);
+}
+
+function renderDocks() {
+  const lTitle = document.getElementById('left-dock-title');
+  const lBadge = document.getElementById('left-dock-badge');
+  const lBody  = document.getElementById('left-dock-body');
+  const rTitle = document.getElementById('right-dock-title');
+  const rBadge = document.getElementById('right-dock-badge');
+  const rBody  = document.getElementById('right-dock-body');
+
+  if (STATE.mode === 'world') {
+    lTitle.textContent = 'World, Regions & Far Ladder';
+    lBadge.textContent = 'SHIELD · FSV1';
+    lBadge.className = 'badge badge-cosmetic';
+    lBody.innerHTML = `
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">16 km Far Overlay (FSV1)</span>
+          <span class="badge badge-staged">3 BAKE DUE</span>
+        </div>
+        <div class="tree-list mono">
+          ${[
+            { id: 'near_sdf', name: 'Near SDF Ring (128m × 64m)', meta: '36 chunks · rev 4', st: 'ADMITTED' },
+            { id: 'fsv1_v1',  name: 'far/v1.-1.2.lmr', meta: '14,208 bricks · 4.1 MiB', st: 'DUE' },
+            { id: 'fsv1_v2',  name: 'far/v2.-1.1.lmr', meta: '8,914 Present · 1,102 Air', st: 'DUE' },
+            { id: 'fsv1_v3',  name: 'far/v3.0.0.lmr',  meta: '3,410 bricks · CRC32 ✓', st: 'CLEAN' },
+            { id: 'fsv1_v5',  name: 'far/v5.0.0.lmr',  meta: '16 km horizon · 612 KiB', st: 'CLEAN' },
+            { id: 'fsv1_bad', name: 'far/v2.9.-4.lmr (fixture)', meta: 'Refused: SnapshotMismatch', st: 'REFUSED' }
+          ].map(it => `
+            <div class="tree-item ${STATE.selectedWorldItem === it.id ? 'selected' : ''} ${it.st === 'REFUSED' ? 'refused' : ''}"
+                 onclick="selectWorldItem('${it.id}')">
+              <div>
+                <div style="color:var(--ink); font-size:11.5px;">${it.name}</div>
+                <div style="color:var(--muted-dim); font-size:10px;">${it.meta}</div>
+              </div>
+              <span class="badge ${it.st === 'REFUSED' ? 'badge-refused' : it.st === 'DUE' ? 'badge-staged' : 'badge-admitted'}">${it.st}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Region Ledger (world.regions)</span>
+          <span class="mono" style="color:var(--muted); font-size:10px;">Page 1/4</span>
+        </div>
+        <div class="kv-grid mono" style="font-size:10.5px;">
+          <span class="k">R(-2, +1) [DUE]</span><span class="v" style="color:var(--accent)">plant t:14818 · debt 0</span>
+          <span class="k">R(-1, +1) [DUE]</span><span class="v" style="color:var(--accent)">water cur:14 · debt 2</span>
+          <span class="k">R( 0,  0)</span><span class="v">spawn 5×5 dry · 0.41m ✓</span>
+          <span class="k">Waterfall Survey</span><span class="v" style="color:var(--highlight)">99 sites · max 10.77m</span>
+        </div>
+      </div>
+
+      ${STATE.extensions[1].enabled ? `
+      <div class="section-card" style="border-color:var(--accent-border);">
+        <div class="section-hdr">
+          <span class="eyebrow">EXT · game.creature_brain</span>
+          <span class="badge badge-authority">PLUGIN</span>
+        </div>
+        <div class="kv-grid mono" style="font-size:10.5px;">
+          <span class="k">Spawn 12m Exclusion</span><span class="v" style="color:var(--status-admitted)">0 creatures ✓</span>
+          <span class="k">Predator 64m Safe Ring</span><span class="v" style="color:var(--status-admitted)">Clear ✓</span>
+          <span class="k">Active (96m radius)</span><span class="v">14 / 24 cap</span>
+        </div>
+      </div>` : ''}
+    `;
+
+    rTitle.textContent = 'SHIELD Layer & Landmark Inspector';
+    rBadge.textContent = 'STAGED · DRAFT';
+    rBadge.className = 'badge badge-staged';
+    rBody.innerHTML = `
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">TerrainPresetLoader (Schema 9)</span>
+          <span class="badge badge-staged">preset-changes.json</span>
+        </div>
+        <div class="prop-row" style="border-left:2px solid var(--status-authority); padding-left:5px;">
+          <span class="prop-label" title="◆ Simulation-affecting field (mutates world_hash on commit)"><span style="color:var(--status-authority)">◆</span> ridge_sharpness</span>
+          <input type="range" class="lum-slider" min="0.2" max="1.2" step="0.02" value="${STATE.ridgeSharpness}"
+                 oninput="STATE.ridgeSharpness=parseFloat(this.value); this.nextElementSibling.textContent=STATE.ridgeSharpness.toFixed(2);" />
+          <span class="prop-val mono">${STATE.ridgeSharpness.toFixed(2)}</span>
+        </div>
+        <div class="prop-row" style="border-left:2px solid var(--status-authority); padding-left:5px;">
+          <span class="prop-label" title="◆ Simulation-affecting field (mutates world_hash on commit)"><span style="color:var(--status-authority)">◆</span> water_table_m</span>
+          <input type="range" class="lum-slider" min="8" max="46" step="0.5" value="${STATE.waterTableM}"
+                 oninput="STATE.waterTableM=parseFloat(this.value); this.nextElementSibling.textContent=STATE.waterTableM.toFixed(1)+' m';" />
+          <span class="prop-val mono">${STATE.waterTableM.toFixed(1)} m</span>
+        </div>
+        <div class="prop-row" style="border-left:2px solid var(--status-authority); padding-left:5px;">
+          <span class="prop-label" title="◆ Simulation-affecting field (mutates world_hash on commit)"><span style="color:var(--status-authority)">◆</span> cave_cheese_sdf</span>
+          <input type="range" class="lum-slider" min="0.1" max="1.0" step="0.02" value="${STATE.caveCheeseScale}"
+                 oninput="STATE.caveCheeseScale=parseFloat(this.value); this.nextElementSibling.textContent=STATE.caveCheeseScale.toFixed(2);" />
+          <span class="prop-val mono">${STATE.caveCheeseScale.toFixed(2)}</span>
+        </div>
+        <div style="display:flex; gap:6px; margin-top:3px;">
+          <button class="btn btn-sm" style="flex:1;" onclick="exportStagedPatch()">Export JSON Patch</button>
+          <button class="btn btn-sm primary" style="flex:1;" onclick="commitWorldRegen()">Apply &amp; Hash</button>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Rendering::LandmarkVolumes (XZ)</span>
+          <span class="badge badge-cosmetic">COSMETIC · 0 HASH</span>
+        </div>
+        ${[
+          ['protectCone',   'protect_cone ({0,0}→{40,0}, 0.5)'],
+          ['protectRadius', 'protect_radius ({40,0}, r=4m)'],
+          ['frameVista',    'frame (lateral vista ramp 0.3)'],
+          ['attractTrail',  'attract (corridor trail anchors)']
+        ].map(([k, lbl]) => `
+          <label style="display:flex; align-items:center; justify-content:space-between; cursor:pointer; font-size:11.5px;">
+            <span class="mono" style="color:var(--ink-soft); font-size:10.5px;">${lbl}</span>
+            <input type="checkbox" ${STATE.landmarks[k] ? 'checked' : ''}
+                   onchange="STATE.landmarks['${k}']=this.checked; showToast('LANDMARK VOLUMES', 'Updated sightline filter — world_hash unchanged ('+STATE.worldHashBase+').');" />
+          </label>
+        `).join('')}
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Cave Collision (World::BuildTerrainLayers)</span>
+          <span class="badge badge-staged">3 SDF MISMATCHES</span>
+        </div>
+        <div style="font-size:11px; color:var(--muted); line-height:1.4;">
+          Drawing existing <span class="mono" style="color:var(--accent)">luminumbra::body::TerrainLayers</span> (<strong>6 / 8</strong> slabs · <strong>9,412 / 16,384</strong> facets). Highlighting <strong>3</strong> overhang facets where collision diverges from <span class="mono">SHIELD</span> SDF density; walkability capsule sweep remains a separate check.
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">terrain_report (97×97 @ 8m)</span>
+          <span class="badge badge-admitted">PASS 9/9</span>
+        </div>
+        <div class="kv-grid mono" style="font-size:10.5px;">
+          <span class="k">Slope &lt;= 50° &amp; Spawn</span><span class="v" style="color:var(--status-admitted)">PASS (0.41m dry)</span>
+          <span class="k">Biome Reach / Dominance</span><span class="v">9 biomes · max 26.4%</span>
+          <span class="k">Surface Join (36/36 slots)</span><span class="v" style="color:var(--status-admitted)">texels/m ±2.1% ✓</span>
+        </div>
+      </div>
+    `;
+  } else if (STATE.mode === 'ecotope') {
+    lTitle.textContent = 'Ecotope Layers & Site Filter';
+    lBadge.textContent = 'EcotopePreview';
+    lBadge.className = 'badge badge-authority';
+    lBody.innerHTML = `
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">EcotopeWindow (8×8 cells · Worker Job)</span>
+          <span class="mono" style="color:var(--accent)">8 × 512 cand</span>
+        </div>
+        <div class="prop-row" style="grid-template-columns:68px 1fr auto;">
+          <span class="prop-label">Scrub Seed</span>
+          <input type="range" class="lum-slider" min="1000" max="999999" step="137" value="${STATE.seed}"
+                 oninput="STATE.seed=parseInt(this.value); document.getElementById('strip-seed').textContent=STATE.seed; this.nextElementSibling.textContent=STATE.seed;" />
+          <span class="prop-val mono">${STATE.seed}</span>
+        </div>
+        <div class="kv-grid mono" style="font-size:10.5px;">
+          <span class="k">Authority Sites (SimData ◆)</span><span class="v" id="eco-auth-count">48 roots</span>
+          <span class="k">Cosmetic Sites (Scatter ●)</span><span class="v" id="eco-cosm-count">312 cards</span>
+          <span class="k">Traversal (EcotopePlacement)</span><span class="v">8 steps × 512 = 4,096 cand</span>
+          <span class="k">Active Lease</span><span class="v" style="color:var(--status-authority)">🔒 Carbon (ecotope:highland_glade)</span>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">PreviewLayer Isolate / Mute</span>
+          <span class="mono" style="font-size:10px; color:var(--muted);">6 Passes</span>
+        </div>
+        <div class="tree-list mono">
+          ${[
+            ['Pass::Authored', '0 sites', true],
+            ['Pass::Infrastructure', '6 trail shrines ◆', true],
+            ['Pass::Trees', '42 oak_canopy ◆', true],
+            ['Pass::Vignettes', '18 boulder_moss ◆', true],
+            ['Pass::Dependents', '94 shade_fern ●', true],
+            ['Pass::GroundCover', '218 moonpetal ●', true]
+          ].map(([p, c, on]) => `
+            <div class="tree-item selected" onclick="this.classList.toggle('selected'); showToast('ECOTOPE LAYER', 'Toggled '+ '${p}' +' visibility in EcotopePreview.');">
+              <span>${p}</span>
+              <span style="color:var(--accent); font-size:10px;">${c}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+
+    const selNode = STATE.ecoNodes.find(n => n.id === STATE.selectedNodeId) || STATE.ecoNodes[1];
+    rTitle.textContent = 'Selected Graph Node Inspector';
+    rBadge.textContent = selNode.kind.toUpperCase();
+    rBadge.className = 'badge badge-authority';
+    rBody.innerHTML = renderEcoNodeInspector(selNode);
+  } else if (STATE.mode === 'kit') {
+    const activePart = KIT_PARTS[STATE.selectedPartKey];
+    lTitle.textContent = 'Prop Kit v2 & Residency';
+    lBadge.textContent = '6 / 16 KITS';
+    lBadge.className = 'badge badge-admitted';
+    lBody.innerHTML = `
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Session KitResidency Caps</span>
+          <span class="mono" style="color:var(--accent)">612.8 / 1024 MiB</span>
+        </div>
+        <div style="font-size:10.5px; color:var(--muted); display:flex; justify-content:space-between;">
+          <span>Bundle Slots (16 max)</span><span class="mono">6 loaded · 1 refused</span>
+        </div>
+        <div class="meter-track"><div class="meter-fill" style="width:37.5%"></div></div>
+        <div style="font-size:10.5px; color:var(--muted); display:flex; justify-content:space-between;">
+          <span>Total Pool (GLB + RGBA8 mip + matlib)</span><span class="mono">59.8%</span>
+        </div>
+        <div class="meter-track"><div class="meter-fill amber" style="width:59.8%"></div></div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Pinned Kit Parts</span>
+          <span class="mono" style="font-size:10px; color:var(--muted);">pins.json</span>
+        </div>
+        <div class="tree-list">
+          ${Object.entries(KIT_PARTS).map(([key, p]) => `
+            <div class="tree-item ${STATE.selectedPartKey === key ? 'selected' : ''}" onclick="selectKitPart('${key}')">
+              <div>
+                <div class="mono" style="color:var(--ink); font-size:11px;">${key}</div>
+                <div style="color:var(--muted-dim); font-size:10px;">${p.kind} · ${p.glbMiB + p.texMiB} MiB</div>
+              </div>
+              <span class="badge badge-admitted">PIN ✓</span>
+            </div>
+          `).join('')}
+          <div class="tree-item refused" onclick="showToast('KIT RESIDENCY REFUSAL', 'quarry-heavy-v2 refused: 548.4 MiB exceeds maxKitBytes (512.0 MiB). Current preview retained intact.')">
+            <div>
+              <div class="mono" style="color:var(--status-refused); font-size:11px;">quarry-heavy-v2:crusher</div>
+              <div style="color:var(--muted-dim); font-size:10px;">548.4 MiB &gt; 512 MiB per-kit cap</div>
+            </div>
+            <span class="badge badge-refused">REFUSED</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Living Plant Biomass (plant_scale.comp)</span>
+          <span class="mono" style="font-size:10px; color:var(--accent);">0.11 / 0.15 ms</span>
+        </div>
+        <div class="seg-group" style="width:100%; display:grid; grid-template-columns:1fr 1fr 1fr;">
+          ${['grazed', 'recovering', 'healthy'].map(b => `
+            <button class="seg-btn ${STATE.plantBand === b ? 'active' : ''}"
+                    onclick="STATE.plantBand='${b}'; renderDocks(); showToast('PLANT_VISUAL.V1', 'Selected biomass band: ${b} (standing mass ' + ('${b}'==='grazed'?'<25%':'${b}'==='recovering'?'25-75%':'>=75%') + ').');">${b}</button>
+          `).join('')}
+        </div>
+      </div>
+    `;
+
+    const mat = PHYS_MATERIALS[STATE.selectedMaterialId] || PHYS_MATERIALS[activePart.mat];
+    rTitle.textContent = 'Physical Material & Lookdev';
+    rBadge.textContent = 'physical_materials.v1';
+    rBadge.className = 'badge badge-admitted';
+    const wetY = Math.max(0.02, mat.sampleY * (1 - STATE.wetness * mat.darken));
+    const inBand = mat.sampleY >= mat.albedoBand[0] && mat.sampleY <= mat.albedoBand[1];
+    rBody.innerHTML = `
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Stage Rig &amp; Turntable Gate</span>
+          <span class="badge badge-cosmetic">TAAU OFF · 1:1</span>
+        </div>
+        <div class="seg-group" style="display:grid; grid-template-columns:repeat(4,1fr);">
+          ${[['studio','Studio 45°'],['dawn','Dawn LUT'],['world','In-World'],['night','Night Step']].map(([k,l]) => `
+            <button class="seg-btn ${STATE.stageRig===k?'active':''}" onclick="setStageRig('${k}')">${l}</button>
+          `).join('')}
+        </div>
+        <div style="display:flex; gap:6px; margin-top:4px;">
+          <button class="btn btn-sm" style="flex:1;" onclick="STATE.showBoundsPivot=!STATE.showBoundsPivot; renderDocks();">
+            ${STATE.showBoundsPivot ? '✓ Bounds &amp; Pivot' : 'Bounds &amp; Pivot'}
+          </button>
+          <button class="btn btn-sm primary" style="flex:1;" onclick="captureTurntable()">Capture 4×8 Sheet</button>
+        </div>
+        ${STATE.turntableCaptured ? `
+        <div class="mono" style="padding:6px; background:var(--field-deep); border:1px solid var(--accent-border); border-radius:3px; font-size:10px; color:var(--status-admitted);">
+          ✓ contact.png + part.json verified · coverage 18.4% (&gt;=2%) · spec_peak/60° = 4.6x · 0 magenta/inv-norm
+        </div>` : ''}
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Optical &amp; Acoustic (COSMETIC · Frame Swap)</span>
+          <select class="studio-select mono" onchange="STATE.selectedMaterialId=this.value; renderDocks();">
+            ${Object.keys(PHYS_MATERIALS).map(id => `<option value="${id}" ${id===STATE.selectedMaterialId?'selected':''}>id: ${id}</option>`).join('')}
+          </select>
+        </div>
+        <div class="prop-row">
+          <span class="prop-label">○ Dynamic Wetness</span>
+          <input type="range" class="lum-slider" min="0" max="1" step="0.05" value="${STATE.wetness}"
+                 oninput="STATE.wetness=parseFloat(this.value); renderDocks();" />
+          <span class="prop-val mono">${Math.round(STATE.wetness*100)}%</span>
+        </div>
+        <div class="kv-grid mono" style="font-size:10.5px;">
+          <span class="k">Linear Luminance Y (dry→wet)</span>
+          <span class="v" style="color:${inBand?'var(--status-admitted)':'var(--status-refused)'}">${mat.sampleY.toFixed(2)} → ${wetY.toFixed(2)} [${mat.albedoBand[0]}..${mat.albedoBand[1]}] ✓</span>
+          <span class="k">Wet Roughness Δ / Audio Damp</span>
+          <span class="v">${(STATE.wetness * mat.roughDelta).toFixed(2)} / -${(STATE.wetness * 3.5).toFixed(1)} dB</span>
+        </div>
+        <div style="margin-top:4px;">
+          <div style="font-size:10px; color:var(--muted); margin-bottom:3px;">AcousticMaterialTable (400 / 2500 / 15000 Hz Absorption):</div>
+          <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:5px;" class="mono">
+            ${['Low 400Hz','Mid 2.5k','High 15k'].map((b, i) => `
+              <div style="background:var(--field-deep); padding:4px; border-radius:2px; text-align:center; font-size:10px;">
+                <div style="color:var(--muted-dim)">${b}</div>
+                <div style="color:var(--accent)">${mat.abs[i]}</div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="section-card" style="border-left:2px solid var(--status-authority);">
+        <div class="section-hdr">
+          <span class="eyebrow">◆ Physics, Fracture &amp; Burn (FORK ONLY)</span>
+          <button class="btn btn-sm ${STATE.physForkUnlocked?'posture-active':''}" onclick="STATE.physForkUnlocked=!STATE.physForkUnlocked; if(STATE.physForkUnlocked) setLiveOpState('tainted_fork'); renderDocks();">
+            ${STATE.physForkUnlocked ? '⊘ Fork Unlocked' : '🔒 Fork to Edit'}
+          </button>
+        </div>
+        <div class="kv-grid mono" style="font-size:10.5px; opacity:${STATE.physForkUnlocked?1:0.72};">
+          <span class="k">◆ density / friction / rest</span>
+          <span class="v">${mat.density} kg/m³ · μ ${mat.friction} · e ${mat.rest}</span>
+          <span class="k">◆ break_energy_j / burn</span>
+          <span class="v">${mat.breakJ} J · ${mat.flammable ? 'Flammable 🔥' : 'Non-flammable'}</span>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Blender 5.2.5 LTS Pipe Broker</span>
+          <span class="badge badge-admitted">QUALIFIED</span>
+        </div>
+        <div class="kv-grid mono" style="font-size:10.5px;">
+          <span class="k">Producer Receipt</span><span class="v">Blender 5.2.5 LTS (5.2.4 refused)</span>
+          <span class="k">Persistent Viewport</span><span class="v" style="color:var(--accent)">0 re-uploads · rev #18</span>
+        </div>
+      </div>
+    `;
+  } else if (STATE.mode === 'atmosphere') {
+    lTitle.textContent = 'Celestial & Weather Presets';
+    lBadge.textContent = 'PREVIEW · COSMETIC';
+    lBadge.className = 'badge badge-cosmetic';
+    lBody.innerHTML = `
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Equinox Time &amp; Phenomenon</span>
+          <span class="mono" style="color:var(--highlight)">${formatTod(STATE.tod)}</span>
+        </div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:5px;">
+          ${[
+            [5.75, 0.12, 0.0, 'Equinox Dawn 15°'],
+            [12.5, 0.08, 0.0, 'High Noon Clear'],
+            [18.25,0.28, 0.1, 'Golden Dusk Shafts'],
+            [15.0, 0.88, 0.0, 'Rain Over Falls'],
+            [22.75,0.15, 0.82,'Aurora & Aether'],
+            [1.50, 0.05, 0.25,'Cave & Night Route']
+          ].map(([t, s, a, lbl]) => `
+            <button class="btn btn-sm" onclick="applySkyPreset(${t}, ${s}, ${a}, '${lbl}')">${lbl}</button>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Spatial Audio &amp; Reverb Proxy</span>
+          <span class="badge badge-admitted">18 / 64 VOICES</span>
+        </div>
+        <div class="kv-grid mono" style="font-size:10.5px;">
+          <span class="k">Logical Admitted Sites</span><span class="v">312 / 1,024 cap</span>
+          <span class="k">48 kHz · 480f Callback p99</span><span class="v" style="color:var(--status-admitted)">~1.42 / 5.00 ms ✓</span>
+          <span class="k">Miniaudio Reverb Proxy</span><span class="v">Biome / Cave delay proxy</span>
+          <span class="k">Nearest Wet-to-Dry Edge</span><span class="v">6.4 m (&lt;= 14 m active)</span>
+          <span class="k">Culled Waterfall Roars</span><span class="v">12 / 32 max crests</span>
+        </div>
+        <label style="display:flex; justify-content:space-between; align-items:center; font-size:11px; margin-top:4px; cursor:pointer;">
+          <span>Show 3D Acoustic Spheres in Viewport</span>
+          <input type="checkbox" ${STATE.showAcousticProbes ? 'checked' : ''} onchange="STATE.showAcousticProbes=this.checked;" />
+        </label>
+      </div>
+    `;
+
+    const isNight = STATE.tod < 5.2 || STATE.tod > 19.5;
+    const routeContrast = isNight ? (1.42 + STATE.crystalIntensity * 0.14) : 2.85;
+    const passNight = routeContrast >= 1.5;
+    rTitle.textContent = 'Sky, Froxel & Acoustic Inspector';
+    rBadge.textContent = passNight ? 'ROUTE >= 1.5x ✓' : 'CONTRAST FAIL';
+    rBadge.className = 'badge ' + (passNight ? 'badge-admitted' : 'badge-refused');
+    rBody.innerHTML = `
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Sky LUT, Clouds &amp; Froxel Media</span>
+          <span class="mono" style="color:var(--accent)">EV +1.4</span>
+        </div>
+        <div class="prop-row">
+          <span class="prop-label">Solar Time (h)</span>
+          <input type="range" class="lum-slider" min="0" max="24" step="0.25" value="${STATE.tod}"
+                 oninput="setTod(parseFloat(this.value))" />
+          <span class="prop-val mono">${formatTod(STATE.tod)}</span>
+        </div>
+        <div class="prop-row">
+          <span class="prop-label">Storm &amp; Rain</span>
+          <input type="range" class="lum-slider" min="0" max="1" step="0.02" value="${STATE.storm}"
+                 oninput="STATE.storm=parseFloat(this.value); this.nextElementSibling.textContent=Math.round(STATE.storm*100)+'%';" />
+          <span class="prop-val mono">${Math.round(STATE.storm*100)}%</span>
+        </div>
+        <div class="prop-row">
+          <span class="prop-label">Aurora / Aether</span>
+          <input type="range" class="lum-slider" min="0" max="1" step="0.02" value="${STATE.aurora}"
+                 oninput="STATE.aurora=parseFloat(this.value); this.nextElementSibling.textContent=Math.round(STATE.aurora*100)+'%';" />
+          <span class="prop-val mono">${Math.round(STATE.aurora*100)}%</span>
+        </div>
+        <div class="prop-row">
+          <span class="prop-label">froxel_inject</span>
+          <input type="range" class="lum-slider" min="0" max="1" step="0.02" value="${STATE.froxelDensity}"
+                 oninput="STATE.froxelDensity=parseFloat(this.value); this.nextElementSibling.textContent=STATE.froxelDensity.toFixed(2);" />
+          <span class="prop-val mono">${STATE.froxelDensity.toFixed(2)}</span>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">luminumbra.emission.v1 &amp; Night Gate</span>
+          <span class="badge ${passNight ? 'badge-admitted' : 'badge-refused'}">${routeContrast.toFixed(2)}x</span>
+        </div>
+        <div class="prop-row">
+          <span class="prop-label">LuminCrystal [0..8]</span>
+          <input type="range" class="lum-slider" min="0" max="8" step="0.25" value="${STATE.crystalIntensity}"
+                 oninput="STATE.crystalIntensity=parseFloat(this.value); renderDocks();" />
+          <span class="prop-val mono">${STATE.crystalIntensity.toFixed(2)}</span>
+        </div>
+        <div class="kv-grid mono" style="font-size:10.5px;">
+          <span class="k">Step Edge (Y_hi+0.05)/(Y_lo+0.05)</span>
+          <span class="v" style="color:${passNight?'var(--status-admitted)':'var(--status-refused)'}">${routeContrast.toFixed(2)}x (gate &gt;= 1.50x)</span>
+          <span class="k">Nearby Landmark Lights</span><span class="v">6 / 8 max (r &lt;= 6.0m)</span>
+          <span class="k">Crystal Hum Footstep Duck</span><span class="v">0.35 Hz · -6 dB on step</span>
+        </div>
+      </div>
+    `;
+  } else if (STATE.mode === 'mods') {
+    lTitle.textContent = 'ModManifest & Tier Solver';
+    lBadge.textContent = 'SOLVED · 5 MODS';
+    lBadge.className = 'badge badge-authority';
+    lBody.innerHTML = `
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">ModDependencySolver::Solve</span>
+          <span class="mono" style="color:var(--accent)" id="mod-set-pill">0x84222325</span>
+        </div>
+        <div style="font-size:10.5px; color:var(--muted);">
+          Toggling <span class="mono" style="color:var(--accent)">ClientCosmetic</span> mods never alters <span class="mono">world_hash</span>.
+        </div>
+        <div class="tree-list">
+          ${STATE.mods.map((m, idx) => `
+            <div class="tree-item ${m.active ? 'selected' : ''}" onclick="toggleMod(${idx})">
+              <div>
+                <div class="mono" style="color:var(--ink); font-size:11px;">${idx+1}. ${m.id} <span style="color:var(--muted-dim)">v${m.ver}</span></div>
+                <div class="mono" style="color:var(--muted-dim); font-size:9.5px;">content_sha256: ${m.hash}</div>
+              </div>
+              <span class="badge ${m.tier === 'ClientCosmetic' ? 'badge-cosmetic' : 'badge-authority'}">${m.tier}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+
+    rTitle.textContent = 'content_evidence.v1 Matrix';
+    rBadge.textContent = '14/15 PASS';
+    rBadge.className = 'badge badge-admitted';
+    rBody.innerHTML = `
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Release Qualification Gates</span>
+          <span class="mono" style="font-size:10px; color:var(--muted);">devel</span>
+        </div>
+        <div class="tree-list mono" style="font-size:10.5px;">
+          ${[
+            ['WorldContentKitAdmission', '54/54 joins · SHA-256 ✓', 'badge-admitted', 'PASS'],
+            ['KitTurntableControls', 'Byte-exact 2x run ✓', 'badge-admitted', 'PASS'],
+            ['FoliageRingBudget', '118k inst · 0.48 / 0.60 ms', 'badge-admitted', 'PASS'],
+            ['Canopy16kStand', '19 / 24 draws · IoU 0.94', 'badge-admitted', 'PASS'],
+            ['PartAudioOverload65', '64 mix · 0 alloc · p99 1.4ms', 'badge-admitted', 'PASS'],
+            ['ReplayCosmeticParity', 'world_hash bit-identical', 'badge-admitted', 'PASS'],
+            ['TerrainLayersDensityCheck', '6/8 slabs · 3 SDF mismatches', 'badge-staged', 'INSPECT']
+          ].map(([g, d, cls, v]) => `
+            <div class="tree-item">
+              <div>
+                <div style="color:var(--ink)">${g}</div>
+                <div style="color:var(--muted-dim); font-size:9.5px;">${d}</div>
+              </div>
+              <span class="badge ${cls}">${v}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-hdr">
+          <span class="eyebrow">Selected RenderGraph Node</span>
+          <span class="mono" style="color:var(--highlight)">${STATE.selectedRgStage}</span>
+        </div>
+        ${renderSelectedRgInspector()}
+      </div>
+    `;
+  }
+}
+
+/* ============================================================================
+   MODE 2: INTERACTIVE ECOTOPE NODE GRAPH & LIVE IR / LUAU COMPILER
+   ============================================================================ */
+function renderEcoNodeInspector(node) {
+  let fieldsHtml = '';
+  if (node.kind === 'Pool') {
+    fieldsHtml = `
+      <div class="prop-row" style="grid-template-columns:80px 1fr;">
+        <span class="prop-label">pool</span>
+        <select class="studio-select mono" onchange="updateEcoNode('${node.id}','pool',this.value)">
+          <option value="atlas:oak_canopy" ${node.pool==='atlas:oak_canopy'?'selected':''}>atlas:oak_canopy (SimData)</option>
+          <option value="atlas:moonpetal" ${node.pool==='atlas:moonpetal'?'selected':''}>atlas:moonpetal (Cosmetic)</option>
+          <option value="salvage:lantern_post" ${node.pool==='salvage:lantern_post'?'selected':''}>salvage:lantern_post (SimData)</option>
+        </select>
+      </div>`;
+  } else if (node.kind === 'Density') {
+    fieldsHtml = `
+      <div class="prop-row">
+        <span class="prop-label">density</span>
+        <input type="range" class="lum-slider" min="0.1" max="3.0" step="0.05" value="${node.density}"
+               oninput="updateEcoNode('${node.id}','density',parseFloat(this.value)); this.nextElementSibling.textContent=parseFloat(this.value).toFixed(2);" />
+        <span class="prop-val mono">${node.density.toFixed(2)}</span>
+      </div>
+      <div class="prop-row">
+        <span class="prop-label">attempts</span>
+        <input type="range" class="lum-slider" min="1" max="12" step="1" value="${node.attempts}"
+               oninput="updateEcoNode('${node.id}','attempts',parseInt(this.value)); this.nextElementSibling.textContent=this.value;" />
+        <span class="prop-val mono">${node.attempts}</span>
+      </div>`;
+  } else if (node.kind === 'Excludes' || node.kind === 'Falloff' || node.kind === 'Requires') {
+    fieldsHtml = `
+      <div class="prop-row">
+        <span class="prop-label">radiusM</span>
+        <input type="range" class="lum-slider" min="1" max="24" step="1" value="${node.radiusM || 6}"
+               oninput="updateEcoNode('${node.id}','radiusM',parseInt(this.value)); this.nextElementSibling.textContent=this.value+' m';" />
+        <span class="prop-val mono">${node.radiusM || 6} m</span>
+      </div>
+      <div class="kv-grid mono" style="font-size:10.5px;">
+        <span class="k">target field</span><span class="v">${node.field || 'trail_corridor'}</span>
+      </div>`;
+  } else if (node.kind === 'PassOrder') {
+    fieldsHtml = `
+      <div class="prop-row" style="grid-template-columns:80px 1fr;">
+        <span class="prop-label">EcotopePass</span>
+        <select class="studio-select mono" onchange="updateEcoNode('${node.id}','pass',this.value)">
+          ${['Authored','Infrastructure','Trees','Vignettes','Dependents','GroundCover'].map(p =>
+            `<option value="${p}" ${node.pass===p?'selected':''}>${p}</option>`).join('')}
+        </select>
+      </div>`;
+  }
+
+  return `
+    <div class="section-card">
+      <div class="section-hdr">
+        <span class="eyebrow">Node ID: ${node.id}</span>
+        <span class="mono" style="font-size:10px; color:var(--muted);">xy:(${Math.round(node.x)},${Math.round(node.y)})</span>
+      </div>
+      ${fieldsHtml || `<div class="mono" style="font-size:11px; color:var(--muted);">Terminal sink -> ecotope: ${node.ecotope || 'canopy_shade'}</div>`}
+      <div style="font-size:10.5px; color:var(--muted-dim); margin-top:4px;">
+        Dragging node xy updates <span class="mono">EcotopeGraphLayout</span> sidecar only — canonical <span class="mono">ecotope.v1</span> IR hash stays immutable.
+      </div>
+    </div>
+  `;
+}
+
+function renderEcotopeGraph() {
+  const layer = document.getElementById('graph-nodes-layer');
+  if (!layer) return;
+  layer.innerHTML = STATE.ecoNodes.map(n => {
+    let sub = '';
+    if (n.kind === 'Pool') sub = `${n.pool}<br><span style="color:var(--status-authority)">tier: ${n.pool.includes('moonpetal')?'client_cosmetic':'sim_data'}</span>`;
+    if (n.kind === 'Density') sub = `density: ${n.density.toFixed(2)} · att: ${n.attempts}`;
+    if (n.kind === 'Excludes' || n.kind === 'Falloff') sub = `field: ${n.field} · r=${n.radiusM}m`;
+    if (n.kind === 'PassOrder') sub = `pass: EcotopePass::${n.pass}`;
+    if (n.kind === 'FieldWrite') sub = `writes: [${n.fields.join(', ')}]`;
+    if (n.kind === 'RuleOutput') sub = `${n.ecotope} [rule #${n.index}]`;
+
+    return `
+      <div class="eco-node ${STATE.selectedNodeId===n.id?'selected':''} ${STATE.cycleErrorActive && (n.id==='n_fwrite'||n.id==='n_density')?'error-node':''}"
+           id="dom-${n.id}" style="left:${n.x}px; top:${n.y}px;"
+           onmousedown="startDragEcoNode(event, '${n.id}')">
+        ${n.kind !== 'Pool' ? '<span class="port-dot in"></span>' : ''}
+        ${n.kind !== 'RuleOutput' ? '<span class="port-dot out"></span>' : ''}
+        <div class="eco-node-hdr">
+          <span style="color:var(--highlight)">${n.kind}</span>
+          <span class="mono" style="color:var(--muted-dim); font-size:9.5px;">${n.id}</span>
+        </div>
+        <div class="eco-node-body mono">${sub}</div>
+      </div>`;
+  }).join('');
+  drawEcoEdges();
+}
+
+function drawEcoEdges() {
+  const svg = document.getElementById('graph-edges');
+  if (!svg) return;
+  const paths = STATE.ecoEdges.map(e => {
+    const a = STATE.ecoNodes.find(n => n.id === e.from);
+    const b = STATE.ecoNodes.find(n => n.id === e.to);
+    if (!a || !b) return '';
+    const x1 = a.x + 158, y1 = a.y + 18;
+    const x2 = b.x,       y2 = b.y + 18;
+    const dx = Math.max(42, Math.abs(x2 - x1) * 0.5);
+    const isCycle = e.isCycle;
+    const col = isCycle ? 'var(--status-refused)' : 'var(--accent)';
+    return `<path d="M ${x1} ${y1} C ${x1+dx} ${y1}, ${x2-dx} ${y2}, ${x2} ${y2}"
+                  fill="none" stroke="${col}" stroke-width="${isCycle?2.2:1.7}"
+                  ${isCycle ? 'stroke-dasharray="5,4"' : ''} />`;
+  });
+  svg.innerHTML = paths.join('');
+}
+
+let dragNode = null, dragOffX = 0, dragOffY = 0, dragMoved = false;
+function startDragEcoNode(ev, id) {
+  ev.stopPropagation();
+  STATE.selectedNodeId = id;
+  dragNode = STATE.ecoNodes.find(n => n.id === id);
+  const rect = document.getElementById('eco-graph-canvas').getBoundingClientRect();
+  dragOffX = ev.clientX - rect.left - dragNode.x;
+  dragOffY = ev.clientY - rect.top  - dragNode.y;
+  dragMoved = false;
+  renderEcotopeGraph();
+  renderDocks();
+}
+
+window.addEventListener('mousemove', ev => {
+  if (dragNode) {
+    const rect = document.getElementById('eco-graph-canvas').getBoundingClientRect();
+    dragNode.x = Math.max(8, Math.min(rect.width - 166, ev.clientX - rect.left - dragOffX));
+    dragNode.y = Math.max(38, Math.min(rect.height - 64, ev.clientY - rect.top - dragOffY));
+    dragMoved = true;
+    const dom = document.getElementById('dom-' + dragNode.id);
+    if (dom) { dom.style.left = dragNode.x + 'px'; dom.style.top = dragNode.y + 'px'; }
+    drawEcoEdges();
+  }
+  if (draggingWipe) {
+    const vp = document.getElementById('viewport-wrap').getBoundingClientRect();
+    STATE.wipeSplit = Math.max(0.05, Math.min(0.95, (ev.clientX - vp.left) / vp.width));
+    document.getElementById('wipe-curtain').style.left = (STATE.wipeSplit * 100).toFixed(1) + '%';
+  }
+});
+
+window.addEventListener('mouseup', () => {
+  if (dragNode && dragMoved) {
+    const pill = document.getElementById('eco-layout-status');
+    if (pill) pill.textContent = 'LAYOUT-ONLY EDIT · IR HASH UNCHANGED';
+    renderDocks();
+  }
+  dragNode = null;
+  draggingWipe = false;
+});
+
+function updateEcoNode(id, prop, val) {
+  const n = STATE.ecoNodes.find(x => x.id === id);
+  if (!n) return;
+  n[prop] = val;
+  renderEcotopeGraph();
+  compileEcotopePreview(true);
+}
+
+function simpleHexHash(str) {
+  let h1 = 0x811c9dc5, h2 = 0xcbf29ce4;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x01000193) >>> 0;
+  }
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+
+function compileEcotopePreview(irChanged) {
+  const verdict = document.getElementById('eco-compile-verdict');
+  const hashBadge = document.getElementById('eco-ir-hash-badge');
+  const out = document.getElementById('eco-code-output');
+  if (!out) return;
+
+  if (STATE.cycleErrorActive) {
+    verdict.textContent = 'REFUSED · DAG CYCLE';
+    verdict.className = 'badge badge-refused';
+    out.textContent = `// EcotopeGraph::compileToIr() REFUSAL:\n// Cycle detected: n_fwrite -> n_density -> n_excludes -> n_pass -> n_fwrite\n//\n// Transactional Guarantee (EcotopePreview::applyGraphs):\n// Last valid preview footprint (IR ${STATE.lastValidIrHash}) remains live in viewport.`;
+    return;
+  }
+
+  const poolN = STATE.ecoNodes.find(n => n.kind === 'Pool');
+  const densN = STATE.ecoNodes.find(n => n.kind === 'Density');
+  const exclN = STATE.ecoNodes.find(n => n.kind === 'Excludes');
+  const fallN = STATE.ecoNodes.find(n => n.kind === 'Falloff');
+  const passN = STATE.ecoNodes.find(n => n.kind === 'PassOrder');
+  const fwN   = STATE.ecoNodes.find(n => n.kind === 'FieldWrite');
+  const tier  = poolN.pool.includes('moonpetal') ? 'client_cosmetic' : 'sim_data';
+
+  const canonicalIr = {
+    schema: 'luminumbra.ecotope.v1',
+    id: 'highland_glade',
+    kit_id: poolN.pool.split(':')[0],
+    classified_tier: tier,
+    rules: [{
+      index: 0,
+      pool: poolN.pool,
+      pass: passN.pass,
+      density: densN.density,
+      attempts: densN.attempts,
+      excludes: { field: exclN.field, radius_m: exclN.radiusM },
+      ...(fallN ? { falloff: { field: fallN.field, radius_m: fallN.radiusM } } : {}),
+      writes_fields: fwN.fields
+    }]
+  };
+  const irJson = JSON.stringify(canonicalIr, null, 2);
+  const digest = simpleHexHash(irJson);
+  STATE.lastValidIrHash = digest;
+
+  verdict.textContent = 'ADMITTED · 0 CYCLES';
+  verdict.className = 'badge badge-admitted';
+  hashBadge.textContent = `IR SHA-256: ${digest.slice(0,8)}…${digest.slice(-4)}`;
+  if (irChanged) {
+    document.getElementById('eco-layout-status').textContent = 'IR Recompiled & Footprint Updated';
+  }
+
+  if (STATE.codeTab === 'ir') {
+    out.textContent = irJson;
+  } else {
+    out.textContent =
+`-- One-way authoring source: lowers to ecotope.v1 IR via EcotopeRules::LowerLuau
+-- (Note: ecotope.v1 JSON IR lifts to EcotopeGraph DAG, never back to .luau)
+local ecotope = require("luminumbra/ecotope_v1")
+
+return ecotope.define({
+  id = "highland_glade",
+  biome = "Highland",
+  rules = {
+    ecotope.rule({
+      pool = "${poolN.pool}", -- pinned kit tier: ${tier}
+      pass = "${passN.pass}",
+      density = ${densN.density.toFixed(2)},
+      attempts = ${densN.attempts},
+      excludes = { field = "${exclN.field}", radius_m = ${exclN.radiusM} },${fallN ? `\n      falloff = { field = "${fallN.field}", radius_m = ${fallN.radiusM} },` : ''}
+      writes = { "${fwN.fields[0]}" },
+    }),
+  },
+})`;
+  }
+}
+
+function switchCodeTab(tab) {
+  STATE.codeTab = tab;
+  document.querySelectorAll('#eco-code-tabs .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.codetab === tab);
+  });
+  compileEcotopePreview(false);
+}
+
+function addFollowupFieldNode() {
+  if (STATE.ecoNodes.some(n => n.id === 'n_falloff')) {
+    showToast('ECOTOPE GRAPH', 'Falloff node (n_falloff) is already wired into the DAG.');
+    return;
+  }
+  STATE.ecoNodes.push({ id: 'n_falloff', kind: 'Falloff', x: 320, y: 174, field: 'water_bank', radiusM: 12 });
+  STATE.ecoEdges = [
+    { from: 'n_pool_tree', to: 'n_density' },
+    { from: 'n_density', to: 'n_excludes' },
+    { from: 'n_excludes', to: 'n_falloff' },
+    { from: 'n_falloff', to: 'n_pass' },
+    { from: 'n_pass', to: 'n_fwrite' },
+    { from: 'n_fwrite', to: 'n_out' }
+  ];
+  STATE.selectedNodeId = 'n_falloff';
+  renderEcotopeGraph();
+  renderDocks();
+  compileEcotopePreview(true);
+  showToast('ECOTOPE.V1 RECOMPILED', 'Inserted Falloff (water_bank, 12m) — live IR & scatter updated.');
+}
+
+function toggleCycleTest() {
+  STATE.cycleErrorActive = !STATE.cycleErrorActive;
+  const btn = document.getElementById('btn-sim-cycle');
+  if (STATE.cycleErrorActive) {
+    STATE.ecoEdges.push({ from: 'n_fwrite', to: 'n_density', isCycle: true });
+    btn.classList.add('posture-active');
+    btn.textContent = 'Clear Cycle Refusal';
+    showToast('TRANSACTIONAL REFUSAL', 'Cycle refused by EcotopeGraph::compileToIr(). Viewport retained last valid IR.');
+  } else {
+    STATE.ecoEdges = STATE.ecoEdges.filter(e => !e.isCycle);
+    btn.classList.remove('posture-active');
+    btn.textContent = 'Test Cycle Refusal';
+    showToast('DAG RESTORED', 'Cycle removed — ecotope.v1 IR admission restored.');
+  }
+  renderEcotopeGraph();
+  compileEcotopePreview(false);
+}
+
+/* ============================================================================
+   MODE 5: DECLARATIVE RENDERGRAPH PLAN_FRAME() & CONSOLE
+   ============================================================================ */
+function getStageStatus(st) {
+  // debug_view is a declared root in RenderGraph.h: IDLE when off, NEVER pruned!
+  if (st.debugOnly) return STATE.wipeMode === 'off' ? 'idle' : 'live';
+  if (st.fact && !STATE.rgFacts[st.fact]) return 'idle';
+  if (st.snap === 'water' && !STATE.rgFacts.water && !STATE.rgFacts.glass) return 'pruned';
+  if (st.snap === 'weather' && !STATE.rgFacts.weather) return 'pruned';
+  return 'live';
+}
+
+function renderRenderGraphStrip() {
+  const box = document.getElementById('rg-nodes-container');
+  if (!box) return;
+  let live = 0, idle = 0, pruned = 0, gpuSum = 0;
+  box.innerHTML = RENDER_GRAPH_STAGES.map(st => {
+    const status = getStageStatus(st);
+    if (status === 'live') { live++; gpuSum += st.ms; }
+    else if (status === 'idle') idle++;
+    else pruned++;
+    return `
+      <div class="rg-stage-card ${status} ${STATE.selectedRgStage===st.id?'selected':''}"
+           onclick="STATE.selectedRgStage='${st.id}'; renderRenderGraphStrip(); renderDocks();">
+        <div class="mono" style="font-size:10.5px; color:var(--ink); font-weight:600;">${st.id}</div>
+        <div class="mono" style="font-size:9.5px; color:${status==='live'?'var(--status-admitted)':status==='idle'?'var(--muted)':'var(--status-staged)'}">
+          ${status.toUpperCase()} · ${status==='live' ? st.ms.toFixed(2)+' ms' : '0.00 ms'}
+        </div>
+      </div>`;
+  }).join('');
+
+  document.getElementById('rg-summary-pill').textContent = `${live} LIVE · ${idle} IDLE · ${pruned} PRUNED (${gpuSum.toFixed(2)} ms)`;
+  document.getElementById('strip-gpu').textContent = `${gpuSum.toFixed(2)} / 16.67 ms`;
+}
+
+function renderSelectedRgInspector() {
+  const st = RENDER_GRAPH_STAGES.find(s => s.id === STATE.selectedRgStage) || RENDER_GRAPH_STAGES[0];
+  const status = getStageStatus(st);
+  return `
+    <div class="kv-grid mono" style="font-size:10.5px;">
+      <span class="k">Plan Status</span><span class="v">${status.toUpperCase()}</span>
+      <span class="k">Writes</span><span class="v">${st.writes}</span>
+      <span class="k">Latest-Writer Pin</span><span class="v">${st.latest || 'none'}</span>
+      <span class="k">Graph Root</span><span class="v">${st.root ? 'yes (always demanded)' : 'no (prunable)'}</span>
+    </div>
+  `;
+}
+
+function toggleRgFact(fact) {
+  STATE.rgFacts[fact] = !STATE.rgFacts[fact];
+  document.getElementById('fact-' + fact).classList.toggle('active', STATE.rgFacts[fact]);
+  renderRenderGraphStrip();
+  renderDocks();
+}
+
+function renderConsoleLogs() {
+  const el = document.getElementById('console-log-list');
+  if (!el) return;
+  el.innerHTML = STATE.consoleLogs.map(l => {
+    const col = l.lvl === 'WARN' ? 'var(--status-staged)' : l.lvl === 'ERR' ? 'var(--status-refused)' : l.lvl === 'OK' ? 'var(--status-admitted)' : 'var(--muted)';
+    return `<div><span style="color:${col}">[${l.lvl}]</span> ${l.msg}</div>`;
+  }).join('');
+  el.scrollTop = el.scrollHeight;
+}
+
+function runConsoleCmd(raw) {
+  const cmd = raw.trim();
+  if (!cmd) return;
+  STATE.consoleLogs.push({ lvl: 'INFO', msg: '> ' + cmd });
+  const low = cmd.toLowerCase();
+  if (low === 'help' || low === 'widgets') {
+    STATE.consoleLogs.push({ lvl: 'OK', msg: 'Commands: shader reload [all], render debug <off|normals|finish|wireframe|heatmap>, render lod-crossfade-all <bool>, time scale <0..16>, widget show <id>' });
+  } else if (low.startsWith('shader reload')) {
+    STATE.consoleLogs.push({ lvl: 'OK', msg: '[Shader::Reload] Report: attempted=19 reloaded=18 kept_previous=1 rejected=0 (GL thread; programs != 28 graph nodes).' });
+    setLiveOpState('kept_previous');
+    showToast('SHADER::RELOAD REPORT', 'attempted: 19 · reloaded: 18 · kept: 1 · rejected: 0');
+  } else if (low.startsWith('render debug ')) {
+    const m = low.replace('render debug ', '').trim();
+    const map = { normal: 'normals', normals: 'normals', finish: 'finish', wireframe: 'wireframe', heatmap: 'heatmap', off: 'off' };
+    if (map[m]) { setWipeMode(map[m]); STATE.consoleLogs.push({ lvl: 'OK', msg: 'Split-Viewport Debug Wipe set to ' + map[m] }); }
+    else STATE.consoleLogs.push({ lvl: 'ERR', msg: 'Refused unknown debug channel: ' + m });
+  } else if (low.startsWith('time scale ')) {
+    const v = parseFloat(low.replace('time scale ', ''));
+    if (Number.isFinite(v) && v >= 0 && v <= 16) {
+      STATE.timeScale = v;
+      document.getElementById('strip-tscale').textContent = v.toFixed(1) + 'x';
+      STATE.consoleLogs.push({ lvl: 'OK', msg: 'Runtime time.scale = ' + v.toFixed(2) + 'x (range 0..16 verified).' });
+    } else {
+      STATE.consoleLogs.push({ lvl: 'ERR', msg: 'Refused time scale: finite float in [0, 16] required.' });
+    }
+  } else if (low.startsWith('render lod-crossfade-all')) {
+    STATE.consoleLogs.push({ lvl: 'OK', msg: 'user.video.lod_crossfade_all updated (7-frame temporal coverage share active when TAAU on).' });
+  } else {
+    STATE.consoleLogs.push({ lvl: 'OK', msg: 'Executed studio command `' + cmd + '` (arity & types validated).' });
+  }
+  renderConsoleLogs();
+}
+
+/* ============================================================================
+   ACTIONS FOR WORLD, KIT, ATMOSPHERE, MODS, LAYERS & EXTENSIONS
+   ============================================================================ */
+function selectWorldItem(id) {
+  STATE.selectedWorldItem = id;
+  renderDocks();
+  if (id === 'fsv1_bad') {
+    showToast('FSV1 CODEC REFUSAL', 'far/v2.9.-4.lmr refused: SnapshotMismatch (digest disagrees with luminumbra.snapshot.v2 index).');
+  }
+}
+
+function selectKitPart(key) {
+  STATE.selectedPartKey = key;
+  STATE.selectedMaterialId = KIT_PARTS[key].mat;
+  STATE.turntableCaptured = false;
+  updateTopTelemetry();
+  renderDocks();
+}
+
+function setStageRig(rig) {
+  STATE.stageRig = rig;
+  if (rig === 'dawn') setTod(6.0);
+  if (rig === 'studio') setTod(11.5);
+  if (rig === 'night') setTod(1.5);
+  renderDocks();
+}
+
+function captureTurntable() {
+  STATE.turntableCaptured = true;
+  renderDocks();
+  showToast('KIT_TURNTABLE GATE PASS', 'Rendered 4×8 contact.png + part.json sidecar (Studio 15°/45° & Equinox Dawn).');
+}
+
+function formatTod(h) {
+  const hrs = Math.floor(h) % 24;
+  const mins = Math.round((h - Math.floor(h)) * 60) % 60;
+  return String(hrs).padStart(2, '0') + ':' + String(mins).padStart(2, '0');
+}
+
+function setTod(val) {
+  STATE.tod = val;
+  document.getElementById('quick-tod-slider').value = val;
+  document.getElementById('quick-tod-val').textContent = formatTod(val);
+  const rigBadge = document.getElementById('vp-rig-badge');
+  if (val < 5.2 || val > 19.8) rigBadge.textContent = 'Lunar & LuminCrystal Night';
+  else if (val < 8.0) rigBadge.textContent = 'Equinox Dawn LUT';
+  else if (val > 17.0) rigBadge.textContent = 'Golden Dusk Aerial';
+  else rigBadge.textContent = 'Daylight Sky LUT';
+  if (STATE.mode === 'atmosphere') renderDocks();
+}
+
+function applySkyPreset(t, storm, aurora, label) {
+  STATE.storm = storm;
+  STATE.aurora = aurora;
+  setTod(t);
+  renderDocks();
+  showToast('ENVIRONMENT PREVIEW', `${label} applied (render-only preview — world_hash unchanged).`);
+}
+
+function toggleMod(idx) {
+  STATE.mods[idx].active = !STATE.mods[idx].active;
+  const m = STATE.mods[idx];
+  const simMods = STATE.mods.filter(x => x.active && x.tier !== 'ClientCosmetic').map(x => x.id).join('|');
+  const modHex = '0x' + simpleHexHash(simMods).slice(0, 8);
+  document.getElementById('strip-mod-hash').textContent = modHex;
+  if (m.tier === 'ClientCosmetic') {
+    showToast('CLIENT_COSMETIC MOD TOGGLED', `${m.id} ${m.active?'enabled':'disabled'} — world_hash (${STATE.worldHashBase}) strictly unchanged!`);
+  } else {
+    STATE.worldHashBase = simpleHexHash(simMods + STATE.seed).slice(0, 8) + '…' + simpleHexHash(m.id).slice(-4);
+    document.getElementById('strip-world-hash').textContent = STATE.worldHashBase;
+    showToast('SIM AUTHORITY MODSET UPDATED', `ModSetIdentity -> ${modHex}. Authoritative world_hash updated.`);
+  }
+  renderDocks();
+}
+
+function exportStagedPatch() {
+  showToast('STAGED PATCH EXPORTED', 'Wrote JSON Patch to exports/preset-changes.json without mutating live save.');
+}
+
+function commitWorldRegen() {
+  STATE.worldHashBase = simpleHexHash(String(STATE.ridgeSharpness) + String(STATE.waterTableM)).slice(0,8) + '…c419';
+  document.getElementById('strip-world-hash').textContent = STATE.worldHashBase;
+  const fsvBadge = document.getElementById('strip-fsv1-badge');
+  fsvBadge.className = 'badge badge-refused';
+  fsvBadge.textContent = '⊘ TAINTED SESSION · SAVE LOCKED';
+  showToast('LIVE SIM MUTATED (TAINTED)', 'Applied ◆ SimData mutation live; normal save slot overwrite disabled to protect durable saves.');
+}
+
+function renderLayersDrawer() {
+  const body = document.getElementById('layers-drawer-body');
+  body.innerHTML = `
+    <div style="font-size:11px; color:var(--muted);">
+      Staged drafts &amp; cosmetic overrides stay quarantined from disk saves until explicitly exported or baked.
+    </div>
+    <div class="tree-list">
+      ${STATE.editLayers.map((l, i) => `
+        <div class="tree-item ${l.active ? 'selected' : ''}" onclick="${l.locked ? '' : `toggleEditLayer(${i})`}">
+          <div>
+            <div style="color:var(--ink); font-size:11.5px;">${l.name}</div>
+            <div class="mono" style="color:var(--muted-dim); font-size:10px;">
+              ${l.affectsHash ? 'Staged Sim Diff (FSV1 bake on commit)' : 'Zero world_hash impact'}
+            </div>
+          </div>
+          <span class="badge ${l.domain==='AUTHORITY'?'badge-authority':l.domain==='STAGED'?'badge-staged':'badge-cosmetic'}">${l.domain}</span>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function toggleEditLayer(i) {
+  STATE.editLayers[i].active = !STATE.editLayers[i].active;
+  const stagedCount = STATE.editLayers.filter(l => l.active && l.domain === 'STAGED').length;
+  document.getElementById('layer-diff-label').textContent = stagedCount > 0 ? `Layers: +${stagedCount} Staged` : 'Layers: Clean';
+  const bricksUpper = stagedCount * 920;
+  const tilesUpper = stagedCount > 0 ? (stagedCount + 1) : 0;
+  document.getElementById('strip-fsv1-badge').textContent = stagedCount > 0
+    ? `FSV1: up to ${bricksUpper.toLocaleString()} bricks in ${tilesUpper} tiles`
+    : 'FSV1: 0 affected bricks (ComputeFarEditedAffectedSet)';
+  renderLayersDrawer();
+}
+
+function renderModulesDrawer() {
+  const body = document.getElementById('modules-drawer-body');
+  body.innerHTML = `
+    <div style="font-size:11px; color:var(--muted);">
+      Game repos &amp; mods register self-contained panels, gizmos, and wipe channels via <span class="mono">StudioModuleRegistry</span> without touching Studio core.
+    </div>
+    <div class="tree-list">
+      ${STATE.extensions.map((ex, i) => `
+        <div class="tree-item ${ex.enabled ? 'selected' : ''}" onclick="toggleExtension(${i})">
+          <div>
+            <div class="mono" style="color:var(--ink); font-size:11px;">${ex.name}</div>
+            <div style="color:var(--muted-dim); font-size:10px;">${ex.owner} · ${ex.kind}</div>
+          </div>
+          <span class="badge ${ex.enabled ? 'badge-admitted' : 'badge-staged'}">${ex.enabled ? 'MOUNTED' : 'DORMANT'}</span>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function toggleExtension(i) {
+  STATE.extensions[i].enabled = !STATE.extensions[i].enabled;
+  const count = STATE.extensions.filter(e => e.enabled).length;
+  document.getElementById('ext-count-pill').textContent = count + ' EXT';
+  syncAetherWipeButton();
+  renderModulesDrawer();
+  renderDocks();
+  showToast('STUDIO MODULE REGISTRY', `${STATE.extensions[i].name} ${STATE.extensions[i].enabled ? 'mounted live' : 'unmounted (0 ms dormant)'}.`);
+}
+
+function syncAetherWipeButton() {
+  const grp = document.getElementById('wipe-channel-group');
+  let btn = grp.querySelector('[data-wipe="aether"]');
+  if (STATE.extensions[0].enabled && !btn) {
+    btn = document.createElement('button');
+    btn.className = 'seg-btn';
+    btn.dataset.wipe = 'aether';
+    btn.textContent = 'EXT: Aether';
+    btn.onclick = () => setWipeMode('aether');
+    grp.appendChild(btn);
+  } else if (!STATE.extensions[0].enabled && btn) {
+    if (STATE.wipeMode === 'aether') setWipeMode('normals');
+    btn.remove();
+  }
+}
+
+/* ============================================================================
+   TOP CHROME & SUB-TOOLBAR CONTROLS (LOD, WIPE, THEME, POSTURE, PRESETS)
+   ============================================================================ */
+function updateTopTelemetry() {
+  const part = KIT_PARTS[STATE.selectedPartKey];
+  const lodIdx = STATE.forcedLod === 'auto' ? 1 : parseInt(STATE.forcedLod);
+  const lodInfo = part.lods[Math.min(lodIdx, part.lods.length - 1)];
+  document.getElementById('lod-budget-pill').textContent =
+    `${lodInfo.tris.toLocaleString()} tris · ${lodInfo.px.toFixed(2)} px err`;
+  document.getElementById('hud-draws').textContent =
+    STATE.mode === 'kit' ? (12 + (4 - lodIdx) * 4) : (118 + (4 - lodIdx) * 14);
+}
+
+function setWipeMode(m) {
+  STATE.wipeMode = m;
+  document.querySelectorAll('#wipe-channel-group .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.wipe === m);
+  });
+  const curtain = document.getElementById('wipe-curtain');
+  curtain.classList.toggle('visible', m !== 'off');
+  const labels = {
+    normals: 'gbuffer.normal_material (World XYZ)',
+    finish: 'Finish-Class & physical_materials.v1',
+    wireframe: 'Wireframe & FSV1 Volumetric Bricks',
+    heatmap: 'Ecotope 2m Weights & Overdraw Heat',
+    aether: 'EXT · game.aether_field_monitor',
+    agent_ab: 'banso live_rev #' + STATE.liveRev + ' (Agent Hot-Patch)'
+  };
+  document.getElementById('wipe-left-label').textContent =
+    m === 'agent_ab' ? ('Before · Checkpoint #' + STATE.checkpointId) : 'Lit · final_blit';
+  document.getElementById('wipe-right-label').textContent = labels[m] || m;
+  if (STATE.mode === 'mods') renderRenderGraphStrip();
+}
+
+function toggleTheme() {
+  STATE.theme = STATE.theme === 'twilight' ? 'daylight' : 'twilight';
+  document.documentElement.dataset.theme = STATE.theme;
+  document.getElementById('theme-label').textContent =
+    STATE.theme === 'twilight' ? 'Daylight Draft' : 'Twilight Studio';
+  showToast('THEME POLARITY', STATE.theme === 'twilight'
+    ? 'Obsidian Ink / Twilight Studio active (calibrated 3D contrast).'
+    : 'Warm Editorial / Daylight Draft active (vellum paper & mineral teal).');
+}
+
+function togglePosture(force) {
+  STATE.posture = force || (STATE.posture === 'studio' ? 'overlay' : 'studio');
+  document.documentElement.dataset.posture = STATE.posture;
+  const btn = document.getElementById('btn-toggle-posture');
+  const lbl = document.getElementById('posture-label');
+  if (STATE.posture === 'overlay') {
+    btn.classList.add('posture-active');
+    lbl.textContent = 'Standalone Studio';
+    showToast('IN-GAME DEV/MODDER OVERLAY [F1]', 'Translucent Theme C drawers docked over live game — center clear, world_hash protected.');
+  } else {
+    btn.classList.remove('posture-active');
+    lbl.textContent = 'In-Game Overlay [F1]';
+    showToast('STANDALONE DESKTOP STUDIO', 'Full 5-mode workstation chrome restored.');
+  }
+  setTimeout(resizeCanvas, 20);
+}
+
+function toggleSpin() {
+  STATE.spin = !STATE.spin;
+  document.getElementById('btn-turntable-spin').textContent = STATE.spin ? '⟳ Orbit: On' : '⟳ Orbit: Paused';
+}
+function resetCamera() {
+  STATE.yaw = 0.42;
+  showToast('CAMERA FRAMED', 'Reset camera orbit & reversed-Z bounds to active target.');
+}
+
+/* Wire Top & Sub-bar Static Listeners */
+document.querySelectorAll('.mode-tab').forEach(btn => {
+  btn.addEventListener('click', () => setMode(btn.dataset.mode));
+});
+document.getElementById('btn-toggle-theme').addEventListener('click', toggleTheme);
+document.getElementById('btn-toggle-posture').addEventListener('click', () => togglePosture());
+document.getElementById('btn-edit-layers').addEventListener('click', () => toggleDrawer('layers-drawer'));
+document.getElementById('btn-toggle-modules').addEventListener('click', () => toggleDrawer('modules-drawer'));
+
+document.getElementById('btn-package-target').addEventListener('click', () => {
+  STATE.packageTarget = STATE.packageTarget === 'game' ? 'engine' : 'game';
+  document.getElementById('pkg-label').textContent =
+    STATE.packageTarget === 'game' ? 'luminumbra-game @ devel' : 'engine-core (atlas-fixture-v1 only)';
+  showToast('SDK BOUNDARY TARGET', STATE.packageTarget === 'engine'
+    ? 'Engine-only SDK profile: zero game lore/assets mounted; synthetic fixtures active.'
+    : 'Mounted luminumbra-game repository content & ModPackage set.');
+});
+
+document.getElementById('sel-workspace-preset').addEventListener('change', e => {
+  const v = e.target.value;
+  const ws = document.getElementById('workspace-grid');
+  ws.classList.remove('left-collapsed', 'right-collapsed');
+  document.documentElement.dataset.density = 'standard';
+  if (v === 'focus') {
+    ws.classList.add('left-collapsed', 'right-collapsed');
+    togglePosture('studio');
+  } else if (v === 'ingame') {
+    togglePosture('overlay');
+  } else if (v === 'compact_qa') {
+    document.documentElement.dataset.density = 'compact';
+    togglePosture('studio');
+    setMode('mods');
+  } else {
+    togglePosture('studio');
+  }
+  resizeCanvas();
+  showToast('WORKSPACE PROFILE', `Loaded luminumbra.studio_workspace.v1 preset: ${v}`);
+});
+
+document.querySelectorAll('#wipe-channel-group .seg-btn').forEach(b => {
+  b.addEventListener('click', () => setWipeMode(b.dataset.wipe));
+});
+document.querySelectorAll('#lod-force-group .seg-btn').forEach(b => {
+  b.addEventListener('click', () => {
+    STATE.forcedLod = b.dataset.lod;
+    document.querySelectorAll('#lod-force-group .seg-btn').forEach(x => x.classList.toggle('active', x === b));
+    updateTopTelemetry();
+  });
+});
+document.querySelectorAll('#cam-proj-group .seg-btn').forEach(b => {
+  b.addEventListener('click', () => {
+    STATE.projection = b.dataset.proj;
+    document.querySelectorAll('#cam-proj-group .seg-btn').forEach(x => x.classList.toggle('active', x === b));
+  });
+});
+document.getElementById('quick-tod-slider').addEventListener('input', e => setTod(parseFloat(e.target.value)));
+
+let draggingWipe = false;
+document.getElementById('wipe-curtain').addEventListener('mousedown', e => {
+  e.stopPropagation();
+  draggingWipe = true;
+});
+
+document.getElementById('console-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    runConsoleCmd(e.target.value);
+    e.target.value = '';
+  }
+});
+
+document.getElementById('replay-tick-slider').addEventListener('input', e => {
+  STATE.tick = parseInt(e.target.value);
+  document.getElementById('replay-tick-val').textContent = STATE.tick.toLocaleString();
+  document.getElementById('strip-tick').textContent = STATE.tick.toLocaleString();
+  const h = simpleHexHash('tick' + STATE.tick);
+  document.getElementById('sh-regions').textContent   = '0x' + h.slice(0,4) + '…' + h.slice(4,8) + ' ✓';
+  document.getElementById('sh-creatures').textContent = '0x' + h.slice(2,6) + '…' + h.slice(8,12) + ' ✓';
+});
+
+/* ============================================================================
+   UNIFIED COMMAND PALETTE (Ctrl+K)
+   ============================================================================ */
+const COMMANDS = [
+  { cat: 'MODE', title: 'Switch to 1 · World & Terrain (SHIELD SDF & FSV1)', chord: 'Alt+1', tier: 'COSMETIC', fn: () => setMode('world') },
+  { cat: 'MODE', title: 'Switch to 2 · Ecotope & Biome DAG Graph (ecotope.v1)', chord: 'Alt+2', tier: 'STAGED', fn: () => setMode('ecotope') },
+  { cat: 'MODE', title: 'Switch to 3 · Kit & Material Lookdev (Prop Kit v2)', chord: 'Alt+3', tier: 'COSMETIC', fn: () => setMode('kit') },
+  { cat: 'MODE', title: 'Switch to 4 · Atmosphere, Froxel & Spatial Acoustics', chord: 'Alt+4', tier: 'COSMETIC', fn: () => setMode('atmosphere') },
+  { cat: 'MODE', title: 'Switch to 5 · Mods, Luau Console & RenderGraph', chord: 'Alt+5', tier: 'AUTHORITY', fn: () => setMode('mods') },
+  { cat: 'HOST', title: 'Toggle Hybrid In-Game Developer/Modder Overlay vs Desktop Studio', chord: 'F1', tier: 'COSMETIC', fn: () => togglePosture() },
+  { cat: 'THEME', title: 'Toggle Twilight Studio (Dark) / Daylight Draft (Editorial Light)', chord: 'Ctrl+Shift+L', tier: 'COSMETIC', fn: () => toggleTheme() },
+  { cat: 'WIPE', title: 'Split-Viewport Wipe: Lit vs World Normals (gbuffer.normal_material)', chord: 'F6', tier: 'COSMETIC', fn: () => setWipeMode('normals') },
+  { cat: 'WIPE', title: 'Split-Viewport Wipe: Lit vs Finish-Class & Physical Materials', chord: 'Alt+W', tier: 'COSMETIC', fn: () => setWipeMode('finish') },
+  { cat: 'WIPE', title: 'Split-Viewport Wipe: Lit vs Wireframe & FSV1 Far Bricks', chord: 'F9', tier: 'COSMETIC', fn: () => setWipeMode('wireframe') },
+  { cat: 'WIPE', title: 'Split-Viewport Wipe: Lit vs Ecotope Density & Overdraw Heatmap', chord: '', tier: 'COSMETIC', fn: () => setWipeMode('heatmap') },
+  { cat: 'KIT', title: 'Inspect Kit Part: lumin-v2:crystal_resonator (glass OIT + emission.v1)', chord: '', tier: 'COSMETIC', fn: () => { setMode('kit'); selectKitPart('lumin-v2:crystal_resonator'); } },
+  { cat: 'KIT', title: 'Inspect Kit Part: atlas-fixture-v1:oak_canopy (canopy.v1 + OctaImpostor)', chord: '', tier: 'COSMETIC', fn: () => { setMode('kit'); selectKitPart('atlas-fixture-v1:oak_canopy'); } },
+  { cat: 'SKY', title: 'Atmosphere Preset: Aurora & LuminCrystal Night Route Gate (22:45)', chord: '', tier: 'COSMETIC', fn: () => { setMode('atmosphere'); applySkyPreset(22.75, 0.15, 0.85, 'Aurora Night'); } },
+  { cat: 'SKY', title: 'Atmosphere Preset: Rain Over Waterfalls & Wetness Sim (15:00)', chord: '', tier: 'COSMETIC', fn: () => { setMode('atmosphere'); applySkyPreset(15.0, 0.9, 0.0, 'Rain Over Falls'); } },
+  { cat: 'CMD', title: 'shader reload all — Recompile pipeline shaders on render thread', chord: 'F5', tier: 'COSMETIC', fn: () => { setMode('mods'); runConsoleCmd('shader reload all'); } },
+  { cat: 'LIVE', title: 'Open Banso Live Agent Rail, Semantic Leases & Stream Deck MK.2', chord: 'Alt+A', tier: 'COSMETIC', fn: () => toggleDrawer('agents-drawer') },
+  { cat: 'LIVE', title: 'Arm 3D Spatial Pin Tool ("Click World -> Direct Live Agent")', chord: 'P', tier: 'COSMETIC', fn: () => toggleSpatialPinTool() },
+  { cat: 'LIVE', title: 'Ghost A/B Wipe: Compare Pre-Patch Checkpoint vs Agent live_rev', chord: '', tier: 'COSMETIC', fn: () => toggleAgentAbWipe() },
+  { cat: 'LIVE', title: 'Promote Accepted banso live Overlay -> PR (TaskGraph v3 VQ)', chord: '', tier: 'STAGED', fn: () => promoteLiveToPr() },
+  { cat: 'EXT', title: 'Open Modular Plugin & Extension Registry (StudioModuleRegistry)', chord: '', tier: 'COSMETIC', fn: () => toggleDrawer('modules-drawer') }
+];
+
+let cmdIdx = 0, filteredCmds = COMMANDS;
+function openCmdPalette() {
+  const modal = document.getElementById('cmd-modal');
+  modal.classList.add('open');
+  const inp = document.getElementById('cmd-input');
+  inp.value = '';
+  filterCmds('');
+  inp.focus();
+}
+function closeCmdPalette() {
+  document.getElementById('cmd-modal').classList.remove('open');
+}
+function filterCmds(q) {
+  const s = q.toLowerCase().trim();
+  filteredCmds = COMMANDS.filter(c => !s || (c.title + ' ' + c.cat).toLowerCase().includes(s));
+  cmdIdx = 0;
+  renderCmdList();
+}
+function renderCmdList() {
+  const list = document.getElementById('cmd-results-list');
+  list.innerHTML = filteredCmds.map((c, i) => `
+    <div class="cmd-row ${i===cmdIdx?'active':''}" onclick="execCmd(${i})">
+      <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+        <span class="eyebrow" style="min-width:44px;">${c.cat}</span>
+        <span style="color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${c.title}</span>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+        <span class="badge ${c.tier==='AUTHORITY'?'badge-authority':c.tier==='STAGED'?'badge-staged':'badge-cosmetic'}">${c.tier}</span>
+        ${c.chord ? `<span class="kbd">${c.chord}</span>` : ''}
+      </div>
+    </div>
+  `).join('') || `<div style="padding:14px; color:var(--muted);">No matching Studio commands or pinned assets.</div>`;
+}
+function execCmd(i) {
+  const item = filteredCmds[i];
+  closeCmdPalette();
+  if (item) item.fn();
+}
+
+document.getElementById('btn-open-cmd').addEventListener('click', openCmdPalette);
+document.getElementById('cmd-modal').addEventListener('click', e => {
+  if (e.target.id === 'cmd-modal') closeCmdPalette();
+});
+document.getElementById('cmd-input').addEventListener('input', e => filterCmds(e.target.value));
+
+window.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    openCmdPalette();
+    return;
+  }
+  const cmdOpen = document.getElementById('cmd-modal').classList.contains('open');
+  if (cmdOpen) {
+    if (e.key === 'Escape') { e.preventDefault(); closeCmdPalette(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); cmdIdx = Math.min(filteredCmds.length - 1, cmdIdx + 1); renderCmdList(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); cmdIdx = Math.max(0, cmdIdx - 1); renderCmdList(); }
+    else if (e.key === 'Enter') { e.preventDefault(); execCmd(cmdIdx); }
+    return;
+  }
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.key === 'F1') { e.preventDefault(); togglePosture(); }
+  else if (e.altKey && e.key === '1') { e.preventDefault(); setMode('world'); }
+  else if (e.altKey && e.key === '2') { e.preventDefault(); setMode('ecotope'); }
+  else if (e.altKey && e.key === '3') { e.preventDefault(); setMode('kit'); }
+  else if (e.altKey && e.key === '4') { e.preventDefault(); setMode('atmosphere'); }
+  else if (e.altKey && e.key === '5') { e.preventDefault(); setMode('mods'); }
+  else if (e.altKey && e.key.toLowerCase() === 'a') { e.preventDefault(); toggleDrawer('agents-drawer'); }
+  else if (e.key.toLowerCase() === 'p') { e.preventDefault(); toggleSpatialPinTool(); }
+  else if (e.key.toLowerCase() === 'f') { resetCamera(); }
+  else if (e.key === 'Escape') {
+    document.querySelectorAll('.floating-drawer').forEach(d => d.classList.remove('open'));
+  }
+});
+
+/* ============================================================================
+   REAL-TIME PROCEDURAL 3D VIEWPORT RENDERER (LIT + SPLIT-WIPE DEBUG CHANNELS)
+   Responds live to Time-of-Day, Storm, Aurora, Forced LOD 0-4, Wetness,
+   LandmarkVolumes, Acoustic Probes, Ecotope Sites & Kit Lookdev Turntable!
+   ============================================================================ */
+const canvas = document.getElementById('lum-viewport');
+const ctx = canvas.getContext('2d');
+let vpW = 800, vpH = 500;
+let draggingOrbit = false, lastMouseX = 0;
+
+function resizeCanvas() {
+  const rect = document.getElementById('viewport-wrap').getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  vpW = Math.max(200, rect.width);
+  vpH = Math.max(150, rect.height);
+  canvas.width = Math.floor(vpW * dpr);
+  canvas.height = Math.floor(vpH * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resizeCanvas);
+
+canvas.addEventListener('mousedown', e => {
+  if (STATE.spatialPinTool || e.altKey) {
+    const r = canvas.getBoundingClientRect();
+    const fx = (e.clientX - r.left) / r.width;
+    const fy = (e.clientY - r.top) / r.height;
+    const wx = ((fx - 0.5) * 320).toFixed(1);
+    const wz = ((fy - 0.5) * 240).toFixed(1);
+    const pinNum = Math.floor(Math.random() * 89 + 10);
+    STATE.spatialPin = { active: true, xFrac: fx, yFrac: fy, id: 'PIN-' + pinNum, coords: `XZ (${wx}, ${wz}m)` };
+    STATE.spatialPinTool = false;
+    document.getElementById('btn-spatial-pin').classList.remove('primary');
+    canvas.style.cursor = 'grab';
+
+    const card = document.getElementById('spatial-pin-card');
+    card.style.left = Math.min(r.width - 332, Math.max(12, e.clientX - r.left + 14)) + 'px';
+    card.style.top  = Math.min(r.height - 150, Math.max(12, e.clientY - r.top - 30)) + 'px';
+    document.getElementById('pin-card-title').textContent = `📍 studio.pin.created · #${STATE.spatialPin.id}`;
+    document.getElementById('pin-card-context').textContent =
+      `${STATE.spatialPin.coords} · chunk:(${Math.floor(wx/32)},${Math.floor(wz/32)}) · CAS:frame_${pinNum}.rgba8`;
+    card.classList.add('open');
+    return;
+  }
+  draggingOrbit = true;
+  lastMouseX = e.clientX;
+});
+window.addEventListener('mousemove', e => {
+  if (draggingOrbit) {
+    STATE.yaw += (e.clientX - lastMouseX) * 0.007;
+    lastMouseX = e.clientX;
+  }
+});
+window.addEventListener('mouseup', () => { draggingOrbit = false; });
+
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  const nx = ((e.clientX - r.left) / r.width - 0.5) * 320;
+  const nz = ((e.clientY - r.top) / r.height - 0.5) * 240;
+  const revZ = Math.max(0.001, (1 - (e.clientY - r.top) / r.height) * 0.42).toFixed(4);
+  const matName = STATE.mode === 'kit' ? STATE.selectedMaterialId : (nz > 35 ? 'water' : nz < -30 ? 'stone (byte 0)' : 'grass (byte 2)');
+  document.getElementById('vp-pixel-probe').textContent =
+    `Probe: XZ (${nx.toFixed(1)}, ${nz.toFixed(1)}m) · rev-Z ${revZ} · mat: ${matName} · ${nz < -55 ? 'FSV1 Tier v2' : 'Near SDF'}`;
+});
+
+function computeSkyPalette(tod, storm, aurora) {
+  // Smooth solar elevation: -1 at midnight, +1 at noon
+  const sunAngle = ((tod - 6) / 24) * Math.PI * 2;
+  const elev = Math.sin(sunAngle);
+  let top, mid, hor, sunCol, ambient;
+  if (elev < -0.18) {
+    // Astronomical Night
+    top = '#040a12'; mid = '#0a1926'; hor = '#142c38';
+    sunCol = '#9ad0ff'; ambient = 0.24;
+  } else if (elev < 0.22) {
+    // Equinox Dawn / Dusk
+    top = '#132436'; mid = '#3a4b59'; hor = '#d99362';
+    sunCol = '#ffd28a'; ambient = 0.58;
+  } else {
+    // Daylight
+    top = '#1f4e68'; mid = '#47829c'; hor = '#a9d3d8';
+    sunCol = '#fff5dc'; ambient = 0.95;
+  }
+  if (storm > 0.35) {
+    top = '#172226'; mid = '#2b3b40'; hor = '#4e6163';
+    ambient *= (1 - storm * 0.32);
+  }
+  return { top, mid, hor, sunCol, elev, ambient, aurora: elev < 0.05 ? Math.max(aurora, 0.25) : aurora * 0.3 };
+}
+
+function drawScenePass(debugMode, tSec) {
+  const sky = computeSkyPalette(STATE.tod, STATE.storm, STATE.aurora);
+  const isKitStage = (STATE.mode === 'kit' && STATE.stageRig !== 'world' && STATE.posture !== 'overlay');
+
+  if (debugMode === 'normals') {
+    ctx.fillStyle = '#7f80ff';
+    ctx.fillRect(0, 0, vpW, vpH);
+  } else if (debugMode === 'wireframe') {
+    ctx.fillStyle = '#050b0c';
+    ctx.fillRect(0, 0, vpW, vpH);
+  } else if (debugMode === 'heatmap' || debugMode === 'aether') {
+    ctx.fillStyle = '#081018';
+    ctx.fillRect(0, 0, vpW, vpH);
+  } else if (debugMode === 'finish') {
+    ctx.fillStyle = '#14191c';
+    ctx.fillRect(0, 0, vpW, vpH);
+  } else {
+    // Production Lit Skybox LUT Gradient
+    const g = ctx.createLinearGradient(0, 0, 0, vpH * 0.62);
+    g.addColorStop(0, isKitStage && STATE.stageRig === 'studio' ? '#162224' : sky.top);
+    g.addColorStop(0.58, isKitStage && STATE.stageRig === 'studio' ? '#203134' : sky.mid);
+    g.addColorStop(1, isKitStage && STATE.stageRig === 'studio' ? '#2c3f42' : sky.hor);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, vpW, vpH);
+
+    // Aurora Borealis / Aether Sky Ribbons at Night
+    if (!isKitStage && sky.aurora > 0.08) {
+      ctx.save();
+      for (let i = 0; i < 3; i++) {
+        const ag = ctx.createLinearGradient(0, vpH * 0.05, vpW, vpH * 0.36);
+        ag.addColorStop(0, 'rgba(138,240,209,0)');
+        ag.addColorStop(0.45, `rgba(110,240,205,${(sky.aurora * 0.24).toFixed(3)})`);
+        ag.addColorStop(0.75, `rgba(168,130,255,${(sky.aurora * 0.18).toFixed(3)})`);
+        ag.addColorStop(1, 'rgba(138,240,209,0)');
+        ctx.fillStyle = ag;
+        ctx.beginPath();
+        ctx.moveTo(0, vpH * (0.14 + i * 0.05));
+        for (let x = 0; x <= vpW; x += 40) {
+          const y = vpH * (0.12 + i * 0.05) + Math.sin(x * 0.008 + tSec * 0.7 + i) * 18;
+          ctx.lineTo(x, y);
+        }
+        ctx.lineTo(vpW, vpH * 0.38);
+        ctx.lineTo(0, vpH * 0.38);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Sun / Lunar Key Disc + Pre-Foliage God Rays
+    if (!isKitStage) {
+      const sx = vpW * (0.18 + ((STATE.tod / 24) * 0.66));
+      const sy = vpH * (0.44 - sky.elev * 0.30);
+      const rg = ctx.createRadialGradient(sx, sy, 4, sx, sy, 160 * (0.5 + STATE.froxelDensity));
+      rg.addColorStop(0, sky.sunCol);
+      rg.addColorStop(0.2, sky.elev > -0.1 ? 'rgba(255,218,146,0.32)' : 'rgba(140,200,255,0.22)');
+      rg.addColorStop(1, 'rgba(255,218,146,0)');
+      ctx.fillStyle = rg;
+      ctx.beginPath(); ctx.arc(sx, sy, 160, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  if (isKitStage) {
+    drawKitLookdevStage(debugMode, sky, tSec);
+    return;
+  }
+
+  // ---- WORLD & TERRAIN / ECOTOPE / ATMOSPHERE / IN-GAME 3D VALLEY SCENE ----
+  const horizonY = vpH * 0.46;
+  const yawShift = Math.sin(STATE.yaw) * 45;
+  const lodNum = STATE.forcedLod === 'auto' ? 0 : parseInt(STATE.forcedLod);
+  const stepX = lodNum >= 3 ? 42 : lodNum === 2 ? 26 : 14;
+
+  // 1. 16 km Volumetric Far Ladder Mountains (FSV1 Tiers v3..v5)
+  for (let layer = 0; layer < 3; layer++) {
+    const baseH = horizonY + layer * 34;
+    ctx.beginPath();
+    ctx.moveTo(0, vpH);
+    for (let x = 0; x <= vpW + stepX; x += stepX) {
+      const wx = x + yawShift * (0.4 + layer * 0.35);
+      const ridge = Math.sin(wx * 0.006 + layer * 1.7) * (58 - layer * 10) * STATE.ridgeSharpness
+                  + Math.cos(wx * 0.017 - layer) * (24 - layer * 5);
+      ctx.lineTo(x, baseH - Math.abs(ridge) + layer * 18);
+    }
+    ctx.lineTo(vpW, vpH);
+    ctx.closePath();
+
+    if (debugMode === 'normals') {
+      ctx.fillStyle = layer === 0 ? '#6d94eb' : layer === 1 ? '#57b894' : '#78d47a';
+      ctx.fill();
+    } else if (debugMode === 'finish') {
+      ctx.fillStyle = layer === 0 ? '#4e5968' : layer === 1 ? '#6b5844' : '#3d6b4c';
+      ctx.fill();
+    } else if (debugMode === 'heatmap') {
+      ctx.fillStyle = layer === 0 ? '#1b2347' : layer === 1 ? '#1e5c54' : '#428f55';
+      ctx.fill();
+    } else if (debugMode === 'aether') {
+      ctx.fillStyle = layer === 0 ? '#140f2d' : layer === 1 ? '#291a54' : '#4c2682';
+      ctx.fill();
+    } else if (debugMode === 'wireframe') {
+      ctx.strokeStyle = layer === 0 ? 'rgba(255,218,146,0.42)' : 'rgba(138,240,209,0.55)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    } else {
+      const shade = sky.ambient * (1 - STATE.wetness * 0.18);
+      const cols = [
+        `rgb(${Math.round(38*shade+22)}, ${Math.round(58*shade+30)}, ${Math.round(68*shade+38)})`,
+        `rgb(${Math.round(46*shade+18)}, ${Math.round(74*shade+22)}, ${Math.round(64*shade+26)})`,
+        `rgb(${Math.round(36*shade+14)}, ${Math.round(66*shade+18)}, ${Math.round(48*shade+18)})`
+      ];
+      ctx.fillStyle = cols[layer];
+      ctx.fill();
+    }
+  }
+
+  // 2. Foreground SHIELD Valley Ground & River Water Table
+  const waterY = vpH * (0.76 - (STATE.waterTableM - 24) * 0.004);
+  ctx.fillStyle = debugMode === 'normals' ? '#8080ff'
+                : debugMode === 'finish'  ? '#2a6f8f'
+                : debugMode === 'heatmap' ? '#123859'
+                : debugMode === 'aether'  ? '#22447a'
+                : debugMode === 'wireframe' ? 'rgba(138,240,209,0.12)'
+                : `rgba(${Math.round(28 + 45*sky.ambient)}, ${Math.round(74 + 70*sky.ambient)}, ${Math.round(88 + 75*sky.ambient)}, 0.88)`;
+  ctx.fillRect(0, waterY, vpW, vpH - waterY);
+
+  // Waterfall Veil (luminumbra.fall.v1 site #14 — 10.77 m drop)
+  const fallX = vpW * 0.33 - yawShift * 0.6;
+  if (debugMode !== 'wireframe') {
+    ctx.fillStyle = debugMode === 'normals' ? '#9bb8ff'
+                  : debugMode === 'heatmap' ? '#ff9f43'
+                  : 'rgba(215, 248, 246, 0.72)';
+    ctx.fillRect(fallX - 11, horizonY + 12, 22, waterY - horizonY - 10);
+    // Pool foam ring
+    ctx.beginPath();
+    ctx.ellipse(fallX, waterY + 3, 28, 7, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(230,255,252,0.45)';
+    ctx.fill();
+  }
+
+  // 3. Cave Entrance & LuminCrystal Glow (luminumbra.emission.v1)
+  const caveX = vpW * 0.73 - yawShift * 0.75;
+  const caveY = waterY - 26;
+  ctx.fillStyle = debugMode === 'normals' ? '#404588' : '#070e10';
+  ctx.beginPath();
+  ctx.arc(caveX, caveY, 26, Math.PI, 0);
+  ctx.fill();
+
+  if (STATE.crystalIntensity > 0.1) {
+    const rad = 18 + STATE.crystalIntensity * 9;
+    const pulse = 0.92 + 0.08 * Math.sin(tSec * 2.2);
+    if (debugMode === 'lit' || debugMode === 'agent_ab' || debugMode === 'aether') {
+      const cg = ctx.createRadialGradient(caveX, caveY - 8, 2, caveX, caveY - 8, rad * pulse);
+      cg.addColorStop(0, 'rgba(155, 255, 232, 0.95)');
+      cg.addColorStop(0.4, `rgba(110, 235, 215, ${(0.08 * STATE.crystalIntensity).toFixed(2)})`);
+      cg.addColorStop(1, 'rgba(110, 235, 215, 0)');
+      ctx.fillStyle = cg;
+      ctx.beginPath(); ctx.arc(caveX, caveY - 8, rad * pulse, 0, Math.PI * 2); ctx.fill();
+    }
+    // Crystal Cluster Geometry
+    ctx.fillStyle = debugMode === 'finish' ? '#7ce8df' : '#9effe6';
+    for (let k = -1; k <= 1; k++) {
+      ctx.beginPath();
+      ctx.moveTo(caveX + k * 8, caveY - 18 - (1 - Math.abs(k)) * 6);
+      ctx.lineTo(caveX + k * 8 - 4, caveY - 2);
+      ctx.lineTo(caveX + k * 8 + 4, caveY - 2);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  // 4. Instanced Canopy Trees & Ecotope Sites (respecting LandmarkVolumes.protect_cone & Forced LOD!)
+  const densNode = STATE.ecoNodes.find(n => n.kind === 'Density');
+  const treeCount = Math.min(26, Math.round(14 * (densNode ? densNode.density : 1.0)));
+  const coneCenter = vpW * 0.50;
+  for (let i = 0; i < treeCount; i++) {
+    const frac = (i + 0.5) / treeCount;
+    const tx = frac * vpW + Math.sin(i * 7.3) * 18 - (yawShift * 0.4) % 40;
+    const ty = waterY - 8 - Math.abs(Math.sin(i * 3.1)) * 46;
+    // LandmarkVolumes::protect_cone clears tall canopy in center vista corridor!
+    if (STATE.landmarks.protectCone && Math.abs(tx - coneCenter) < 62) continue;
+
+    const h = 26 + (i % 3) * 8;
+    if (lodNum >= 3 || debugMode === 'wireframe') {
+      // Octahedral Impostor Quad (2 triangles!)
+      ctx.strokeStyle = debugMode === 'heatmap' ? '#ff6b6b' : '#8af0d1';
+      ctx.strokeRect(tx - 10, ty - h, 20, h);
+      ctx.beginPath(); ctx.moveTo(tx - 10, ty - h); ctx.lineTo(tx + 10, ty); ctx.stroke();
+    } else {
+      ctx.fillStyle = debugMode === 'normals' ? '#6be09b'
+                    : debugMode === 'finish'  ? '#5ca36c'
+                    : debugMode === 'heatmap' ? '#e85d4a'
+                    : debugMode === 'aether'  ? '#6d4aff'
+                    : `rgb(${Math.round(32 + 44*sky.ambient)}, ${Math.round(68 + 66*sky.ambient)}, ${Math.round(52 + 44*sky.ambient)})`;
+      ctx.beginPath();
+      ctx.moveTo(tx, ty - h);
+      ctx.lineTo(tx - 12, ty - 5);
+      ctx.lineTo(tx + 12, ty - 5);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Ecotope Authority Site Diamond Markers in Mode 2 or Heatmap Wipe
+    if (STATE.mode === 'ecotope' || debugMode === 'heatmap') {
+      ctx.fillStyle = '#ffda92';
+      ctx.beginPath();
+      ctx.moveTo(tx, ty - 4); ctx.lineTo(tx + 4, ty); ctx.lineTo(tx, ty + 4); ctx.lineTo(tx - 4, ty);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  // 5. FSV1 Volumetric Far Brick Grid in Wireframe Mode
+  if (debugMode === 'wireframe') {
+    ctx.strokeStyle = 'rgba(255, 218, 146, 0.28)';
+    for (let gx = 0; gx < vpW; gx += 48) {
+      for (let gy = horizonY - 40; gy < waterY; gy += 32) {
+        ctx.strokeRect(gx, gy, 48, 32);
+      }
+    }
+  }
+
+  // 6. LandmarkVolumes Sightline Cone & Trail Attract Anchors Overlay (Mode 1)
+  if (STATE.mode === 'world' && STATE.landmarks.protectCone) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 218, 146, 0.72)';
+    ctx.fillStyle = 'rgba(255, 218, 146, 0.07)';
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(coneCenter, vpH - 12);
+    ctx.lineTo(coneCenter - 68, waterY - 34);
+    ctx.lineTo(coneCenter + 68, waterY - 34);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+  if (STATE.mode === 'world' && STATE.landmarks.attractTrail) {
+    for (let s = 0; s < 6; s++) {
+      const ax = coneCenter + Math.sin(s * 1.1) * 18;
+      const ay = vpH - 22 - s * ((vpH - waterY) / 6);
+      ctx.fillStyle = '#8af0d1';
+      ctx.beginPath(); ctx.arc(ax, ay, 3, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // 7. Spatial Acoustic Voice Spheres (Mode 4)
+  if (STATE.mode === 'atmosphere' && STATE.showAcousticProbes) {
+    const probes = [
+      { x: fallX, y: waterY - 18, r: 34, col: 'rgba(138,240,209,0.65)', lbl: 'fall_roar #14 (-4dB)' },
+      { x: caveX, y: caveY - 8,   r: 26, col: 'rgba(255,218,146,0.75)', lbl: 'crystal_hum (ducked)' },
+      { x: coneCenter, y: waterY + 6, r: 22, col: 'rgba(196,181,253,0.7)', lbl: 'stream_edge (6.4m)' }
+    ];
+    probes.forEach(p => {
+      ctx.strokeStyle = p.col;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r + Math.sin(tSec * 3) * 3, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = 'rgba(9,20,21,0.78)';
+      ctx.fillRect(p.x - 48, p.y - p.r - 18, 96, 15);
+      ctx.fillStyle = '#fff3dc';
+      ctx.font = '10px "JetBrains Mono", monospace';
+      ctx.fillText(p.lbl, p.x - 44, p.y - p.r - 7);
+    });
+  }
+
+  // 8. Banso Semantic Lease Boundary + Agent Ghost / Committed Crystal Shrine & Spatial Pin (#PIN-04)
+  const showAgentPatch = (debugMode === 'agent_ab') ||
+    (debugMode === 'lit' && STATE.wipeMode !== 'agent_ab' && (STATE.agentGhostActive || STATE.agentPatchCommitted));
+  if (!isKitStage) {
+    const px = vpW * STATE.spatialPin.xFrac;
+    const py = vpH * STATE.spatialPin.yFrac;
+
+    // Semantic Lease Perimeter: chunk:(-1,+1)
+    if (STATE.agentGhostActive || debugMode === 'agent_ab') {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(138, 240, 209, 0.65)';
+      ctx.setLineDash([5, 4]);
+      ctx.strokeRect(px - 68, py - 34, 136, 56);
+      ctx.fillStyle = 'rgba(9, 20, 21, 0.78)';
+      ctx.fillRect(px - 68, py - 49, 152, 14);
+      ctx.fillStyle = '#8af0d1';
+      ctx.font = '9.5px "JetBrains Mono", monospace';
+      ctx.fillText('LEASE chunk:(-1,+1) · Opus 5.6', px - 64, py - 39);
+      ctx.restore();
+    }
+
+    // Agent Proposed / Committed Luminous Crystal Shrine + Warm Dawn Shafts
+    if (showAgentPatch) {
+      ctx.save();
+      const isGhost = !STATE.agentPatchCommitted && debugMode !== 'agent_ab';
+      ctx.globalAlpha = isGhost ? (0.58 + 0.16 * Math.sin(tSec * 3.4)) : 0.96;
+      const sg = ctx.createRadialGradient(px, py - 18, 2, px, py - 18, 64);
+      sg.addColorStop(0, 'rgba(255, 224, 155, 0.85)');
+      sg.addColorStop(0.45, 'rgba(138, 240, 209, 0.32)');
+      sg.addColorStop(1, 'rgba(138, 240, 209, 0)');
+      ctx.fillStyle = sg;
+      ctx.beginPath(); ctx.arc(px, py - 18, 64, 0, Math.PI * 2); ctx.fill();
+
+      // Shrine Spire Geometry
+      ctx.fillStyle = isGhost ? '#8af0d1' : '#ffda92';
+      ctx.beginPath();
+      ctx.moveTo(px, py - 40);
+      ctx.lineTo(px - 11, py - 4);
+      ctx.lineTo(px + 11, py - 4);
+      ctx.closePath();
+      ctx.fill();
+      if (isGhost) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Spatial Pin Beacon Marker (#PIN-04)
+    if (STATE.spatialPin.active) {
+      ctx.save();
+      ctx.strokeStyle = '#ffda92';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(px, py, 7 + Math.sin(tSec * 4) * 2.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = '#ffda92';
+      ctx.beginPath(); ctx.arc(px, py, 3, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = 'rgba(9, 20, 21, 0.85)';
+      ctx.fillRect(px + 10, py - 10, 54, 15);
+      ctx.strokeRect(px + 10, py - 10, 54, 15);
+      ctx.fillStyle = '#ffda92';
+      ctx.font = '9.5px "JetBrains Mono", monospace';
+      ctx.fillText(STATE.spatialPin.id, px + 14, py + 1);
+      ctx.restore();
+    }
+    // Existing World::BuildTerrainLayers Multilayer Collision Facets + SDF Mismatch Flags (Mode 1)
+    if (STATE.mode === 'world' && STATE.showTerrainLayers) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(138, 240, 209, 0.55)';
+      ctx.lineWidth = 1;
+      for (let f = -2; f <= 2; f++) {
+        ctx.strokeRect(caveX + f * 10 - 5, caveY - 10, 10, 9);
+      }
+      // 3 SDF density mismatch triangles
+      ctx.fillStyle = '#ff8a7a';
+      [caveX - 18, caveX + 4, caveX + 20].forEach(mx => {
+        ctx.beginPath(); ctx.arc(mx, caveY - 14, 3, 0, Math.PI * 2); ctx.fill();
+      });
+      ctx.restore();
+    }
+  }
+
+  // 9. Rain Particles when Storm > 0.3
+  if ((debugMode === 'lit' || debugMode === 'agent_ab') && STATE.storm > 0.3) {
+    ctx.strokeStyle = `rgba(195, 230, 240, ${(STATE.storm * 0.35).toFixed(2)})`;
+    ctx.lineWidth = 1;
+    const drops = Math.floor(STATE.storm * 90);
+    ctx.beginPath();
+    for (let d = 0; d < drops; d++) {
+      const rx = ((d * 97 + tSec * 340) % vpW);
+      const ry = ((d * 53 + tSec * 620) % vpH);
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx - 5, ry + 13);
+    }
+    ctx.stroke();
+  }
+}
+
+/* Mode 3 Dedicated Lookdev Turntable Stage */
+function drawKitLookdevStage(debugMode, sky, tSec) {
+  const cx = vpW * 0.5, cy = vpH * 0.55;
+  const mat = PHYS_MATERIALS[STATE.selectedMaterialId] || PHYS_MATERIALS.copper;
+  const lodNum = STATE.forcedLod === 'auto' ? 0 : parseInt(STATE.forcedLod);
+  const segs = Math.max(5, 24 - lodNum * 5);
+
+  // Analytic Studio Plinth Grid
+  ctx.strokeStyle = 'rgba(138, 240, 209, 0.18)';
+  ctx.lineWidth = 1;
+  for (let i = -5; i <= 5; i++) {
+    ctx.beginPath();
+    ctx.moveTo(cx + i * 32, cy + 44);
+    ctx.lineTo(cx + i * 54, cy + 112);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 68, 170, 34, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.32)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,218,146,0.35)';
+  ctx.stroke();
+
+  // Prop / Shader-Ball Faceted Geometry responding to Forced LOD, Material & Wetness
+  const r = 74;
+  const darkFactor = 1 - STATE.wetness * mat.darken;
+  ctx.save();
+  ctx.translate(cx, cy - 6);
+
+  if (lodNum === 4 && STATE.selectedPartKey.includes('oak_canopy')) {
+    // OctaImpostor Single Cropped Quad!
+    ctx.strokeStyle = '#ffda92';
+    ctx.strokeRect(-66, -72, 132, 144);
+    ctx.fillStyle = 'rgba(92, 163, 108, 0.55)';
+    ctx.fillRect(-66, -72, 132, 144);
+  } else {
+    for (let ring = 0; ring < Math.max(3, Math.floor(segs / 2)); ring++) {
+      const y0 = -r + (ring / Math.max(3, Math.floor(segs / 2))) * (2 * r);
+      const y1 = -r + ((ring + 1) / Math.max(3, Math.floor(segs / 2))) * (2 * r);
+      const rad0 = Math.sqrt(Math.max(0, r * r - y0 * y0));
+      const rad1 = Math.sqrt(Math.max(0, r * r - y1 * y1));
+
+      for (let s = 0; s < segs; s++) {
+        const a0 = (s / segs) * Math.PI * 2 + STATE.yaw;
+        const a1 = ((s + 1) / segs) * Math.PI * 2 + STATE.yaw;
+        if (Math.sin((a0 + a1) * 0.5) < -0.15) continue;
+
+        const x00 = Math.cos(a0) * rad0, x10 = Math.cos(a1) * rad0;
+        const x11 = Math.cos(a1) * rad1, x01 = Math.cos(a0) * rad1;
+        const nx = Math.cos((a0 + a1) * 0.5);
+        const ny = (y0 + y1) / (2 * r);
+        const ndotl = Math.max(0.12, nx * 0.55 - ny * 0.62 + 0.35);
+
+        ctx.beginPath();
+        ctx.moveTo(x00, y0); ctx.lineTo(x10, y0); ctx.lineTo(x11, y1); ctx.lineTo(x01, y1);
+        ctx.closePath();
+
+        if (debugMode === 'wireframe') {
+          ctx.strokeStyle = '#8af0d1';
+          ctx.stroke();
+        } else if (debugMode === 'normals') {
+          ctx.fillStyle = `rgb(${Math.round((nx*0.5+0.5)*255)}, ${Math.round((-ny*0.5+0.5)*255)}, 215)`;
+          ctx.fill();
+        } else if (debugMode === 'finish') {
+          ctx.fillStyle = mat.color;
+          ctx.fill();
+        } else if (debugMode === 'heatmap') {
+          ctx.fillStyle = lodNum === 0 ? '#e85d4a' : lodNum <= 2 ? '#f0b45b' : '#4ecdc4';
+          ctx.fill();
+        } else {
+          // Physically-inspired lit + wet specular peak
+          const specPower = mat.cls === 'metal' || STATE.wetness > 0.4 ? 18 : 6;
+          const spec = Math.pow(Math.max(0, ndotl), specPower) * (0.35 + STATE.wetness * 0.55);
+          const hex = mat.color;
+          const br = parseInt(hex.slice(1,3), 16) * darkFactor;
+          const bg = parseInt(hex.slice(3,5), 16) * darkFactor;
+          const bb = parseInt(hex.slice(5,7), 16) * darkFactor;
+          const fr = Math.min(255, Math.round(br * ndotl * sky.ambient + spec * 240));
+          const fg = Math.min(255, Math.round(bg * ndotl * sky.ambient + spec * 245));
+          const fb = Math.min(255, Math.round(bb * ndotl * sky.ambient + spec * 235));
+          ctx.fillStyle = mat.cls === 'glass' ? `rgba(${fr},${fg},${fb},0.68)` : `rgb(${fr},${fg},${fb})`;
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  // Cyan World-Space Bounds Box & Orange Origin Pivot Marker (docs/developer-console.md!)
+  if (STATE.showBoundsPivot) {
+    ctx.strokeStyle = '#36e8ff';
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(-84, -84, 168, 168);
+    // Orange pivot cross at ground contact
+    ctx.strokeStyle = '#ff9233';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-12, r + 4); ctx.lineTo(12, r + 4);
+    ctx.moveTo(0, r - 6);   ctx.lineTo(0, r + 14);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function renderLoop(nowMs) {
+  const tSec = nowMs * 0.001;
+  const isKitOnly = (STATE.mode === 'kit' && STATE.stageRig !== 'world' && STATE.posture !== 'overlay');
+  if (STATE.spin && !draggingOrbit && (isKitOnly || STATE.workerState === 'connected')) {
+    STATE.yaw += (STATE.mode === 'kit' ? 0.008 : 0.0018);
+  }
+
+  if (STATE.wipeMode === 'off') {
+    drawScenePass('lit', tSec);
+  } else {
+    const splitX = Math.floor(vpW * STATE.wipeSplit);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, splitX, vpH); ctx.clip();
+    drawScenePass('lit', tSec);
+    ctx.restore();
+
+    ctx.save();
+    ctx.beginPath(); ctx.rect(splitX, 0, vpW - splitX, vpH); ctx.clip();
+    drawScenePass(STATE.wipeMode, tSec);
+    ctx.restore();
+  }
+
+  // Supervised Worker (studio_ipc.v1) Restarting / Offline Stamp on World Viewports
+  if (!isKitOnly && STATE.workerState !== 'connected') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(6, 13, 14, 0.45)';
+    ctx.fillRect(0, 0, vpW, vpH);
+    ctx.fillStyle = 'rgba(16, 32, 33, 0.94)';
+    ctx.strokeStyle = STATE.workerState === 'restarting' ? '#ffda92' : '#ff8a7a';
+    ctx.lineWidth = 1.5;
+    const bw = 370, bh = 44, bx = (vpW - bw) * 0.5, by = vpH * 0.5 - 22;
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.fillStyle = STATE.workerState === 'restarting' ? '#ffda92' : '#ff8a7a';
+    ctx.font = '11.5px "JetBrains Mono", monospace';
+    ctx.fillText(
+      STATE.workerState === 'restarting'
+        ? '⟳ WORKER RESTARTING (studio_ipc.v1) · STALE REV #18 HELD'
+        : '○ WORKER OFFLINE · StaticViewport (in-process) still active',
+      bx + 14, by + 26
+    );
+    ctx.restore();
+  }
+
+  requestAnimationFrame(renderLoop);
+}
+
+/* Boot Luminumbra Studio */
+syncAetherWipeButton();
+setMode('world');
+resizeCanvas();
+requestAnimationFrame(renderLoop);
+</script>
+</body>
+</html>

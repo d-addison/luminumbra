@@ -2,6 +2,7 @@
 
 #include "../FarWorldReplay.h"
 #include "../RenderContext.h"
+#include "../RenderHistory.h"
 
 #include <filesystem>
 #include <memory>
@@ -27,13 +28,14 @@ public:
     void release_replay(RenderResourceRegistry& registry);
     void destroy(RenderResourceRegistry& registry);
     void reset_shader();
-    void invalidate_history();
-    bool history_valid() const {
-        return m_history_valid;
+    void invalidate_history(HistoryReset reason = HistoryReset::CameraCut);
+    bool history_valid() const noexcept {
+        return m_planes.read(HistoryResource::Color) && m_planes.read(HistoryResource::Depth) &&
+               m_planes.read(HistoryResource::Motion);
     }
     void execute(const RenderContext& ctx, const TaauHistoryState* frozen = nullptr);
     TaauHistoryState history_state() const noexcept {
-        return {{m_history[0], m_history[1]}, m_history_write, m_history_valid};
+        return {{m_history[0], m_history[1]}, m_history_write, history_valid()};
     }
     bool replay_available() const noexcept {
         return m_replay_output != 0 && static_cast<bool>(m_replay_fbo);
@@ -48,7 +50,7 @@ private:
     u32 m_replay_output = 0;     // Scratch resolve; never aliases either history texture.
     u32 m_history[2] = {0u, 0u}; // RGBA16F resolved-color history (ping-pong)
     int m_history_write = 0;
-    bool m_history_valid = false;
+    RenderHistory m_planes{1};
 };
 
 } // namespace Luminumbra::Rendering

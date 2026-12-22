@@ -277,15 +277,18 @@ struct ScenarioRunnerImpl::RuntimeWorldSweepBackend {
         if (weather == nullptr) {
             return false;
         }
-        const auto sample = weather->SampleAt(camera.Position);
+        const auto biome =
+            session.GetWorldSystem()->BiomeAtmosphereAt(camera.Position.x, camera.Position.z);
+        pipeline.set_biome_atmosphere(biome);
+        const auto sample = WeatherBridge::LocalSample(weather->SampleAt(camera.Position), biome);
         if (!std::isfinite(sample.precip_intensity) || !std::isfinite(sample.storm_intensity) ||
             !std::isfinite(sample.wind.x) || !std::isfinite(sample.wind.y)) {
             return false;
         }
-        const auto state = WeatherBridge::BuildWeatherRenderState(sample);
+        const auto state = WeatherBridge::BuildWeatherRenderState(sample, nullptr, biome);
         pipeline.set_weather_state(state);
-        pipeline.set_cloud_state(
-            WeatherBridge::BuildCloudRenderState(sample, step.simulation_tick));
+        pipeline.set_cloud_state(WeatherBridge::BuildCloudRenderState(
+            sample, step.simulation_tick, glm::vec3(0, -1, 0), biome));
         if (auto* particles = pipeline.particles()) {
             particles->set_precipitation(root / "data/common/particles",
                                          camera.Position,
@@ -1377,6 +1380,8 @@ void ScenarioRunnerImpl::captureLightningStrike(std::chrono::steady_clock::time_
                             stats,
                             lightning_sim_strikes_scheduled,
                             render_pass_stats.lightning_pulse_gpu_ms,
+                            renderPipeline.get_weather_state(),
+                            renderPipeline.get_cloud_state(),
                             render_pass_stats);
                     }
                 }

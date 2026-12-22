@@ -22,6 +22,7 @@ namespace Rhi {
 struct GlassInputs {
     FullscreenInputs shared;
     GeometryHandle pane;
+    TextureHandle motion{};
 };
 GlassInputs glass_inputs(const RenderContext&, RenderResourceRegistry&, u32 pane);
 
@@ -58,7 +59,7 @@ private:
 // target resizes, and use a call-local cache for a capture-owned variant.
 struct GlassPaneBindings {
     ProgramHandle program;
-    std::array<int, 3> locations{};
+    std::array<int, 4> locations{};
 };
 
 // The visible instance streams may be restored by replay before accumulation.
@@ -104,6 +105,11 @@ struct GlassAccum {
     // Only a diagnostic capture needs the source paths for a variant.
     Shader* diagnostic_source = nullptr;
     GlassMeshes meshes{};
+    TransparencyMasks transparency{};
+    TextureHandle sampled_depth{};
+    TextureHandle motion{};
+    Mat4 previous_view_projection{1.0f};
+    bool transforms_changed = false;
 };
 
 struct GlassResolve {
@@ -116,6 +122,7 @@ struct GlassResolve {
     Extent extent;
     ProgramHandle program;
     bool preserve_alpha = false;
+    TransparencyMasks transparency{};
 };
 } // namespace Rhi
 } // namespace Luminumbra::Rendering

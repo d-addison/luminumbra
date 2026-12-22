@@ -697,6 +697,11 @@ public:
     // Ground cover snapshots the same local climate margins used for surface palettes.
     World::BiomeClimateSample BiomeClimateAt(float world_x, float world_z) const;
     World::BiomeBlend BiomeBlendAt(float world_x, float world_z) const;
+    World::BiomeAtmosphere BiomeAtmosphereAt(float world_x, float world_z) const {
+        if (!m_biomes_enabled || !m_biome_table.has_environment())
+            return {};
+        return m_biome_table.atmosphere(BiomeBlendAt(world_x, world_z));
+    }
     u8 SurfaceBiomeIdAt(float world_x, float world_z) const;
 
     // environmental-audio reverb profile for the biome at a column.

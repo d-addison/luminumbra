@@ -2839,8 +2839,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             # Runs in the pinned image and follows the base-loaded native route (8 shards).
             "tidy-shard": "4dbf70180ef874b87e926c77be50da9ab08e91e18d07dfdd0432b6bc4cfa2d16",
             "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
-            # Includes the literal array check against the integration base and merge_group base.
-            "public-tree": "4535d1beeb097b148cf81bc438183bbd7741e9a74ae3f28045457f6a62242173",
+            # Includes literal array and public API checks against the integration base.
+            "public-tree": "b56a315fa3d687f405f884e41d6f86206729e13fe044608981233d89afa149f7",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
@@ -2855,10 +2855,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "cde04fe1b54c923676238583c77a569680b84c25fc8066a8e546eb3b94209a34",
             # The ccache report runs its setup-python call as its own single-command step, and the
-            # standalone Python contracts always run in the required companion job.
-            "windows-msvc": "b38b0c610b0d2d59c2e6e888fe5398dc7c8b9386961d7b3494ca2405ebfa0fd3",
+            # standalone Python contracts always run in the required companion job; updated for #2419.
+            "windows-msvc": "0b7f59cf77e3884785ac4b06103f57f01eed60110ddc3ac3ed74742cb4767003",
             "windows-msvc-python-contracts": "e4efb33eae204a9d047a9067107fbe27a0a43f9a19c70de2d4acdfe97b38ffde",
-            "windows-ucrt64": "235166f7e2f51dffa5d360804c764447752d916a8d83b98fc5c8e417bd2be5ef",
+            "windows-ucrt64": "575c2cafa6fc952f00a7affee28b3cdab6bb2b73e62c5c192ccb3648e3e9074f",
             "windows-msvc-result": "fd6e257b35ce7f37dd847e43230e35bc3d5cd886260e414508c618ffb87b1a3f",
             "windows-ucrt64-result": "32c46a2ac2c306ea76d9e94208b48fe24ca0df41f1ccd8e29987aac6102bc87e",
         }
@@ -6596,7 +6596,9 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.assertRegex(triggers, r"dry_run:\n        description: [^\n]+\n        type: boolean\n        default: true")
         self.assertEqual(value(top, "group", 2), "release-records")
         self.assertEqual(value(top, "cancel-in-progress", 2), "false")
-        self.assertEqual(set(self.jobs), {"plan", "request-evidence", "windows-build", "native-smoke", "capture", "assemble", "open-pr"})
+        self.assertEqual(set(self.jobs), {"plan", "request-evidence", "windows-build",
+                                         "linux-determinism", "native-smoke", "capture",
+                                         "assemble", "open-pr"})
         for block in self.jobs.values():
             self.assertIn("github.ref == 'refs/heads/main'", value(block, "if", 4))
         for event in ("pull_request", "pull_request_target", "workflow_run", "issue_comment", "schedule"):
@@ -6652,7 +6654,10 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                 if value(step, "shell", 8) != "bash":
                     continue
                 script = value(step, "run", 8)
-                self.assertTrue(script.startswith("set -euo pipefail"))
+                if "name: Select pinned Linux toolchain" in step:
+                    self.assertEqual(script, "python3 -I -B tools/ci/image/runner.py select")
+                else:
+                    self.assertTrue(script.startswith("set -euo pipefail"))
                 result = subprocess.run([BASH, "--noprofile", "--norc", "-n"], input=script,
                                         text=True, encoding="utf-8", capture_output=True, check=False, timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
@@ -6696,7 +6701,8 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
             target = line.split("uses:", 1)[1].strip()
             if target.startswith("./"):
                 self.assertIn(target, {"./.github/workflows/windows-build.yml",
-                                       "./.github/workflows/native-smoke.yml", "./tools/ci/sources"})
+                                       "./.github/workflows/native-smoke.yml", "./tools/ci/sources",
+                                       "./tools/ci/packages"})
             else:
                 match = re.fullmatch(r"([^@]+)@([0-9a-f]{40}) # v[0-9.]+", target)
                 self.assertIsNotNone(match, line)
@@ -6738,10 +6744,40 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.assertIn('"--verdict-out", str(verdict)', script)
         self.assertNotRegex(capture, r"(?m)^          [.&]? ?[^#\n]*luminumbra_client_app\.exe(?! --out)")
 
+    def test_release_determinism_requires_all_four_captures_before_attestation(self):
+        linux = self.jobs["linux-determinism"]
+        enabled = "startsWith(needs.plan.outputs.version, '1.')"
+        self.assertIn(enabled, linux)
+        self.assertIn(enabled, self.jobs["windows-build"])
+        self.assertIn("ref: ${{ needs.plan.outputs.commit }}", linux)
+        self.assertIn("lane: linux-gcc\n            cc: gcc\n            cxx: g++", linux)
+        self.assertIn("lane: linux-clang\n            cc: clang-18\n            cxx: clang++-18", linux)
+        self.assertIn('cross_platform_determinism.py capture', linux)
+        self.assertIn('--toolchain "$COMPILER" --commit "$GITHUB_SHA"', linux)
+        self.assertIn("name: determinism-${{ matrix.lane }}", linux)
+        windows = jobs((ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"))
+        for lane in ("windows-msvc", "windows-ucrt64"):
+            block = windows[lane]
+            self.assertIn("inputs.determinism_capture && matrix.shard == 1", block)
+            self.assertIn("cross_platform_determinism.py capture", block)
+            self.assertIn(f"--toolchain {lane} --server build/release/bin/luminumbra_server_app.exe", block)
+            self.assertIn(f"name: determinism-{lane}", block)
+        assembly = self.jobs["assemble"]
+        self.assertIn("pattern: determinism-*", assembly)
+        self.assertIn('test "$LINUX_RESULT" = success', assembly)
+        self.assertIn('test "$WINDOWS_RESULT" = success', assembly)
+        self.assertIn('--commit "$QUALIFIED_COMMIT" "$RUNNER_TEMP"/determinism/*/*.json', assembly)
+        compare = assembly.index("cross_platform_determinism.py compare")
+        receipt = assembly.index('evidence+=(--determinism "$RUNNER_TEMP/equality.json")')
+        self.assertLess(compare, receipt)
+        self.assertLess(receipt, assembly.index("release_records.py assemble"))
+        self.assertLess(assembly.index("release_records.py assemble"), assembly.index("actions/attest-"))
+
     def test_assembly_failure_coverage_and_evidence_bindings(self):
         assembly = self.jobs["assemble"]
         self.assertIn("!cancelled()", value(assembly, "if", 4))
-        self.assertEqual(value(assembly, "needs", 4), "[plan, windows-build, native-smoke, capture, request-evidence]")
+        self.assertEqual(value(assembly, "needs", 4),
+                         "[plan, windows-build, linux-determinism, native-smoke, capture, request-evidence]")
         for fragment in ("--event push --branch main --status success --json databaseId,url,headSha",
                          "ci.yml", "performance.yml", "Simulation budget qualification / candidate",
                          "Windows / MSYS2 UCRT64", 'test "$CAPTURE_RESULT" = success',
@@ -8478,7 +8514,8 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
                 if shell in WINDOWS_PYTHON_BASH_SHELLS]
         self.assertEqual(sorted(step for _, step in bash), sorted([
             "Run registered local-check deadlines", "Prepare fresh RmlUi build root", "Configure",
-            "Expose selected Python to Bash", "Expose selected Python to Bash", "Check CTest timeout headroom"]))
+            "Expose selected Python to Bash", "Expose selected Python to Bash",
+            "Check CTest timeout headroom", "Capture windows-ucrt64 determinism"]))
         self.assertEqual({name for name, _ in bash}, {"windows-build.yml"})
         configures = sum(1 for workflow in self.workflows.values() for job in jobs(workflow).values()
                          if PYTHON_PATH_OUTPUT.search(job)
@@ -8607,7 +8644,7 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
                      if value(step, "shell", 8) == "bash" and "CI_PYTHON_BASH" in (value(step, "run", 8) or "")]
         consumers += [step for step in steps(jobs(self.windows)["windows-ucrt64"])
                       if value(step, "shell", 8) == "msys2 {0}" and "CI_PYTHON_BASH" in (value(step, "run", 8) or "")]
-        self.assertEqual(len(consumers), 3)
+        self.assertEqual(len(consumers), 4)
         for step in consumers:
             with self.subTest(step=value(step, "name", 6)), tempfile.TemporaryDirectory(prefix="selected python ") as directory:
                 root = Path(directory)
@@ -8618,7 +8655,12 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
                 self.assertIn("Program Files", calls[0])
                 self.assertEqual(Path(calls[0]).name, "python")
                 self.assertEqual(calls[1:3], ["-I", "-B"])
-                self.assertTrue(calls[3].startswith("tools/ci/"))
+                if "Capture windows-ucrt64 determinism" in step:
+                    self.assertEqual(calls[3:7], ["tools/release/cross_platform_determinism.py",
+                                                 "capture", "--toolchain", "windows-ucrt64"])
+                    self.assertEqual(calls[7:9], ["--server", "build/release/bin/luminumbra_server_app.exe"])
+                else:
+                    self.assertTrue(calls[3].startswith("tools/ci/"))
 
     def test_python_shim_keeps_a_path_with_spaces_as_one_word(self):
         shims = [step for job in jobs(self.windows).values() for step in steps(job) if "python-shim-" in step]
@@ -8789,7 +8831,9 @@ class WorkflowRunnerEfficiencyPolicyTests(unittest.TestCase):
         self.assertEqual(actions_eval(fast["shader-scenes"]["env"]["CI_HEAD_SHA"], self.queue),
                          self.queue["github.event.merge_group.head_sha"])
         baselines = [step for step in ci["public-tree"]["steps"] if "BASE" in step.get("env", {})]
-        self.assertEqual(len(baselines), 4)
+        self.assertEqual(len(baselines), 5)
+        self.assertIn('python3 -I -B tools/ci/check_public_api.py --base-ref "$BASE"',
+                      [step["run"] for step in baselines])
         for step in baselines:
             with self.subTest(step=step["name"]):
                 self.assertTrue(actions_eval(step.get("if", "success()"), self.queue))

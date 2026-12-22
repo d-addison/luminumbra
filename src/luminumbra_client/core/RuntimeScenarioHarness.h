@@ -397,6 +397,8 @@ void WriteStrikeVisualAnalysis(
     const StrikePixelStats& strike_stats,
     int sim_strikes_scheduled,
     double lightning_pulse_gpu_ms,
+    const Rendering::WeatherRenderState& weather,
+    const Rendering::CloudRenderState& clouds,
     const Luminumbra::Rendering::RenderPipeline::RenderPassFrameStats& render_pass);
 
 // --- Cloud-shadow smoke (, ) ---

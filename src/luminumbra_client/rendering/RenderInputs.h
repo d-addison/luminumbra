@@ -85,6 +85,8 @@ struct GBufferPassInput {
     // The primary pair above is variant zero. Additional pairs follow manifest order.
     std::span<const Rhi::ImpostorImages> tree_variant_images{};
     int tree_impostor_grid = 0;
+    bool shared_tree_impostors = false;
+    float tree_impostor_range = 3000.f;
     bool gpu_instances = true;
     bool capture_instance_counts = false; // synchronous diagnostic capture only
     float tree_impostor_radius = 0.0f;
@@ -170,6 +172,7 @@ struct GlassPaneItem {
     glm::mat4 model{1.0f};
     glm::vec3 tint{1.0f};
     float thickness = 1.0f;
+    float opacity = 0.85f;
 };
 
 struct ShadowPassInput {

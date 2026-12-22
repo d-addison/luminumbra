@@ -47,6 +47,16 @@ using BufferHandle = Handle<ResourceKind::Buffer>;
 using TimestampHandle = Handle<ResourceKind::Timestamp>;
 using ProgramHandle = Handle<ResourceKind::Program>;
 
+struct TransparencyMasks {
+    TextureHandle reactive;
+    TextureHandle composition;
+    TextureHandle disocclusion;
+
+    explicit operator bool() const {
+        return reactive && composition && disocclusion;
+    }
+};
+
 struct LitScene {
     TargetHandle target;
     TextureHandle color;

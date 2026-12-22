@@ -18,6 +18,7 @@
 #include "rendering/Canopy.h"
 #include "rendering/LiquidBody.h"
 #include "rendering/RenderPipeline.h"
+#include "rendering/WeatherRenderBridge.h"
 #include "rendering/passes/FoliagePass.h"
 
 #include <algorithm>
@@ -117,8 +118,17 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
         audio.traversalCue = std::max(0.f, audio.traversalCue - deltaTime);
         audio.AdvanceTimers(deltaTime);
         const glm::vec3 pc = camera->Position;
-        if (const auto* world = gameSession->GetWorldSystem())
+        const auto* world = gameSession->GetWorldSystem();
+        World::BiomeAtmosphere biome;
+        if (world) {
             envAudio->UpdateSoundscape(audio.soundscape, *world, pc, deltaTime);
+            const auto& table = world->biome_table();
+            if (table.has_environment()) {
+                const auto blend = world->BiomeBlendAt(pc.x, pc.z);
+                audio.UpdateBiomeBeds(*audioManager, pc, table.ambient_mix(blend));
+                biome = table.atmosphere(blend);
+            }
+        }
         // The nearest live baked sheet drives the roar, using the last
         // prepared frame's water/support factors without another survey.
         {
@@ -167,8 +177,10 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
             // Rain: tie ambient_rain to the live weather precipitation at the player
             // (hysteresis so it doesn't flutter at a storm-cell edge). Same field the foliage
             // growth reads.
-            if (auto* weather = gameSession->GetWeatherSystem()) {
-                const float precip = weather->PrecipitationAt(Luminumbra::Vec3(pc.x, pc.y, pc.z));
+            const auto smp = rain ? Rendering::WeatherBridge::LocalSample(rain->SampleAt(pc), biome)
+                                  : Systems::WeatherSample{};
+            if (rain) {
+                const float precip = smp.precip_intensity;
                 if (!audio.rainOn && precip > 0.18f) {
                     audioManager->PlayAmbientLoop("ambient_rain", pc, 1.0e6f);
                     audio.rainOn = true;
@@ -185,12 +197,8 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                     const double now_s = glfwGetTime();
                     for (auto it = audio.pendingThunder.begin();
                          it != audio.pendingThunder.end();) {
-                        const double delay_s = it->distance_m / 343.0; // speed of sound
-                        if (now_s - it->fired_at_seconds >= delay_s) {
-                            audioManager->PlayOneShot2D(
-                                "thunder",
-                                Luminumbra::Client::BusId::Events,
-                                Luminumbra::Client::ThunderCueGain(it->magnitude, it->distance_m));
+                        if (it->due(now_s)) {
+                            audioManager->PlayOneShot2D("thunder", BusId::Events, it->gain());
                             it = audio.pendingThunder.erase(it);
                         } else {
                             ++it;
@@ -223,23 +231,18 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                     audio.waterOn = false;
                 }
             }
-            // Wind GUSTS: the wind bed never stops, but its volume breathes with the live
-            // wind-field magnitude so a gust is actually felt (calm still whispers).
-            if (auto* weather2 = gameSession->GetWeatherSystem()) {
-                const auto wsmp = weather2->SampleAt(Luminumbra::Vec3(pc.x, pc.y, pc.z));
-                const float windMag =
-                    std::sqrt(wsmp.wind.x * wsmp.wind.x + wsmp.wind.y * wsmp.wind.y);
-                const float swell = 0.5f + std::min(windMag / 6.0f, 1.0f) * 1.1f; // [0.5.. 1.6]
+            if (rain) {
+                const float windMag = std::sqrt(smp.wind.x * smp.wind.x + smp.wind.y * smp.wind.y);
+                const float swell = 0.5f + std::min(windMag / 6.0f, 1.0f) * 1.1f;
                 audioManager->SetAmbientVolume("ambient_wind", swell);
             }
             // biome reverb base (idempotent), then the weather reverb
             // shift — order matters: UpdateAtmosphere layers on the last base.
-            if (auto* wsr = gameSession->GetWorldSystem()) {
-                const auto& br = wsr->BiomeReverbAt(pc.x, pc.z);
+            if (world) {
+                const auto& br = world->BiomeReverbAt(pc.x, pc.z);
                 envAudio->ApplyBiomeReverb(br.preset, br.wet, br.dry, br.decay);
             }
-            if (auto* weather3 = gameSession->GetWeatherSystem()) {
-                const auto smp = weather3->SampleAt(Luminumbra::Vec3(pc.x, pc.y, pc.z));
+            if (rain) {
                 // WeatherSample.wind is a Vec2 in the world XZ plane:.y -> z.
                 envAudio->UpdateAtmosphere(glm::vec3(smp.wind.x, 0.0f, smp.wind.y),
                                            smp.precip_intensity,

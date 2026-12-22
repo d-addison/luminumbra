@@ -20,6 +20,7 @@ struct GraphicsRuntimeConfig {
     float specular_aa_threshold = 0.2f;
     int texture_pool_mib = 0;
     bool mip_debug = false;
+    bool shared_tree_impostors = false;
     bool grass_enabled = true;
     luminumbra::core::UiBlurQuality ui_blur = luminumbra::core::UiBlurQuality::Full;
 };
@@ -35,6 +36,7 @@ inline bool operator==(const GraphicsRuntimeConfig& lhs, const GraphicsRuntimeCo
            lhs.specular_aa_variance == rhs.specular_aa_variance &&
            lhs.specular_aa_threshold == rhs.specular_aa_threshold &&
            lhs.texture_pool_mib == rhs.texture_pool_mib && lhs.mip_debug == rhs.mip_debug &&
+           lhs.shared_tree_impostors == rhs.shared_tree_impostors &&
            lhs.grass_enabled == rhs.grass_enabled && lhs.ui_blur == rhs.ui_blur;
 }
 
@@ -54,6 +56,7 @@ GraphicsRuntimeValues(const luminumbra::core::ResolvedGraphics& resolved) {
             .specular_aa_threshold = static_cast<float>(v.specular_aa_threshold),
             .texture_pool_mib = v.texture_pool_mib,
             .mip_debug = v.mip_debug,
+            .shared_tree_impostors = v.shared_tree_impostors,
             .grass_enabled = v.grass_enabled,
             .ui_blur = v.ui_blur};
 }

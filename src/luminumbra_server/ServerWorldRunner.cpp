@@ -303,6 +303,14 @@ bool ServerWorldRunner::Boot() {
     if (m_booted) {
         return true;
     }
+#if defined(LUMINUMBRA_PACKAGED_RUNTIME)
+    const auto save_root = luminumbra::core::SystemConfig::DefaultUserSaveRoot();
+    if (save_root.empty()) {
+        m_bootError = "No absolute user data directory for server worlds.";
+        LUMINUMBRA_CORE_ERROR("{}", m_bootError);
+        return false;
+    }
+#endif
 
     // optional worker-count override (LUMINUMBRA_JOB_WORKERS). The
     // streamed-chunk world_hash is INVARIANT to worker count (hashes are computed
@@ -349,6 +357,9 @@ bool ServerWorldRunner::Boot() {
     m_session->SetSimBudgetTelemetryEnabled(m_config.sim_budget);
     m_session->SetJobSystem(&m_jobSystem);
     m_session->SetRootPath(m_config.root_path);
+#if defined(LUMINUMBRA_PACKAGED_RUNTIME)
+    m_session->SetSaveRootPath(save_root);
+#endif
     if (m_config.region_scheduler)
         m_session->SetRegionSchedulerConfig(*m_config.region_scheduler);
     // host==peer: the headless host must run the SAME water-sim resolution the

@@ -1,11 +1,20 @@
 #pragma once
 
 #include "app/RenderMeasurement.h"
+#include "core/GlRendererInfo.h"
 #include "rendering/PerfLeverEnvironment.h"
 
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 
 namespace Luminumbra::Client::ScenarioHarness {
+
+inline nlohmann::json PerfLeverTimingHeader(const luminumbra::core::GraphicsHardwareInputs& gpu) {
+    if (gpu.vendor.empty() || gpu.renderer.empty() || gpu.version.empty())
+        throw std::runtime_error("incomplete GL adapter for perf lever timing");
+    const GlRendererInfo gl_renderer{gpu.vendor, gpu.renderer, gpu.version};
+    return {{"schema", "luminumbra.perf_lever_timing.v1"}, {"gl_renderer", gl_renderer.report()}};
+}
 
 struct PerfLeverPose {
     float yaw;

@@ -530,6 +530,11 @@ EnvironmentPaths ReadEnvironmentPaths() {
     paths.xdg_cache_home = Core::ReadEnvironment("XDG_CACHE_HOME");
     paths.home = Core::ReadEnvironment("HOME");
 #endif
+    // A relative environment default must never put cache files in the launch directory.
+    for (auto* base : {&paths.local_app_data, &paths.xdg_cache_home, &paths.home}) {
+        if (*base && !Filesystem::IsAbsolutePath(Filesystem::PathFromUtf8(**base)))
+            base->reset();
+    }
     return paths;
 }
 
