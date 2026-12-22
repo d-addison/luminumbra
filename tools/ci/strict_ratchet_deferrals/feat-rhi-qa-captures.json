@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "3ab9a7bd5b333498152de6a6f521fc2f24e53df120ef0b3710d388ebd02dc736",
+  "reason": "Registering the QA capture fixture in test CMake and changing shared rendering headers selects the full client tree. The changed translation units and render smoke fixture are scheduled for separate verification."
+}

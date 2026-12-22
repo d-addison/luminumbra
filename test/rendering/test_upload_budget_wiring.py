@@ -3138,9 +3138,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("if (!gb.owner || !Rhi::read_pixels(Rhi::TextureSlice{*gb.owner, normal}, "
                       "{0, 0, output}, Rhi::PixelFormat::RGBA8, id_rgba)) return report;", scan_read)
         self.assertIn("Rhi::PixelFormat::RGB8, color)) return report;", scan_read)
-        adapter = body(read(RENDERING / "rhi/gl/ReadPixels.cpp"), "bool read_pixels(")
-        self.assertLess(adapter.index("glGetTextureSubImage("),
-                        adapter.index("return glGetError() == GL_NO_ERROR;"))
+        backend = read(RENDERING / "rhi/gl/ReadPixels.cpp")
+        self.assertIn("glGetTextureSubImage(", body(backend, "void read_slice("))
+        for signature in ("bool read_pixels(", "bool read_texture_rgba8("):
+            adapter = body(backend, signature)
+            self.assertLess(adapter.index("const Gl::ScopedPack pack"), adapter.index("read_slice("))
+            self.assertLess(adapter.index("read_slice("),
+                            adapter.index("return glGetError() == GL_NO_ERROR;"))
         report = compact(body(scan_source, "bool WriteFrameScanReport("))
         self.assertIn("!report.ok || !CapturePixelBytes(", report)
         self.assertIn("report.total_pixels != bytes / 3", report)
@@ -3723,6 +3727,15 @@ class SkyLutContinuity(unittest.TestCase):
                       "{.interactive = PerfLeverProbe::current && "
                       "PerformanceLevers().Enabled(PerfLever::SkyLutAsyncReadback)});", sweep)
         self.assertIn("MeasurePerfLevers<GlBenchmarkTimestamps>", sweep)
+        draw = body(sweep, "const auto draw =")
+        self.assertLess(draw.index("Rhi::clear_capture_frame()"), draw.index("renderPipeline.render_frame("))
+        self.assertLess(draw.index("renderPipeline.render_frame("), draw.index("if (Rhi::capture_error())"))
+        self.assertNotIn("Rhi::read_", draw)
+        backend = read(RENDERING / "rhi/gl/ReadPixels.cpp")
+        self.assertEqual(compact(body(backend, "void clear_capture_frame(")),
+                         "glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);")
+        self.assertEqual(compact(body(backend, "bool capture_error(")),
+                         "return glGetError() != GL_NO_ERROR;")
         runner = compact(read(ROOT / "src/luminumbra_client/core/ScenarioRunnerCapture.cpp"))
         self.assertIn("if (scenario_config.perf_lever_timing() && scenario_ready && "
                       "!scenario_failed && !scenario_timed_run_complete) { runPerfLeverTiming();",
@@ -4040,7 +4053,10 @@ class DuskAttributionWiring(unittest.TestCase):
     def test_matching_capture_precedes_present_and_propagates_failure(self):
         source = read(ROOT / "src/luminumbra_client/core/ScenarioRunnerCapture.cpp")
         hook = body(source, "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
-        readback = hook.index("glReadPixels(")
+        readback = hook.index("!Rendering::Rhi::read_backbuffer_rgb8(")
+        failed = body(hook, "if (!Rendering::Rhi::read_backbuffer_rgb8(")
+        self.assertIn("renderPipeline.discard_gpu_pass_timing_presentation();", failed)
+        self.assertIn("return false;", failed)
         self.assertIn("!renderPipeline.capture_terrain_coverage(attribution_dir)", hook)
         attribution = hook.index("!renderPipeline.capture_terrain_coverage(attribution_dir)")
         present = hook.index("glfwSwapBuffers(window)")

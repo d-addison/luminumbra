@@ -7526,6 +7526,11 @@ u32 RenderPipeline::water_caustics_texture() const {
     return m_water_pass ? m_water_pass->caustics_texture() : 0u;
 }
 
+Rhi::TextureSlice RenderPipeline::water_caustics_slice() const {
+    return {m_render_registry,
+            m_water_pass ? m_water_pass->caustics_handle() : Rhi::TextureHandle{}};
+}
+
 void RenderPipeline::set_time_of_day(float normalized_time) {
     m_timeOfDay = std::clamp(normalized_time, 0.0f, 1.0f);
     m_elapsedDayPhase = Rendering::NoonElapsedFromSolarTime(m_timeOfDay, m_renderClock);
