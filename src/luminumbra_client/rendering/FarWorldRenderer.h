@@ -16,6 +16,15 @@ namespace Luminumbra::Rendering {
 // Storage is fixed at five tiers * 64 cells and charged with the renderer owner.
 class FarWorldTerrainCoverage {
 public:
+    // Only immutable CPU summaries survive the draw. A missing slot clears its
+    // previous occupant even if a subsequent tile maps to the same bucket.
+    // std430 prefix shared by compute and deferred lighting.
+    struct alignas(16) SunTiles {
+        static constexpr std::size_t kCount = 64 * World::kFarTierCount;
+        std::array<decltype(FarSunTile::origin_edge), kCount> origins{};
+        std::array<decltype(FarSunTile::columns), kCount> heights{};
+    };
+    bool UpdateSunTiles(SunTiles& tiles) const noexcept;
     void Clear() noexcept;
     void Begin(const std::array<double, 3>& camera) noexcept;
     // Call only after the current, spanning allocation was successfully drawn.
@@ -31,6 +40,7 @@ private:
         FarWorldArrival arrival;
         double outer_radius = 0;
         bool present = false;
+        std::shared_ptr<const FarSunTile> sun_tile;
     };
     static std::size_t Slot(std::int64_t tile_x, std::int64_t tile_z) noexcept;
     std::array<std::array<Entry, 64>, World::kFarTierCount> entries_{};

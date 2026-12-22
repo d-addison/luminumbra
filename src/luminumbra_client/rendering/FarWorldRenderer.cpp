@@ -56,7 +56,7 @@ std::array<double, 3> FarDrawCamera(const std::array<double, 3>& eye) noexcept {
 void FarWorldTerrainCoverage::Clear() noexcept {
     for (auto& tier : entries_)
         for (auto& entry : tier)
-            entry.present = false;
+            entry = {};
 }
 
 void FarWorldTerrainCoverage::Begin(const std::array<double, 3>& camera) noexcept {
@@ -75,8 +75,37 @@ void FarWorldTerrainCoverage::RecordSubmitted(const FarVolumeDrawRecord& record)
     const auto distance_z = std::max({offset_z, -offset_z - edge, 0.0});
     if (std::hypot(distance_x, distance_z) > record.horizontal_outer_clip_meters)
         return;
-    entries_[key.tier - 1][Slot(key.tx, key.tz)] = {
-        key, record.request.span, record.arrival, record.horizontal_outer_clip_meters, true};
+    const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(record.resource);
+    entries_[key.tier - 1][Slot(key.tx, key.tz)] = {key,
+                                                    record.request.span,
+                                                    record.arrival,
+                                                    record.horizontal_outer_clip_meters,
+                                                    true,
+                                                    allocation ? allocation->sun_tile() : nullptr};
+}
+
+bool FarWorldTerrainCoverage::UpdateSunTiles(SunTiles& tiles) const noexcept {
+    bool changed = false;
+    std::size_t slot = 0;
+    for (const auto& tier : entries_) {
+        for (const auto& entry : tier) {
+            auto& origin = tiles.origins[slot];
+            auto& heights = tiles.heights[slot];
+            if (const auto& tile = entry.sun_tile) {
+                if (origin != tile->origin_edge || heights != tile->columns) {
+                    origin = tile->origin_edge;
+                    heights = tile->columns;
+                    changed = true;
+                }
+            } else if (origin[3] != 0) {
+                origin = {};
+                heights = {};
+                changed = true;
+            }
+            ++slot;
+        }
+    }
+    return changed;
 }
 
 bool FarWorldTerrainCoverage::Covers(const std::array<double, 3>& position) const noexcept {
