@@ -2810,6 +2810,7 @@ add_test(NAME FractureContractPython COMMAND "${Python3_EXECUTABLE}" -B
 # the real PhysicsSystem + a headless SHIELD_WorldSystem -- no GL needed.
 add_executable(surface_query_test
     physics/CaveCollision_test.cpp
+    physics/CaveRoute_test.cpp
     physics/surface_query_test.cpp
 )
 
