@@ -1577,8 +1577,9 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
         ('rendering/rhi/gl/Atmosphere.cpp', 'Atmosphere::ensure_base_programs'):
             ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
-        ("rendering/WorldLoadingVisualizer.cpp", "WorldLoadingVisualizer::Startup"):
-            ("startup", "main_client.cpp", "main", "g_loading_visualizer->Startup("),
+        ("rendering/rhi/gl/LoadingDraw.cpp", "LoadingDraw::startup"):
+            ("startup", "rendering/WorldLoadingVisualizer.cpp", "WorldLoadingVisualizer::Startup",
+             "m_loading.startup("),
         ('rendering/passes/FroxelPass.cpp', 'FroxelPass::ensure_initialized'):
             ("prewarm", 'm_froxel_pass->prewarm('),
         ('rendering/passes/GlassOitPass.cpp', 'GlassOitPass::build_accum_shader'):
@@ -1669,6 +1670,8 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertLess(prewarm.index("if (ctx.frozen_replay)"), prewarm.index("group.prewarm(*this, ctx);"))
 
     def test_direct_entry_and_menu_prewarm_before_the_first_frame(self):
+        main = block(mask_cpp(read(CLIENT / "main_client.cpp")), "int main(")
+        self.assertIn("g_loading_visualizer->Startup(", main)
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         startup = compact(mask_cpp(block(pipeline, "bool RenderPipeline::startup(")))
         # Menu previews, runtime boot and direct world entry can all render without

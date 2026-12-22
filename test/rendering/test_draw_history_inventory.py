@@ -49,7 +49,7 @@ FIXED = {
                     "Overlay ShadowDraw"),
     "sky": "Dome Composite",
     "other": ("AtlasBake DecalDraw DecalBoxDraw Presentation ClearColor Deferred Resolve UiDraw "
-              "DebugViewPass FogReadback WorldLoadingVisualizer ImGuiBackend"),
+              "DebugViewPass FogReadback WorldLoadingVisualizer LoadingDraw ImGuiBackend"),
 }
 
 # In source order, including repeat submissions. The second column names the
@@ -63,6 +63,7 @@ PRODUCERS = {
                                 ("DrawIndexed", "FarWorldDrawCommand")],
     "FarVolumeGpuBackend.h": [("DrawOwnedFarDrawRecords", "FarWorldDrawCommand")],
     "ImpostorBake.cpp": [("bake_atlas", "AtlasBake")],
+    "WorldLoadingVisualizer.cpp": [("draw", "LoadingDraw")],
     "passes/AerialPass.cpp": [("draw_fullscreen", "Blend")],
     "passes/DecalBoxPass.cpp": [("draw", "DecalBoxDraw")],
     "passes/FoliagePass.cpp": [("draw_foliage", "FoliageDraw")],
@@ -95,7 +96,6 @@ PRODUCERS = {
 # A shared GL helper can submit several kinds of command. Keep all owners here.
 SUBMISSIONS = {
     "rhi/gl/CoverageCapture.cpp": [("glDrawArrays", "FogReadback")],
-    "WorldLoadingVisualizer.cpp": [("glDrawElementsInstanced", "WorldLoadingVisualizer")],
     "passes/DebugViewPass.cpp": [("glDrawArrays", "DebugViewPass")] * 2,
     "rhi/gl/AtlasBake.cpp": [("glDrawElements", "AtlasBake")],
     "rhi/gl/DecalBoxDraw.cpp": [("glDrawArraysInstanced", "DecalBoxDraw")],
@@ -118,6 +118,7 @@ SUBMISSIONS = {
                             ("glDrawArrays", "GlassAccum"), ("glDrawArrays", "GlassResolve")],
     "rhi/gl/GraphicsDevice.cpp": [("glDrawArrays", "Draw"), ("glDrawElements", "UiDraw")],
     "rhi/gl/ImGuiBackend.cpp": [("ImGui_ImplOpenGL3_RenderDrawData", "ImGuiBackend")],
+    "rhi/gl/LoadingDraw.cpp": [("glDrawElementsInstanced", "LoadingDraw")],
     "rhi/gl/ParticleDraw.cpp": [("glDrawArraysInstanced", "ParticleDraw")],
     "rhi/gl/SceneDraw.cpp": [(entry, "SceneDraw") for entry in (
         "glDrawArrays", "glDrawArraysInstancedBaseInstance", "glDrawElements",
