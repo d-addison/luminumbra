@@ -26,6 +26,8 @@ PUBLIC_HEADERS = {
     "include/luminumbra/abi/luminumbra_abi.h": "include/luminumbra/abi/luminumbra_abi.h",
     "include/luminumbra/abi/body_feature.h": "include/luminumbra/abi/body_feature.h",
     "include/luminumbra/body/Feature.h": "include/luminumbra/body/Feature.h",
+    "include/luminumbra/modules/AuthorityContributor.h": "src/luminumbra_common/core/AuthorityContributor.h",
+    "include/luminumbra/modules/ConfigRegistry.h": "src/luminumbra_common/core/ConfigRegistry.h",
     "include/luminumbra/modules/ModuleRegistry.h": "src/luminumbra_common/core/ModuleRegistry.h",
     "include/luminumbra/modules/PhaseScheduler.h": "src/luminumbra_common/core/PhaseScheduler.h",
 }
@@ -33,12 +35,14 @@ CORE = "src/luminumbra_common/core/"
 RUNTIME_HEADERS = {f"include/luminumbra/core/{name}.h": CORE + name + ".h"
                    for name in ("SimulationClock", "CommandRegistry", "OrderedEventBus", "Behavior", "FieldService")}
 ARCHIVES = {
-    "luminumbra_runtime": ("LifecycleGraph", "ModuleRegistry", "PhaseScheduler"),
+    "luminumbra_runtime": ("AuthorityContributor", "ConfigRegistry", "LifecycleGraph",
+                            "ModuleRegistry", "PhaseScheduler"),
     "luminumbra_simulation_clock": ("SimulationClock",),
     "luminumbra_commands": ("CommandRegistry",),
     "luminumbra_fields": ("FieldService",),
 }
 RUNTIME_INPUTS = (*RUNTIME_HEADERS.values(), CORE + "LifecycleGraph.h",
+                  CORE + "CanonicalStateHash.h", CORE + "IntegerPrimitives.h",
                   *(CORE + name + ".cpp" for units in ARCHIVES.values() for name in units))
 PACKAGE_FILES = {
     "lib/cmake/Luminumbra/LuminumbraTargets.cmake",

@@ -18,7 +18,7 @@ foreach(header IN ITEMS abi/luminumbra_abi.h abi/body_feature.h body/Feature.h)
     configure_file("${SDK_ROOT}/include/luminumbra/${header}"
         "${SDK_INCLUDE_DIR}/luminumbra/${header}" COPYONLY)
 endforeach()
-foreach(header IN ITEMS ModuleRegistry.h PhaseScheduler.h)
+foreach(header IN ITEMS AuthorityContributor.h ConfigRegistry.h ModuleRegistry.h PhaseScheduler.h)
     configure_file("${SDK_ROOT}/src/luminumbra_common/core/${header}"
         "${SDK_INCLUDE_DIR}/luminumbra/modules/${header}" COPYONLY)
 endforeach()
@@ -41,6 +41,7 @@ target_compile_features(luminumbra_module_contracts INTERFACE cxx_std_20)
 if(LUMINUMBRA_SDK_RUNTIME)
     set(core "${SDK_ROOT}/src/luminumbra_common/core")
     add_library(luminumbra_runtime STATIC
+        "${core}/AuthorityContributor.cpp" "${core}/ConfigRegistry.cpp"
         "${core}/LifecycleGraph.cpp" "${core}/ModuleRegistry.cpp" "${core}/PhaseScheduler.cpp")
     add_library(luminumbra_simulation_clock STATIC "${core}/SimulationClock.cpp")
     add_library(luminumbra_commands STATIC "${core}/CommandRegistry.cpp")
@@ -109,7 +110,9 @@ install(FILES "${SDK_INCLUDE_DIR}/luminumbra/abi/luminumbra_abi.h"
 # Header-only plugin helper over the body feature table; it adds no ABI.
 install(FILES "${SDK_INCLUDE_DIR}/luminumbra/body/Feature.h"
     DESTINATION include/luminumbra/body COMPONENT SDK)
-install(FILES "${SDK_INCLUDE_DIR}/luminumbra/modules/ModuleRegistry.h"
+install(FILES "${SDK_INCLUDE_DIR}/luminumbra/modules/AuthorityContributor.h"
+              "${SDK_INCLUDE_DIR}/luminumbra/modules/ConfigRegistry.h"
+              "${SDK_INCLUDE_DIR}/luminumbra/modules/ModuleRegistry.h"
               "${SDK_INCLUDE_DIR}/luminumbra/modules/PhaseScheduler.h"
     DESTINATION include/luminumbra/modules COMPONENT SDK)
 
