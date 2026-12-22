@@ -4717,14 +4717,18 @@ class StormLightningWiring(unittest.TestCase):
 
     def test_live_strike_visibility_gates_thunder_and_sets_ground_flash(self):
         live = read(CLIENT / "main_client.cpp")
-        evaluate = "Luminumbra::Rendering::EvaluateLiveStrike("
-        self.assertIn(evaluate, live)
+        bridge = read(CLIENT / "app/StrikePresentation.h")
+        self.assertIn("ConsumeStrikeSchedule( live_weather->StrikeSchedule(),", compact(live))
+        self.assertIn("g_app.audio.pendingThunder);", live)
         self.assertIn("g_app.weather.liveBolt.ground_flash = ground_flash;", live)
         self.assertIn("g_app.weather.liveBolt.ground_ndc = ground_ndc;", live)
-        self.assertIn("continue;", block(live, "if (!view.visible)"))
-        self.assertLess(live.index(evaluate), live.index("if (!view.visible)"))
-        self.assertLess(live.index("if (!view.visible)"),
-                        live.index("g_app.audio.pendingThunder.push_back"))
+        self.assertIn("continue;", block(bridge, "if (!view.visible)"))
+        gate = bridge.index("if (!view.visible)")
+        self.assertLess(bridge.index("Rendering::EvaluateLiveStrike("), gate)
+        self.assertLess(gate, bridge.index("thunder.push_back({strike, now_seconds, distance})"))
+        self.assertLess(gate, bridge.index("frame.strikes.push_back({strike, ground_y})"))
+        self.assertIn("flash_only.source = consumed[index];", live)
+        self.assertIn("BuildLightningBolt( consumed[index])", compact(live))
 
     def test_live_ground_bloom_carries_touchdown_depth(self):
         live = read(CLIENT / "main_client.cpp")

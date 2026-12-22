@@ -42,6 +42,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/RuntimeRoot.h"
 #include "app/RuntimeStateRecorder.h"
 #include "app/SessionExit.h"
+#include "app/StrikePresentation.h"
 #include "app/TraceEvents.h"
 #include "app/TraversalSoak.h"
 #include "app/WindowModeControls.h"
@@ -6955,41 +6956,19 @@ int main(int argc, char* argv[]) {
                                     .category = wsample.category,
                                     .precip_intensity = wsample.precip_intensity,
                                     .storm_intensity = wsample.storm_intensity};
-                                // Strikes consumed on the same frame share one bolt state. Every
-                                // visible strike flashes and queues thunder; bolt geometry is
-                                // built only for the strongest strikes that fit the point budget.
-                                struct ConsumedStrike {
-                                    const Luminumbra::Systems::StrikeEvent* event;
-                                    float ground_y;
-                                };
-                                std::vector<ConsumedStrike> consumed;
-                                std::vector<float> pulses;
-                                // Parallel entries are bounded by LiveStrikeTracker::kCapacity.
-                                std::vector<float> ground_flashes;
                                 auto* lws = gameSession->GetWorldSystem();
-                                for (const auto& strike : live_weather->StrikeSchedule()) {
-                                    if (!g_app.weather.consumedStrikes.TryConsume(strike)) {
-                                        continue;
-                                    }
-                                    const float gy = lws ? lws->GetTerrainHeightAt(strike.world_x,
-                                                                                   strike.world_z)
-                                                         : 0.0f;
-                                    const glm::vec3 ground(strike.world_x, gy, strike.world_z);
-                                    const float dist = glm::length(ground - g_camera->Position);
-                                    const auto view = Luminumbra::Rendering::EvaluateLiveStrike(
-                                        dist, strike.magnitude, camera_weather);
-                                    if (!view.visible) {
-                                        continue;
-                                    }
-                                    pulses.push_back(view.pulse);
-                                    ground_flashes.push_back(view.ground_flash);
-                                    consumed.push_back({&strike, gy});
-                                    //  hook: queue the physically-delayed thunder cue.
-                                    g_app.audio.pendingThunder.push_back({strike.strike_tick,
-                                                                          glfwGetTime(),
-                                                                          dist,
-                                                                          strike.magnitude});
-                                }
+                                const auto terrain = [lws](float x, float z) {
+                                    return lws ? lws->GetTerrainHeightAt(x, z) : 0.0f;
+                                };
+                                const auto [consumed, pulses, ground_flashes] =
+                                    Luminumbra::Client::App::ConsumeStrikeSchedule(
+                                        live_weather->StrikeSchedule(),
+                                        g_app.weather.consumedStrikes,
+                                        camera_weather,
+                                        g_camera->Position,
+                                        terrain,
+                                        observedFrame,
+                                        g_app.audio.pendingThunder);
                                 std::vector<Luminumbra::Rendering::ProjectedLiveStrike>
                                     frame_strikes;
                                 glm::vec2 ground_ndc{0.0f};
@@ -7022,15 +7001,9 @@ int main(int argc, char* argv[]) {
                                         return ndc;
                                     };
                                     const auto project_strike = [&](std::size_t index) {
-                                        const auto& strike = *consumed[index].event;
-                                        const float gy = consumed[index].ground_y;
-                                        const auto bolt = Luminumbra::Rendering::BuildLightningBolt(
-                                            strike.world_x,
-                                            gy,
-                                            strike.world_z,
-                                            strike.magnitude,
-                                            (static_cast<std::uint64_t>(strike.storm_salt) << 32) ^
-                                                strike.strike_tick);
+                                        const auto bolt =
+                                            Luminumbra::Rendering::BuildLightningBolt(
+                                                consumed[index]);
                                         return Luminumbra::Rendering::ProjectLightningBolt(
                                             bolt, vp, pulses[index]);
                                     };
@@ -7068,8 +7041,9 @@ int main(int argc, char* argv[]) {
                                                 selected.begin(), selected.end(), index)) {
                                             frame_strikes.push_back(project_strike(index));
                                         } else {
-                                            const auto& flash = *consumed[index].event;
+                                            const auto& flash = consumed[index].event;
                                             auto& flash_only = frame_strikes.emplace_back();
+                                            flash_only.source = consumed[index];
                                             flash_only.pulse = pulses[index];
                                             flash_only.strike_ndc =
                                                 project(vp * glm::vec4(flash.world_x,
@@ -7083,7 +7057,7 @@ int main(int argc, char* argv[]) {
                                         if (ground_flashes[index] <= ground_flash) {
                                             continue;
                                         }
-                                        const auto& strike = *consumed[index].event;
+                                        const auto& strike = consumed[index].event;
                                         const glm::vec4 clip =
                                             vp * glm::vec4(strike.world_x,
                                                            consumed[index].ground_y,

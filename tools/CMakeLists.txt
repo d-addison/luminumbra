@@ -313,6 +313,12 @@ if(BUILD_TESTING)
     set_tests_properties(WaterMeshContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
+        NAME StormLightingContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_storm_lighting.py")
+    set_tests_properties(StormLightingContract
+        PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
+    add_test(
         NAME ShaderHashContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_shader_hash_contract.py")

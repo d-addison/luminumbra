@@ -177,7 +177,7 @@ TEST(FrameAudioState, WorldReplacementDoesNotInheritReusedEntityStrideOrTimers) 
         audio.thunderTimer = 21.5f;
         audio.sunUp = 1;
         audio.pendingThunder.push_back(
-            {.strike_tick = 1, .fired_at_seconds = 0.0, .distance_m = 343.0f, .magnitude = 1.0f});
+            {.event = {.strike_tick = 1, .magnitude = 1.0f}, .distance_m = 343.0f});
     }
     audio.Reset();
     ExpectFresh(audio);

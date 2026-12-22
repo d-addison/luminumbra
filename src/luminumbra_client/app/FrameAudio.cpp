@@ -182,12 +182,8 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                     const double now_s = glfwGetTime();
                     for (auto it = audio.pendingThunder.begin();
                          it != audio.pendingThunder.end();) {
-                        const double delay_s = it->distance_m / 343.0; // speed of sound
-                        if (now_s - it->fired_at_seconds >= delay_s) {
-                            audioManager->PlayOneShot2D(
-                                "thunder",
-                                Luminumbra::Client::BusId::Events,
-                                Luminumbra::Client::ThunderCueGain(it->magnitude, it->distance_m));
+                        if (it->due(now_s)) {
+                            audioManager->PlayOneShot2D("thunder", BusId::Events, it->gain());
                             it = audio.pendingThunder.erase(it);
                         } else {
                             ++it;

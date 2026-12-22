@@ -19,6 +19,7 @@
 #include "core/Log.h"
 #include "luminumbra_common/core/Environment.h"
 #include "rendering/Camera.h"
+#include "rendering/ClusteredLights.h"
 #include "rendering/Shader.h"
 
 #include <algorithm>
@@ -36,7 +37,7 @@ namespace Luminumbra::Rendering {
 
 struct LightingPass::UniformNames {
     struct Lighting {
-        IndexedUniformNames<32, 4> points;
+        IndexedUniformNames<kLegacyUniformLightLimit, 4> points;
         IndexedUniformNames<ShadowMap::CASCADE_COUNT> cascades;
     };
     Lighting normal;
@@ -368,13 +369,15 @@ void LightingPass::execute(const RenderContext& ctx,
             lighting_shader->setFloat("u_moonWrapFloor", s_moon_wrap_floor);
         }
         const size_t point_light_count = ctx.point_lights ? ctx.point_lights->size() : 0;
-        if (point_light_count > 32)
+        if (point_light_count > kLegacyUniformLightLimit)
             throw std::invalid_argument("Lighting point-light count exceeds shader capacity");
         lighting_shader->setInt("u_pointLightCount", static_cast<int>(point_light_count));
+        const auto strike_count = std::min(ctx.strike_light_count, point_light_count);
+        lighting_shader->setInt("u_strikeLightCount", static_cast<int>(strike_count));
         for (size_t i = 0; i < point_light_count; ++i) {
             const auto& names = uniform_names.points.Get(generation, i, [](std::size_t index) {
                 const std::string prefix = "u_pointLights[" + std::to_string(index) + "].";
-                return IndexedUniformNames<32, 4>::Names{
+                return IndexedUniformNames<kLegacyUniformLightLimit, 4>::Names{
                     prefix + "position", prefix + "color", prefix + "radius", prefix + "intensity"};
             });
             lighting_shader->setVec3(names[0], (*ctx.point_lights)[i].position);
