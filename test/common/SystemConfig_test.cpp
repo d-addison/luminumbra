@@ -801,6 +801,26 @@ TEST(SystemConfig, ConfigSubHashEmptyWithAllSimFlagsDisabled) {
     EXPECT_EQ(WithAllOtherSimFlagsOff("{}").ComputeConfigSubHash(), std::string{});
 }
 
+TEST(SystemConfig, RegisteredSnapshotReservesGeneratedSlotsAndPreservesLegacyBytes) {
+    using Registry = Luminumbra::ConfigRegistry;
+    const auto config = WithAllOtherSimFlagsOff(
+        R"({"sim":{"foraging":{"enabled":true,"params":{"trail_weight":4.5}}}})");
+    auto registry = config.CreateConfigRegistry();
+    const std::string body = "foraging:en=1;deposit=1;trail_weight=4.5;goal_weight=1;";
+    EXPECT_EQ(registry.SerializeCanonical(), "config:v1:" + body);
+    EXPECT_EQ(registry.ComputeSubHash(), ExpectedSubHash(body));
+    for (std::size_t i = 0; i < static_cast<std::size_t>(SysKey::Count); ++i) {
+        EXPECT_FALSE(registry.RegisterKey({i, "extra", Registry::Residency::Hashed, true}));
+    }
+    for (std::size_t i = 0; i < static_cast<std::size_t>(SysParam::Count); ++i) {
+        EXPECT_FALSE(registry.RegisterParam({i, 0, "extra", 1.0f}));
+    }
+    ASSERT_TRUE(registry.RegisterKey({31, "extra", Registry::Residency::Hashed, true}));
+    ASSERT_TRUE(registry.RegisterParam({63, 31, "gain", 2.0f}));
+    EXPECT_EQ(registry.ComputeSubHash(), ExpectedSubHash(body + "extra:en=1;gain=2;"));
+    EXPECT_EQ(config.ComputeConfigSubHash(), ExpectedSubHash(body));
+}
+
 TEST(SystemConfig, ConfigSubHashByteIdenticalSnapshot) {
     // Single sim key with one scalar param at its compiled default.
     {

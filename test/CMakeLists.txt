@@ -3251,8 +3251,9 @@ target_link_libraries(ecotope_graph_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(ecotope_graph_test)
 luminumbra_pin_fp_determinism(ecotope_graph_test)
 
-add_executable(sdk_services_test sdk/Services_test.cpp)
-target_link_libraries(sdk_services_test PRIVATE gtest_main Luminumbra::SimulationClock Luminumbra::Fields)
+add_executable(sdk_services_test sdk/Services_test.cpp sdk/Registration_test.cpp)
+target_link_libraries(sdk_services_test PRIVATE
+    gtest_main Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Fields)
 luminumbra_configure_first_party_target(sdk_services_test)
 luminumbra_pin_fp_determinism(sdk_services_test)
 

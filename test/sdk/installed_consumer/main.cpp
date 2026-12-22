@@ -1,6 +1,8 @@
 #include <luminumbra/abi/body_feature.h>
 #include <luminumbra/abi/luminumbra_abi.h>
 #include <luminumbra/body/Feature.h>
+#include <luminumbra/modules/AuthorityContributor.h>
+#include <luminumbra/modules/ConfigRegistry.h>
 #include <luminumbra/modules/ModuleRegistry.h>
 #include <luminumbra/modules/PhaseScheduler.h>
 
@@ -15,6 +17,9 @@ static_assert(std::is_standard_layout_v<LumBodyFeatureTable> &&
               std::is_trivial_v<LumBodyFeatureTable>);
 static_assert(Luminumbra::ModuleRegistry::MaxModules == Luminumbra::PhaseScheduler::MaxTasks);
 static_assert(!std::is_copy_constructible_v<Luminumbra::ModuleRegistry>);
+static_assert(Luminumbra::AuthorityContributorRegistry<>::kMaxContributors == 256);
+static_assert(Luminumbra::ConfigRegistry::kMaxKeys == 32);
+static_assert(Luminumbra::ConfigRegistry::kMaxParams == 64);
 
 namespace {
 
