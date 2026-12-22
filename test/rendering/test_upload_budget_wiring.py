@@ -404,7 +404,9 @@ class UploadBudgetWiring(unittest.TestCase):
         mesh_append = body(collect, "if (batch.selection.Select(propIndex))")
         self.assertIn("batch.mats.push_back(cp.model);", mesh_append)
         self.assertIn("batch.surfaces.push_back(cp.surface);", mesh_append)
-        self.assertIn("cp.variant * LodFade::steps + static_cast<std::size_t>(mask)", collect)
+        self.assertIn(
+            "cp.variant*static_cast<std::size_t>(LodFade::steps)+static_cast<std::size_t>(mask)",
+            re.sub(r"\s+", "", collect))
         self.assertIn("auto& atlas = m_impostorBatches[slot];", collect)
         self.assertIn("auto& impostorInstances = atlas.instances;", collect)
         atlas_append = body(collect, "if (atlas.selection.Select(propIndex))")

@@ -2634,8 +2634,9 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 continue;
             // Group by a cheap uint64 (no per-instance string alloc/copy/compare).
             const std::uint64_t gkey =
-                rkey ^ (static_cast<std::uint64_t>(cp.materialId) * 0x100000001B3ull) ^
-                (static_cast<std::uint64_t>(mask) * 0xD6E8FEB86659FD93ull);
+                rkey ^ (static_cast<std::uint64_t>(cp.materialId) * std::uint64_t{0x100000001B3}) ^
+                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(mask)) *
+                 std::uint64_t{0xD6E8FEB86659FD93});
             auto& batch = BeginStaticPropBatch(m_visibleGroups, gkey);
             SyncStaticPropBatchMeta(batch,
                                     mesh,
