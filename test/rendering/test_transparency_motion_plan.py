@@ -577,7 +577,7 @@ class TransparencyMotionPlanTests(unittest.TestCase):
     def test_committed_plan_and_documentation_links_are_valid(self):
         self.validate(copy.deepcopy(self.committed_plan))
         motion_doc = MOTION_HISTORY_DOC.read_text(encoding="utf-8")
-        self.assertIn("(transparency-motion.md)", motion_doc)
+        self.assertIn("(@ref transparency-motion)", motion_doc)
         decision_doc = (ROOT / self.committed_plan["decision_record"]).read_text(encoding="utf-8")
         self.assertIn("docs/schemas/motion-vectors.v1.schema.json", decision_doc)
         self.assertIn("docs/schemas/transparency-motion-plan.v1.json", decision_doc)

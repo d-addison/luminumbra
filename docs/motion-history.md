@@ -18,7 +18,7 @@ also need the previous palette, and wind-driven instances need the previous
 deformation. Water tracks surface motion and flow. Particles track their
 previous positions. Sky uses camera rotation. Transparent layers, including
 glass, retain the underlying vector and use reactive and composition masks; see
-[transparency and glass motion](transparency-motion.md) for the decision record,
+[transparency and glass motion](@ref transparency-motion) for the decision record,
 depth-discontinuity rules, reject-history fallback and transparent inventory
 mapping.
 The `other` path preserves scene motion for operations such as postprocessing,

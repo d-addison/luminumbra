@@ -3,7 +3,7 @@
 This decision record defines how transparent surfaces, Weighted Blended
 Order-Independent Transparency (WBOIT) glass, and screen-space translucent
 overlays participate in temporal reconstruction under the v0.6.0 motion
-contract in [motion and render history](motion-history.md).
+contract in [motion and render history](@ref motion-history).
 
 The machine-readable summary lives in
 `docs/schemas/transparency-motion-plan.v1.json`, and
@@ -48,7 +48,7 @@ render-resolution reactive and transparency/composition masks**
    color accumulation buffer (`accum`) and one transmittance product (`reveal`)
    without per-layer sorting. Storing per-layer velocities and depths would
    require K-buffer allocation that breaks the `HistoryStorageBound` memory
-   budget in [motion and render history](motion-history.md) and still could not
+   budget in [motion and render history](@ref motion-history) and still could not
    linearly reproject refractive UV offsets.
 2. **Overwriting opaque velocity with frontmost glass motion:**
    Replacing the G-buffer vector at glass pixels with the glass pane's own
