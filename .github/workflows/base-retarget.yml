@@ -1,6 +1,8 @@
 name: Base retarget
 
 on:
+  merge_group:
+    types: [checks_requested]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
 
@@ -10,7 +12,9 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'merge_group' && github.sha ||
+    github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
@@ -18,7 +22,15 @@ jobs:
     name: Base retarget / fresh CI required
     runs-on: ubuntu-24.04
     steps:
+      # A queue commit has no individual PR to retarget. Its checks run on the combined head.
+      - name: Confirm merge group revision
+        if: github.event_name == 'merge_group'
+        env:
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          [[ -n "$HEAD_SHA" && "$HEAD_SHA" == "$GITHUB_SHA" ]]
       - name: Check out trusted base check
+        if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
@@ -26,6 +38,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Check CI base
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I -B tools/ci/base_match.py

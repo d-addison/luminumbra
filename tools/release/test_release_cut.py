@@ -1150,8 +1150,12 @@ class PullRequestOnlyReadinessTests(unittest.TestCase):
             self.write(root, "g.yml", "name: Nothing\njobs:\n  eight:\n    runs-on: x\n")
             self.write(root, "h.yml", "name: Scheduled\non:\n  pull_request:\n  schedule:\n    - cron: '1 1 * * *'\n"
                        "jobs:\n  nine:\n    runs-on: x\n")
+            self.write(root, "queue.yml", "name: Queue\non:\n  pull_request:\n  merge_group:\n"
+                       "    types: [checks_requested]\njobs:\n  queued:\n    runs-on: x\n")
+            self.write(root, "push.yml", "name: Push\non: [merge_group, push]\njobs:\n  pushed:\n    runs-on: x\n")
             found = cut.pull_request_only_contexts(root)
-            self.assertEqual(found, {"one", "Only / one", "Named two", "List / Named two", "six", "Dynamic / six"})
+            self.assertEqual(found, {"one", "Only / one", "Named two", "List / Named two", "six", "Dynamic / six",
+                                     "queued", "Queue / queued"})
             self.assertEqual(cut.pull_request_only_contexts(root / "missing"), frozenset())
 
     def test_every_exempted_context_maps_to_a_pull_request_only_workflow_in_the_repo(self):
@@ -1166,7 +1170,7 @@ class PullRequestOnlyReadinessTests(unittest.TestCase):
             document = yaml.safe_load(path.read_text(encoding="utf-8"))
             triggers = document.get(True, document.get("on"))
             events = {triggers} if isinstance(triggers, str) else set(triggers)
-            only = events <= {"pull_request", "pull_request_target"}
+            only = events <= {"pull_request", "pull_request_target", "merge_group"}
             for job_id, job in document["jobs"].items():
                 name = job.get("name", job_id)
                 if only:
@@ -1178,7 +1182,7 @@ class PullRequestOnlyReadinessTests(unittest.TestCase):
             document = yaml.safe_load(path.read_text(encoding="utf-8"))
             triggers = document.get(True, document.get("on"))
             events = {triggers} if isinstance(triggers, str) else set(triggers)
-            if not events <= {"pull_request", "pull_request_target"}:
+            if not events <= {"pull_request", "pull_request_target", "merge_group"}:
                 for job_id, job in document["jobs"].items():
                     name = job.get("name", job_id)
                     if "${{" not in name:

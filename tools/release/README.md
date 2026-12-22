@@ -663,11 +663,11 @@ idempotent:
    not require does not block. Ruleset `integration_id` and classic `checks[].app_id`
    bindings require a successful check run from that exact App; commit statuses have no
    App identity and cannot satisfy a binding. Unbound contexts retain name matching and
-   successful commit-status fallback. The one exception for an unbound context is a workflow
-   that runs only on pull requests (derived from the checked-out `.github/workflows/*.yml`,
-   never listed by hand): it has no check run on a push commit, so it may be absent, but when it
-   is present it must succeed. The gate record and the native verdicts name the RC version
-   and are committed on `main` afterwards.
+   successful commit-status fallback. Workflows triggered only by pull requests or merge
+   groups produce no check run on a push commit. The gate derives these contexts from the
+   checked-out `.github/workflows/*.yml` and allows them to be absent even when bound to an
+   App. Any present result still has to succeed. The gate record and the native verdicts name the
+   RC version and are committed on `main` afterwards.
    Promotion also requires self-hosted MSVC and UCRT64 proof for the head or a devel
    ancestor within three days, plus hosted `windows-2025` MSVC compilation at the
    exact head. See [Daily Windows](../../docs/windows-daily-runner.md) for evidence
