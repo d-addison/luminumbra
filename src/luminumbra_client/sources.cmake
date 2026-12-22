@@ -148,6 +148,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/UiPrograms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DrawResources.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ReadPixels.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugView.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterDraw.cpp

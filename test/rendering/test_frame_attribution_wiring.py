@@ -1550,7 +1550,7 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_shader('),
         ('rendering/passes/LightingPass.cpp', 'LightingPass::init_shader'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_lighting_pass->init_shader('),
-        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::init_shader'):
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::init_shader'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_debug_view_pass->init_shader('),
         ('rendering/passes/SsaoPass.cpp', 'SsaoPass::init_shaders'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_ssao_pass->init_shaders('),
@@ -1592,11 +1592,11 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("prewarm", 'm_gbuffer_pass->prewarm_instance_culling('),
         ('rendering/rhi/gl/DiagnosticTargets.cpp', 'GBufferDiagnosticCapture::variant'):
             ("exempt", 'Opt-in diagnostic ids variant; developer diagnostics are off by default.'),
-        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::SurfaceState::variant'):
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::SurfaceState::variant'):
             ("exempt", 'Opt-in diagnostic surface variant; developer diagnostics are off by default.'),
-        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::begin_frame'):
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::begin_frame'):
             ("exempt", 'Opt-in identity snapshot variant; developer diagnostics are off by default.'),
-        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::execute'):
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::execute'):
             ("exempt", 'Opt-in contribution view variant; developer diagnostics are off by default.'),
         ('rendering/passes/LightingPass.cpp', 'LightingPass::prepare_contributions'):
             ("exempt", 'Opt-in LUMIN_DIAG_CONTRIBUTIONS variant; developer diagnostics are off by default.'),
@@ -6082,18 +6082,18 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
             self.assertIn("abort();", block(self.targets, marker))
 
     def test_partial_snapshot_display_preserves_strict_publication_identity(self):
-        source = read(CLIENT / "rendering/passes/DebugViewPass.cpp")
-        finish = block(block(source, "class DebugViewPass::Frame"), "void finish(")
+        source = read(CLIENT / "rendering/rhi/gl/DebugView.cpp")
+        finish = block(block(source, "class DebugView::Frame"), "void finish(")
         self.assertIn("const bool ready = capture_->snapshot_ready();", finish)
         self.assertIn("identity_complete = capture_->complete();", finish)
         self.assertLess(finish.index("snapshot_ready()"), finish.index("capture_.reset()"))
         self.assertIn("return;", block(finish, "if (!ready)"))
         self.assertNotIn("if (!complete)", finish)
-        gather = block(source, "void DebugViewPass::finish_frame(")
+        gather = block(source, "void DebugView::finish_frame(")
         self.assertIn('"Identity snapshot (incomplete coverage)"', gather)
-        inspect = block(source, "void DebugViewPass::inspect_snapshot(")
+        inspect = block(source, "void DebugView::inspect_snapshot(")
         self.assertIn('{"identity_complete", m_snapshot->identity_complete}', inspect)
-        self.assertIn("m_snapshot->identity_complete && kind != ProducerKind::Unsupported", gather)
+        self.assertIn("m_snapshot->identity_complete && kind != Pass::ProducerKind::Unsupported", gather)
         readback = block(read(CLIENT / "rendering/DiagnosticReadback.h"),
                          "class DiagnosticFrameCapture")
         self.assertIn("return scope_ ? scope_->complete() : identity_complete_;", readback)
@@ -6215,7 +6215,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.lighting = read(ROOT / "res/shaders/lighting_pass.frag")
         self.fragment = read(ROOT / "res/shaders/g_buffer.frag")
         self.overlay = read(ROOT / "res/shaders/debug_view.frag")
-        self.debug = read(CLIENT / "rendering/passes/DebugViewPass.cpp")
+        self.debug = read(CLIENT / "rendering/rhi/gl/DebugView.cpp")
         self.gbuffer = read(CLIENT / "rendering/passes/GBufferPass.cpp")
 
     def test_shadow_filter_keeps_scalar_taps(self):
@@ -6408,8 +6408,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         attach = block(self.debug, "void attach(")
         detach = block(self.debug, "void detach()")
         self.assertIn("glPolygonMode(GL_FRONT_AND_BACK, view == Overdraw ? GL_FILL : GL_LINE);", attach)
-        self.assertIn("DebugViewPass::replay_depth_policy();", attach)
-        self.assertIn("glDepthMask(GL_FALSE);", block(self.debug, "void DebugViewPass::replay_depth_policy()"))
+        self.assertIn("DebugView::replay_depth_policy();", attach)
+        self.assertIn("glDepthMask(GL_FALSE);", block(self.debug, "void DebugView::replay_depth_policy()"))
         self.assertLess(attach.index("std::make_unique<ReplayStateGuard>"),
                         attach.index("glPolygonMode("))
         self.assertIn('entry.shader->setInt("u_surfaceMode", view == Wireframe ? RawFinite : view);',
@@ -6418,14 +6418,14 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                       self.fragment)
         self.assertIn("replay_guard.reset();", detach)
         self.assertLess(detach.index("glFramebufferTexture2D("), detach.index("replay_guard.reset();"))
-        policy = block(self.debug, "void DebugViewPass::replay_depth_policy()")
+        policy = block(self.debug, "void DebugView::replay_depth_policy()")
         self.assertIn("glDepthFunc(GL_GEQUAL);", policy)
         self.assertIn("glDepthMask(GL_FALSE);", policy)
         chunks = block(self.gbuffer, "void GBufferPass::geometry_pass_chunks(")
         self.assertLess(chunks.index("uniforms.Prepare(command)"),
                         chunks.index("DebugViewPass::replay_depth_policy();"))
         self.assertIn("replay.a >= texelFetch(gDepth, pixel, 0).r", self.overlay)
-        execute = block(self.debug, "void DebugViewPass::execute(")
+        execute = block(self.debug, "void DebugView::execute(")
         self.assertIn("overlay_guard = std::make_unique<ReplayStateGuard>", execute)
         self.assertIn("GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE", execute)
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
@@ -6464,7 +6464,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                           "glBlendFuncSeparatei(6, GL_ONE, GL_ONE, GL_ONE, GL_ONE);",
                           "glBlendEquationSeparatei(6, GL_FUNC_ADD, GL_FUNC_ADD);"):
             self.assertIn(statement, additive)
-        policy = block(self.debug, "void DebugViewPass::replay_depth_policy()")
+        policy = block(self.debug, "void DebugView::replay_depth_policy()")
         self.assertIn("glDisable(GL_DEPTH_TEST);", block(policy,
                       "if (controls().surface_owner->m_surface->view == Overdraw)"))
         self.assertIn("glDepthMask(GL_FALSE);", policy)
@@ -6493,20 +6493,22 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn("texelFetch(gContribution, pixel, 0).r", count)
         for source in ("gAlbedo", "gDepth", "gPosition", "gNormalMaterial"):
             self.assertNotIn(source, count)
-        legend = block(self.debug, "std::string_view DebugViewPass::contribution_legend(")
+        legend = block(read(CLIENT / "rendering/passes/DebugViewPass.cpp"),
+                       "std::string_view DebugViewPass::contribution_legend(")
         for label in ("depth test OFF", ">=16=cyan saturation", "authored/impostor/forward/sky unavailable"):
             self.assertIn(label, legend)
 
     def test_overdraw_inspection_reads_one_live_top_left_pixel_and_refuses_stale_values(self):
         count = block(self.overlay, "if (u_mode == 37)")
-        execute = block(self.debug, "void DebugViewPass::execute(")
-        begin = block(self.debug, "DebugViewPass::begin_frame(")
-        geometry = block(begin, "if (geometry_requested())")
+        execute = block(self.debug, "void DebugView::execute(")
+        begin = block(self.debug, "DebugView::begin_frame(")
+        geometry = block(begin, "if (Pass::geometry_requested())")
         self.assertIn("return {};", geometry)
         self.assertNotIn("inspect_requested", geometry)
-        self.assertLess(begin.index("if (geometry_requested())"),
+        self.assertLess(begin.index("if (Pass::geometry_requested())"),
                         begin.index("std::exchange(control.inspect_requested, false)"))
-        self.assertIn("mode() == Overdraw && std::exchange(controls().inspect_requested, false)", execute)
+        self.assertIn("!ctx.frozen_replay && view == Overdraw && "
+                      "std::exchange(controls().inspect_requested, false)", compact(execute))
         self.assertNotIn("inspector_open", execute)
         self.assertIn("all(equal(ivec2(gl_FragCoord.xy), ivec2(0)))", count)
         self.assertIn("texelFetch(gContribution, ivec2(u_pixelX, u_pixelY), 0).r", count)
@@ -6514,26 +6516,29 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn("static_cast<int>(ctx.internal_h()) - 1 - controls().y", execute)
         self.assertIn("contribution_extent(ctx.internal_w(), ctx.internal_h())", execute)
         self.assertIn("glNamedBufferSubData(m_snapshot->sample_buffer, 0, sizeof(empty), &empty);", execute)
-        self.assertIn("read_inspector_pixel(m_snapshot->sample_buffer, pixel);", execute)
-        self.assertIn("if (pixel.normal_depth[3] == 1.0f)", execute)
+        self.assertIn("Gl::read_inspector_pixel(m_snapshot->sample_buffer, pixel)", execute)
+        self.assertIn("pixel.normal_depth[3] == 1.0f", execute)
         self.assertIn("Overdraw count >=16 (saturated); depth test OFF", execute)
         self.assertIn("Overdraw count unavailable (producer, target or selected pixel)", execute)
-        self.assertIn('if (mode() != Overdraw || !controls().result.starts_with("Overdraw count "))', execute)
-        self.assertIn("controls().result.clear();", block(execute, "if (mode() != Overdraw"))
+        self.assertIn('if (view != Overdraw || !controls().result.starts_with("Overdraw count "))', execute)
+        self.assertIn("controls().result.clear();", block(execute, "if (view != Overdraw"))
         self.assertLess(execute.index("glNamedBufferSubData("), execute.index("AttributedGl::Submit("))
-        self.assertLess(execute.index("glMemoryBarrier("), execute.index("read_inspector_pixel("))
+        self.assertLess(execute.index("AttributedGl::Submit("), execute.index("Gl::read_inspector_pixel("))
+        readback = block(self.debug, "bool Gl::read_inspector_pixel(")
+        self.assertIn("GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT", readback)
+        self.assertLess(readback.index("glMemoryBarrier("), readback.index("glGetBufferSubData("))
 
     def test_replay_refusal_matrix_precedes_every_allocation_and_gl_call(self):
         import itertools
 
-        scope = block(self.debug, "DebugViewPass::SurfaceFrame::SurfaceFrame(")
+        scope = block(self.debug, "DebugView::SurfaceFrame::SurfaceFrame(")
         guard = re.search(r"if \((.*?)\) \{\s*return;", scope, re.S)
         self.assertIsNotNone(guard)
         for requested, selected_replay, replay, frozen, capture, owner in itertools.product(
                 (False, True), repeat=6):
             actual = cpp_expression(guard.group(1), **{
-                "geometry_requested()": requested,
-                "replay_mode(geometry_view())": selected_replay, "replay": replay,
+                "Pass::geometry_requested()": requested,
+                "Pass::replay_mode(Pass::geometry_view())": selected_replay, "replay": replay,
                 "ctx.frozen_replay": frozen, "GBufferDiagnosticCapture::Current()": capture,
                 "control.surface_owner": owner})
             self.assertEqual(actual, not requested or selected_replay != replay
@@ -6550,8 +6555,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             self.assertEqual(replay.count(producer), 1)
 
     def test_snapshot_lifecycle_keeps_current_context_and_single_lease_check(self):
-        begin = block(self.debug, "DebugViewPass::begin_frame(")
-        finish = block(self.debug, "void DebugViewPass::end_frame(")
+        begin = block(self.debug, "DebugView::begin_frame(")
+        finish = block(self.debug, "void DebugView::end_frame(")
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         dispatch = block(pipeline, "void RenderPipeline::dispatch_stages(")
         self.assertIn("auto diagnostic_frame =", dispatch)
@@ -6572,8 +6577,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertNotIn('capture->unsupported("authored_static_surface")', self.gbuffer)
 
     def test_fresh_live_overlays_prepare_and_restore_bounded_inspector_storage(self):
-        execute = block(self.debug, "void DebugViewPass::execute(")
-        prepare = block(self.debug, "bool DebugViewPass::prepare_inspector_storage()")
+        execute = block(self.debug, "void DebugView::execute(")
+        prepare = block(self.debug, "bool DebugView::prepare_inspector_storage()")
         self.assertIn("if (contribution_view && !prepare_inspector_storage())", execute)
         refusal = block(execute, "if (contribution_view && !prepare_inspector_storage())")
         self.assertEqual(compact(refusal), "return;")
@@ -6588,7 +6593,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                     for contribution in (False, True):
                         self.assertEqual(cpp_expression(predicate, **{
                             "controls().enabled": enabled, "controls().wireframe": wireframe,
-                            "mode()": mode, "DrawId": 6, "contribution_view": contribution}),
+                            "view": mode, "DrawId": 6, "contribution_view": contribution}),
                             (enabled or wireframe) and mode >= 6 and not contribution)
         self.assertIn("InspectorStorageBinding bindings;", prepare)
         self.assertIn("if (m_snapshot->sample_buffer == 0)", prepare)
@@ -6607,7 +6612,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                         execute.index("AttributedGl::Submit("))
 
     def test_per_frame_mode_update_retains_storage_for_the_wireframe_toggle(self):
-        setter = block(self.debug, "void DebugViewPass::set_mode(")
+        host = read(CLIENT / "rendering/passes/DebugViewPass.cpp")
+        self.assertIn("m_view.release_if_disabled();", block(host, "void DebugViewPass::set_mode("))
+        setter = block(self.debug, "void DebugView::release_if_disabled(")
         guard = re.search(r"if \((.*?)\) \{", setter).group(1)
         for snapshot in (False, True):
             for enabled in (False, True):
@@ -7787,15 +7794,15 @@ class DiagnosticSnapshotStageWiring(unittest.TestCase):
         self.assertIn("DebugViewPass::controls().enabled)", dispatch)
 
     def test_snapshot_owns_distinct_lazy_contributor_storage_and_resets_both_planes(self):
-        source = read(CLIENT / "rendering/passes/DebugViewPass.cpp")
-        snapshot = block(source, "struct DebugViewPass::Snapshot")
+        source = read(CLIENT / "rendering/rhi/gl/DebugView.cpp")
+        snapshot = block(source, "struct DebugView::Snapshot")
         self.assertIn("DiagnosticTargets targets;", snapshot)
         self.assertIn("DiagnosticTargets contributors;", snapshot)
-        frame = compact(block(source, "class DebugViewPass::Frame"))
+        frame = compact(block(source, "class DebugView::Frame"))
         self.assertRegex(frame, r"std::make_unique<GBufferDiagnosticCapture>\(\s*"
                          r"pass\.m_snapshot->targets, pass\.m_snapshot->draws, "
                          r"&pass\.m_snapshot->contributors\)")
-        begin = block(source, "DebugViewPass::begin_frame(")
+        begin = block(source, "DebugView::begin_frame(")
         reset = "if (!m_snapshot->targets.reset() || !m_snapshot->contributors.reset())"
         self.assertIn('control.status = control.result = "Identity attachment still leased";',
                       block(begin, reset))

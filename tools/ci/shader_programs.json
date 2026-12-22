@@ -42,13 +42,13 @@
     "ladder": {"defines": ["LUMINUMBRA_FAR_WORLD_LADDER 1"], "origin": "src/luminumbra_client/rendering/passes/GBufferPass.cpp"},
     "ids": {"defines": ["LUMIN_DIAG_IDS 1"], "origin": "src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp"},
     "ids_ladder": {"defines": ["LUMIN_DIAG_IDS 1", "LUMINUMBRA_FAR_WORLD_LADDER 1"], "origin": "src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp"},
-    "surface": {"defines": ["LUMIN_DIAG_SURFACE 1"], "origin": "src/luminumbra_client/rendering/passes/DebugViewPass.cpp"},
-    "surface_ladder": {"defines": ["LUMIN_DIAG_SURFACE 1", "LUMINUMBRA_FAR_WORLD_LADDER 1"], "origin": "src/luminumbra_client/rendering/passes/DebugViewPass.cpp"},
+    "surface": {"defines": ["LUMIN_DIAG_SURFACE 1"], "origin": "src/luminumbra_client/rendering/rhi/gl/DebugView.cpp"},
+    "surface_ladder": {"defines": ["LUMIN_DIAG_SURFACE 1", "LUMINUMBRA_FAR_WORLD_LADDER 1"], "origin": "src/luminumbra_client/rendering/rhi/gl/DebugView.cpp"},
     "zero_ids": {"defines": ["LUMIN_DIAG_ZERO_IDS 1"], "fragment_defines": ["main lumin_diagnostic_original_main"], "wrapper": true, "origin": "src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp"},
     "shadow_caster": {"defines": ["LUMIN_SHADOW_CASTER 1"], "origin": "src/luminumbra_client/rendering/passes/ShadowPass.cpp"},
     "body_caster": {"defines": ["LUMIN_SHADOW_CASTER 1", "LUMIN_BODY_CASTER 1"], "origin": "src/luminumbra_client/rendering/passes/GBufferPass.cpp"},
     "contributions": {"defines": ["LUMIN_DIAG_CONTRIBUTIONS 1"], "origin": "src/luminumbra_client/rendering/passes/LightingPass.cpp"},
-    "views": {"defines": ["LUMIN_DIAG_VIEWS 1"], "origin": "src/luminumbra_client/rendering/passes/DebugViewPass.cpp"},
+    "views": {"defines": ["LUMIN_DIAG_VIEWS 1"], "origin": "src/luminumbra_client/rendering/rhi/gl/DebugView.cpp"},
     "measure_work": {"defines": ["PREFIX_MEASURE_WORK"], "placement": "after_first_line", "origin": "test/rendering/shader_scene_render_test.cpp"}
   },
   "programs": [
