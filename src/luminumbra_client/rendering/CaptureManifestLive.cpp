@@ -123,6 +123,12 @@ CaptureManifestInput ObserveCaptureManifest(const world::GameSession& session,
     input.render_settings.emplace("fog_density", double(weather.fog_density));
     input.render_settings.emplace("storm_intensity", double(weather.storm_intensity));
     input.render_settings.emplace("wetness", double(weather.wetness));
+    const auto tint = pipeline.biome_tint();
+    if (tint != glm::vec3(1.f)) {
+        input.render_settings.emplace("biome_tint_r", double(tint.r));
+        input.render_settings.emplace("biome_tint_g", double(tint.g));
+        input.render_settings.emplace("biome_tint_b", double(tint.b));
+    }
     input.render_settings.emplace("wind_strength", double(weather.wind_strength));
     input.render_settings.emplace("wind_direction_x", double(weather.wind_direction.x));
     input.render_settings.emplace("wind_direction_y", double(weather.wind_direction.y));

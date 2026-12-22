@@ -37,6 +37,7 @@ CONSUMERS = {
     "linux-gcc-qualification-build.yml": "build",
     "performance.yml": "runner-contract preview-frame server-smoke-comparison qualification-capture",
     "release.yml": "source binary-linux",
+    "release-records.yml": "linux-determinism",
 }
 
 

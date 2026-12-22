@@ -234,15 +234,17 @@ underground contacts. Peers and replays with the previous identities
 the shared revision 24 marker, including worlds with caves disabled because
 terrain edits can create enclosed rooms.
 
-Current enabled configurations retain the regional cadence suffix and identify as
-`51ac3566060bf9a8`. Off configurations identify as `777187cfc7a26889`.
+`kAuthorityRulesRevision` 25 binds destructible props, rubble and terrain carves
+to simulation authority. The shipping configuration retains the regional cadence
+suffix and advances from `51ac3566060bf9a8` to `8beb22a82a91d65d`. Disabling only
+active regions keeps revision 20 and identity `777187cfc7a26889`.
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
 advancement. Historical replay parsing remains available for inspection. Save admission requires the plant envelope even after extinction.
 Older regional saves without a creature binding validate the roster against the resolved policy
 before adoption. Bound ledgers also require matching content on reload. Save
-metadata and region manifests require [authority rules revision 24](@ref simulation-authority-compatibility).
+metadata and region manifests require [authority rules revision 25](@ref simulation-authority-compatibility).
 World-state, water and replay checkpoint encodings remain unchanged.
 
 The current vectors in `SystemConfig_test.cpp` cover the complete encoding

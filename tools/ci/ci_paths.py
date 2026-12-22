@@ -71,6 +71,7 @@ PYTHON_TESTS = (
     "test/tools/check_profiler_contract.py",
     "test/persistence/test_world_entry_filesystem_wiring.py",
     "test/rendering/test_frame_attribution_wiring.py",
+    "test/rendering/test_transparency_motion_plan.py",
     "tools/ci/test_replay_workspace.py",
     "test/rendering/test_upload_budget_wiring.py",
     "test/rendering/test_cave_flourish_world_reset_contract.py",
@@ -100,6 +101,7 @@ PYTHON_TESTS = (
     "tools/ci/test_load_sensitive_tests.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
+    "tools/ci/test_public_api.py",
     "tools/ci/test_workflow_ccache_provisioning.py",
     "tools/ci/test_workflow_fast_linker.py",
     "tools/ci/test_msvc_environment_reads.py",
@@ -110,6 +112,7 @@ PYTHON_TESTS = (
     "tools/ci/test_terrain_shader_contract.py",
     "tools/ci/test_terrain_winding_contract.py",
     "tools/ci/test_water_mesh_contract.py",
+    "tools/ci/test_storm_lighting.py",
     "tools/ci/test_shader_hash_contract.py",
     "tools/ci/test_cache_retention.py",
     "tools/ci/test_ccache_report.py",
@@ -187,6 +190,7 @@ PYTHON_TESTS = (
     "tools/perf/test_render_crash_capture.py",
     "tools/perf/test_run_qualification.py",
     "tools/perf/test_sim_budget_gate.py",
+    "tools/perf/test_report_perf_levers.py",
     "tools/perf/test_report_sim_budget.py",
     "tools/perf/test_summarize_process_receipts.py",
     "tools/perf/test_terrain_aov_paths.py",
@@ -196,6 +200,7 @@ PYTHON_TESTS = (
     "tools/release/test_source_release_rehearsal.py",
     "tools/release/test_sbom_requirements.py",
     "tools/release/test_validate_package.py",
+    "tools/release/test_packaging_policy.py",
     "tools/release/test_verify_release.py",
     "tools/release/test_release_cut.py",
     "tools/release/test_release_notes.py",
@@ -205,6 +210,7 @@ PYTHON_TESTS = (
     "tools/release/test_validate_release_gates.py",
     "tools/security/test_audit_sbom.py",
     "tools/release/test_v1_milestone_gate.py",
+    "tools/release/test_cross_platform_determinism.py",
     "tools/assets/test_acquire.py",
     "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
@@ -227,6 +233,8 @@ PYTHON_TESTS = (
     "tools/blender/authoring/probes/test_probes.py",
 )
 PYTHON_MODULES = {
+    "tools/ci/check_public_api.py",
+    "tools/ci/public_api_snapshot.py",
     "tools/ci/check_python_floor.py",
     "tools/gates/build-visual-sweep-montages.py",
     "tools/gates/shader-scenes.py",
@@ -277,6 +285,7 @@ PYTHON_MODULES = {
     "tools/perf/run_shader_cache_identity.py",
     "tools/perf/capture_deferred_stack.py",
     "tools/perf/propose_sim_budgets.py", "tools/perf/sim_budget_compare.py",
+    "tools/perf/report_perf_levers.py",
     "tools/perf/report_sim_budget.py",
     "tools/perf/sim_budget_io.py", "tools/perf/render_budget.py",
     "tools/perf/active_region_scale.py",
@@ -300,6 +309,7 @@ PYTHON_MODULES = {
     "tools/release/resolve_release_target.py",
     "tools/security/audit_sbom.py",
     "tools/release/v1_milestone_gate.py",
+    "tools/release/cross_platform_determinism.py",
     "tools/assets/acquire.py",
     "tools/assets/validate_prop_container.py",
     "tools/audio/bank_validate.py", "tools/audio/validate_acoustic_materials.py",
@@ -433,6 +443,7 @@ CI_ENTRYPOINTS = (
         "tools/perf/capture_deferred_stack.py",
         "tools/perf/check_sim_budgets.py", "tools/perf/fixture_hash.py",
         "tools/perf/perf.py", "tools/perf/propose_sim_budgets.py",
+        "tools/perf/report_perf_levers.py",
         "tools/perf/report_sim_budget.py",
         "tools/release/generate_sbom.py", "tools/release/validate_package.py",
         "tools/release/validate_sbom.py", "tools/release/validate_release_gates.py",
@@ -443,6 +454,7 @@ CI_ENTRYPOINTS = (
         "tools/release/check_binary_identity.py",
         "tools/release/resolve_release_target.py",
         "tools/release/v1_milestone_gate.py",
+        "tools/release/cross_platform_determinism.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
        if "/tests/" in path or "/extension_tests/" in path or "/test_" in path}
@@ -513,6 +525,8 @@ def needs_cpp(path: str) -> bool:
 NATIVE_PYTHON_INPUTS = frozenset({
     "tools/assets/acquire.py", "tools/check_runtime_data_manifest.py", "tools/blender/validate_glb.py",
     "test/fixtures/fracture/make_fracture_fixture.py", "test/tools/check_audio_shutdown_contract.py",
+    "test/fixtures/world_content/kit_browser.py", "test/fixtures/world_content/kit_materials.py",
+    "tools/assets/prepare_kit_browser.py", "tools/assets/make_matlib_seed.py",
     "tools/assets/matlib.py", "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
     "tools/ui/check_l10n_a11y.py",
 })
@@ -551,7 +565,9 @@ def needs_python(path: str) -> bool:
                                                          ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".cmake"}
                            or PurePosixPath(path).name == "CMakeLists.txt"))
     return (source_ratchet or path.endswith(".py") or path.startswith(CI_PREFIXES) or path in RMLUI_CALLER_INPUTS
-            or path in {"vendor/CMakeLists.txt", "docs/lighting-adr.md",
+            or path in {"CMakeLists.txt", "vendor/CMakeLists.txt", "docs/lighting-adr.md",
+                        "tools/release/packaging_policy.json", "docs/v1-compatibility-charter.md",
+                        "docs/v1-release-candidate-process.md",
                         "res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
                         "res/shaders/water.frag",
                         "src/luminumbra_common/world/MarchingCubes.cpp",
@@ -562,9 +578,12 @@ def needs_python(path: str) -> bool:
                         "src/luminumbra_client/rendering/passes/WaterPass.cpp",
                         "src/luminumbra_client/rendering/passes/WaterPass.h"}
             or path == "tools/gates/baselines/diagnostic-rois.json"
+            or path == "tools/release/v1_determinism.json"
+            or path == "tools/gates/validate-determinism-matrix.ps1"
             or path == "tools/perf/fixtures/regional-admission-workloads.json"
             or path == "tools/perf/qualification/reference-workloads.v1.json"
             or path == "docs/schemas/reference-workloads.v1.schema.json"
+            or path in {"VERSION", "docs/schemas/mod-manifest.v1.schema.json"}
             or path == "test/fixtures/world_content/placements.json"
             or path == "tools/rendering/acceptance/world_content_routes.v1.json"
             or path == "tools/rendering/acceptance/lighting_baseline_scenes.json"

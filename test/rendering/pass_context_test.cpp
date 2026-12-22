@@ -5938,6 +5938,7 @@ TEST(PassContext, LuminanceMeterPrewarmCompileFailureLeavesNoProgramAndCanRetry)
 const std::vector<std::string> kGlassShaderFiles = {"glass_oit.vert",
                                                     "glass_oit.frag",
                                                     "lod_fade.glsl",
+                                                    "glass_motion.glsl",
                                                     "volumetric_lighting.vert",
                                                     "glass_oit_resolve.frag"};
 

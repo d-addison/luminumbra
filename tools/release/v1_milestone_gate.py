@@ -13,6 +13,9 @@ import stat
 import sys
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import validate_release_gates as release
+
 
 # Canonical prerequisite milestones required before cutting 1.0.0.
 REQUIRED_MILESTONES: tuple[str, ...] = (
@@ -30,15 +33,7 @@ REQUIRED_MILESTONES: tuple[str, ...] = (
     "Body controller B",
 )
 
-# Pre-publication qualification gates aligned with tools/release/validate_release_gates.py.
-REQUIRED_RC_GATES: tuple[str, ...] = (
-    "required-ci-strict-promotion",
-    "final-revision-native-manual",
-    "ucrt64-120-second-guard",
-    "server-load-qualification",
-    "paired-performance-gates",
-    "owner-native-windows-smoke",
-)
+REQUIRED_RC_GATES = release.required_gate_ids("1.0.0")
 
 CATEGORY_ORDER: tuple[str, ...] = (
     "Breaking",
@@ -437,7 +432,13 @@ def _validate_gate_receipts(raw_receipts: Any, expected_commit: str | None) -> l
             failures.append(f"gate receipt {gate_id} status is {status!r}, expected 'passed'")
             continue
         evidence = receipt.get("evidence")
-        if type(evidence) is not str or not evidence.strip():
+        if gate_id == release.DETERMINISM_GATE:
+            _require(expected_commit is not None, "cross-platform determinism requires candidate commit")
+            try:
+                release.validate_determinism(evidence, expected_commit)
+            except (ValueError, OSError) as error:
+                raise GateError(f"{gate_id}: {error}") from error
+        elif type(evidence) is not str or not evidence.strip():
             failures.append(f"gate receipt {gate_id} requires non-empty evidence")
             continue
         if "commit" in receipt and receipt["commit"] is not None:

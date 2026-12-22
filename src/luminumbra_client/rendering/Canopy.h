@@ -39,6 +39,7 @@ struct Canopy {
     OctaImpostorGrid grid;
     glm::vec3 center{};
     float radius = 0;
+    float impostorRange = 3000.f;
     glm::vec2 quadExtent{1}; // fraction of the original tile on each axis
     std::vector<std::uint8_t> reference;
     std::array<std::array<MeshPayload, 3>, 3> meshes; // [level][role]

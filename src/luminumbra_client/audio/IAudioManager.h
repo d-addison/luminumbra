@@ -114,6 +114,13 @@ public:
     // wind bed rising with the wind-field strength. Render-only.
     virtual void SetAmbientVolume(const AudioEventID& eventID, float scale) = 0;
 
+    // Biome beds own handles independently of global loops using the same bank id.
+    // Pass zero to start, then reuse the handle for crossfades. Stop with StopEvent.
+    virtual AudioEventHandle
+    UpdateBiomeLoop(const AudioEventID&, AudioEventHandle, const glm::vec3&, float) {
+        return {};
+    }
+
     // Master output gain [0,1] (user.audio.master). Render-only player setting.
     virtual void SetMasterVolume(float volume) = 0;
     // Music-bus gain [0,1] (user.audio.music): scales the music bed independently of master/SFX,

@@ -64,6 +64,13 @@ public:
     TextureUnpack& operator=(const TextureUnpack&) = delete;
 };
 
+// The caller owns unpack state. Restores the previous binding.
+bool UploadSampledTexture(const StaticTexture& texture,
+                          const StaticSampler& sampler,
+                          GLuint& name,
+                          const char* label,
+                          unsigned first = 0);
+
 // The caller owns binding and pixel-unpack state.
 inline void UploadStaticTexture(const StaticTexture& texture, unsigned first = 0) {
     const bool srgb = texture.encoding == StaticEncoding::Srgb;

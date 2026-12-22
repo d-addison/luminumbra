@@ -88,6 +88,7 @@ install(FILES "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/static_wear.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/glass_oit.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/glass_oit.frag"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/glass_motion.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/lod_fade.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/glass_oit_resolve.frag"
               "${STATIC_PREVIEW_ROOT}/res/shaders/volumetric_lighting.vert"
@@ -182,7 +183,7 @@ list(APPEND PREVIEW_IDENTITY_INPUTS ${PREVIEW_SOURCES} "${CMAKE_CURRENT_LIST_FIL
     "${STATIC_PREVIEW_ROOT}/tools/prefab_runtime/CMakeLists.txt"
     "${STATIC_PREVIEW_ROOT}/tools/static_scene/CMakeLists.txt")
 foreach(shader IN ITEMS static_asset.vert static_asset.frag prop_variation.glsl static_wear.glsl surface_weather.glsl lighting_pass.vert lighting_pass.frag
-                        glass_oit.vert glass_oit.frag lod_fade.glsl glass_oit_resolve.frag
+                        glass_oit.vert glass_oit.frag glass_motion.glsl lod_fade.glsl glass_oit_resolve.frag
                         volumetric_lighting.vert
                         far_world_position.glsl gbuffer_finish.glsl specular_aa.glsl ssao.vert post.frag config_constants.gen.glsl)
     list(APPEND PREVIEW_IDENTITY_INPUTS "${STATIC_PREVIEW_ROOT}/res/shaders/${shader}")

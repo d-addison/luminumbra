@@ -130,6 +130,7 @@ struct PointLight {
 };
 uniform PointLight u_pointLights[MAX_POINT_LIGHTS];
 uniform int u_pointLightCount;
+uniform int u_strikeLightCount;
 
 // --- Cave / sky-visibility ambient occlusion (render-only, enabled by default) ---
 // SSAO uses a ~0.8m radius, so a fragment deep in a cave still receives the FULL
@@ -985,8 +986,18 @@ void main() {
         // Early rejection for lights out of range
         if (dist < u_pointLights[i].radius) {
             float attenuation = 1.0 - smoothstep(0.0, u_pointLights[i].radius, dist);
-            vec3 L_point = lightVec / dist; // Avoid normalize when we already have distance
+            vec3 L_point = dist > 0.0 ? lightVec / dist : Normal;
             vec3 radiance = u_pointLights[i].color * u_pointLights[i].intensity * attenuation;
+            // Model the upper channel as 35% of the energy. Sample the moving deck
+            // halfway from the receiver to the strike, independent of solar elevation.
+            // The lower channel stays visible under dense cover. Both contributions
+            // use the wet albedo and roughness already recorded in the G-buffer.
+            if (i < u_strikeLightCount && u_cloudShadowEnabled != 0 &&
+                FragPos.y < u_cloudPlaneHeight) {
+                vec2 footprint = mix(FragPos.xz, u_pointLights[i].position.xz, 0.5);
+                float obscured = cloudCoverageAt(footprint) * u_cloudShadowStrength;
+                radiance *= 1.0 - 0.35 * clamp(obscured, 0.0, 1.0);
+            }
             Lo += CalculateLightContribution(L_point, V, Normal, F0, Albedo, Metallic, a2, k, radiance);
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
             diagnosticSpecular += diagnosticLightSpecular;
@@ -1221,7 +1232,7 @@ void main() {
     if (dot(viewPos, viewPos) >= 1e-8 && diagnosticSupported)
         DiagnosticContribution = vec4(diagnosticValue, 1.0);
 #endif
-    // the lightning light-pulse + bolt are injected by a dedicated
+    // In addition to local surface lighting, the atmospheric pulse and bolt use a
     // FULL-SCREEN overlay (lightning_overlay.frag) drawn AFTER the skybox, so the
     // flash composites over BOTH the lit terrain and the sky. (The lighting pass
     // shades only G-buffer geometry; the skybox later overwrites sky pixels, so a

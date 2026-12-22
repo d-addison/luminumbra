@@ -15,7 +15,7 @@ SHADERS = {'share/luminumbra-static/res/shaders/' + name for name in (
     'static_asset.vert', 'static_asset.frag', 'lighting_pass.vert',
     'lighting_pass.frag', 'glass_oit.vert', 'glass_oit.frag',
     'volumetric_lighting.vert', 'glass_oit_resolve.frag',
-    'lod_fade.glsl', 'prop_variation.glsl', 'static_wear.glsl', 'surface_weather.glsl',
+    'glass_motion.glsl', 'lod_fade.glsl', 'prop_variation.glsl', 'static_wear.glsl', 'surface_weather.glsl',
     'config_constants.gen.glsl',
     'far_world_position.glsl', 'gbuffer_finish.glsl', 'specular_aa.glsl', 'ssao.vert', 'post.frag')}
 MAX_FILES = 4096

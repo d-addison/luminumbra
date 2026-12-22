@@ -3,6 +3,7 @@
 #include "ViewportServe.h"
 #include "authoring/PrefabDigest.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -213,24 +214,26 @@ int main(int argc, char** argv) {
                      {"generations", Json::object()},
                      {"resources", Json::object()},
                      {"profile", "static-perspective-oit-v2"}};
-        for (const char* name : {"static_asset.vert",
-                                 "static_asset.frag",
-                                 "lighting_pass.vert",
-                                 "lighting_pass.frag",
-                                 "glass_oit.vert",
-                                 "glass_oit.frag",
-                                 "lod_fade.glsl",
-                                 "volumetric_lighting.vert",
-                                 "glass_oit_resolve.frag",
-                                 "prop_variation.glsl",
-                                 "static_wear.glsl",
-                                 "surface_weather.glsl",
-                                 "far_world_position.glsl",
-                                 "gbuffer_finish.glsl",
-                                 "specular_aa.glsl",
-                                 "ssao.vert",
-                                 "post.frag",
-                                 "config_constants.gen.glsl"})
+        constexpr auto shaders = std::to_array<const char*>({"static_asset.vert",
+                                                             "static_asset.frag",
+                                                             "lighting_pass.vert",
+                                                             "lighting_pass.frag",
+                                                             "glass_oit.vert",
+                                                             "glass_oit.frag",
+                                                             "glass_motion.glsl",
+                                                             "lod_fade.glsl",
+                                                             "volumetric_lighting.vert",
+                                                             "glass_oit_resolve.frag",
+                                                             "prop_variation.glsl",
+                                                             "static_wear.glsl",
+                                                             "surface_weather.glsl",
+                                                             "far_world_position.glsl",
+                                                             "gbuffer_finish.glsl",
+                                                             "specular_aa.glsl",
+                                                             "ssao.vert",
+                                                             "post.frag",
+                                                             "config_constants.gen.glsl"});
+        for (const char* name : shaders)
             receipt["resources"][name] =
                 Hash(Read(resources / "res/shaders" / name, 2 * 1024 * 1024));
         std::map<std::string, std::shared_ptr<const StaticPrefab>> prefabs;

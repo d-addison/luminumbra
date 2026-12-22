@@ -341,7 +341,13 @@ For each delivery the producer supplies the following inputs.
   square of side twice the given radius, and the declared centre. Each
   mesh bake must match every corresponding reference silhouette at IoU
   0.90 or higher. Lum also checks adjacent masks in both directions for
-  overlap and projected displacement. Only the level 0 bake is retained.
+  overlap and projected displacement. The reference grid qualifies the
+  meshes independently of the player's hardware. Runtime atlases use level 0
+  and the [hardware tier](engine-guide.md). The 12 × 12 layout leaves eight
+  clear pixels along the top and right edges of the 2048 px image.
+- Optionally set `atlas.max_distance_m` to a positive distance in metres
+  (default 3000). Use the same value for every variant of the species. The
+  shorter of this distance and the hardware tier limit applies to the quad.
 - Supply a tree rustle recording, its bank event and the matching pinned
   part sound binding. One site keeps the same loop through all four levels.
 
@@ -570,12 +576,14 @@ keeps the native compiler's `part.lmesh` and `part.lmesh.matlib.json` together
 under `parts/<GLB digest>/<companion digest>`. The companion binds the mesh
 digest and ordered index ranges to material IDs and optional strips.
 
-The browser reads the expected slots from the installed, pinned GLB. At
-selection it loads the pack once per pin with `MaterialLibrary::Load` and
-resolves the range draws with `LoadPart`. A missing receipt, stale companion,
-unknown entry, invalid strip or physical mismatch refuses selection before
-the host can spawn anything. A `matlib.*` diagnostic identifies the failed
-check. Restore the reviewed inputs, prepare a fresh cache and reload the kits.
+After checking the residency limits, the browser loads each pack once per
+scan with `MaterialLibrary::Load`. It checks every linked LOD against the
+installed, pinned GLB and resolves its range draws with `LoadPart`. Parts
+sharing a GLB must each match its physical slots. A missing receipt, stale
+companion, unknown entry, invalid strip or physical mismatch aborts the
+refresh and preserves the previous list and preview. The `matlib.*` message
+identifies the affected bundle and GLB. Restore the reviewed inputs, prepare
+a fresh cache and reload the kits.
 
 Preview and placement share immutable meshes and materials. `Resolve(id, strip)`
 exposes the shared material, finish and physical ID. Draw submission does no
@@ -604,5 +612,7 @@ available, build `kit_browser_test` and run `KitBrowserModel` and
 `KitBrowserCapture` for the placement path. The capture compares a placed trim
 strip against the same geometry with ordinary PBR factors. Coverage must match
 exactly. Each covered pixel allows one 8-bit step for linear albedo and
-roughness and two steps for display RGB. Repeat the producer and appearance
-checks on real art before promotion.
+roughness and two steps for display RGB. Disabling the placed draw's library
+binding must break that match. A second scene renders two strips side by
+side and checks that both share two texture uploads across repeated frames.
+Repeat the producer and appearance checks on real art before promotion.
