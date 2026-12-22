@@ -24,7 +24,8 @@ constexpr const char* kMultiClientSchema = "luminumbra.network.multi_client_acce
 constexpr const char* kMultiClientPortMappingApi = "TryNetworkMultiClientAcceptPortForClient";
 constexpr const char* kMultiClientValidationApi = "NetworkMultiClientAcceptMeetsBaseline";
 constexpr const char* kMultiClientArtifactWriter = "WriteNetworkMultiClientAcceptArtifact";
-constexpr const char* kMultiClientAcceptContract = "client_id_one_based_port_offset_tcp_and_udp";
+constexpr const char* kMultiClientAcceptContract = "shared_tcp_port_and_one_based_udp_offset";
+constexpr const char* kRuntimePortMappingApi = "TcpListener::port";
 constexpr const char* kRuntimeJoinLeaveSchema = "luminumbra.network.runtime_join_leave.v1";
 constexpr const char* kRuntimeJoinLeaveValidationApi = "NetworkRuntimeJoinLeaveMeetsBaseline";
 constexpr const char* kRuntimeJoinLeaveArtifactWriter = "WriteNetworkRuntimeJoinLeaveArtifact";
@@ -224,7 +225,7 @@ BuildMultiClientAcceptChecks(const NetworkMultiClientAcceptReport& report) {
         {"TCP accepts every expected client", report.tcpAcceptsAllExpectedClients},
         {"UDP accepts every expected client", report.udpAcceptsAllExpectedClients},
         {"player ids are unique and one-based", report.uniquePlayerIds},
-        {"TCP and UDP share deterministic client-id port mapping", report.deterministicPortMapping},
+        {"TCP shares a port and UDP uses player offsets", report.deterministicPortMapping},
     };
 }
 
@@ -236,8 +237,7 @@ BuildRuntimeJoinLeaveChecks(const NetworkRuntimeJoinLeaveReport& report) {
         {"client leave does not stop the authoritative host", report.leaveDoesNotStopHost},
         {"host continues ticking after the last observed leave", report.hostRunsAfterLastLeave},
         {"player ids remain stable across runtime lifecycle events", report.stablePlayerIds},
-        {"runtime accept ports reuse the deterministic multi-client mapping",
-         report.deterministicPortMapping},
+        {"every runtime client uses the advertised TCP port", report.deterministicPortMapping},
     };
 }
 
@@ -279,6 +279,13 @@ bool AvatarPosePositionsAreFiniteMillimeters(
         }
     }
     return !poses.empty();
+}
+
+bool SharedTcpPort(const std::vector<std::uint16_t>& ports,
+                   std::uint16_t port,
+                   std::uint32_t expectedClientCount) {
+    return port != 0 && ports.size() == expectedClientCount &&
+           std::all_of(ports.begin(), ports.end(), [port](auto value) { return value == port; });
 }
 
 bool PortsMatchExpectedMapping(const std::vector<std::uint16_t>& ports,
@@ -532,9 +539,9 @@ BuildNetworkMultiClientAcceptFixture(std::uint32_t expectedClientCount,
 
     for (std::uint32_t clientId = report.firstClientId; clientId <= report.lastClientId;
          ++clientId) {
+        report.tcpAcceptPorts.push_back(basePort);
         std::uint16_t port = 0;
         if (TryNetworkMultiClientAcceptPortForClient(basePort, clientId, port)) {
-            report.tcpAcceptPorts.push_back(port);
             report.udpAcceptPorts.push_back(port);
         }
     }
@@ -546,7 +553,7 @@ BuildNetworkMultiClientAcceptFixture(std::uint32_t expectedClientCount,
     report.uniquePlayerIds =
         report.firstClientId == 1u && report.lastClientId == expectedClientCount;
     report.deterministicPortMapping =
-        PortsMatchExpectedMapping(report.tcpAcceptPorts, basePort, expectedClientCount) &&
+        SharedTcpPort(report.tcpAcceptPorts, basePort, expectedClientCount) &&
         PortsMatchExpectedMapping(report.udpAcceptPorts, basePort, expectedClientCount);
     report.checks = BuildMultiClientAcceptChecks(report);
     report.passed = NetworkMultiClientAcceptMeetsBaseline(report);
@@ -609,8 +616,7 @@ bool NetworkMultiClientAcceptMeetsBaseline(const NetworkMultiClientAcceptReport&
         !report.uniquePlayerIds || !report.deterministicPortMapping) {
         return false;
     }
-    if (!PortsMatchExpectedMapping(
-            report.tcpAcceptPorts, report.basePort, report.expectedClientCount) ||
+    if (!SharedTcpPort(report.tcpAcceptPorts, report.basePort, report.expectedClientCount) ||
         !PortsMatchExpectedMapping(
             report.udpAcceptPorts, report.basePort, report.expectedClientCount)) {
         return false;
@@ -649,7 +655,7 @@ NetworkRuntimeJoinLeaveReport BuildNetworkRuntimeJoinLeaveFixture(std::uint32_t 
     report.schema = kRuntimeJoinLeaveSchema;
     report.source = kSourcePath;
     report.header = kHeaderPath;
-    report.portMappingApi = kMultiClientPortMappingApi;
+    report.portMappingApi = kRuntimePortMappingApi;
     report.validationApi = kRuntimeJoinLeaveValidationApi;
     report.artifactWriter = kRuntimeJoinLeaveArtifactWriter;
     report.serverModeContract = kRuntimeJoinLeaveServerModeContract;
@@ -658,13 +664,9 @@ NetworkRuntimeJoinLeaveReport BuildNetworkRuntimeJoinLeaveFixture(std::uint32_t 
     report.basePort = basePort;
 
     for (std::uint32_t clientId = 1; clientId <= expectedClientCount; ++clientId) {
-        std::uint16_t port = 0;
-        if (!TryNetworkMultiClientAcceptPortForClient(basePort, clientId, port)) {
-            continue;
-        }
         NetworkRuntimeJoinLeaveClient client;
         client.clientId = clientId;
-        client.acceptPort = port;
+        client.acceptPort = basePort;
         client.joinedAtTick = clientId + 1u;
         client.leftAtTick = clientId == 1u ? 5u : 0u;
         client.finalAckedSnapshotSeq =
@@ -701,10 +703,8 @@ NetworkRuntimeJoinLeaveReport BuildNetworkRuntimeJoinLeaveFixture(std::uint32_t 
                                     report.events.back().tick == ticksExecuted &&
                                     report.events.back().hostContinued;
     report.stablePlayerIds = has_expected_clients && report.clients.size() >= 2u &&
-                             report.clients[0].clientId == 1u && report.clients[1].clientId == 2u &&
-                             report.clients[0].acceptPort != report.clients[1].acceptPort;
-    report.deterministicPortMapping =
-        PortsMatchExpectedMapping(ports, basePort, expectedClientCount);
+                             report.clients[0].clientId == 1u && report.clients[1].clientId == 2u;
+    report.deterministicPortMapping = SharedTcpPort(ports, basePort, expectedClientCount);
     report.checks = BuildRuntimeJoinLeaveChecks(report);
     report.passed = NetworkRuntimeJoinLeaveMeetsBaseline(report);
     report.checks = BuildRuntimeJoinLeaveChecks(report);
@@ -778,7 +778,7 @@ std::string SerializeNetworkRuntimeJoinLeaveJson(const NetworkRuntimeJoinLeaveRe
 
 bool NetworkRuntimeJoinLeaveMeetsBaseline(const NetworkRuntimeJoinLeaveReport& report) {
     if (report.schema != kRuntimeJoinLeaveSchema || report.source != kSourcePath ||
-        report.header != kHeaderPath || report.portMappingApi != kMultiClientPortMappingApi ||
+        report.header != kHeaderPath || report.portMappingApi != kRuntimePortMappingApi ||
         report.validationApi != kRuntimeJoinLeaveValidationApi ||
         report.artifactWriter != kRuntimeJoinLeaveArtifactWriter ||
         report.serverModeContract != kRuntimeJoinLeaveServerModeContract) {
@@ -793,6 +793,11 @@ bool NetworkRuntimeJoinLeaveMeetsBaseline(const NetworkRuntimeJoinLeaveReport& r
         !report.leaveDoesNotStopHost || !report.hostRunsAfterLastLeave || !report.stablePlayerIds ||
         !report.deterministicPortMapping) {
         return false;
+    }
+    std::uint32_t id = 0;
+    for (const auto& client : report.clients) {
+        if (!report.basePort || client.acceptPort != report.basePort || client.clientId != ++id)
+            return false;
     }
     for (const NetworkRuntimeJoinLeaveCheck& check : report.checks) {
         if (!check.passed) {
