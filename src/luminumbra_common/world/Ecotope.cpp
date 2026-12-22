@@ -43,6 +43,25 @@ std::size_t Field(const Json& value) {
     return static_cast<std::size_t>(it - influenceFields.begin());
 }
 
+// Compile the intersection once. An empty result suppresses the candidate before
+// influence stamping, without consuming another rule's ordinals or retrying a draw.
+std::shared_ptr<const Authoring::VariationSet>
+CultureVariations(const Authoring::VariationSet& source, const CultureKit* kit, bool matches) {
+    auto choices = std::make_shared<Authoring::VariationSet>();
+    if (matches && kit) {
+        for (const auto& member : source.pool) {
+            if (member.weight > 0 && kit->props.contains(member.part)) {
+                choices->totalWeight += member.weight;
+                choices->pool.push_back({member.part, member.weight, choices->totalWeight});
+            }
+        }
+        for (auto& member : choices->pool) {
+            member.upperBound /= choices->totalWeight;
+        }
+    }
+    return choices;
+}
+
 ModPackage Package(const std::string& id, ModTier tier, std::string_view bytes) {
     ModPackage package;
     package.manifest.id = "ecotope." + id;
@@ -136,8 +155,15 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
             for (const auto& item : cultures) {
                 const auto name = item.get<std::string>();
                 Require(Identifier(name) && unique.insert(name).second, "invalid culture " + name);
-                base.cultures.push_back(name);
+                if (biomes.has_cultures()) {
+                    Require(biomes.knows_culture(name), "unknown ecotope culture " + name);
+                } else {
+                    base.cultures.push_back(name);
+                }
             }
+            const auto* kit = biomes.culture_for(found->id);
+            const bool matches =
+                kit && kit->kit_id == pools.kitId && (unique.empty() || unique.contains(kit->key));
             auto& rules = row.at("rules");
             Require(rules.is_array() && !rules.empty(), "expected ecotope rules");
             std::size_t index = 0;
@@ -168,6 +194,9 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
                         Require(classify(member.part) == tier,
                                 "ecotope tier mismatch for " + member.part);
                     }
+                }
+                if (kit || (biomes.has_cultures() && !unique.empty())) {
+                    rule.variations = CultureVariations(*rule.variations, kit, matches);
                 }
                 rule.attempts = Unsigned(spec, "attempts", 1, 64);
                 rule.ordinal = ordinal;
@@ -258,6 +287,17 @@ EcotopeRules EcotopeRules::Compile(std::span<const std::string> files,
             for (const auto& member : members) {
                 content.id(member.part);
                 content.put(std::bit_cast<std::uint64_t>(member.weight));
+            }
+        }
+        if (biomes.has_cultures()) {
+            // Pin effective choices in rule order. Only membership can change here,
+            // since the original pool already pins every weight.
+            for (auto i = start; i < result->rules.size(); ++i) {
+                const auto& members = result->rules[i].variations->pool;
+                content.put(static_cast<std::uint64_t>(members.size()));
+                for (const auto& member : members) {
+                    content.id(member.part);
+                }
             }
         }
         const auto package = Package(id, tier, content.bytes);

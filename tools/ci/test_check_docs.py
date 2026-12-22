@@ -79,5 +79,107 @@ class DistantWorldStatusTests(unittest.TestCase):
                     self.assertTrue((self.root / ref).is_file(), ref)
 
 
+REQUIRED_CHARTER_HEADINGS = (
+    "## Stability tiers",
+    "## Save format",
+    "## Modding surfaces",
+    "## Native ABI",
+    "## Network protocol",
+    "## Supported release platforms",
+    "## Deprecation windows",
+    "## Configuration and CLI stability",
+)
+
+REQUIRED_STABILITY_TIERS = ("`stable`", "`experimental`", "`internal`")
+
+_CROSS_FILE_FRAGMENT_RE = re.compile(
+    r"\[[^\]]*\]\((?!https?://|mailto:|#)[^)#\s]+\.md#[^)\s]+\)"
+)
+_FORBIDDEN_LABEL_RE = re.compile(r"\b(?:phase|pr)\s+\d+\b", re.IGNORECASE)
+
+
+def validate_v1_charter(charter_text: str, engine_guide_text: str) -> list[str]:
+    failures: list[str] = []
+    if "[v1-compatibility-charter.md](v1-compatibility-charter.md)" not in engine_guide_text:
+        failures.append("docs/engine-guide.md is missing direct link to v1-compatibility-charter.md")
+    if "v1-compatibility-charter.md#" in engine_guide_text:
+        failures.append("docs/engine-guide.md uses forbidden fragment link to v1-compatibility-charter.md")
+    for match in _CROSS_FILE_FRAGMENT_RE.findall(charter_text):
+        failures.append(f"docs/v1-compatibility-charter.md uses forbidden cross-file fragment link: {match}")
+    for tier in REQUIRED_STABILITY_TIERS:
+        if tier not in charter_text:
+            failures.append(f"docs/v1-compatibility-charter.md is missing stability tier {tier}")
+    headings = {line.strip() for line in charter_text.splitlines() if line.startswith("## ")}
+    for heading in REQUIRED_CHARTER_HEADINGS:
+        if heading not in headings:
+            failures.append(f"docs/v1-compatibility-charter.md is missing section heading: {heading}")
+    for match in _FORBIDDEN_LABEL_RE.findall(charter_text):
+        failures.append(f"docs/v1-compatibility-charter.md contains forbidden process label: {match}")
+    return failures
+
+
+class V1CompatibilityCharterTests(unittest.TestCase):
+    root = Path(__file__).resolve().parents[2]
+
+    def _read_inputs(self) -> tuple[str, str]:
+        charter = (self.root / "docs/v1-compatibility-charter.md").read_text(encoding="utf-8")
+        guide = (self.root / "docs/engine-guide.md").read_text(encoding="utf-8")
+        return charter, guide
+
+    def test_charter_exists_and_satisfies_contract(self):
+        charter_path = self.root / "docs/v1-compatibility-charter.md"
+        self.assertTrue(charter_path.is_file(), "docs/v1-compatibility-charter.md must exist")
+        charter, guide = self._read_inputs()
+        self.assertEqual(validate_v1_charter(charter, guide), [])
+
+    def test_rejects_missing_engine_guide_link(self):
+        charter, guide = self._read_inputs()
+        tampered = guide.replace("[v1-compatibility-charter.md](v1-compatibility-charter.md)", "removed")
+        self.assertTrue(
+            any("missing direct link" in msg for msg in validate_v1_charter(charter, tampered))
+        )
+
+    def test_rejects_fragment_link_in_engine_guide(self):
+        charter, guide = self._read_inputs()
+        tampered = guide + "\n[bad](v1-compatibility-charter.md#save-format)\n"
+        self.assertTrue(
+            any("forbidden fragment link" in msg for msg in validate_v1_charter(charter, tampered))
+        )
+
+    def test_rejects_cross_file_fragment_link_in_charter(self):
+        charter, guide = self._read_inputs()
+        tampered = charter + "\nSee [guide](engine-guide.md#world-format-compatibility).\n"
+        self.assertTrue(
+            any("cross-file fragment link" in msg for msg in validate_v1_charter(tampered, guide))
+        )
+
+    def test_rejects_missing_stability_tier(self):
+        charter, guide = self._read_inputs()
+        for tier in REQUIRED_STABILITY_TIERS:
+            with self.subTest(tier=tier):
+                tampered = charter.replace(tier, "unspecified")
+                self.assertTrue(
+                    any(f"missing stability tier {tier}" in msg for msg in validate_v1_charter(tampered, guide))
+                )
+
+    def test_rejects_missing_required_section(self):
+        charter, guide = self._read_inputs()
+        for heading in REQUIRED_CHARTER_HEADINGS:
+            with self.subTest(heading=heading):
+                tampered = charter.replace(heading, "## Removed section")
+                self.assertTrue(
+                    any(f"missing section heading: {heading}" in msg for msg in validate_v1_charter(tampered, guide))
+                )
+
+    def test_rejects_forbidden_phase_or_pr_label(self):
+        charter, guide = self._read_inputs()
+        for prefix, number in (("Phase", "2"), ("PR", "123")):
+            with self.subTest(prefix=prefix, number=number):
+                tampered = charter + f"\n{prefix} {number}\n"
+                self.assertTrue(
+                    any("forbidden process label" in msg for msg in validate_v1_charter(tampered, guide))
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

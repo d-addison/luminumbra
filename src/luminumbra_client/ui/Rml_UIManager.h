@@ -74,6 +74,7 @@ struct SettingsBridge {
     std::function<void()> ResetControls;
     // Graphics requests are queued by the host and applied together on the render thread.
     std::function<GraphicsSettingsDisplay()> GetGraphics;
+    std::function<std::string(bool overlay)> TexturePoolText;
     std::function<void(const GraphicsEdit&)> EditGraphics;
     std::function<void()> SaveGraphics;
     std::function<void(bool)> GraphicsCheckpoint;

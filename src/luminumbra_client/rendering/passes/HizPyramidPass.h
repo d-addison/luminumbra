@@ -17,7 +17,7 @@ struct GpuPassTimer;
 // sizing and odd-edge rules are documented in HizPyramidReference.h, which is also
 // the exact CPU reference the tests compare against.
 //
-// The pass is disabled by default and is not wired into RenderPipeline: while
+// The instance culler enables this pass for terrain history. While
 // disabled, prewarm and execute issue no GL call, create no program or texture,
 // and change no GL state. It performs no culling and writes no draw commands.
 class HizPyramidPass {

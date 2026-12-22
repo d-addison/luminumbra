@@ -2,8 +2,8 @@
 
 // Biome selection table for the deterministic runtime contract.
 //
-// The engine knows ONLY the lookup: biome_id = BiomeTable::lookup(
-//   continentalness, erosion, pv, temperature, humidity). The climate ranges
+// BiomeTable::lookup resolves the first match. BiomeTable::blend also
+// estimates distance to the nearest change of winner. The climate ranges
 // and surface material palettes are GAME DATA loaded from
 // data/common/biomes.json (engine/game split: the engine never names a
 // concrete biome). The five climate dimensions REUSE the existing +3/+4/+5
@@ -19,7 +19,8 @@
 //
 // Determinism: ComputeContentHash is an fnv1a64 over the CANONICALIZED table
 // (id, climate ranges quantized to a fixed integer grid, palette material ids)
-// in declaration order.  mixes this hash into ComputeTerrainParamsHash so
+// in declaration order, followed by any positive blend width. The world
+// mixes this hash into ComputeTerrainParamsHash so
 // pristine far-LOD tiles self-invalidate when the table content changes.
 
 #include "../../../include/luminumbra/core/Types.h"
@@ -27,6 +28,10 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <memory>
+#include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -35,9 +40,37 @@
 namespace Luminumbra::World {
 
 class MaterialRegistry;
+struct StructureTemplatePool;
+
+// Part names are local to a kit, piece names to a structure type.
+struct CultureKit {
+    std::string key;
+    std::string kit_id;
+    std::map<std::string, std::set<std::string>> structures;
+    std::set<std::string> props;
+    std::set<std::string> items;
+};
 
 // Sentinel: the column matched no authored biome.
 constexpr u8 kNoBiome = 255u;
+
+// Components follow lookup order. Rates are local climate change per horizontal metre.
+using BiomeClimate = std::array<float, 5>;
+struct BiomeClimateSample {
+    BiomeClimate values{};
+    BiomeClimate rates{};
+};
+
+struct BiomeBlend {
+    u8 primary = kNoBiome;
+    u8 neighbor = kNoBiome;
+    float neighbor_weight = 0;
+    float density = 0;
+
+    u8 choose(float unit) const {
+        return unit < neighbor_weight ? neighbor : primary;
+    }
+};
 
 // One climate dimension range, [min, max) in the normalized noise domain.
 struct BiomeClimateRange {
@@ -73,8 +106,8 @@ struct BiomeReverb {
 };
 
 // Per-biome vegetation and cover, consumed by the render-side foliage scatter
-// density. The scatter names are game-authored opaque labels (the engine only
-// reads `density`); like reverb, vegetation is RENDER/CLIENT-only and is
+// density. The scatter names are game-authored keys resolved by the client.
+// Like reverb, vegetation is RENDER/CLIENT-only and is
 // DELIBERATELY NOT mixed into compute_content_hash (the content hash gates the
 // terrain far-LOD cache; foliage is render-only and must not invalidate tiles or
 // perturb world_hash).
@@ -112,6 +145,22 @@ public:
                                        const MaterialRegistry& registry,
                                        const WorldgenFileReader& read_file = ReadWorldgenFile);
 
+    // Resolve all references before publishing a snapshot. The reader takes data-root
+    // relative paths. Invalid documents throw invalid_argument without changing the table.
+    void BindCultures(const std::string& path,
+                      std::span<const StructureTemplatePool> pools,
+                      const WorldgenFileReader& read_relative);
+    bool has_cultures() const {
+        return m_cultures != nullptr;
+    }
+    bool knows_culture(const std::string& key) const;
+    // Null means unrestricted, including unmatched and unbound rows.
+    const CultureKit* culture_for(u8 biome_id) const;
+    bool allows_item(u8 biome_id, const std::string& item) const {
+        const auto* culture = culture_for(biome_id);
+        return !culture || culture->items.contains(item);
+    }
+
     bool ok() const {
         return m_ok;
     }
@@ -138,6 +187,13 @@ public:
               float temperature,
               float humidity) const;
 
+    // Full transition width, centred on the first-match boundary.
+    float blend_width_m() const {
+        return m_blend_width_m;
+    }
+    BiomeBlend blend(const BiomeClimateSample& climate) const;
+    u8 surface_biome(const BiomeBlend& sample, int seed, float x, float z) const;
+
     // Palette for a biome id; returns the default palette for kNoBiome / any
     // unknown id so callers never need a separate guard.
     const BiomeSurfacePalette& palette_for(u8 biome_id) const;
@@ -163,7 +219,10 @@ private:
     static BiomeTable LoadImpl(const std::filesystem::path& table_path,
                                const WorldgenFileReader& read_file,
                                const MaterialRegistry* registry);
+    struct Cultures;
+    std::shared_ptr<const Cultures> m_cultures;
     std::vector<BiomeDefinition> m_biomes;
+    float m_blend_width_m = 0;
     // id -> index into m_biomes (255 entries, kNoBiome means absent). Built at
     // load time so palette_for is O(1).
     std::array<u8, 256> m_id_to_index{};

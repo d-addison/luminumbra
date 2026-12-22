@@ -84,8 +84,8 @@ class Shader;
 // pool). GPU scatter uses stable bounded compaction; CPU scatter is the fallback.
 // Transform feedback is enabled only for the opt-in qualification draws.
 //
-// PLACEMENT: the active biome's ordered keys and the signed, seeded
-// column determine a palette index at each exact terrain triangle hit.
+// PLACEMENT: each candidate uses the local climate blend, ordered kit keys
+// and signed, seeded coordinates to choose a palette index at the terrain hit.
 // The CPU fallback and compute compaction consume the same candidate format.
 //
 // WIND (documented design): each instance carries a per-instance wind
@@ -283,7 +283,8 @@ public:
                           int seed = 0,
                           std::optional<glm::vec2> spawn = std::nullopt,
                           const Client::App::WorldContentKit* kit = nullptr,
-                          const World::EcotopeResult* ecotopes = nullptr);
+                          const World::EcotopeResult* ecotopes = nullptr,
+                          const std::filesystem::path& bindings_path = {});
     std::size_t archetype_count() const {
         return m_cover ? m_cover->cards.size() : 0;
     }
@@ -384,9 +385,8 @@ public:
         m_sway_speed = speed;
     }
 
-    // One visible chunk's placement input. The caller (RenderPipeline) supplies
-    // per-chunk biome id + density + surface samples; the pass scatters
-    // instances deterministically inside the chunk footprint.
+    // One visible chunk's placement input, including an immutable climate
+    // grid when the biome table enables border blending.
     using ChunkScatter = FoliageScatterInput;
 
     // Surface query callback: returns the terrain surface world Y + a slope

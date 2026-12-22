@@ -145,6 +145,7 @@ public:
     std::span<const PaletteHistorySlots::Slot> palette_slots() const {
         return m_palette_slots.slots();
     }
+    std::size_t tracked_texture_bytes() const;
     // Render-thread diagnostic snapshot; adopted aliases never add storage.
     // Owned targets follow successful storage allocation, including History and replay.
     std::vector<AllocationRecord> allocation_ledger() const;

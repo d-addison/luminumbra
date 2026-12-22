@@ -313,16 +313,17 @@ struct MiniaudioManager::ReverbNode {
     static void
     Process(ma_node* node, const float**, ma_uint32*, float** output, ma_uint32* frames) {
         auto& room = *static_cast<ReverbNode*>(node);
-        const float wetGain = room.wet.load(std::memory_order_relaxed);
-        const float dryGain = room.dry.load(std::memory_order_relaxed);
-        const float decay = room.feedback.load(std::memory_order_relaxed);
+        const AudioModel::ReverbProxyParams params{
+            .wet = room.wet.load(std::memory_order_relaxed),
+            .dry = room.dry.load(std::memory_order_relaxed),
+            .feedback = room.feedback.load(std::memory_order_relaxed),
+        };
         auto* samples = output[0];
         for (ma_uint32 i = 0; i < *frames; ++i, samples += 2) {
             auto& echo = room.history[room.cursor];
             for (std::size_t channel = 0; channel < 2; ++channel) {
-                const auto input = samples[channel];
-                samples[channel] = input * dryGain + echo[channel] * wetGain;
-                echo[channel] = input + echo[channel] * decay;
+                samples[channel] =
+                    AudioModel::StepReverbProxySample(samples[channel], echo[channel], params);
             }
             room.cursor = (room.cursor + 1) % kFrames;
         }

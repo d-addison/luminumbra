@@ -2344,6 +2344,35 @@ TEST(UiSmokeTest, SettingsScreenRoundTripsThroughTheBridge) {
     ui.Shutdown();
 }
 
+TEST(UiSmokeTest, TexturePoolOverlayTracksLivePreference) {
+    using namespace Luminumbra::Client;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Rml_UIManager ui(SourceRoot().string() + "/");
+    ui.Init(context.window(), nullptr);
+    ASSERT_NE(ui.GetContext(), nullptr);
+    bool enabled = false;
+    SettingsBridge bridge;
+    bridge.TexturePoolText = [&](bool overlay) {
+        return overlay && !enabled ? std::string{} : std::string{"Texture VRAM 42 / 512 MiB"};
+    };
+    ui.SetSettingsBridge(std::move(bridge));
+    auto* hud = LoadDocumentAndFind(ui, "hud.rml", "hud");
+    ASSERT_NE(hud, nullptr);
+    auto* meter = hud->GetElementById("texture_pool_meter");
+    ASSERT_NE(meter, nullptr);
+    EXPECT_TRUE(meter->IsClassSet("hidden"));
+    enabled = true;
+    ui.Update();
+    EXPECT_FALSE(meter->IsClassSet("hidden"));
+    EXPECT_EQ(meter->GetInnerRML(), "Texture VRAM 42 / 512 MiB");
+    enabled = false;
+    ui.Update();
+    EXPECT_TRUE(meter->IsClassSet("hidden"));
+    EXPECT_TRUE(meter->GetInnerRML().empty());
+    ui.Shutdown();
+}
+
 TEST(UiSmokeTest, GraphicsControlsUseOneBridgeAndShowSessionValuesAndFailures) {
     using namespace Luminumbra::Client;
     using namespace luminumbra::core;
@@ -2355,6 +2384,9 @@ TEST(UiSmokeTest, GraphicsControlsUseOneBridgeAndShowSessionValuesAndFailures) {
     GraphicsSettingsState state({}, {{"render_scale", 0.67}});
     int edits = 0;
     SettingsBridge bridge;
+    bridge.TexturePoolText = [](bool overlay) {
+        return overlay ? std::string{} : std::string{"Texture VRAM 42 / 512 MiB"};
+    };
     bridge.GetGraphics = [&] {
         return state.Display();
     };
@@ -2414,6 +2446,15 @@ TEST(UiSmokeTest, GraphicsControlsUseOneBridgeAndShowSessionValuesAndFailures) {
     change("graphics_grass_enabled", "off");
     change("graphics_ui_blur", "half");
     EXPECT_EQ(state.Settings().overrides.size(), 8u);
+    change("graphics_texture_pool_mib", "512");
+    change("graphics_texture_overlay", "on");
+    change("graphics_mip_debug", "on");
+    EXPECT_EQ(state.Display().effective.values.texture_pool_mib, 512);
+    EXPECT_TRUE(state.Display().effective.values.texture_overlay);
+    EXPECT_TRUE(state.Display().effective.values.mip_debug);
+    auto* meter = settings->GetElementById("texture_pool_meter");
+    ASSERT_NE(meter, nullptr);
+    EXPECT_EQ(meter->GetInnerRML(), "Texture VRAM 42 / 512 MiB");
     EXPECT_DOUBLE_EQ(state.Display().effective.values.far_outer_clip_m, 1550.0);
     EXPECT_EQ(state.Display().effective.values.shadow_resolution, 1024);
     EXPECT_FALSE(state.Display().effective.values.grass_enabled);

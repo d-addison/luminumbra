@@ -132,11 +132,27 @@
                             <div id="graphics_state"></div>
                             <div id="graphics_hardware"></div>
                             <div id="graphics_status"></div>
+                            <div id="texture_pool_meter"></div>
                             <div class="settings-columns">
                                 <div class="settings-column">
                                     <div class="form-group settings-row">
                                         <label for="graphics_render_scale">Render scale <span id="graphics_render_scale_value" class="settings-value"></span><span id="graphics_render_scale_session"></span></label>
                                         <input type="range" id="graphics_render_scale" data-key="render_scale" min="0.5" max="1" step="0.01" class="form-control settings-slider graphics-control" />
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_texture_pool_mib">Texture pool (MiB)<span id="graphics_texture_pool_mib_session"></span></label>
+                                        <select id="graphics_texture_pool_mib" data-key="texture_pool_mib" class="form-control graphics-control">
+                                            <option value="0">Auto</option>
+                                            <option value="64">64</option>
+                                            <option value="128">128</option>
+                                            <option value="256">256</option>
+                                            <option value="512">512</option>
+                                            <option value="1024">1024</option>
+                                            <option value="2048">2048</option>
+                                            <option value="4096">4096</option>
+                                            <option value="8192">8192</option>
+                                            <option value="16384">16384</option>
+                                        </select>
                                     </div>
                                     <div class="form-group settings-row">
                                         <label for="graphics_grass_density">Grass density <span id="graphics_grass_density_value" class="settings-value"></span><span id="graphics_grass_density_session"></span></label>
@@ -199,6 +215,20 @@
                                             <option value="off">Off</option>
                                             <option value="half">Half</option>
                                             <option value="full">Full</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_texture_overlay">Texture VRAM overlay<span id="graphics_texture_overlay_session"></span></label>
+                                        <select id="graphics_texture_overlay" data-key="texture_overlay" class="form-control graphics-control">
+                                            <option value="on">On</option>
+                                            <option value="off">Off</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_mip_debug">Mip debug view<span id="graphics_mip_debug_session"></span></label>
+                                        <select id="graphics_mip_debug" data-key="mip_debug" class="form-control graphics-control">
+                                            <option value="on">On</option>
+                                            <option value="off">Off</option>
                                         </select>
                                     </div>
                                 </div>

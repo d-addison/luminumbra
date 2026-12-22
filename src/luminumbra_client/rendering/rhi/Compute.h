@@ -2,6 +2,7 @@
 
 #include "../RenderResourceHandles.h"
 
+#include <cstddef>
 #include <glm/glm.hpp>
 #include <span>
 #include <string>
@@ -101,7 +102,8 @@ struct BufferView {
 enum class ComputeExit {
     KeepBindings,
     UnbindImagesAndSamples,
-    UnbindBuffers
+    UnbindBuffers,
+    UnbindAll
 };
 
 // All spans follow the declared layout order and are consumed immediately.
@@ -163,6 +165,8 @@ public:
                                 BufferUsage usage = BufferUsage::Storage,
                                 const void* data = nullptr);
     [[nodiscard]] bool update(std::size_t offset, std::size_t bytes, const void* data) const;
+    // Synchronous observation for explicit diagnostic captures only.
+    [[nodiscard]] bool read_capture(std::span<std::byte> bytes) const;
     void clear() const;
     BufferHandle handle() const {
         return m_handle;

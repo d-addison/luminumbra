@@ -18,6 +18,7 @@
             <div class="eyebrow">Objective <span id="obj_progress">0%</span></div>
             <div id="obj_title">Photograph your first creature</div>
             <div class="text-secondary" id="obj_count">0 / 5 goals</div>
+            <div id="texture_pool_meter" class="texture-overlay hidden"></div>
         </div>
 
         <!-- Farming HUD — top-right. Seed/harvest inventory + the crop you're facing
