@@ -195,6 +195,9 @@ import unittest
 from unittest import mock
 import recovery_qualification_runner as runner
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
 NATIVE_AVAILABLE = sys.platform.startswith("linux") and shutil.which("cc") is not None
 
 
@@ -408,8 +411,8 @@ class RunnerTests(unittest.TestCase):
                        "--out-dir", str(base / "output"), "--worker", "missing-qualification-worker",
                        "--candidate", "1" * 40]
             for number, expected in enumerate((0, 2)):
-                result = runner.child(command, cwd=base, env=os.environ.copy(), timeout=10,
-                                      output=base / f"stdout-{number}")
+                result = runner.child(command, cwd=base, env=os.environ.copy(),
+                                      timeout=HANG_GUARD_SECONDS, output=base / f"stdout-{number}")
                 self.assertEqual(result["returncode"], expected)
             document = json.loads((base / "stdout-0").read_bytes())
             self.assertEqual(document, json.loads((base / "output/verdict.json").read_bytes()))

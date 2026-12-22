@@ -4,11 +4,16 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
+
 PERSISTENCE = ROOT / "src/luminumbra_common/persistence"
 
 
@@ -392,7 +397,8 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
             else:
                 command = [compiler, "-std=c++20", "-fsyntax-only", "-Wall", "-Wextra", "-Wshadow",
                            "-Wmissing-field-initializers", "-Werror", "-I", str(PERSISTENCE), str(unit)]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=HANG_GUARD_SECONDS, check=False)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_conflicting_legacy_water_uses_validated_surface_before_copy_budget(self):

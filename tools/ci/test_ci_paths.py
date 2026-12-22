@@ -2131,7 +2131,6 @@ print('{me} saw {other}')
 
     def run_interrupted_lane(self, names, serial_only=(), stubborn=(), jobs=2):
         """Run a fake lane whose first batch is interrupted once the first `jobs` tests are active."""
-        failsafe = 10  # Only bounds a broken run; a working interrupt never waits on it.
         started, processes_by_name, ready = [], {}, {name: threading.Event() for name in names}
         lock = threading.Lock()
 
@@ -2144,14 +2143,14 @@ print('{me} saw {other}')
             processes.register(process)
             try:
                 ready[name].set()
-                process.exited.wait(failsafe)
+                process.exited.wait(HANG_GUARD_SECONDS)
             finally:
                 processes.release(process)
             return -15, "", 0.0
 
         def interrupting_as_completed(futures):
             for name in names[:jobs]:
-                self.assertTrue(ready[name].wait(failsafe), name)
+                self.assertTrue(ready[name].wait(HANG_GUARD_SECONDS), name)
             raise KeyboardInterrupt
             yield  # pragma: no cover - makes this a generator like as_completed
 

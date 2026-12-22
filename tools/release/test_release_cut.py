@@ -902,8 +902,9 @@ date() { printf '%s\\n' '2026-12-08T04:00:00Z'; }
             with self.subTest(status=status, data=data):
                 environment = dict(os.environ, CAPTURE_JSON=json.dumps(data), CAPTURE_STATUS=str(status),
                                    head=HEAD, GITHUB_REPOSITORY="d-addison/luminumbra")
-                result = subprocess.run([BASH, "-c", stub + capture + 'printf "%s\\n" "$windows_gates"'],
-                    capture_output=True, text=True, encoding="utf-8", timeout=15,
+                result = subprocess.run(
+                    [BASH, "-c", stub + capture + 'printf "%s\\n" "$windows_gates"'],
+                    capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS,
                     env=environment)
                 self.assertTrue(Path(result.args[0]).is_absolute(), result.args[0])
                 self.assertEqual(result.returncode, 0, result.stderr)

@@ -9527,11 +9527,12 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
         reporting_thread = threading.get_ident()
         seen = []
         errors = []
-        # Use real owned children with a short controlled timeout; this tests
-        # outcome transport, not the runtime of the workflow grid.
         def launch(case):
-            return subprocess.run(case.command, cwd=case.cwd, env=dict(case.environment),
-                                  capture_output=True, text=True, encoding="utf-8", timeout=.2 if case.parameters == ("2",) else HANG_GUARD_SECONDS)
+            return subprocess.run(
+                case.command, cwd=case.cwd, env=dict(case.environment),
+                capture_output=True, text=True, encoding="utf-8",
+                # short-wait: the sleeping child must raise TimeoutExpired for the reporter
+                timeout=.2 if case.parameters == ("2",) else HANG_GUARD_SECONDS)
         for workers in (1, 2):
             with self.subTest(workers=workers), tempfile.TemporaryDirectory() as directory:
                 cases = [self.route_fixture(directory, 0, "import sys; print('refused'); sys.exit(7)"),
