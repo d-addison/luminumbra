@@ -16419,8 +16419,8 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
         ExpectProjectionPlane(ReadMatrixUniform(passes.lighting.shader()->Id(), "u_projection"),
                               expected);
         passes.water.execute(ctx, {}, camera);
-        ExpectProjectionPlane(ReadMatrixUniform(passes.water.shader()->Id(), "u_projection"),
-                              expected);
+        ExpectProjectionPlane(
+            ReadMatrixUniform(passes.water.shader()->Id(), "u_projection"), expected, jitter);
         const auto inverse = ReadMatrixUniform(passes.water.shader()->Id(), "u_inverse_projection");
         const auto reconstructed_far = inverse * glm::vec4(0, 0, 0, 1);
         EXPECT_NEAR(reconstructed_far.z / reconstructed_far.w, -expected, .002);
