@@ -990,6 +990,16 @@ add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME TransparencyMotionPlan COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_transparency_motion_plan.py")
 
+# Render-owned history isolation proof against simulation, replay, and lockstep hashes.
+add_executable(render_history_ownership_test
+    rendering/render_history_ownership_test.cpp)
+target_include_directories(render_history_ownership_test PRIVATE ../src)
+target_compile_definitions(render_history_ownership_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(render_history_ownership_test PRIVATE
+    gtest_main luminumbra_common glm::glm)
+luminumbra_configure_first_party_target(render_history_ownership_test)
+
 # Native sweep deck scoring uses display pixels without a client or GL link.
 add_executable(sky_deck_metrics_test rendering/sky_deck_metrics_test.cpp)
 target_include_directories(sky_deck_metrics_test PRIVATE ../src)
@@ -1138,6 +1148,24 @@ target_include_directories(mixer_model_test PRIVATE
 target_link_libraries(mixer_model_test PRIVATE
     gtest_main
 )
+
+# Pure C++20 voice management, ducking, limiter, and mix preset policy tests
+# (src/luminumbra_client/audio/VoiceMixPolicy.h — dependency-free, CPU-only,
+# no miniaudio, no audio device, no GL).
+add_executable(voice_mix_policy_test
+    audio/voice_mix_policy_test.cpp
+)
+
+target_include_directories(voice_mix_policy_test PRIVATE
+../src
+../src/luminumbra_client
+)
+
+target_link_libraries(voice_mix_policy_test PRIVATE
+    gtest_main
+)
+
+luminumbra_configure_first_party_target(voice_mix_policy_test)
 
 # The prop audio mixer compiles once for both the frame state and feedback tests.
 add_library(prop_audio_test_support STATIC ../src/luminumbra_client/audio/PropAudio.cpp)
@@ -3615,6 +3643,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     lighting_capabilities_test
     raster_reflections_test
     motion_history_test
+    render_history_ownership_test
     sky_deck_metrics_test
     sky_band_metrics_test
     sky_irradiance_test
@@ -3632,6 +3661,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     octa_impostor_test
     # mixer/ducking envelope math (CPU-only, GL-free).
     mixer_model_test
+    # voice management and stylised/cinematic mix policy (CPU-only, GL-free).
+    voice_mix_policy_test
     # day/night soundscape + reverb mapping math
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
@@ -3807,6 +3838,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         # Keep every case in the required suite and give its measurement the CPU.
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES RUN_SERIAL TRUE)
+    elseif(_lum_gtest_target STREQUAL render_history_ownership_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES TIMEOUT 30)
     elseif(_lum_gtest_target STREQUAL world_open_refusal_test)
         # Carries the populated 3,600-tick telemetry parity runs, which execute
         # three full simulations per parameter. They take about four minutes each
@@ -3824,6 +3859,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES LABELS "audio" TIMEOUT 30
             TEST_LIST ${_lum_gtest_target}_TESTS)
+    elseif(_lum_gtest_target STREQUAL voice_mix_policy_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES LABELS "audio" TIMEOUT 30)
     elseif(_lum_gtest_target IN_LIST LUMINUMBRA_GL_GTEST_TARGETS)
         # GL tests read attached shader sources and inject link failures, which a
         # program binary cache hit skips, and must not write the user's cache

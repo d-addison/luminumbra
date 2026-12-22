@@ -1506,6 +1506,55 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 612,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/layers/meadow_bed.ambient.json",
+      "sha256": "2a846879d2baf26d70bf57fddc3c7027e97bd8d0566144a7f345e7520bb4c613",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 3345,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/make_audio_pack.py",
+      "sha256": "f083e285ddac3600d37dae62c4137722b61806bd38b687a84653361601b060d7",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 139,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/mod.json",
+      "sha256": "21500691ed5ade58fe190adfc084c758b5a189b06782e8b3afe6219e04d3a7ed",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 554,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/profiles/clearing.acoustic.json",
+      "sha256": "940a74da5eda0e32e75051e997d212ce9d188ef7e78f80c5d13608b00f3f62ef",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1465,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/synthetic.bank.json",
+      "sha256": "fa37fd97456b33cce102d082f46503e13550a70cff2d32e2bea6b53033e5aa1c",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 675,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/thunder/distant_storm.thunder.json",
+      "sha256": "1e43eb53e74e75096810aaaff9636190f29d1da9e7e76ff1d296d8e19eea2ea8",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 866,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/weather/temperate.weather.json",
+      "sha256": "9972f5e5460010caae7fa8d02a465572c9ca67d8ecfb2aaf9d1bc9619d9737cf",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 168,
       "license": "LicenseRef-Public-Domain",
       "path": "test/fixtures/dem/.gitignore",

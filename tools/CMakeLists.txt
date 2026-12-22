@@ -448,11 +448,18 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/security/test_audit_sbom.py")
     set_tests_properties(SecuritySbomAuditContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
         NAME AudioHygieneContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_check_audio_hygiene.py")
     set_tests_properties(AudioHygieneContract
         PROPERTIES LABELS "audio;hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME AudioPackValidatorContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_validate_audio_pack.py")
+    set_tests_properties(AudioPackValidatorContract
+        PROPERTIES LABELS "audio;tools" TIMEOUT 30)
     add_test(
         NAME RepeatQualificationContract
         COMMAND "${Python3_EXECUTABLE}"
