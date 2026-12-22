@@ -2,8 +2,12 @@
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/HizPyramidReference.h"
 #include "luminumbra_client/rendering/passes/HizPyramidPass.h"
+#include "luminumbra_common/world/Chunk.h"
+#include "rendering/Shader.h"
 #include "rendering/passes/InstanceCullPass.h"
+#include "rendering/rhi/TerrainPool.h"
 #include "rendering/rhi/gl/Compute.h"
+#include "rendering/rhi/gl/FarVolumeGlBackend.h"
 #include "rendering/rhi/gl/Resources.h"
 
 #define GLFW_INCLUDE_NONE
@@ -15,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -831,6 +836,190 @@ TEST(InstanceCullingGl, CompactedBinsMatchCpuAcrossHistoryZoomAndDisocclusion) {
 
     pass.terrain(view, sky, LUMINUMBRA_SOURCE_ROOT, 5);
     EXPECT_EQ(view.use_hiz, 0u); // missed frame invalidates history
+}
+
+// Count triangles before rasterization so the test can use the same depth-only
+// program with the pooled VAO. The near wall covers the whole camera pyramid.
+void ExerciseFarOcclusion(Rhi::TerrainStream& stream, GLuint query) {
+    using namespace Luminumbra::Rendering;
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    FarVolumeRenderMesh mesh;
+    mesh.content = Luminumbra::World::FarVolumeContent::Mixed;
+    mesh.vertices = {{{0, 0, 0}}, {{4096, 0, 0}}, {{0, 1024, 0}}};
+    mesh.indices = {0, 1, 2};
+    const auto owner = UploadFarVolumeGpu(mesh, driver);
+    const auto* tile = dynamic_cast<const FarVolumeGlAllocation*>(owner.get());
+    ASSERT_TRUE(tile && tile->pooled());
+    const Rhi::TerrainStream::FarScope scope(stream);
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    FarDrawRecordValues values;
+    values.tier_values[0] = 1.f;
+    values.bounds = FarVolumeRenderBounds{{0, 0, 0}, {.125f, .125f, 0}};
+    std::uint32_t index = 0;
+    values.relative_origin[2] = .25f;
+    ASSERT_TRUE(driver.AppendFarDrawRecord(tile->pool_slot(), values, 3, index));
+    values.relative_origin[2] = .875f;
+    ASSERT_TRUE(driver.AppendFarDrawRecord(tile->pool_slot(), values, 3, index));
+    values.relative_origin[2] = .25f;
+    values.bounds.reset();
+    ASSERT_TRUE(driver.AppendFarDrawRecord(tile->pool_slot(), values, 3, index));
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    EXPECT_TRUE(driver.BindFarDrawRecordPass());
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+    EXPECT_TRUE(driver.DrawOwnedFarDrawRecords());
+    glEndQuery(GL_PRIMITIVES_GENERATED);
+    glDisable(GL_RASTERIZER_DISCARD);
+    driver.UnbindLiveOwnership();
+    GLuint triangles = 0;
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &triangles);
+    EXPECT_EQ(triangles, 2u);
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+}
+
+// Exercise the real pool, stream, paired compute dispatches and parameter
+// buffer. A depth-only shader works for both clip conventions with identity VP.
+void ExerciseTerrainOcclusion(bool shadow) {
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+    const HizGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    RenderResourceRegistry registry;
+    Rhi::TerrainStream stream;
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    if ((major < 4 || (major == 4 && minor < 6)) &&
+        glfwExtensionSupported("GL_ARB_indirect_parameters") != GLFW_TRUE) {
+        EXPECT_FALSE(stream.prewarm_occlusion(LUMINUMBRA_SOURCE_ROOT));
+        GTEST_SKIP() << "Indirect count unavailable";
+    }
+    ASSERT_TRUE(stream.prewarm_occlusion(LUMINUMBRA_SOURCE_ROOT));
+    Shader shader(LUMINUMBRA_SOURCE_ROOT "/res/shaders/shadow_map.vert",
+                  LUMINUMBRA_SOURCE_ROOT "/res/shaders/shadow_map.frag");
+    ASSERT_TRUE(shader.IsValid());
+    shader.use();
+    shader.setMat4("u_lightSpaceMatrix", glm::mat4(1.f));
+    shader.setInt("u_useInstanceOrigin", 1);
+    Rhi::TerrainPool pool;
+    // Cross a visibility word boundary, including during disocclusion.
+    constexpr u32 count = 35;
+    constexpr GLuint all = 2 * count;
+    std::array<Rhi::TerrainPool::AllocationHandle, count> residents{};
+    std::array<Rhi::TerrainStream::Command, count> commands{};
+    std::array<Vec4, count> origins{};
+    constexpr std::array<u32, 6> indices{0, 1, 2, 0, 2, 3};
+    for (u32 i = 0; i < 2; ++i) {
+        const float r = i == 0 ? 1.f : .125f;
+        const std::array<VoxelVertex, 4> vertices{{{{-r, -r, 0}, {0, 0, 1}, 0},
+                                                   {{r, -r, 0}, {0, 0, 1}, 0},
+                                                   {{r, r, 0}, {0, 0, 1}, 0},
+                                                   {{-r, r, 0}, {0, 0, 1}, 0}}};
+        const auto id = pool.allocate(vertices.data(), 4, indices.data(), 6, "hiz.test");
+        ASSERT_NE(id, Rhi::TerrainPool::kInvalid);
+        residents[i] = pool.allocation_handle(id);
+        const auto& slice = pool.allocation(id);
+        commands[i] = {6, 1, slice.index_offset, slice.vertex_offset, i};
+    }
+    origins[0] = Vec4(0, 0, shadow ? -.5f : .75f, 0);
+    origins[1] = Vec4(0, 0, shadow ? .5f : .25f, 0);
+    for (u32 i = 2; i < count; ++i) {
+        residents[i] = residents[1];
+        commands[i] = commands[1];
+        commands[i].baseInstance = i;
+        origins[i] = origins[1];
+    }
+    constexpr std::array<std::size_t, 1> buckets{count};
+    Rhi::TerrainStream::Submission submission{commands, origins, residents, buckets};
+    constexpr int w = 33, h = 17;
+    GLuint texture = 0, target = 0, query = 0;
+    glCreateFramebuffers(1, &target);
+    glCreateQueries(GL_PRIMITIVES_GENERATED, 1, &query);
+    glNamedFramebufferDrawBuffer(target, GL_NONE);
+    glNamedFramebufferReadBuffer(target, GL_NONE);
+    glBindFramebuffer(GL_FRAMEBUFFER, target);
+    const std::array lights{Mat4(1.f), Mat4(1.f), Mat4(1.f), Mat4(1.f)};
+    Rhi::TerrainStream::OcclusionView view{
+        .resources = &registry, .width = w, .height = h, .forward = {0, 0, -1}};
+    if (shadow) {
+        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &texture);
+        glTextureStorage3D(texture, 1, GL_DEPTH_COMPONENT32F, w, h, 4);
+        const float clear = 1.f;
+        glClearTexImage(texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &clear);
+        glNamedFramebufferTextureLayer(target, GL_DEPTH_ATTACHMENT, texture, 0, 2);
+        view.cascades = lights;
+        view.depth = Rhi::Gl::Resources::import_texture(
+            registry, "test.layers", texture, Rhi::ViewDimension::Array2D);
+        glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+        glClearDepth(1);
+        glDepthFunc(GL_LESS);
+    } else {
+        texture = UploadDepth(std::vector<float>(w * h), w, h);
+        glNamedFramebufferTexture(target, GL_DEPTH_ATTACHMENT, texture, 0);
+        view.depth = Input(registry, texture, w, h).depth_texture;
+    }
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GLenum{GL_FRAMEBUFFER_COMPLETE});
+    glViewport(0, 0, w, h);
+    glEnable(GL_DEPTH_TEST);
+    const auto frame = [&](GLuint expected, float depth) {
+        ++view.frame;
+        stream.begin_frame();
+        stream.begin_occlusion(view);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+        stream.submit(pool, submission);
+        glEndQuery(GL_PRIMITIVES_GENERATED);
+        GLuint primitives = 0;
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT, &primitives);
+        EXPECT_EQ(primitives, expected) << view.frame;
+        float center = 0.f;
+        glReadPixels(w / 2, h / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &center);
+        EXPECT_FLOAT_EQ(center, depth) << view.frame;
+        GLint program = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        EXPECT_EQ(static_cast<GLuint>(program), shader.Id());
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+    };
+    const float near_depth = shadow ? .25f : .75f;
+    frame(all, near_depth);
+    frame(2, near_depth);
+    // Previous depth still hides the small quad. Moving the occluder must
+    // expose the second baseInstance immediately, including in a shadow layer.
+    origins[0].z = shadow ? .875f : .125f;
+    frame(all, shadow ? .75f : .25f);
+    origins[0].z = shadow ? -.5f : .75f;
+    frame(all, near_depth);
+    frame(2, near_depth);
+    view.eye.x += 64.f;
+    frame(all, near_depth);
+    frame(2, near_depth);
+    // Replay the same frame without growing or consulting the visibility history.
+    --view.frame;
+    submission.replay = true;
+    frame(all, near_depth);
+    submission.replay = false;
+    frame(all, near_depth);
+    frame(2, near_depth);
+    stream.reset_occlusion();
+    frame(all, near_depth);
+    frame(2, near_depth);
+    ++view.frame;
+    frame(all, near_depth);
+    if (!shadow)
+        ExerciseFarOcclusion(stream, query);
+    glDeleteQueries(1, &query);
+    glDeleteFramebuffers(1, &target);
+    glDeleteTextures(1, &texture);
+}
+
+TEST(HizPyramidPassGl, CountedTerrainRecoversDisocclusionAndResetsOnCuts) {
+    ExerciseTerrainOcclusion(false);
+}
+
+TEST(HizPyramidPassGl, ConventionalCascadeUsesOnlyItsAttachedLayer) {
+    ExerciseTerrainOcclusion(true);
 }
 
 } // namespace
