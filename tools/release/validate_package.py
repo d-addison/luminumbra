@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 
 
 FORBIDDEN = re.compile(
-    r"(?:^|/)(?:\.banso|assets/audio|res/audio|vendor/steamworks)(?:/|$)|"
+    r"(?:^|/)(?:\.banso|assets/audio|res/audio|vendor/steamworks|worlds/saves)(?:/|$)|"
     r"\.(?:aac|flac|m4a|mp3|ogg|opus|wav|wma)$",
     re.IGNORECASE,
 )

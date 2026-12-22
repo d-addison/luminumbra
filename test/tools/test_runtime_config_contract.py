@@ -974,7 +974,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertNotIn("LoadLayered(Luminumbra::Filesystem::GenericPathString(", source)
         self.assertIn("std::ifstreamfile(path,std::ios::binary);", source)
         self.assertIn("std::ifstreamoverlay(overlay_path,std::ios::binary);", source)
-        self.assertIn("::GetEnvironmentVariableW(L\"APPDATA\"", source)
+        self.assertIn('UserDirectory(L"APPDATA")', source)
+        self.assertIn("::GetEnvironmentVariableW(name,value.data(),required)", source)
         service = (ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
             encoding="utf-8")
         self.assertNotIn(".string()", service)

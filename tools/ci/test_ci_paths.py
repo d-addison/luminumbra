@@ -123,6 +123,22 @@ class PathGateTests(unittest.TestCase):
                       '    ${CMAKE_SOURCE_DIR}/' + suite + ')', cmake)
         self.assertIn('set_tests_properties(GladReproducibleContract PROPERTIES TIMEOUT 30)', cmake)
 
+    def test_packaging_policy_inputs_select_the_contract(self):
+        suite = "tools/release/test_packaging_policy.py"
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        for path in (suite, "tools/release/packaging_policy.json", "CMakeLists.txt",
+                     "docs/v1-compatibility-charter.md", "docs/v1-release-candidate-process.md",
+                     "docs/index.md", ".github/workflows/release.yml",
+                     ".github/workflows/verify-release.yml", "tools/release/verify_release.py",
+                     "src/luminumbra_common/core/SystemConfig.cpp",
+                     "src/luminumbra_common/world/GameSession.cpp",
+                     "src/luminumbra_client/rendering/ProgramBinaryCache.cpp"):
+            self.assertTrue(gate.needs_python(path), path)
+        cmake = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('NAME PackagingPolicyContract COMMAND "${Python3_EXECUTABLE}" -I -B '
+                      '"${CMAKE_CURRENT_SOURCE_DIR}/release/test_packaging_policy.py")',
+                      " ".join(cmake.split()))
+
     def test_previously_unregistered_suites_have_standalone_commands(self):
         for path in ("test/static_preview/test_runtime_closure.py",
                      "test/tools/test_region_authority_wiring.py",

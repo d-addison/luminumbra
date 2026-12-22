@@ -167,6 +167,88 @@ supported release matrix and are treated as `experimental` or unsupported
 unless explicitly promoted in release notes. Engine/game ownership boundaries
 remain governed by [engine-game-boundary.md](engine-game-boundary.md).
 
+## Packaging and installation
+
+The following policy applies to official 1.0 runtime archives. The separate
+source tarball is for building from source. The machine-readable policy lives
+in `tools/release/packaging_policy.json`.
+
+| Platform | Runtime archive | Excluded from 1.0 |
+| --- | --- | --- |
+| Windows x64 | Portable ZIP (`.zip`) | Installer |
+| Linux x64 | Gzip tarball (`.tar.gz`) | AppImage |
+
+Verify the download before extracting it. Install each version in a separate
+empty directory outside the user data directories. Keep the archive layout
+intact, including `bin`, `data`, `res` and the supplied presets in `worlds`.
+On Linux preserve executable permissions. Launch `bin/luminumbra_client_app`
+or `bin/luminumbra_server_app` (with `.exe` on Windows). Neither package
+requires an installation service or system registration.
+
+Portable means the application directory can move. Personal files stay with
+the OS account. A future opt-in Windows installer must keep the portable ZIP
+available, use its own install directory and leave existing portable copies
+and their data untouched. Any future AppImage must meet the same verification
+and data-location guarantees before it can join the supported matrix.
+
+### Manual updates
+
+Updates are manual. There are no background checks, downloads or silent
+updates. Never extract an upgrade in place over an existing version.
+
+1. Choose the official release tag and your platform. Download the archive,
+   the matching `luminumbra-windows.spdx.json` or `luminumbra-linux.spdx.json`
+   and its `SHA256SUMS-windows` or `SHA256SUMS-linux` file.
+2. Check SHA-256 for the archive and SBOM against that list. On Windows
+   use `Get-FileHash -Algorithm SHA256` on each file. On Linux run
+   `sha256sum -c SHA256SUMS-linux` in the download directory. A matching hash
+   alone cannot establish origin. Confirm signed provenance and the SBOM
+   attestation for the archive against the expected tag commit and
+   `.github/workflows/release.yml`. The **Verify published release** workflow
+   runs `tools/release/verify_release.py` for these checks. Stop if evidence
+   is missing, fails verification or refers to a different release.
+3. Shut down the client and server. Back up the full save tree and settings.
+   Extract the verified version side by side and switch launchers to its
+   executables. Keep the old directory until the new version works. Versions
+   share user data by default. Never open a world in two processes at once.
+   For rollback, restore the matching backup before starting the older version.
+   A newer minor release can write worlds that an older release must refuse.
+
+### User data locations
+
+These are the packaged defaults. Each world has its own ID directory under
+the listed parent. The client and server use the same account's world catalog.
+The settings overlay and disposable shader cache belong to the client.
+
+| Platform | Saved worlds | User settings | Shader cache |
+| --- | --- | --- | --- |
+| Windows x64 | `%LOCALAPPDATA%/Luminumbra/worlds/saves` | `%APPDATA%/Luminumbra/settings.json` | `%LOCALAPPDATA%/Luminumbra/cache/shaders` |
+| Linux x64 | `$XDG_DATA_HOME/luminumbra/worlds/saves` | `$XDG_CONFIG_HOME/luminumbra/settings.json` | `$XDG_CACHE_HOME/luminumbra/shaders` |
+| Linux fallback | `$HOME/.local/share/luminumbra/worlds/saves` | `$HOME/.config/luminumbra/settings.json` | `$HOME/.cache/luminumbra/shaders` |
+
+Windows world saves require local NTFS storage, including when overriding
+the default. On Linux each missing, empty or relative XDG base falls back
+to the corresponding path under an absolute `$HOME`. Without an absolute
+save root or required settings location, packaged startup refuses to continue.
+Without a cache location, disk caching stays off.
+
+The client's absolute `--save-root` replaces the parent of `worlds/saves`.
+`LUMINUMBRA_SHADER_CACHE_DIR` overrides the shader directory itself. Keep both
+outside every install directory. The client's `--runtime-root` and server's
+`--root` select packaged content. Source builds with binary packaging disabled
+can still store worlds under the runtime root. Check for such worlds before
+removing an old tree. Pre-1.0 saves remain subject to the save-format refusal.
+
+### Uninstall
+
+Remove only the selected install directory. Uninstall preserves player saves,
+worlds and settings by default.
+
+Stop the applications first and check for manually placed files or overrides
+inside the directory. Back those up separately. Removing personal data requires
+a separate, explicit user action. The shader cache can be cleared independently
+while the client is closed and will be rebuilt as needed.
+
 ## Deprecation windows
 
 | Tier | Minimum notice | Diagnostic requirement | Removal boundary |

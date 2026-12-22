@@ -5,6 +5,11 @@ release-candidate cadence, deterministic release-notes generation, and
 non-mutating patch-release dry-run planning. It uses only the Python standard
 library and runs under `python3 -I -B`.
 
+Before publishing binaries, check the archive formats and verification steps
+in the [1.0 compatibility charter](v1-compatibility-charter.md). The release
+contract in `tools/release/test_packaging_policy.py` compares those promises
+with the packaging jobs, verifier and runtime paths.
+
 ## Prerequisite milestone gate
 
 Before cutting `1.0.0-rc.1` or `1.0.0`, every required prerequisite milestone

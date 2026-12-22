@@ -195,6 +195,7 @@ PYTHON_TESTS = (
     "tools/release/test_source_release_rehearsal.py",
     "tools/release/test_sbom_requirements.py",
     "tools/release/test_validate_package.py",
+    "tools/release/test_packaging_policy.py",
     "tools/release/test_verify_release.py",
     "tools/release/test_release_cut.py",
     "tools/release/test_release_notes.py",
@@ -552,7 +553,9 @@ def needs_python(path: str) -> bool:
                                                          ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".cmake"}
                            or PurePosixPath(path).name == "CMakeLists.txt"))
     return (source_ratchet or path.endswith(".py") or path.startswith(CI_PREFIXES) or path in RMLUI_CALLER_INPUTS
-            or path in {"vendor/CMakeLists.txt", "docs/lighting-adr.md",
+            or path in {"CMakeLists.txt", "vendor/CMakeLists.txt", "docs/lighting-adr.md",
+                        "tools/release/packaging_policy.json", "docs/v1-compatibility-charter.md",
+                        "docs/v1-release-candidate-process.md",
                         "res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
                         "res/shaders/water.frag",
                         "src/luminumbra_common/world/MarchingCubes.cpp",
