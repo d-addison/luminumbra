@@ -1332,6 +1332,8 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
   compatibility charter covering saves, modding surfaces, native ABI, network
   protocol, release platforms, stability tiers, deprecations, and CLI/config
   contracts.
+- [Public API compatibility checks](public-api-compatibility.md) for the SDK
+  snapshot, native ABI layouts, mod manifests and Lua deprecation workflow.
 - [Architecture](architecture.md) for dependency boundaries.
 - [Development and testing](development.md) for builds and CI tiers.
 - [Performance measurement](performance.md) for relative regression gates.
