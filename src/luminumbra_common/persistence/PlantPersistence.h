@@ -300,32 +300,37 @@ inline void ApplyOptionalComponent(entt::registry& reg,
 }
 } // namespace pp_detail
 
-// Restore identity before any tag, component listener or durable reference sees a plant.
+// Replace the entire plant roster, including when the saved roster is empty.
+// Check capacity and surviving owners before releasing any live plants.
 inline bool ApplyPlantEntitySnapshot(entt::registry& reg,
                                      const ::Luminumbra::Ecs::EntityRegistrySnapshot& snap) {
     if (!ValidatePlantEntitySnapshot(snap))
         return false;
     namespace C = ::Luminumbra::Components;
-    {
-        // Save/load only: bounded by the admitted roster, never run on the tick path.
+    const auto plants = reg.view<C::PlantTag>();
+    const auto residents = reg.storage<entt::entity>().free_list() - plants.size();
+    if (snap.entities.size() > entt::entt_traits<entt::entity>::entity_mask - residents)
+        return false;
+    if (!snap.entities.empty()) {
         std::set<std::uint64_t> existing_ids;
-        for (const auto entity : reg.view<const C::SimulationIdentityComponent>())
+        for (const auto entity :
+             reg.view<const C::SimulationIdentityComponent>(entt::exclude<C::PlantTag>))
             existing_ids.insert(reg.get<const C::SimulationIdentityComponent>(entity).id);
         for (const auto& record : snap.entities) {
             if (existing_ids.contains(record.entity_id))
                 return false;
         }
     }
-    if (snap.entities.size() >
-        entt::entt_traits<entt::entity>::entity_mask - reg.storage<entt::entity>().free_list())
-        return false;
+    std::vector<entt::entity> stale(plants.begin(), plants.end());
     if (auto* source = reg.ctx().find<PlantIdentitySource>()) {
         const auto cursor = std::max(snap.next_id, source->ledger->next_persistent_id());
         if (!source->ledger->reserve_persistent_ids(cursor))
             return false;
     }
+    reg.destroy(stale.begin(), stale.end());
     for (const auto& rec : snap.entities) {
         const auto e = reg.create();
+        // The session's PlantTag listener must see the saved ID before it can issue a new one.
         reg.emplace<C::SimulationIdentityComponent>(e, rec.entity_id);
         reg.emplace<C::PlantTag>(e);
         for (const auto& comp : rec.components) {
