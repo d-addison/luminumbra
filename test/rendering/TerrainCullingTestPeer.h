@@ -20,9 +20,9 @@ struct TerrainCullingTestPeer {
                              u32 albedo,
                              u32 normal,
                              u32 surface) {
-        pipeline.m_staticModelTextureArray = albedo;
-        pipeline.m_staticModelNormalArray = normal;
-        pipeline.m_staticModelSurfaceArray = surface;
+        pipeline.m_scene_textures.m_staticModelTextureArray = albedo;
+        pipeline.m_scene_textures.m_staticModelNormalArray = normal;
+        pipeline.m_scene_textures.m_staticModelSurfaceArray = surface;
         pipeline.m_staticModelTextures[key] = texture;
     }
 

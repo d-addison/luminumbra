@@ -4913,7 +4913,9 @@ class TerrainMaterialWiring(unittest.TestCase):
 
     def test_all_terrain_arrays_enable_bounded_anisotropy_only_when_supported(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
-        terrain = block(pipeline, "void RenderPipeline::init_terrain_textures()")
+        self.assertIn("m_scene_textures.init_terrain_textures(", pipeline)
+        textures = read(CLIENT / "rendering/rhi/gl/SceneTextures.cpp")
+        terrain = block(textures, "void SceneTextures::init_terrain_textures(")
         self.assertIn("GLAD_GL_VERSION_4_6", terrain)
         self.assertIn('glfwExtensionSupported("GL_ARB_texture_filter_anisotropic")', terrain)
         self.assertIn('glfwExtensionSupported("GL_EXT_texture_filter_anisotropic")', terrain)

@@ -83,6 +83,7 @@ public:
     // Takes one validated color from a completed bake without reallocating it.
     static TextureHandle
     adopt_atlas_image(RenderResourceRegistry& registry, const char* key, u32& name, u32 side);
+    static void destroy_tracked_texture(RenderResourceRegistry& registry, u32& id);
     // Complete an owned 2D image and account for the generated levels.
     static bool generate_mips(RenderResourceRegistry&, std::string_view key, TextureHandle);
     // Borrow an already validated upload until its owner replaces the contents.

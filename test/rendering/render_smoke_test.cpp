@@ -1352,7 +1352,7 @@ void SetMat3Identity(GLuint program, const char* name) {
 //
 // Minimal.ltex ( format) CPU loader for the gate. Loads the committed
 // 256x256 terrain plates into texture-array layers. Header layout mirrors
-// asset_processor::WriteLtex / RenderPipeline::load_ltex_cpu_image.
+// asset_processor::WriteLtex / SceneTextures::load_ltex_cpu_image.
 struct GateLtexImage {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -2158,10 +2158,13 @@ TEST(RenderSmokeTest, RenderHealthGateEmitsAnalysisArtifact) {
         header.find("get_resource_registry_stats") != std::string::npos &&
         source.find("empty_after_shutdown") != std::string::npos &&
         source.find("using PassGl::label_gl_object;") != std::string::npos;
+    const auto textures =
+        ReadSourceFile(SourceRoot() / "src/luminumbra_client/rendering/rhi/gl/SceneTextures.cpp");
     const bool terrain_materials_present =
         header.find("terrain_texture_fallback_layers") != std::string::npos &&
-        source.find("make_terrain_fallback_texture") != std::string::npos &&
-        source.find("m_terrain_texture_fallback_layers = 0") != std::string::npos;
+        source.find("m_scene_textures.terrain_fallback_layers()") != std::string::npos &&
+        textures.find("make_terrain_fallback_texture") != std::string::npos &&
+        textures.find("m_terrain_texture_fallback_layers = 0") != std::string::npos;
     const bool gpu_timer_api_present =
         header.find("gpu_timers_supported") != std::string::npos &&
         header.find("kGpuTimerFrameRing") != std::string::npos &&
@@ -2445,7 +2448,7 @@ TEST(RenderSmokeTest, CalibrationPlateCloseRangeMaterialGate) {
     ASSERT_NE(albedo_array, 0u) << "failed to load terrain albedo.ltex plates";
     ASSERT_NE(normal_array, 0u) << "failed to load terrain normal.ltex plates";
 
-    // --- Material LUT (256 x 2) matching RenderPipeline::init_material_lut ---
+    // --- Material LUT (256 x 2) matching SceneTextures::init_material_lut ---
     // Material id -> {texture_layer, normal_layer, tiling}. Layer order matches
     // the array load order above (Stone 0, Soil 1, Grass 2, Sand 3, Deepslate 4).
     // Each plate carries an authored roughness from the ladder so the
@@ -2466,7 +2469,7 @@ TEST(RenderSmokeTest, CalibrationPlateCloseRangeMaterialGate) {
         {5, "Deepslate", 4, 4.0f, 0.95f},
     }};
     // the LUT is now 4 rows to mirror
-    // RenderPipeline::init_material_lut - row 2 G carries the per-material
+    // SceneTextures::init_material_lut - row 2 G carries the per-material
     // albedo_scale (default 1.0). The g_buffer shader samples row 2 (v=0.625
     // after the  3->4 row widening) and multiplies the baked albedo by it;
     // with too-few rows that sample read garbage (a neighbor row) and crushed
@@ -7302,7 +7305,7 @@ TEST(RenderSmokeTest, EmissiveCalibrationMonotonic) {
     const GLuint environment_brdf = BindEnvironmentBrdf(program);
 
     constexpr int kRes = 16;
-    constexpr float kEmissiveLutScale = 8.0f; // must match RenderPipeline::kEmissiveLutScale
+    constexpr float kEmissiveLutScale = 8.0f; // must match SceneTextures::kEmissiveLutScale
 
     // Output FBO (RGBA16F: the lighting pass writes scene-linear HDR color).
     GLuint fbo = 0, color_tex = 0;
@@ -8574,7 +8577,9 @@ TEST(RenderSmokeTest, RenderFrameworkContractsEmitArtifacts) {
     EXPECT_NE(source.find("refresh_render_pass_metadata"), std::string::npos);
     EXPECT_NE(source.find("destroy_lighting_fbo"), std::string::npos);
     EXPECT_NE(source.find("using PassGl::label_gl_object;"), std::string::npos);
-    EXPECT_NE(source.find("make_terrain_fallback_texture"), std::string::npos);
+    const auto scene_textures =
+        ReadSourceFile(SourceRoot() / "src/luminumbra_client/rendering/rhi/gl/SceneTextures.cpp");
+    EXPECT_NE(scene_textures.find("make_terrain_fallback_texture"), std::string::npos);
     EXPECT_NE(source.find("terrain_texture_fallback_layers"), std::string::npos);
     EXPECT_NE(source.find("copy_lighting_color_to_opaque_texture"), std::string::npos);
     EXPECT_NE(source.find("lighting.opaque_color_copy"), std::string::npos);

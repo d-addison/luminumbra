@@ -2954,6 +2954,19 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("m_storage_bytes =", world_clear)
         self.assertNotIn("m_storage->retired.clear()", world_clear)
 
+    def test_scene_texture_reload_and_release_follow_pipeline_lifetime(self):
+        reload_call = "m_scene_textures.init_terrain_textures("
+        self.assertEqual(self.pipeline.count(reload_call), 2)
+        self.assertIn(reload_call, body(self.pipeline, "bool RenderPipeline::startup("))
+        graphics = body(self.pipeline, "bool RenderPipeline::apply_graphics(")
+        changed = compact(body(graphics, "if (first != m_terrain_first_mip)"))
+        self.assertIn("if (m_started) " + reload_call, changed)
+        cleanup = body(self.pipeline, "void RenderPipeline::cleanup_gpu_resources()")
+        self.assertLess(cleanup.index("m_scene_textures.destroy()"),
+                        cleanup.index("m_render_registry.reset()"))
+        self.assertNotIn("m_scene_textures.destroy()", body(
+            self.pipeline, "void RenderPipeline::clear_all_chunk_data()"))
+
     def test_pool_retirement_visits_are_bounded_and_keep_quarantined_handles(self):
         pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
         reclaim = compact(body(pool, "void TerrainPool::reclaim(std::size_t limit)"))

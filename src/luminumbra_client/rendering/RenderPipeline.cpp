@@ -20,8 +20,7 @@
 #include "RenderSystem.h"
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
-#include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
-#include "TerrainLayers.h"
+#include "SunLightModel.h"  //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
 #include "TreeAtlasBake.h"
 #include "UploadBudget.h"
@@ -113,8 +112,6 @@ using GlResources = Rhi::Gl::Resources;
 
 namespace {
 
-constexpr int kTerrainFallbackTileSize = 32;
-
 void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {
     shadow_map.cascade_splits.resize(ShadowMap::CASCADE_COUNT + 1);
     shadow_map.cascade_splits[0] = 0.1f;
@@ -129,25 +126,6 @@ bool has_valid_shadow_cascade_splits(const ShadowMap& shadow_map) {
 }
 
 using PassGl::label_gl_object;
-
-std::vector<unsigned char> make_terrain_fallback_texture(int width, int height, int layer) {
-    std::vector<unsigned char> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) *
-                                      4u);
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            const bool bright =
-                (((x / kTerrainFallbackTileSize) + (y / kTerrainFallbackTileSize) + layer) % 2) ==
-                0;
-            const size_t index =
-                (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
-            pixels[index + 0u] = bright ? 255 : 35;
-            pixels[index + 1u] = bright ? 0 : 35;
-            pixels[index + 2u] = bright ? 220 : 35;
-            pixels[index + 3u] = 255;
-        }
-    }
-    return pixels;
-}
 
 constexpr const char* kGpuTimerPassNames[] = {
     "shadow",          "gbuffer",       "ssao",
@@ -236,49 +214,6 @@ RenderPipeline::RenderPipeline()
     m_render_registry.track_backing_allocation("legacy_far", m_legacy_far_resident_bytes);
     m_render_registry.track_backing_allocation("authored_textures",
                                                m_gbuffer_pass->texture_residency().bytes);
-    const auto track_texture = [this](const char* name,
-                                      const u32& id,
-                                      u32 width,
-                                      u32 height,
-                                      u32 layers,
-                                      u32 format,
-                                      u32 levels) {
-        TextureDesc desc;
-        desc.width = width;
-        desc.height = height;
-        desc.layers = layers;
-        desc.internal_format = format;
-        m_render_registry.track_texture_allocation(name, id, desc, levels);
-    };
-    track_texture("skinned_array",
-                  m_skinnedTextureArray,
-                  kSkinnedTextureResolution,
-                  kSkinnedTextureResolution,
-                  2,
-                  GL_SRGB8_ALPHA8,
-                  11);
-    track_texture("static_model_albedo",
-                  m_staticModelTextureArray,
-                  kStaticModelTextureResolution,
-                  kStaticModelTextureResolution,
-                  kStaticModelTextureLayers,
-                  GL_SRGB8_ALPHA8,
-                  10);
-    track_texture("static_model_normal",
-                  m_staticModelNormalArray,
-                  kStaticModelTextureResolution,
-                  kStaticModelTextureResolution,
-                  kStaticModelTextureLayers,
-                  GL_RGBA8,
-                  10);
-    track_texture("static_model_surface",
-                  m_staticModelSurfaceArray,
-                  kStaticModelTextureResolution,
-                  kStaticModelTextureResolution,
-                  kStaticModelTextureLayers,
-                  GL_RGBA8,
-                  10);
-    track_texture("material_lut", m_materialLUT, 256, 4, 1, GL_RGBA8, 1);
     // Unregistered: foliage, froxels, glass targets, readback, cached meshes, sky and
     // lighting scratch. Their owners can register backing without changing draws.
 }
@@ -522,11 +457,11 @@ bool RenderPipeline::startup(u32 screen_width,
         m_debug_view_pass->init_buffers(); // render-only debug-view VAO (default-OFF)
         load_material_texture_lut();
         load_surface_profiles();
-        init_terrain_textures();
-        init_skinned_texture_array();
+        m_scene_textures.init_terrain_textures(m_root_path, m_terrain_first_mip);
+        m_scene_textures.init_skinned_texture_array();
         if (m_staticModelContentEnabled)
             register_static_model_textures(); // Tree-part bark and leaf textures.
-        init_material_lut();
+        m_scene_textures.init_material_lut(m_material_texture_lut);
         const bool requested =
             TreeImpostorsRequested(Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS"));
         if (m_staticModelContentEnabled) {
@@ -1312,20 +1247,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.ssao_blur = GlResources::legacy_texture(
         m_render_registry, "ssao_blur", m_ssao_pass->ssao().ssaoColorBufferBlur);
 
-    // Group F — terrain / material arrays.
-    ctx.terrain_textures =
-        GlResources::legacy_texture(m_render_registry, "terrain_textures", m_terrainTextureArray);
-    ctx.material_lut =
-        GlResources::legacy_texture(m_render_registry, "material_lut", m_materialLUT);
-
-    // Group G — aether field.
-    ctx.aether_field =
-        GlResources::legacy_texture(m_render_registry, "aether_field", m_aetherFieldTexture);
-    ctx.aether_active = m_aetherFieldActive;
-    ctx.aether_polarity_active = m_aetherPolarityActive; //
-    ctx.aether_extent = m_aetherFieldExtent;
-    ctx.aether_cell_size = m_aetherFieldCellSize;
-    ctx.aether_world_origin = m_aetherFieldWorldOrigin;
+    m_scene_textures.populate_lighting(ctx);
     ctx.aether_glow_color = m_aetherGlowColor;                   // the glow grade
     ctx.aether_glow_intensity = m_aetherGlowIntensity;           // (defaults == GLSL consts)
     ctx.aether_material_modulation = m_aetherMaterialModulation; //  (0 = identical)
@@ -1348,7 +1270,6 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
         m_exposureOverride,
         MoonScaledAutoExposure(
             auto_exposure, -m_sun.direction.y, m_moonIllumination, m_moonUpFactor));
-    ctx.emissive_lut_scale = kEmissiveLutScale;
     ctx.point_lights = &m_point_lights_this_frame;
     ctx.strike_light_count = m_last_render_pass_stats.strike_lights;
     ctx.cloud_state = m_cloud_state;
@@ -1584,21 +1505,9 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
-    ctx.terrain_roughness_valid = m_terrainRoughnessValid;
-    ctx.skinned_albedo_layer = m_skinnedAlbedoLayer;
-    ctx.skinned_normal_layer = m_skinnedNormalLayer;
+    m_scene_textures.populate_gbuffer(ctx);
     ctx.frustum_planes = frustum_planes;
     ctx.isolation = &m_isolation_config;
-    ctx.material_lut =
-        GlResources::legacy_texture(m_render_registry, "material_lut", m_materialLUT);
-    ctx.terrain_textures = GlResources::legacy_texture(
-        m_render_registry, "terrain_texture_array", m_terrainTextureArray);
-    ctx.terrain_normals = GlResources::legacy_texture(
-        m_render_registry, "terrain_normal_array", m_terrainNormalArray);
-    ctx.terrain_roughness = GlResources::legacy_texture(
-        m_render_registry, "terrain_roughness_array", m_terrainRoughnessArray);
-    ctx.skinned_textures = GlResources::legacy_texture(
-        m_render_registry, "skinned_texture_array", m_skinnedTextureArray);
     return ctx;
 }
 
@@ -1946,18 +1855,7 @@ RenderPipeline::RuntimeRenderStats RenderPipeline::get_runtime_render_stats() co
         add_water_capacity(data, stats.water_vertex_capacity, stats.water_index_capacity);
     }
 
-    TextureDesc model_array;
-    model_array.width = kStaticModelTextureResolution;
-    model_array.height = kStaticModelTextureResolution;
-    model_array.layers = kStaticModelTextureLayers;
-    model_array.internal_format = GL_RGBA8;
-    for (const GLuint texture :
-         {m_staticModelTextureArray, m_staticModelNormalArray, m_staticModelSurfaceArray}) {
-        if (texture) {
-            stats.static_model_texture_bytes +=
-                RenderResourceRegistry::texture_allocation_bytes(model_array, 10);
-        }
-    }
+    stats.static_model_texture_bytes = m_scene_textures.static_model_texture_bytes();
     stats.tree_impostor_texture_bytes = m_treeAtlasPlan.bytes();
     stats.estimated_vram_bytes = m_render_registry.allocated_bytes();
     stats.texture_pool = texture_pool_meter();
@@ -1975,9 +1873,9 @@ RenderPipeline::RuntimeRenderStats RenderPipeline::get_runtime_render_stats() co
     stats.instanced_static_mesh_shader_ok =
         m_gbuffer_pass->instanced_static_mesh_shader() &&
         m_gbuffer_pass->instanced_static_mesh_shader()->IsValid();
-    stats.terrain_texture_array_ok = m_terrainTextureArray != 0;
-    stats.material_lut_ok = m_materialLUT != 0;
-    stats.terrain_texture_fallback_layers = m_terrain_texture_fallback_layers;
+    stats.terrain_texture_array_ok = m_scene_textures.has_terrain();
+    stats.material_lut_ok = m_scene_textures.has_material_lut();
+    stats.terrain_texture_fallback_layers = m_scene_textures.terrain_fallback_layers();
 
     return stats;
 }
@@ -2150,21 +2048,14 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.textures += count(m_ssao_pass->ssao().ssaoColorBuffer);
     stats.textures += count(m_ssao_pass->ssao().ssaoColorBufferBlur);
     stats.textures += count(m_ssao_pass->ssao().noiseTexture);
-    stats.textures += count(m_terrainTextureArray);
-    stats.textures += count(m_terrainNormalArray);
-    stats.textures += count(m_terrainRoughnessArray);
+    stats.textures += m_scene_textures.texture_count();
     stats.textures += m_gbuffer_pass->texture_residency().textures;
-    stats.textures += count(m_skinnedTextureArray);
-    stats.textures += count(m_staticModelTextureArray);
-    stats.textures += count(m_staticModelNormalArray);
-    stats.textures += count(m_staticModelSurfaceArray);
     stats.textures += m_render_registry.valid(m_treeImpostorImages.albedo) ? 1u : 0u;
     stats.textures += m_render_registry.valid(m_treeImpostorImages.normal) ? 1u : 0u;
     for (const auto& images : m_treeVariantImages) {
         stats.textures += m_render_registry.valid(images.albedo) ? 1u : 0u;
         stats.textures += m_render_registry.valid(images.normal) ? 1u : 0u;
     }
-    stats.textures += count(m_materialLUT);
     stats.textures += count(GlResources::name(m_render_registry, m_post_pass->lut()));
     stats.textures += count(m_lighting_pass->environment_brdf_texture());
     stats.textures += count(m_water_pass->flat_normal_texture());
@@ -4727,37 +4618,8 @@ void RenderPipeline::update_aether_field(const std::vector<float>& cells,
                                          float world_origin_z,
                                          int extent,
                                          float cell_size_m) {
-    // One-way sim->render bridge for the Aether emissive tap. Empty/
-    // mismatched input -> inactive (lighting pass adds no glow, pixel-identical).
-    if (extent <= 0 ||
-        cells.size() != static_cast<std::size_t>(extent) * static_cast<std::size_t>(extent)) {
-        m_aetherFieldActive = false;
-        return;
-    }
-    if (m_aetherFieldTexture == 0 || m_aetherFieldExtent != extent ||
-        m_aetherFieldTextureIsDual) { // fall back from an RG32F alloc
-        if (m_aetherFieldTexture != 0) {
-            glDeleteTextures(1, &m_aetherFieldTexture);
-            m_aetherFieldTexture = 0;
-        }
-        glGenTextures(1, &m_aetherFieldTexture);
-        glBindTexture(GL_TEXTURE_2D, m_aetherFieldTexture);
-        label_gl_object(GL_TEXTURE, m_aetherFieldTexture, "render_pipeline.aetherfieldtexture");
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, extent, extent, 0, GL_RED, GL_FLOAT, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        m_aetherFieldExtent = extent;
-        m_aetherFieldTextureIsDual = false;
-    }
-    glBindTexture(GL_TEXTURE_2D, m_aetherFieldTexture);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, extent, extent, GL_RED, GL_FLOAT, cells.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
-    m_aetherFieldWorldOrigin = glm::vec2(world_origin_x, world_origin_z);
-    m_aetherFieldCellSize = cell_size_m;
-    m_aetherFieldActive = true;
-    m_aetherPolarityActive = false; // single-channel upload: no polarity tint
+    m_scene_textures.update_aether_field(
+        cells, {world_origin_x, world_origin_z}, extent, cell_size_m);
 }
 
 void RenderPipeline::update_aether_field_dual(const std::vector<float>& energy_cells,
@@ -4766,48 +4628,8 @@ void RenderPipeline::update_aether_field_dual(const std::vector<float>& energy_c
                                               float world_origin_z,
                                               int extent,
                                               float cell_size_m) {
-    //  ( -8): the RG32F dual tap — R = energy (same
-    // semantics as the single-channel tap), G = Lumin/Umbra polarity in
-    // [-1, 1], consumed by the lighting pass ONLY when the polarity flag is
-    // active (default OFF -> the glow color is untouched -> pixel-identical).
-    // One-way sim->render bridge, exactly like the single-channel path.
-    const std::size_t n = static_cast<std::size_t>(extent) * static_cast<std::size_t>(extent);
-    if (extent <= 0 || energy_cells.size() != n || polarity_cells.size() != n) {
-        m_aetherFieldActive = false;
-        m_aetherPolarityActive = false;
-        return;
-    }
-    // The RG32F allocation replaces any single-channel texture (and vice
-    // versa: the R32F path above reallocates on extent change only, so switch
-    // formats explicitly here).
-    if (m_aetherFieldTexture == 0 || m_aetherFieldExtent != extent || !m_aetherFieldTextureIsDual) {
-        if (m_aetherFieldTexture != 0) {
-            glDeleteTextures(1, &m_aetherFieldTexture);
-            m_aetherFieldTexture = 0;
-        }
-        glGenTextures(1, &m_aetherFieldTexture);
-        glBindTexture(GL_TEXTURE_2D, m_aetherFieldTexture);
-        label_gl_object(GL_TEXTURE, m_aetherFieldTexture, "render_pipeline.aetherfieldtexture");
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RG32F, extent, extent, 0, GL_RG, GL_FLOAT, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        m_aetherFieldExtent = extent;
-        m_aetherFieldTextureIsDual = true;
-    }
-    std::vector<float> interleaved(n * 2);
-    for (std::size_t i = 0; i < n; ++i) {
-        interleaved[i * 2 + 0] = energy_cells[i];
-        interleaved[i * 2 + 1] = polarity_cells[i];
-    }
-    glBindTexture(GL_TEXTURE_2D, m_aetherFieldTexture);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, extent, extent, GL_RG, GL_FLOAT, interleaved.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
-    m_aetherFieldWorldOrigin = glm::vec2(world_origin_x, world_origin_z);
-    m_aetherFieldCellSize = cell_size_m;
-    m_aetherFieldActive = true;
-    m_aetherPolarityActive = true;
+    m_scene_textures.update_aether_field_dual(
+        energy_cells, polarity_cells, {world_origin_x, world_origin_z}, extent, cell_size_m);
 }
 
 void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
@@ -5002,7 +4824,7 @@ TexturePoolMeter RenderPipeline::texture_pool_meter() const {
         meter.resident.dropped = std::max(meter.resident.dropped, m_treeAtlasPlan.first);
         meter.resident.loading_stopped = true;
     }
-    if (m_terrainTextureArray && m_terrain_first_mip) {
+    if (m_scene_textures.has_terrain() && m_terrain_first_mip) {
         meter.resident.dropped = std::max(meter.resident.dropped, m_terrain_first_mip);
         meter.resident.loading_stopped = true;
     }
@@ -5039,25 +4861,10 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     pool.small_gpu = m_texture_pool.small_gpu;
     // Reserve space for the three model arrays and skins alongside terrain.
     // Only reload on crossing the threshold, never during per-frame sampling.
-    const auto array_bytes = [](u32 side, u32 layers) {
-        TextureDesc desc;
-        desc.width = desc.height = side;
-        desc.layers = layers;
-        desc.internal_format = GL_RGBA8;
-        return RenderResourceRegistry::texture_allocation_bytes(desc, 32);
-    };
-    const auto model_bytes =
-        m_staticModelContentEnabled
-            ? 3 * array_bytes(kStaticModelTextureResolution, kStaticModelTextureLayers)
-            : 0;
-    constexpr auto layers = static_cast<u32>(kTerrainLayers.size());
-    const auto full = 3 * array_bytes(static_cast<u32>(kTerrainTextureResolution), layers) +
-                      model_bytes + array_bytes(kSkinnedTextureResolution, 2) + 256 * 4 * 4;
+    const auto full = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0);
     const unsigned first = full >= pool.budget * 9 / 10 ? 1u : 0u;
     if (m_started && (m_treeImpostorsEnabled || m_treeAtlasPlan.first)) {
-        const auto terrain = static_cast<u32>(kTerrainTextureResolution);
-        pool.pinned =
-            full - 3 * array_bytes(terrain, layers) + 3 * array_bytes(terrain >> first, layers);
+        pool.pinned = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first);
         try {
             refresh_tree_atlases(pool, config.shared_tree_impostors);
         } catch (const std::exception& e) {
@@ -5071,7 +4878,7 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     if (first != m_terrain_first_mip) {
         m_terrain_first_mip = first;
         if (m_started)
-            init_terrain_textures();
+            m_scene_textures.init_terrain_textures(m_root_path, m_terrain_first_mip);
     }
     if (m_near_terrain_refinement.set_enabled(resolved.values.terrain_near_refinement)) {
         m_taau_pass->invalidate_history();
@@ -5467,27 +5274,8 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_sky_lut.destroy(); //  release scattering LUT textures
     m_gbuffer_pass->destroy_instanced_static_mesh();
     m_gbuffer_pass->destroy_skinned_mesh();
-    if (m_terrainTextureArray) {
-        glDeleteTextures(1, &m_terrainTextureArray);
-        m_terrainTextureArray = 0;
-    }
-    if (m_terrainNormalArray) {
-        glDeleteTextures(1, &m_terrainNormalArray);
-        m_terrainNormalArray = 0;
-    }
-    if (m_terrainRoughnessArray) {
-        glDeleteTextures(1, &m_terrainRoughnessArray);
-        m_terrainRoughnessArray = 0;
-    }
-    for (auto* texture :
-         {&m_staticModelTextureArray, &m_staticModelNormalArray, &m_staticModelSurfaceArray}) {
-        if (*texture) {
-            glDeleteTextures(1, texture);
-            *texture = 0;
-        }
-    }
+    m_scene_textures.destroy();
     m_staticModelTextures.clear();
-    m_staticModelNextLayer = 0;
     m_treeImpostorImages.retire(m_render_registry);
     for (auto& images : m_treeVariantImages)
         images.retire(m_render_registry);
@@ -5500,14 +5288,6 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_treeAtlasAlternate = false;
     m_treeImpostorRange = 0;
     m_treeImpostorRadius = 0.0f;
-    if (m_skinnedTextureArray) {
-        glDeleteTextures(1, &m_skinnedTextureArray);
-        m_skinnedTextureArray = 0;
-    }
-    if (m_materialLUT) {
-        glDeleteTextures(1, &m_materialLUT);
-        m_materialLUT = 0;
-    }
     m_water_pass->destroy_water_fallback_textures(m_render_registry);
     destroy_gpu_pass_timers();
     m_gbuffer_pass->reset_shaders();
@@ -5541,7 +5321,6 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_ssao_pass->reset_shaders();
     m_water_pass->reset_shader();
     m_render_pass_metadata.Clear();
-    m_terrain_texture_fallback_layers = 0;
     m_started = false;
 }
 
@@ -6018,482 +5797,12 @@ void RenderPipeline::unload_chunk_resources(ChunkID chunk_id) {
         ++m_shadow_terrain_revision;
 }
 
-// --- HELPERS ---
-void RenderPipeline::init_terrain_textures() {
-    const auto& assets = kTerrainLayers;
-    const int res =
-        static_cast<int>(static_cast<unsigned>(kTerrainTextureResolution) >> m_terrain_first_mip);
-    const bool shrink = m_terrainTextureArray && m_terrain_first_mip;
-    const int layer_count = static_cast<int>(assets.size());
-    m_terrain_texture_fallback_layers = 0;
-    m_material_texture_lut.terrain_layer_count = layer_count;
-
-    // The authored plates carry the complete box-filtered chain. Upload
-    // only the selected base, then generate its tail in the array as usual.
-    const auto load_plate = [&](const std::filesystem::path& rel, LtexCpuImage& img) {
-        return load_ltex_cpu_image(m_root_path / rel, img) &&
-               img.width == static_cast<uint32_t>(kTerrainTextureResolution) &&
-               img.height == static_cast<uint32_t>(kTerrainTextureResolution) &&
-               img.channels == 4 && static_cast<unsigned>(img.mip_count) > m_terrain_first_mip;
-    };
-    constexpr int top_bytes = kTerrainTextureResolution * kTerrainTextureResolution * 4;
-    const auto offset = m_terrain_first_mip ? top_bytes : 0;
-    auto upload_layer = [&](const std::filesystem::path& rel, int layer, bool is_normal) -> bool {
-        LtexCpuImage img;
-        if (load_plate(rel, img)) {
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
-                            0,
-                            0,
-                            0,
-                            layer,
-                            res,
-                            res,
-                            1,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            img.bytes.data() + offset);
-            return true;
-        }
-        // Fallback: magenta checker (albedo) or flat up-normal (normal map).
-        if (is_normal) {
-            std::vector<unsigned char> flat(static_cast<size_t>(res) * static_cast<size_t>(res) *
-                                            4u);
-            for (size_t p = 0; p < static_cast<size_t>(res) * static_cast<size_t>(res); ++p) {
-                flat[p * 4 + 0] = 128;
-                flat[p * 4 + 1] = 128;
-                flat[p * 4 + 2] = 255;
-                flat[p * 4 + 3] = 255;
-            }
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
-                            0,
-                            0,
-                            0,
-                            layer,
-                            res,
-                            res,
-                            1,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            flat.data());
-        } else {
-            const std::vector<unsigned char> fallback =
-                make_terrain_fallback_texture(res, res, layer);
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
-                            0,
-                            0,
-                            0,
-                            layer,
-                            res,
-                            res,
-                            1,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            fallback.data());
-            ++m_terrain_texture_fallback_layers;
-        }
-        LUMINUMBRA_CORE_ERROR("Terrain texture: failed to load.ltex layer '{}'", rel.string());
-        return false;
-    };
-
-    // All three terrain channels need the same grazing-angle footprint.
-    GLfloat terrain_anisotropy = 1.0f;
-    const bool terrain_anisotropy_supported =
-        GLAD_GL_VERSION_4_6 ||
-        glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") == GLFW_TRUE ||
-        glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE;
-    if (terrain_anisotropy_supported) {
-        GLfloat maximum_anisotropy = 1.0f;
-        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &maximum_anisotropy);
-        terrain_anisotropy = std::clamp(maximum_anisotropy, 1.0f, 8.0f);
-    }
-
-    // --- Albedo array (sRGB) ---
-    if (!m_terrainTextureArray)
-        glGenTextures(1, &m_terrainTextureArray);
-
-    glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainTextureArray);
-    if (shrink)
-        Rhi::Gl::clear_array_level(10, GL_SRGB8_ALPHA8);
-    label_gl_object(GL_TEXTURE, m_terrainTextureArray, "terrain.texture_array");
-    glTexImage3D(GL_TEXTURE_2D_ARRAY,
-                 0,
-                 GL_SRGB8_ALPHA8,
-                 res,
-                 res,
-                 layer_count,
-                 0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 nullptr);
-    for (int i = 0; i < layer_count; ++i) {
-        upload_layer(assets[static_cast<std::size_t>(i)].albedo, i, /*is_normal=*/false);
-    }
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 10); // 1024 -> 1 is 11 levels
-    if (terrain_anisotropy_supported) {
-        glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, terrain_anisotropy);
-    }
-    glGenerateMipmap(GL_TEXTURE_2D_ARRAY); // build full mip chain from level 0
-
-    // --- Normal-map array (linear RGBA8, tangent space) ---
-    if (!m_terrainNormalArray)
-        glGenTextures(1, &m_terrainNormalArray);
-
-    glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainNormalArray);
-    if (shrink)
-        Rhi::Gl::clear_array_level(10, GL_RGBA8);
-    label_gl_object(GL_TEXTURE, m_terrainNormalArray, "terrain.normal_array");
-    glTexImage3D(GL_TEXTURE_2D_ARRAY,
-                 0,
-                 GL_RGBA8,
-                 res,
-                 res,
-                 layer_count,
-                 0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 nullptr);
-    for (int i = 0; i < layer_count; ++i) {
-        upload_layer(assets[static_cast<std::size_t>(i)].normal, i, /*is_normal=*/true);
-    }
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 10);
-    if (terrain_anisotropy_supported) {
-        glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, terrain_anisotropy);
-    }
-    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-
-    // --- Roughness-map array (linear RGBA8; roughness in.r) — terrain PBR roughness-map ---
-    // Per-material AmbientCG roughness plates give per-texel roughness instead of
-    // the flat materials.json scalar. Layer
-    // order matches albedo/normal. A missing layer falls back to flat 0.85
-    // (the design roughness default) and clears m_terrainRoughnessValid so the
-    // shader keeps the per-material scalar rather than a wrong constant.
-    if (!m_terrainRoughnessArray)
-        glGenTextures(1, &m_terrainRoughnessArray);
-
-    glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainRoughnessArray);
-    if (shrink)
-        Rhi::Gl::clear_array_level(10, GL_RGBA8);
-    label_gl_object(GL_TEXTURE, m_terrainRoughnessArray, "terrain.roughness_array");
-    glTexImage3D(GL_TEXTURE_2D_ARRAY,
-                 0,
-                 GL_RGBA8,
-                 res,
-                 res,
-                 layer_count,
-                 0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 nullptr);
-    int roughness_fallbacks = 0;
-    for (int i = 0; i < layer_count; ++i) {
-        LtexCpuImage img;
-        if (load_plate(assets[static_cast<size_t>(i)].roughness, img)) {
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
-                            0,
-                            0,
-                            0,
-                            i,
-                            res,
-                            res,
-                            1,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            img.bytes.data() + offset);
-        } else {
-            std::vector<unsigned char> flat(
-                static_cast<size_t>(res) * static_cast<size_t>(res) * 4u, 217u); // ~0.85
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
-                            0,
-                            0,
-                            0,
-                            i,
-                            res,
-                            res,
-                            1,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            flat.data());
-            ++roughness_fallbacks;
-            LUMINUMBRA_CORE_ERROR("Terrain roughness: failed to load.ltex layer '{}'",
-                                  assets[static_cast<size_t>(i)].roughness);
-        }
-    }
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 10);
-    if (terrain_anisotropy_supported) {
-        glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, terrain_anisotropy);
-    }
-    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-    m_terrainRoughnessValid = (roughness_fallbacks == 0) ? 1 : 0;
-
-    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-    TextureDesc desc;
-    desc.width = desc.height = static_cast<u32>(res);
-    desc.layers = static_cast<u32>(layer_count);
-    desc.internal_format = GL_SRGB8_ALPHA8;
-    m_render_registry.track_texture_allocation("terrain_albedo", m_terrainTextureArray, desc, 11);
-    desc.internal_format = GL_RGBA8;
-    m_render_registry.track_texture_allocation("terrain_normal", m_terrainNormalArray, desc, 11);
-    m_render_registry.track_texture_allocation(
-        "terrain_roughness", m_terrainRoughnessArray, desc, 11);
-
-    LUMINUMBRA_CORE_INFO("Terrain texture arrays loaded ({} albedo + {} normal + {} roughness "
-                         "layers, {}x{}; roughness_valid={}).",
-                         layer_count,
-                         layer_count,
-                         layer_count,
-                         res,
-                         res,
-                         m_terrainRoughnessValid);
-}
-
-void RenderPipeline::init_skinned_texture_array() {
-    // UV-mapped skinned-mesh texture array. Two
-    // layers (0 = albedo, 1 = tangent-space normal). The engine allocates the
-    // array with a flat fallback so a skinned mesh is always drawable; the
-    // actual texture set is supplied later by the caller via
-    // load_skinned_texture_set, which reads paths from GAME data (the
-    // scenario harness pulls them from the creature archetype JSON). No
-    // creature/asset path is named in engine source.
-    const int res = kSkinnedTextureResolution;
-    constexpr int layer_count = 2;
-
-    glGenTextures(1, &m_skinnedTextureArray);
-
-    glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
-    label_gl_object(GL_TEXTURE, m_skinnedTextureArray, "skinned.texture_array");
-    glTexImage3D(GL_TEXTURE_2D_ARRAY,
-                 0,
-                 GL_SRGB8_ALPHA8,
-                 res,
-                 res,
-                 layer_count,
-                 0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 nullptr);
-
-    // Flat fallback: layer 0 mid-grey albedo, layer 1 up-normal.
-    for (int i = 0; i < layer_count; ++i) {
-        const bool is_normal = (i == 1);
-        std::vector<unsigned char> fill(static_cast<size_t>(res) * res * 4u);
-        for (size_t p = 0; p < static_cast<size_t>(res) * res; ++p) {
-            if (is_normal) {
-                fill[p * 4 + 0] = 128;
-                fill[p * 4 + 1] = 128;
-                fill[p * 4 + 2] = 255;
-                fill[p * 4 + 3] = 255;
-            } else {
-                fill[p * 4 + 0] = 120;
-                fill[p * 4 + 1] = 150;
-                fill[p * 4 + 2] = 90;
-                fill[p * 4 + 3] = 255;
-            }
-        }
-        glTexSubImage3D(
-            GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, res, res, 1, GL_RGBA, GL_UNSIGNED_BYTE, fill.data());
-    }
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 10);
-    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-
-    // Layers are valid (flat fallback) even before a set is loaded.
-    m_skinnedAlbedoLayer = 0;
-    m_skinnedNormalLayer = 1;
-    LUMINUMBRA_CORE_INFO("Skinned texture array allocated ({} layers, {}x{}, flat fallback).",
-                         layer_count,
-                         res,
-                         res);
-}
-
 bool RenderPipeline::load_skinned_texture_set(const std::filesystem::path& albedo_path,
                                               const std::filesystem::path& normal_path,
                                               int& albedo_layer_out,
                                               int& normal_layer_out) {
-    // Generic, data-driven loader. Uploads the supplied
-    // albedo into layer 0 and normal into layer 1; a missing/mismatched file
-    // leaves that layer's existing fallback in place. Callers (scenario harness)
-    // pass paths read from game data, so no content name lives in engine source.
-    if (m_skinnedTextureArray == 0) {
-        init_skinned_texture_array();
-    }
-    const int res = kSkinnedTextureResolution;
-    glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
-
-    struct SetLayer {
-        const std::filesystem::path& path;
-        int layer;
-    };
-    const std::array<SetLayer, 2> set = {{{albedo_path, 0}, {normal_path, 1}}};
-    bool albedo_ok = false;
-    for (const auto& s : set) {
-        if (s.path.empty())
-            continue;
-        LtexCpuImage img;
-        if (load_ltex_cpu_image(s.path, img) && img.width == static_cast<uint32_t>(res) &&
-            img.height == static_cast<uint32_t>(res) && img.channels == 4u) {
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
-                            0,
-                            0,
-                            0,
-                            s.layer,
-                            static_cast<GLsizei>(img.width),
-                            static_cast<GLsizei>(img.height),
-                            1,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            img.bytes.data());
-            if (s.layer == 0)
-                albedo_ok = true;
-        } else {
-            LUMINUMBRA_CORE_WARN("Skinned texture set: failed to load '{}', keeping flat fallback.",
-                                 s.path.string());
-        }
-    }
-    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-
-    m_skinnedAlbedoLayer = 0;
-    m_skinnedNormalLayer = 1;
-    albedo_layer_out = m_skinnedAlbedoLayer;
-    normal_layer_out = m_skinnedNormalLayer;
-    LUMINUMBRA_CORE_INFO("Skinned texture set loaded (albedo {}, {}x{}).",
-                         albedo_ok ? "textured" : "fallback",
-                         res,
-                         res);
-    return albedo_ok;
-}
-
-void RenderPipeline::init_static_model_texture_array() {
-    const int res = kStaticModelTextureResolution;
-    const int layers = kStaticModelTextureLayers;
-    // At grazing angles an isotropic mip averages across the gaps between
-    // leaves even when they span several pixels along the row. Keep opacity,
-    // normals and surface properties on the same bounded footprint.
-    float anisotropy = 1.0f;
-    if (GLAD_GL_VERSION_4_6 ||
-        glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") == GLFW_TRUE ||
-        glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE) {
-        anisotropy = Rhi::Gl::query_max_texture_anisotropy(8.0f);
-    }
-    for (int kind = 0; kind < 3; ++kind) {
-        auto& texture = kind == 0
-                            ? m_staticModelTextureArray
-                            : (kind == 1 ? m_staticModelNormalArray : m_staticModelSurfaceArray);
-        glGenTextures(1, &texture);
-
-        glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
-        label_gl_object(
-            GL_TEXTURE,
-            texture,
-            kind == 0 ? "static_model.albedo_array"
-                      : (kind == 1 ? "static_model.normal_array" : "static_model.surface_array"));
-        glTexStorage3D(
-            GL_TEXTURE_2D_ARRAY, 10, kind == 0 ? GL_SRGB8_ALPHA8 : GL_RGBA8, res, res, layers);
-        std::vector<unsigned char> fill(static_cast<size_t>(res) * res * 4u);
-        for (size_t p = 0; p < fill.size(); p += 4) {
-            fill[p] = kind == 0 ? 120 : (kind == 1 ? 128 : 255);
-            fill[p + 1] = kind == 0 ? 120 : (kind == 1 ? 128 : 217);
-            fill[p + 2] = kind == 0 ? 120 : (kind == 1 ? 255 : 0);
-            fill[p + 3] = 255;
-        }
-        for (int layer = 0; layer < layers; ++layer)
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
-                            0,
-                            0,
-                            0,
-                            layer,
-                            res,
-                            res,
-                            1,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            fill.data());
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        Rhi::Gl::set_bound_texture_array_anisotropy(anisotropy);
-        glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-    }
-    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-    m_staticModelNextLayer = 0;
-    LUMINUMBRA_CORE_INFO(
-        "Static-model albedo/normal/surface arrays allocated ({} layers each, {}x{}).",
-        layers,
-        res,
-        res);
-}
-
-bool RenderPipeline::load_static_model_texture_set(const std::filesystem::path& albedo_path,
-                                                   const std::filesystem::path& normal_path,
-                                                   const std::filesystem::path& surface_path,
-                                                   int& albedo_layer_out,
-                                                   int& normal_layer_out) {
-    if (m_staticModelTextureArray == 0)
-        init_static_model_texture_array();
-    if (m_staticModelNextLayer >= kStaticModelTextureLayers)
-        return false;
-    const int res = kStaticModelTextureResolution;
-    std::array<LtexCpuImage, 3> images;
-    const std::array<std::filesystem::path, 3> paths = {albedo_path, normal_path, surface_path};
-    for (size_t kind = 0; kind < images.size(); ++kind) {
-        auto& img = images[kind];
-        if (!load_ltex_cpu_image(paths[kind], img) || img.width != static_cast<uint32_t>(res) ||
-            img.height != static_cast<uint32_t>(res) || img.channels != 4u || img.mip_count != 10) {
-            LUMINUMBRA_CORE_ERROR("Static-model texture set refused: '{}' requires a complete "
-                                  "512x512 RGBA mip chain.",
-                                  paths[kind].string());
-            return false;
-        }
-    }
-    const int layer = m_staticModelNextLayer;
-    for (size_t kind = 0; kind < images.size(); ++kind) {
-        const auto& img = images[kind];
-        glBindTexture(GL_TEXTURE_2D_ARRAY,
-                      kind == 0
-                          ? m_staticModelTextureArray
-                          : (kind == 1 ? m_staticModelNormalArray : m_staticModelSurfaceArray));
-        size_t offset = 0;
-        int size = res;
-        for (int mip = 0; mip < img.mip_count; ++mip) {
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
-                            mip,
-                            0,
-                            0,
-                            layer,
-                            size,
-                            size,
-                            1,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            img.bytes.data() + offset);
-            offset += static_cast<size_t>(size) * static_cast<size_t>(size) * 4u;
-            size = std::max(1, size / 2);
-        }
-    }
-    // Imported mips preserve linear-light color, normal direction and leaf coverage.
-    // Regenerating the array mips here would discard that authored data.
-    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-    ++m_staticModelNextLayer;
-    albedo_layer_out = layer;
-    normal_layer_out = layer;
-    return true;
+    return m_scene_textures.load_skinned_texture_set(
+        albedo_path, normal_path, albedo_layer_out, normal_layer_out);
 }
 
 void RenderPipeline::register_static_model_textures() {
@@ -6519,7 +5828,8 @@ void RenderPipeline::register_static_model_textures() {
                                      : std::filesystem::path{};
             const std::filesystem::path surface = m_root_path / m.at("surface").get<std::string>();
             int al = -1, nl = -1;
-            const bool ok = load_static_model_texture_set(albedo, normal, surface, al, nl);
+            const bool ok =
+                m_scene_textures.load_static_model_texture_set(albedo, normal, surface, al, nl);
             if (!ok)
                 continue;
             StaticModelTex tex;
@@ -6631,233 +5941,6 @@ void RenderPipeline::load_material_texture_lut() {
             e.what());
         m_material_texture_lut = MaterialTextureLut{};
     }
-}
-
-void RenderPipeline::init_material_lut() {
-    // Material properties LUT ( two rows;  adds row 2). Sampled by
-    // material id (u = id/255) at the row centers:
-    //   row 0 (v=1/6): [R metallic, G roughness, B AO, A magical-flag]
-    //   row 1 (v=1/2): [R texture_layer/255, G normal_layer/255, B tiling/64,
-    //                   A has_texture]
-    //   row 2 (v=5/8): [R emissive_intensity/kEmissiveLutScale,
-    //                   G albedo_scale (0..1, default 1; ), B/A reserved]
-    //   row 3 (v=7/8): [RGB albedo_tint (default 1,1,1;  dusty-), A reserved]
-    // The texture/emissive columns come from materials.json
-    // (load_material_texture_lut). The emissive_intensity column drives the
-    // emission->lighting->glow chain ( calibration); it is stored
-    // normalized by kEmissiveLutScale so the 0..1 RGBA8 LUT covers intensities
-    // up to that ceiling, and the lighting pass rescales it back.
-    // ROWS widened 3->4 to carry the per-material albedo_tint. The shader
-    // row v-coords are now the centers (row+0.5)/4 = 0.125/0.375/0.625/0.875.
-    const int MATERIAL_COUNT = 256;
-    const int ROWS = 4;
-
-    // Default fill: NON-metallic (metallic 0). A 0.1 metallic default tinted the
-    // Fresnel F0 toward albedo on every material without an explicit row — notably
-    // the skinned avatar (which falls through to the default), producing a spurious
-    // cyan/blue specular lobe. Dielectric default (metallic 0, F0 0.04) is correct;
-    // real metals set their own row.
-    std::vector<glm::vec4> materialData(static_cast<size_t>(MATERIAL_COUNT) * ROWS,
-                                        glm::vec4(0.0f, 0.8f, 1.0f, 0.0f));
-    auto row0 = [&](int id) -> glm::vec4& {
-        return materialData[static_cast<size_t>(id)];
-    };
-    auto row1 = [&](int id) -> glm::vec4& {
-        return materialData[static_cast<size_t>(MATERIAL_COUNT + id)];
-    };
-    auto row2 = [&](int id) -> glm::vec4& {
-        return materialData[static_cast<size_t>(2 * MATERIAL_COUNT + id)];
-    };
-    auto row3 = [&](int id) -> glm::vec4& {
-        return materialData[static_cast<size_t>(3 * MATERIAL_COUNT + id)];
-    };
-
-    // Row 0 (metallic / roughness / AO / magical).: the G (roughness)
-    // channel is now DRIVEN by the materials.json roughness column (default 0.85)
-    // via the parsed LUT; metallic/AO/magical keep their authored values. The
-    // roughness feeds the G-buffer and the lighting specular response.
-    row0(0) = glm::vec4(0.0f, 0.8f, 1.0f, 0.0f);   // Air/Default (dielectric)
-    row0(1) = glm::vec4(0.05f, 0.85f, 1.0f, 0.0f); // Stone
-    row0(2) = glm::vec4(0.0f, 0.9f, 1.0f, 0.0f);   // Soil
-    row0(3) = glm::vec4(0.0f, 0.8f, 1.0f, 0.0f);   // Grass
-    row0(4) = glm::vec4(0.0f, 0.75f, 1.0f, 0.0f);  // Sand
-    row0(5) = glm::vec4(0.02f, 0.95f, 1.0f, 0.0f); // Deepslate
-    row0(6) = glm::vec4(0.1f, 0.05f, 1.0f, 1.0f);  // Luminous Crystal (magical in alpha)
-    row0(7) = glm::vec4(0.0f, 0.1f, 1.0f, 0.0f);   // Water
-    // far-water sheet (id 200,
-    // FarLodSystem::kFarWaterMaterialId). Without an explicit row this id
-    // inherited the unknown-material defaults below (metallic 0.1, roughness
-    // 0.85), so an up-facing sheet at noon picked up a broad white specular lobe
-    // (F0 = mix(0.04, albedo, 0.1)) that, on top of the already-clipping diffuse,
-    // washed the sheet toward warm-white. The deep-water albedo fix in
-    // g_buffer.frag relies on a FULLY matte surface: metallic 0 (no metal F0
-    // toward albedo), roughness 1.0, AO 1.0. Any glossier setting (0.10 and
-    // 0.55 were both tried) turns the sheet into a sun-colored mirror at
-    // grazing incidence - the stations that matter view the sea near-grazing,
-    // Fresnel rises toward 1 there, and the white sun specular swamps the dark
-    // blue diffuse. The sheet is a flat SKY-REFLECTION-TINT approximation by
-    // design (see the g_buffer.frag case-200 comment), so it carries its look
-    // entirely in the albedo. Set BEFORE the data-driven roughness override so
-    // the override's "unknown -> 0.85" branch does not stomp the explicit
-    // roughness (id 200 is render-only and never appears in materials.json).
-    row0(200) = glm::vec4(0.0f, 1.0f, 1.0f, 0.0f); // Far-water sheet (matte sky-tint water)
-    // Override the roughness channel from the data-driven column. Materials that
-    // do not declare roughness keep the 0.85 default (matching the authored
-    // values above for the common terrain ids).
-    for (int id = 0; id < MATERIAL_COUNT; ++id) {
-        if (id == 200) {
-            // explicit far-water row authored above;
-            // it is not a materials.json material, so skip the data-driven /
-            // unknown-default roughness override that would force it to 0.85.
-            continue;
-        }
-        if (m_material_texture_lut.roughness_set[static_cast<size_t>(id)]) {
-            row0(id).g = m_material_texture_lut.roughness[static_cast<size_t>(id)];
-        } else if (id != 0) {
-            // Unknown materials default to 0.85 (documented design roughness default).
-            row0(id).g = 0.85f;
-        }
-        // terrain PBR: metallic (row0.r) is now data-driven too. Materials that
-        // declare metallic in materials.json override the authored fallback
-        // above; the JSON values match the prior hardcoded ones, so this is a
-        // zero-visible-change activation of the authoring path. The id==200
-        // far-water matte row is skipped above (continue), so its metallic 0
-        // stays intact (a glossier far sheet becomes a sun mirror at grazing
-        // incidence — see the far-water comment above).
-        if (m_material_texture_lut.metallic_set[static_cast<size_t>(id)]) {
-            row0(id).r = m_material_texture_lut.metallic[static_cast<size_t>(id)];
-        }
-    }
-
-    // Rows 1 + 2 (texture + emissive columns) — baked from the parsed LUT.
-    for (int id = 0; id < MATERIAL_COUNT; ++id) {
-        const int tl = m_material_texture_lut.texture_layer[static_cast<size_t>(id)];
-        const int nl = m_material_texture_lut.normal_layer[static_cast<size_t>(id)];
-        const float tiling = m_material_texture_lut.tiling[static_cast<size_t>(id)];
-        row1(id) = TerrainTextureRow(tl, nl, tiling);
-        const float ei = m_material_texture_lut.emissive_intensity[static_cast<size_t>(id)];
-        //  row2.G carries the per-material albedo multiplier
-        // (default 1.0). The G-buffer samples it and scales the baked textured
-        // albedo (sand-flat noon-brightness calibration). Stored directly (0..1).
-        const float albedo_scale = m_material_texture_lut.albedo_scale[static_cast<size_t>(id)];
-        row2(id) = glm::vec4(glm::clamp(ei / kEmissiveLutScale, 0.0f, 1.0f),
-                             glm::clamp(albedo_scale, 0.0f, 1.0f),
-                             0.0f,
-                             0.0f);
-        //  dusty- palette: row3.rgb = per-material warm albedo tint
-        // (default 1,1,1 = byte-identical no-op). Clamped to the LUT's 0..1 RGBA8
-        // range; tints are warm-desaturating multipliers <= 1 so no clamp loss.
-        const glm::vec3 tint = m_material_texture_lut.albedo_tint[static_cast<size_t>(id)];
-        row3(id) = glm::vec4(glm::clamp(tint, glm::vec3(0.0f), glm::vec3(1.0f)), 0.0f);
-    }
-
-    glGenTextures(1, &m_materialLUT);
-
-    glBindTexture(GL_TEXTURE_2D, m_materialLUT);
-    label_gl_object(GL_TEXTURE, m_materialLUT, "terrain.material_lut");
-    glTexImage2D(GL_TEXTURE_2D,
-                 0,
-                 GL_RGBA8,
-                 MATERIAL_COUNT,
-                 ROWS,
-                 0,
-                 GL_RGBA,
-                 GL_FLOAT,
-                 materialData.data());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-    LUMINUMBRA_CORE_INFO(
-        "Material LUT initialized ({} materials x {} rows).", MATERIAL_COUNT, ROWS);
-}
-
-// --- TEXTURE-ARRAY RESIDENCY MANAGER ---
-
-namespace {
-
-constexpr uint32_t kLtexMagic = 0x5845544C; // 'LTEX' little-endian
-constexpr uint16_t kLtexVersion = 1;
-
-template<typename T>
-bool ReadPod(std::istream& in, T& value) {
-    in.read(reinterpret_cast<char*>(&value), sizeof(T));
-    return static_cast<bool>(in);
-}
-
-} // namespace
-
-bool RenderPipeline::load_ltex_cpu_image(const std::filesystem::path& path, LtexCpuImage& out) {
-    Filesystem::ContentInput in(path, std::ios::binary);
-    if (!in) {
-        LUMINUMBRA_CORE_ERROR("Texture residency: could not open.ltex '{}'", path.string());
-        return false;
-    }
-
-    uint32_t magic = 0;
-    uint16_t version = 0;
-    uint16_t mip_count = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint8_t channels = 0;
-    if (!ReadPod(in, magic) || !ReadPod(in, version) || !ReadPod(in, mip_count) ||
-        !ReadPod(in, width) || !ReadPod(in, height) || !ReadPod(in, channels)) {
-        LUMINUMBRA_CORE_ERROR("Texture residency: truncated.ltex header '{}'", path.string());
-        return false;
-    }
-    if (magic != kLtexMagic) {
-        LUMINUMBRA_CORE_ERROR("Texture residency: bad.ltex magic in '{}'", path.string());
-        return false;
-    }
-    if (version != kLtexVersion) {
-        LUMINUMBRA_CORE_ERROR(
-            "Texture residency: unsupported.ltex version {} in '{}'", version, path.string());
-        return false;
-    }
-    uint16_t max_mips = 1;
-    for (uint32_t dimension = std::max(width, height); dimension > 1; dimension /= 2)
-        ++max_mips;
-    if (width == 0 || height == 0 || width > 16384 || height > 16384 || channels == 0 ||
-        channels > 4 || mip_count == 0 || mip_count > max_mips) {
-        LUMINUMBRA_CORE_ERROR("Texture residency: invalid.ltex dimensions in '{}'", path.string());
-        return false;
-    }
-
-    // Compute the total mip-chain byte count (dimensions halve, floored, min 1).
-    size_t total_bytes = 0;
-    {
-        uint32_t w = width;
-        uint32_t h = height;
-        for (uint16_t level = 0; level < mip_count; ++level) {
-            total_bytes += static_cast<size_t>(w) * h * channels;
-            w = std::max(1u, w / 2u);
-            h = std::max(1u, h / 2u);
-        }
-    }
-
-    std::error_code size_error;
-    const auto file_bytes = Filesystem::capture_content_paths().active()
-                                ? in.verified_size()
-                                : std::filesystem::file_size(path, size_error);
-    constexpr size_t kHeaderBytes = 17;
-    if (size_error || total_bytes > 256u * 1024u * 1024u ||
-        file_bytes != kHeaderBytes + total_bytes) {
-        LUMINUMBRA_CORE_ERROR("Texture residency: invalid.ltex byte count in '{}'", path.string());
-        return false;
-    }
-
-    out.width = width;
-    out.height = height;
-    out.channels = channels;
-    out.mip_count = mip_count;
-    out.bytes.resize(total_bytes);
-    in.read(reinterpret_cast<char*>(out.bytes.data()), static_cast<std::streamsize>(total_bytes));
-    if (!in) {
-        LUMINUMBRA_CORE_ERROR("Texture residency: truncated.ltex mip data '{}'", path.string());
-        return false;
-    }
-    return true;
 }
 
 void RenderPipeline::update_time_of_day(float deltaTime,

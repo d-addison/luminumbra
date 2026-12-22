@@ -50,6 +50,7 @@
 #include "passes/WaterfallPass.h"
 #include "rhi/ReadPixels.h"
 #include "rhi/SceneStorage.h"
+#include "rhi/SceneTextures.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -1859,69 +1860,23 @@ private:
     int m_texture_pool_mib = 0;
     TexturePoolConfig m_texture_pool;
     unsigned m_terrain_first_mip = 0;
-    u32 m_terrainTextureArray = 0;
-    // Per-material triplanar normal-map array. Same layer order as the
-    // albedo array; layer indices come from the material LUT normal_layer
-    // column. RGBA8 tangent-space (OpenGL convention) normal maps.
-    u32 m_terrainNormalArray = 0;
-    // terrain PBR (roughness-map): per-material triplanar ROUGHNESS-map array. Same layer
-    // order as albedo/normal; linear RGBA8 (roughness in.r). Sampled in
-    // g_buffer.frag to drive per-texel roughness (was a flat per-material scalar
-    // from materials.json). m_terrainRoughnessValid is 0 when any layer fell back
-    // (then the shader keeps the scalar). Render-only — no world_hash impact.
-    u32 m_terrainRoughnessArray = 0;
-    int m_terrainRoughnessValid = 0;
-    u32 m_materialLUT = 0;
-    // Aether scalar field as an R32F texture for the lighting-pass
-    // emissive tap. Updated per frame from the sim field (one-way bridge).
-    // m_aetherFieldActive gates the glow so a no-aether world stays pixel-identical
-    // (RenderHealth-neutral until a world enables the field).
-    u32 m_aetherFieldTexture = 0;
-    glm::vec2 m_aetherFieldWorldOrigin{0.0f};
-    float m_aetherFieldCellSize = 24.0f;
-    int m_aetherFieldExtent = 0;
-    bool m_aetherFieldActive = false;
+    Rhi::SceneTextures m_scene_textures{m_render_registry};
     // the glow grade (defaults == the lighting_pass.frag initializers).
     glm::vec3 m_aetherGlowColor{0.30f, 0.55f, 0.95f};
     float m_aetherGlowIntensity = 2.0f;
     float m_aetherMaterialModulation = kDefaultAetherMaterialModulation; // 0 = pixel-identical
-    bool m_aetherPolarityActive = false;                                 // dual-tap live?
-    bool m_aetherFieldTextureIsDual = false;                             // current alloc format
     // render-only snow ground cover (0 = byte-identical default).
     float m_snowCover = 0.0f;
-    size_t m_terrain_texture_fallback_layers = 0;
 
-    // Emissive intensity LUT scale. The RGBA8 material LUT stores
-    // emissive_intensity normalized by this ceiling; the lighting pass rescales.
-    // Authored intensities run 0..~4 this iteration; 8 leaves headroom.
-    static constexpr float kEmissiveLutScale = 8.0f;
-
-    // --- Skinned/creature UV-mapped textures ---
-    // GL_TEXTURE_2D_ARRAY of UV-sampled creature textures; layer 0 = albedo,
-    // layer 1 = tangent-space normal. Sampled by the skinned-mesh G-buffer path
-    // (skinned_mesh.vert + g_buffer.frag u_skinnedTextures). Separate from the
-    // terrain triplanar arrays (different sampling model). The engine names no
-    // creature here: the texture *set* is supplied by the caller (the scenario
-    // harness reads paths from the game archetype JSON — ).
-    u32 m_skinnedTextureArray = 0;
-    static constexpr int kSkinnedTextureResolution = 256;
-    // Layer indices within m_skinnedTextureArray (-1 = absent).
-    int m_skinnedAlbedoLayer = -1;
-    int m_skinnedNormalLayer = -1;
-    // Allocates the skinned texture array with flat fallback layers (mid-grey
-    // albedo / up-normal) so the skinned mesh is always drawable even before a
-    // texture set is loaded.
-    void init_skinned_texture_array();
-    // Accessor for GBufferPass (friend) skinned-pass binding.
 public:
     u32 skinned_texture_array() const {
-        return m_skinnedTextureArray;
+        return m_scene_textures.skinned_texture_array();
     }
     int skinned_albedo_layer() const {
-        return m_skinnedAlbedoLayer;
+        return m_scene_textures.skinned_albedo_layer();
     }
     int skinned_normal_layer() const {
-        return m_skinnedNormalLayer;
+        return m_scene_textures.skinned_normal_layer();
     }
     // Generic, data-driven texture-set loader. Uploads the albedo (.ltex) into
     // layer 0 and the tangent-space normal (.ltex) into layer 1 of the skinned
@@ -1934,26 +1889,12 @@ public:
                                   int& albedo_layer_out,
                                   int& normal_layer_out);
 
-    // ---  static-model UV texture lane ---
-    // A dedicated GL_TEXTURE_2D_ARRAY (separate from the 256x256 skinned/creature
-    // array) holding per-static-model albedo+normal layers sampled by the mesh's
-    // own UVs. Used to give the tree parts (trunk/branch/leaves) real bark/leaf
-    // textures instead of the world-projected terrain triplanar. Per-meshPath
-    // layer + alpha-test lookup is consumed by GBufferPass::geometry_pass_static_meshes.
-    // StaticModelTex hoisted to namespace scope (StaticModelTex.h);
-    // alias keeps RenderPipeline::StaticModelTex (ImpostorBake.cpp:100) compatible.
+    // Keep the qualified name used by the mesh and impostor hosts.
     using StaticModelTex = Luminumbra::Rendering::StaticModelTex;
 
 private:
     bool m_staticModelContentEnabled = true;
-    u32 m_staticModelTextureArray = 0;
-    u32 m_staticModelNormalArray = 0;
-    u32 m_staticModelSurfaceArray = 0;
-    static constexpr int kStaticModelTextureResolution = 512;
-    static constexpr int kStaticModelTextureLayers = 4;
-    int m_staticModelNextLayer = 0; // next free layer in each array
     std::unordered_map<std::string, StaticModelTex> m_staticModelTextures; // meshPath -> layers
-    void init_static_model_texture_array();
 
 public:
     // Far-field tree impostors (default ON, LUMIN_TREE_IMPOSTORS=0 disables).
@@ -2000,20 +1941,13 @@ private:
     int m_treeImpostorGrid = 0;
     float m_treeImpostorRadius = 0.0f;
     glm::vec3 m_treeImpostorCenter{0.0f};
-    // Loads albedo+normal.ltex into the next free layer pair; returns false +
-    // keeps the flat fallback on failure. Layer indices come back via the outs.
-    bool load_static_model_texture_set(const std::filesystem::path& albedo_path,
-                                       const std::filesystem::path& normal_path,
-                                       const std::filesystem::path& surface_path,
-                                       int& albedo_layer_out,
-                                       int& normal_layer_out);
     // Loads the tree-part textures and populates m_staticModelTextures (data-driven
     // from data/models/trees/tree_textures.json; silently no-ops if absent).
     void register_static_model_textures();
 
 public:
     u32 static_model_texture_array() const {
-        return m_staticModelTextureArray;
+        return m_scene_textures.static_model_texture_array();
     }
     // Set before startup when an application refuses its content pack. Generic
     // rendering and the main menu remain available without loading corrupt files.
@@ -2021,10 +1955,10 @@ public:
         m_staticModelContentEnabled = enabled;
     }
     u32 static_model_normal_array() const {
-        return m_staticModelNormalArray;
+        return m_scene_textures.static_model_normal_array();
     }
     u32 static_model_surface_array() const {
-        return m_staticModelSurfaceArray;
+        return m_scene_textures.static_model_surface_array();
     }
     const StaticModelTex* static_model_tex(const std::string& mesh_path) const {
         auto it = m_staticModelTextures.find(mesh_path);
@@ -2051,71 +1985,11 @@ public:
     }
 
 private:
-private:
-    // Per-material LUT columns parsed from data/common/materials.json
-    // (texture_layer / normal_layer / tiling — documented design, owned by ).
-    // Indexed by material id; defaults mean "untextured / flat" so unknown ids
-    // and the crystal/water render kinds keep the G-buffer base color.
-    struct MaterialTextureLut {
-        std::array<int, 256> texture_layer;        // -1 = untextured
-        std::array<int, 256> normal_layer;         // -1 = flat
-        std::array<float, 256> tiling;             // world-units per repeat (>0)
-        std::array<float, 256> emissive_intensity; // 0 = non-emissive ()
-        std::array<float, 256> roughness;          // 0..1, default 0.85 ()
-        std::array<bool, 256> roughness_set;       // material declared roughness
-        // terrain PBR: per-material metallic, data-driven from materials.json (was
-        // hardcoded per-id in init_material_lut, leaving the JSON `metallic`
-        // column dead). 0..1; absent -> the authored row0.r fallback is kept.
-        std::array<float, 256> metallic;    // 0..1, default 0.0
-        std::array<bool, 256> metallic_set; // material declared metallic
-        //  per-material albedo multiplier applied to the
-        // baked (textured) G-buffer albedo. Default 1.0 (unscaled). Calibrates a
-        // physically-bright photographic texture down to a natural lit tone when
-        // the irradiance chain would otherwise clip it past the ACES knee (the
-        // sun-bright near-sea-level sand-flat). Render-only.
-        std::array<float, 256> albedo_scale; // >0, default 1.0
-        //  dusty- palette: per-material warm albedo TINT (render-only
-        // content). Multiplied onto the baked textured albedo alongside
-        // albedo_scale in the g_buffer triplanar branch. Default [1,1,1] is a
-        // byte-identical no-op. Distinct from the post-process LUMIN_GRADE /
-        // LUMIN_ATMOS stages: this nudges the base surface color (khaki/ochre)
-        // so the warmth survives relighting. Keep small + luminance-preserving.
-        std::array<glm::vec3, 256> albedo_tint; // default [1,1,1] (no-op)
-        int terrain_layer_count = 0;            // distinct albedo layers loaded
-        MaterialTextureLut() {
-            texture_layer.fill(-1);
-            normal_layer.fill(-1);
-            tiling.fill(4.0f);
-            emissive_intensity.fill(0.0f);
-            roughness.fill(0.85f);
-            roughness_set.fill(false);
-            metallic.fill(0.0f);
-            metallic_set.fill(false);
-            albedo_scale.fill(1.0f);
-            albedo_tint.fill(glm::vec3(1.0f));
-        }
-    };
+    using MaterialTextureLut = Rhi::SceneTextures::MaterialTextureLut;
     MaterialTextureLut m_material_texture_lut;
     // Parses materials.json texture_layer/normal_layer/tiling columns into
     // m_material_texture_lut. Missing file/columns leave defaults (untextured).
     void load_material_texture_lut();
-
-    void init_terrain_textures();
-    void init_material_lut();
-
-    // --- Texture-array residency manager ---
-    // Imports.ltex assets into GL_TEXTURE_2D_ARRAY objects bucketed by size
-    struct LtexCpuImage {
-        uint32_t width = 0;
-        uint32_t height = 0;
-        uint32_t channels = 0;
-        uint16_t mip_count = 0;
-        std::vector<unsigned char> bytes; // full mip chain, level 0 first
-    };
-
-    // Loads a.ltex file from disk into a CPU image (full mip chain). Returns
-    // false on any header/size error.
-    static bool load_ltex_cpu_image(const std::filesystem::path& path, LtexCpuImage& out);
 
     ScratchVector<PointLightCandidate> m_light_candidate_scratch{
         RenderScratchAllocator<PointLightCandidate>(m_preparation_scratch_allocations)};
