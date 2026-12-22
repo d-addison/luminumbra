@@ -41,6 +41,7 @@ class CacheRetentionTests(unittest.TestCase):
         namespace = {}
         exec(compile(policy, str(ROOT / ".github/workflows/cache-cleanup.yml"), "exec"), namespace)
         cls.obsolete = staticmethod(partial(namespace["obsolete_caches"], now=NOW))
+        cls.prefixes = namespace["PREFIXES"]
         cls.budget = namespace["BUDGET"]
         cls.grace = namespace["RECENCY_GRACE"]
 
@@ -619,12 +620,29 @@ class CacheRetentionTests(unittest.TestCase):
             self.assertIn("(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')", condition)
             self.assertIn("steps.compiler-cache.outputs.cache-hit != 'true'", condition)
             self.assertIn("continue-on-error: true", step)
-        # Both jobs restore one lane generation; cleanup's budget and grouping stay fixed.
+        prefix = expected.split("${{", 1)[0]
+        self.assertEqual(self.prefixes.count(prefix), 1)
+        self.assertEqual(shard.count("path: ~/.cache/ccache"), 2)
+        # All shards restore one generation, distinct from the release cache.
         self.assertEqual(self.budget, 9_500_000_000)
         self.assertEqual(self.obsolete([
-            self.cache(1, "linux-x64-gcc-asan-ccache-oldconfig-oldsha"),
-            self.cache(2, "linux-x64-gcc-asan-ccache-newconfig-newsha"),
+            self.cache(1, prefix + "oldconfig-oldsha"),
+            self.cache(2, prefix + "newconfig-newsha"),
+            self.cache(3, "linux-x64-gcc-ccache-config-newsha"),
+            self.cache(4, prefix + "config-main", "refs/heads/main"),
         ]), [1])
+
+    def test_nightly_strict_sweep_reuses_dependencies_without_a_rolling_cache(self):
+        source = (ROOT / ".github/workflows/strict-sweep.yml").read_text(encoding="utf-8")
+        self.assertNotIn("actions/cache", source)
+        self.assertNotIn("CCACHE_", source)
+        for name in ("plan", "sweep"):
+            job = job_text(source, name)
+            self.assertIn("uses: ./tools/ci/packages", job)
+            self.assertIn("uses: ./tools/ci/sources", job)
+            self.assertIn("profile: core", job)
+        cleanup = (ROOT / ".github/workflows/cache-cleanup.yml").read_text(encoding="utf-8")
+        self.assertNotIn(source.splitlines()[0].removeprefix("name: "), cleanup)
 
 
 # Compiler cache budget policy. A Linux lane must hold the generation it

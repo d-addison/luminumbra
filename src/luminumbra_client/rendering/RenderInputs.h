@@ -8,9 +8,11 @@
 // sun, terrain arrays, gbuffer handles, frustum_planes, taau jitter, prev view-
 // proj, isolation) travels through RenderContext. These structs carry the rest.
 
+#include "DrawHistory.h"
 #include "FarWorldSelection.h"
 #include "GBufferInstanceData.h"
 #include "HeldItemBudget.h"
+#include "ModelDetail.h"
 #include "StaticModelTex.h"        // namespace-scope StaticModelTex (the lookup return)
 #include "TerrainSubmit.h"         // SubmitTerrainChunksFn + TerrainSubmitStats
 #include "luminumbra/core/Types.h" // u32
@@ -102,6 +104,7 @@ struct GBufferDrawStats {
     std::size_t authored_draws = 0;
     std::size_t authored_indices = 0;
     HeldItemStats held_items{};
+    ModelDetailStats model_detail;
 };
 
 // ----------------------------------------------------------------------------
@@ -112,6 +115,8 @@ struct GBufferDrawStats {
 // m_water_render_data; it iterates draw_items IN VECTOR ORDER, which reproduces
 // the current renderable_chunks iteration order (so draw order is byte-stable).
 struct WaterDrawItem {
+    static constexpr HistoryClass history_class = HistoryClass::Water;
+
     glm::mat4 model = glm::mat4(1.0f); // translate(chunk.coords * CHUNK_SIZE_{X,Y,Z})
     u32 vao_id = 0;                    // WaterRenderData::vao_id
     u32 element_count = 0; // WaterRenderData::element_count (GL_UNSIGNED_INT count, > 0)
@@ -152,6 +157,8 @@ struct WaterDrawStats {
 // one translucent occluder for the shadow TINT cascade —
 // a unit quad under `model` carrying the GlassTintModel unit-thickness tint.
 struct GlassPaneItem {
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
     glm::mat4 model{1.0f};
     glm::vec3 tint{1.0f};
     float thickness = 1.0f;
@@ -176,6 +183,7 @@ struct ShadowPassInput {
     std::optional<std::uint64_t> terrain_revision;
     // Prepared for this camera, shared with the following G-buffer submission.
     GBufferPass* held_items = nullptr;
+    std::span<ModelDetailStats> cascade_detail{};
     u32 static_model_texture_array = 0;
     decltype(GBufferPassInput::static_model_tex) static_model_tex;
 };

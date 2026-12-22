@@ -205,13 +205,16 @@ ShadowPass::execute(const RenderContext& ctx,
             m_tree_caster_draw(*m_caster_shader, i);
         }
         if (held) {
+            const auto index = static_cast<std::size_t>(i);
             input.held_items->draw_held_casters(
                 *m_caster_shader,
                 {.camera_position = input.camera_position,
                  .time_seconds = ctx.time_seconds,
                  .cascade = i,
                  .static_model_texture_array = input.static_model_texture_array,
-                 .static_model_tex = input.static_model_tex});
+                 .static_model_tex = input.static_model_tex,
+                 .detail =
+                     index < input.cascade_detail.size() ? &input.cascade_detail[index] : nullptr});
         }
     };
     const Rhi::ShadowDraw draw{

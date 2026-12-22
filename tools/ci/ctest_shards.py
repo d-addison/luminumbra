@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 PROFILES = {"asan": ("debug-asan", 2, 300), "gcc": ("release", 4, 180),
             "msvc": ("release", 4, 180), "ucrt64": ("release", 4, 360)}
-SHARD_COUNTS = {"asan": 5, "gcc": 3, "msvc": 2, "ucrt64": 2}
+SHARD_COUNTS = {"asan": 8, "gcc": 3, "msvc": 2, "ucrt64": 2}
 ASAN_SUITES = ("SimBudgetWorldParity.", "AmbientDeterminismReceipt.")
 FLOORS = {"gcc": 2340, "msvc": 2320, "ucrt64": 2320, "asan": 2320}
 HEAVY_NAMES = frozenset(

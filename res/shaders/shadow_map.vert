@@ -5,6 +5,8 @@ layout (location = 0) in vec3 aPos;
 // Same LMS2 attributes and palette as skinned_mesh.vert, including the head.
 layout (location = 3) in uvec4 aJoints;
 layout (location = 4) in vec4 aWeights;
+layout (location = 5) in vec3 aMorphPosition[4];
+uniform vec4 u_morphWeights;
 layout (std430, binding = 0) readonly buffer JointPalette {
     mat4 u_jointMatrices[];
 };
@@ -25,7 +27,13 @@ void main()
         skin += aWeights.w * u_jointMatrices[aJoints.w];
     }
     casterUV = vec2(0.0);
-    gl_Position = u_lightSpaceMatrix * (u_model * (skin * vec4(aPos, 1.0)));
+    vec3 position = aPos;
+    for (int i = 0; i < 4; ++i) {
+        if (u_morphWeights[i] != 0.0) {
+            position += u_morphWeights[i] * aMorphPosition[i];
+        }
+    }
+    gl_Position = u_lightSpaceMatrix * (u_model * (skin * vec4(position, 1.0)));
 }
 #endif
 #ifndef LUMIN_BODY_CASTER

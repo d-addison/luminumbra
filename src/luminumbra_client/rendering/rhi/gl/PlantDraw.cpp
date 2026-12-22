@@ -184,7 +184,8 @@ PlantDraw::prepare(const RenderContext& ctx,
     if (!target)
         return {};
     const Extent extent{ctx.internal_w(), ctx.internal_h()};
-    SceneDraw draw{registry,
+    SceneDraw draw{history_class,
+                   registry,
                    program,
                    storage_->geometry.handle(),
                    {target, extent, SceneDestination::InheritedStage, outputs},

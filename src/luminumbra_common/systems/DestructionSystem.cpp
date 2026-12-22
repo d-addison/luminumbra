@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdlib>
 #include <deque>
+#include <entt/entity/registry.hpp>
 #include <map>
 #include <set>
 #include <utility>
@@ -322,7 +323,7 @@ std::uint64_t destructible_hash(const Comp::DestructibleComponent& c) {
 }
 
 struct DestructionSystem::Impl {
-    std::map<std::uint64_t, std::shared_ptr<const FractureSet>> library;
+    Destruction::FractureLibrary library;
     CarveHook carve_hook;
     Destruction::TerrainHeightSampler height_sampler;
     std::map<Tile, std::uint32_t> terrain;
@@ -867,6 +868,20 @@ const FractureSet* DestructionSystem::find_fracture(std::uint64_t digest) const 
     return it == m_impl->library.end() ? nullptr : it->second.get();
 }
 
+const Destruction::FractureLibrary& DestructionSystem::fracture_library() const {
+    return m_impl->library;
+}
+
+void DestructionSystem::reset_world() {
+    auto next = std::make_unique<Impl>();
+    next->library = std::move(m_impl->library);
+    next->carve_hook = std::move(m_impl->carve_hook);
+    next->height_sampler = std::move(m_impl->height_sampler);
+    next->events = &m_events;
+    m_impl = std::move(next);
+    clear_events();
+}
+
 void DestructionSystem::set_carve_hook(CarveHook hook) {
     m_impl->carve_hook = std::move(hook);
 }
@@ -911,11 +926,11 @@ void DestructionSystem::clear_events() {
 
 void DestructionSystem::tick(entt::registry& registry, std::uint32_t tick) {
     auto& im = *m_impl;
-    auto view = registry.view<Comp::DestructibleComponent>();
-    if (view.begin() == view.end()) {
+    if (std::as_const(registry).view<const Comp::DestructibleComponent>().empty()) {
         im.requests.clear();
         return;
     }
+    auto view = registry.view<Comp::DestructibleComponent>();
     im.tick = tick;
     im.unresolved = 0;
 

@@ -9,6 +9,7 @@
 #include "../core/ModuleRegistry.h"
 #include "../core/PhaseScheduler.h"
 #include "../core/SystemConfig.h"
+#include "../persistence/DestructionPersistence.h"
 #include "../persistence/PublicationFilesystem.h"
 #include "../persistence/SimulationPendingState.h"
 #include "../persistence/WorkerBoundary.h"
@@ -635,6 +636,8 @@ struct GameSession::LoadedWorldState {
     Ecs::EntityRegistrySnapshot plants;
     luminumbra::ai::CreatureSnapshot creatures;
     Containers::ContainerSnapshot containers;
+    Persistence::DestructionRoster destructibles;
+    Destruction::FractureLibrary fractures;
     std::shared_ptr<Persistence::OwnerContinuation> continuation;
     bool FinishBodyAdmission(const WorldPreparationOptions& options,
                              bool resetting_clock,
@@ -2099,7 +2102,8 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .owner_roster_count = m_ownerRosterCount,
             .owner_moving_anchor = m_ownerMovingAnchor,
             .owner_water_smoke = m_ownerWaterSmoke,
-            .container_tables = m_containerTables};
+            .container_tables = m_containerTables,
+            .fractures = m_destruction.fracture_library()};
 }
 
 std::vector<IVec3> GameSession::TakeInitialChunkLoadList() {
@@ -2132,6 +2136,7 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     const auto& options = prepared->options;
     if (options.root_path != m_rootPath || options.configured_save_root != GetSaveRootPath() ||
         options.required_assets != m_requiredClientAssets ||
+        options.fractures != m_destruction.fracture_library() ||
         options.active_regions != m_activeRegionsEnabled ||
         options.regional_water != RegionalWaterEnabled() ||
         options.aether_state != m_aetherStateEnabled ||
@@ -2317,6 +2322,18 @@ GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
                          AuthorityProfileTag /*tag*/)
     : m_authorityProfile(authority_profile)
     , m_ecologySchedule(std::make_unique<EcologySchedule>()) {
+    m_destruction.set_carve_hook([this](const Systems::CarveRequest& request) {
+        const Vec3 centre(static_cast<float>(request.center_mm[0]) * 0.001f,
+                          static_cast<float>(request.center_mm[1]) * 0.001f,
+                          static_cast<float>(request.center_mm[2]) * 0.001f);
+        const float radius = static_cast<float>(request.radius_mm) * 0.001f;
+        if (!m_worldSystem || !m_worldSystem->PrepareTerrainVoxelEdit(centre, radius))
+            return false;
+        if (m_worldSystem->EditTerrainVoxel(centre, radius, false, m_physicsSystem.get()) <= 0)
+            return false;
+        NotifyGroundObjectEdit(centre);
+        return true;
+    });
     m_simulationEventBus.set_durable(m_activeRegionsEnabled);
     // PlantTag is the common admission point for farming, scenario and scatter
     // factories. Restores and staged births already carry their issued identity.
@@ -2379,6 +2396,7 @@ void GameSession::ResetWorldSystems() {
     if (m_worldSystem)
         m_worldSystem->quiesce_streaming_jobs_for_save();
     m_registry.clear();
+    m_destruction.reset_world();
     // Keep dependencies alive through the world's final service fence.
     if (m_physicsSystem)
         m_physicsSystem->set_world_system(nullptr);
@@ -2684,6 +2702,24 @@ void MeasureTickSlotIf(bool enabled,
     if (enabled)
         MeasureTickSlot(timing, slot, run);
 }
+
+float SampleStimulusAetherLevel(const luminumbra::fields::EnergyFieldState* energy_field_state,
+                                const Systems::AetherFieldSystem* aether_field_system,
+                                const Vec3& sample_position,
+                                float fallback) {
+    if (energy_field_state) {
+        const int stim_cell_x =
+            static_cast<int>(std::floor(sample_position.x / Systems::kAetherCellSizeM));
+        const int stim_cell_z =
+            static_cast<int>(std::floor(sample_position.z / Systems::kAetherCellSizeM));
+        return static_cast<float>(energy_field_state->at_cell(stim_cell_x, stim_cell_z)) /
+               static_cast<float>(luminumbra::fields::kEnergyRawPerUnit);
+    }
+    if (aether_field_system) {
+        return aether_field_system->SampleAether(sample_position);
+    }
+    return fallback;
+}
 } // namespace
 
 std::uint32_t GameSession::TickSimulation(double frame_dt,
@@ -2847,18 +2883,11 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 // PRIOR-tick state (the fields update later this tick at slot 5/5a),
                 // mirroring the weather slot-order rule above. Neither system present
                 // -> the -1 sentinel -> the channel's deterministic neutral 0.
-                if (m_energyFieldState) {
-                    const int stim_cell_x = static_cast<int>(
-                        std::floor(m_metadata.spawnPoint.x / Systems::kAetherCellSizeM));
-                    const int stim_cell_z = static_cast<int>(
-                        std::floor(m_metadata.spawnPoint.z / Systems::kAetherCellSizeM));
-                    stimulus_context.aether_level =
-                        static_cast<float>(m_energyFieldState->at_cell(stim_cell_x, stim_cell_z)) /
-                        static_cast<float>(luminumbra::fields::kEnergyRawPerUnit);
-                } else if (m_aetherFieldSystem) {
-                    stimulus_context.aether_level =
-                        m_aetherFieldSystem->SampleAether(m_metadata.spawnPoint);
-                }
+                stimulus_context.aether_level =
+                    SampleStimulusAetherLevel(m_energyFieldState.get(),
+                                              m_aetherFieldSystem.get(),
+                                              m_metadata.spawnPoint,
+                                              stimulus_context.aether_level);
                 const luminumbra::ai::StimulusChannelRegistry stimulus_registry(stimulus_context);
                 luminumbra::ai::RunInstinctSystemOnTick(
                     m_registry, current_tick, &stimulus_registry, true, creature_admission);
@@ -3507,6 +3536,11 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             }
             m_regionalFieldView = nullptr;
             SyncCreatureRegionsWhen(persistent_creatures);
+            // Terrain edits must see the published regional ledger and live roster.
+            m_destruction.clear_events();
+            m_destruction.tick(m_registry, static_cast<std::uint32_t>(current_tick));
+            if (m_regionFault)
+                return i + 1;
         } catch (const std::exception& error) {
             if (!m_activeRegionsEnabled)
                 throw;
@@ -6421,6 +6455,8 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
                 authority.FoldEcology(luminumbra::ai::ComputeEcologySubHash(m_registry));
             runtime.plant = ComputePlantSubHash();
             runtime.containers = Containers::CanonicalContainerState(m_registry);
+            if (!m_registry.view<const Components::DestructibleComponent>().empty())
+                runtime.destruction = std::to_string(m_destruction.state_hash(m_registry, 0));
         }
         return Persistence::CaptureAuthorityHashes(
             state, cursor, projection, entity_snapshot_json, runtime, parts, requested, work);
@@ -7002,7 +7038,8 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                    (!missing && (!metadata.is_object() || !Persistence::AdmitMetadata(metadata)))) {
             return false;
         }
-        if (missing && cursor.value() == 0 && !owner_bytes && !write_spawn) {
+        if (missing && cursor.value() == 0 && !owner_bytes && !write_spawn &&
+            m_registry.view<const Components::DestructibleComponent>().empty()) {
             bytes.clear();
             return true;
         }
@@ -7012,6 +7049,9 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                          Persistence::WorldSaveService::kTerrainGenerationRevision},
                         {"authorityRulesRevision",
                          luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision}};
+        if (!Persistence::write_destructibles(
+                metadata, m_registry, m_destruction.fracture_library()))
+            return false;
         metadata.erase("renderCalendar");
         if (transient_owners && m_renderCalendar) {
             metadata["renderCalendar"] = WorldClock(0, *m_renderCalendar).calendar_metadata();
@@ -7108,7 +7148,9 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     if (owner_bytes) {
         metadata_json["owner_continuation"] = *owner_bytes;
     }
-    if (!Persistence::AdmitMetadata(metadata_json) ||
+    if (!Persistence::write_destructibles(
+            metadata_json, m_registry, m_destruction.fracture_library()) ||
+        !Persistence::AdmitMetadata(metadata_json) ||
         !Persistence::BoundedJsonDump(
             metadata_json, Persistence::SavedInputLimits::kMetadataBytes, bytes, 4)) {
         LUMINUMBRA_CORE_ERROR("Saved-input admission refused: metadata compatibility limit.");
@@ -8117,6 +8159,8 @@ bool ReadSavedOwnerMetadata(const fs::path& save_dir,
                             bool resetting_clock,
                             const std::stop_token& stop,
                             bool weather_scheduled,
+                            Persistence::DestructionRoster& destructibles,
+                            Destruction::FractureLibrary& fractures,
                             std::uint32_t& terrain_mesher_revision,
                             std::shared_ptr<Persistence::OwnerContinuation>& continuation,
                             bool& input_refused,
@@ -8134,6 +8178,18 @@ bool ReadSavedOwnerMetadata(const fs::path& save_dir,
         input_refused = true;
         error = "Saved-input admission refused: unreadable owner metadata.";
         return false;
+    }
+    if (!missing &&
+        !Persistence::read_destructibles(metadata, options.fractures, destructibles, error)) {
+        // Only consult installed kits when this host has not registered a saved set yet.
+        fractures = options.fractures;
+        if (error != "destruction.unregistered" ||
+            !Persistence::load_installed_fractures(options.root_path, fractures, error) ||
+            !Persistence::read_destructibles(metadata, fractures, destructibles, error)) {
+            input_refused = true;
+            error = "Saved-input admission refused: " + error;
+            return false;
+        }
     }
     if (!missing)
         terrain_mesher_revision = ReadTerrainMesherRevision(metadata);
@@ -8261,6 +8317,8 @@ bool GameSession::ReadPreparedWorldState(
                                 resetting_clock,
                                 stop,
                                 state.weather_schedule != nullptr,
+                                state.destructibles,
+                                state.fractures,
                                 state.terrain_mesher_revision,
                                 state.continuation,
                                 state.input_refused,
@@ -8731,7 +8789,8 @@ bool GameSession::AdmitRosterReplacement(LoadedWorldState& saved) {
             if (!m_registry.all_of<Components::PlantTag>(entity))
                 --residents;
     }
-    if (saved.plants.entities.size() + saved.creatures.entities.size() >
+    if (saved.plants.entities.size() + saved.creatures.entities.size() +
+            saved.destructibles.size() >
         entt::entt_traits<entt::entity>::entity_mask - residents)
         return refuse();
     saved.plants.next_id = next;
@@ -8849,6 +8908,10 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         }
     }
     Containers::ReplaceContainerSnapshot(m_registry, saved.containers);
+    m_destruction.reset_world();
+    for (auto& entry : saved.fractures)
+        m_destruction.register_fracture(std::move(entry.second));
+    Persistence::replace_destructibles(m_registry, saved.destructibles);
     auto& loaded = saved.chunks;
     std::size_t adopted = 0;
     std::size_t remeshed_for_revision = 0;

@@ -95,6 +95,13 @@ class LibraryAdmission(unittest.TestCase):
         self.check()
         self.check(materials=[self.material, surface(self.pin, "wood_trim", strip="rail")])
 
+    def test_macro_amplitude_bounds(self):
+        for amplitude in (0, 0.5, -0.01, 0.51, True, "0.1"):
+            with self.subTest(amplitude=amplitude):
+                self.manifest["materials"][0]["macro_amplitude"] = amplitude
+                self.repin()
+                self.check(None if amplitude in (0, 0.5) else "matlib.macro_amplitude")
+
     def test_processor_preserves_unrelated_extras(self):
         if PROCESSOR is None:
             self.skipTest("requires --processor")
@@ -229,6 +236,7 @@ class LibraryAdmission(unittest.TestCase):
         doc = prop_manifest()
         part = doc["parts"][0]
         part["prop"].pop("fracture")
+        del doc["fracture_sidecars"]
         source = self.root / "part.glb"
         write_part(source, [self.material])
         doc["glbs"] = {lod["glb"]: digest(source) for lod in part["lods"]}

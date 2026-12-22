@@ -31,7 +31,7 @@ def capture(indexed=False):
         region = (b"LMR1" + bytes([2, 0, 1, 0]) + bytes(9) + bytes([1])
                   + (1).to_bytes(4, "little") * 2 + b"x")
     manifest = {"container": "LMR1", "container_version": 2,
-                "authorityRulesRevision": 24, "terrainGenerationRevision": 1,
+                "authorityRulesRevision": 25, "terrainGenerationRevision": 1,
                 "schema": "luminumbra.persistence.world_manifest.v2" if indexed
                 else "luminumbra.persistence.world_manifest.v1"}
     scenarios = {}
@@ -62,13 +62,13 @@ def capture(indexed=False):
 
 class RegionFixtureRegeneratorTests(unittest.TestCase):
     def test_plant_codec_is_independent_of_authority_rules(self):
-        # A byte comparison alone cannot detect coupling while both revisions coincide.
+        # Guard the independent plant envelope even when both revisions coincide.
         codec = (ROOT / "src/luminumbra_common/game/PlantSnapshot.h").read_text(encoding="utf-8")
         self.assertNotIn("kAuthorityRulesRevision", codec)
         self.assertIn("kPlantEnvelopeRevision = 24;", codec)
 
     def test_indexed_fixtures_bind_world_and_plant_revisions(self):
-        revisions = ((REGEN.MANIFEST, "authorityRulesRevision", 24),
+        revisions = ((REGEN.MANIFEST, "authorityRulesRevision", 25),
                      (REGEN.PLANTS, "authority_revision", 24))
         for scenario in REGEN.SCENARIOS:
             with self.subTest(scenario=scenario):
@@ -141,7 +141,7 @@ class RegionFixtureRegeneratorTests(unittest.TestCase):
             value["scenarios"]["devel-off"]["members"][REGEN.INDEX]["hex"]))
 
     def test_current_save_revisions_are_required(self):
-        for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 24)):
+        for field, current in (("terrainGenerationRevision", 1), ("authorityRulesRevision", 25)):
             for revision in (None, current - 1, True, float(current), current + 1):
                 with self.subTest(field=field, revision=revision):
                     value = capture()

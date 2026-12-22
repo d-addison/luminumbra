@@ -4,6 +4,7 @@
 #include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/authoring/StaticPropLod.h"
 #include "luminumbra_common/core/JsonCompare.h"
+#include "luminumbra_common/destruction/FractureSet.h"
 
 #include <algorithm>
 #include <cmath>
@@ -504,15 +505,15 @@ void CheckDetails(const Json& parts, const WorldContentKit& kit, const KitGlbs& 
     }
 }
 
-void LoadSpecies(WorldContentKit& kit, const Json& manifest, bool strict) {
+void LoadSpecies(WorldContentKit& kit, const Json& manifest) {
     Names used;
     if (manifest.contains("species_variants")) {
         const auto& groups = manifest.at("species_variants");
         Require(groups.is_object(), "expected species_variants object");
         for (const auto& [anchor, ids] : groups.items()) {
             Require(Identifier(anchor), "invalid variant anchor");
-            Require(ids.is_array() && ids.size() >= 3 && ids.size() <= 5,
-                    "species " + anchor + " needs 3 to 5 variants");
+            Require(ids.is_array() && !ids.empty() && ids.size() <= 5,
+                    "species " + anchor + " needs 1 to 5 variants");
             Require(ids.front() == anchor, "first variant must be " + anchor);
             auto& variants = kit.speciesVariants[anchor];
             for (const auto& value : ids) {
@@ -526,13 +527,128 @@ void LoadSpecies(WorldContentKit& kit, const Json& manifest, bool strict) {
             }
         }
     }
-    for (const auto& [id, part] : kit.parts) {
-        if (part.kind != "scatter" || used.contains(id))
-            continue;
-        const auto problem = "species " + id + " has one part and needs 3 to 5 variants";
-        Require(!strict, problem);
-        kit.warnings.push_back(problem);
+    if (manifest.contains("tree_species")) {
+        const auto& trees = manifest.at("tree_species");
+        Require(trees.is_array(), "invalid tree_species");
+        for (const auto& tree : trees) {
+            Require(tree.is_string(), "invalid tree_species");
+            const auto& id = tree.get_ref<const std::string&>();
+            Require(kit.speciesVariants.contains(id) && kit.treeSpecies.insert(id).second,
+                    "invalid tree_species");
+        }
+    } else {
+        // Unclassified species retain the original vegetation minimum.
+        for (const auto& [anchor, ids] : kit.speciesVariants)
+            kit.treeSpecies.insert(anchor);
     }
+    if (kit.schemaVersion == 2) {
+        for (const auto& [id, part] : kit.parts) {
+            Require(part.kind != "scatter" || used.contains(id),
+                    "species " + id + " has one part and needs 3 to 5 variants");
+        }
+    }
+}
+
+using Findings = std::vector<std::string>;
+
+void RequireVariety(const Findings& findings) {
+    if (findings.empty())
+        return;
+    std::string message;
+    for (const auto& finding : findings) {
+        if (!message.empty())
+            message += '\n';
+        message += finding;
+    }
+    throw std::invalid_argument(message);
+}
+
+void CheckMaterials(const WorldContentKit& kit, Findings& findings) {
+    if (kit.librarySlots.empty())
+        return;
+    constexpr std::size_t untintedPartLimit = 4;
+    std::map<std::string, std::size_t> counts;
+    for (const auto& [id, part] : kit.parts) {
+        Names untinted;
+        const auto collect = [&](const std::string& file) {
+            const auto slots = kit.librarySlots.find(file);
+            if (slots == kit.librarySlots.end())
+                return;
+            for (const auto& slot : slots->second) {
+                if (!slot.macroTint)
+                    untinted.insert(slot.id);
+            }
+        };
+        for (const auto& file : part.lodGlbs)
+            collect(file);
+        if (part.prop && !part.prop->fractureGlb.empty())
+            collect(part.prop->fractureGlb);
+        for (const auto& name : untinted)
+            ++counts[name];
+    }
+    for (const auto& [name, count] : counts) {
+        if (count > untintedPartLimit)
+            findings.push_back("material " + name + " shared by " + std::to_string(count) +
+                               " parts needs macro tint");
+    }
+}
+
+Findings VarietyFindings(const WorldContentKit& kit,
+                         const VariationSets& variations,
+                         bool strictVariants = false) {
+    Findings findings;
+    for (const auto& [anchor, ids] : kit.speciesVariants) {
+        if (kit.treeSpecies.contains(anchor) && ids.size() < 3)
+            findings.push_back("species " + anchor + " needs 3 to 5 variants, found " +
+                               std::to_string(ids.size()));
+        else if (ids.size() < 2)
+            findings.push_back("scatter " + anchor + " needs at least 2 variants");
+    }
+    if (kit.schemaVersion == 1) {
+        for (const auto& [id, part] : kit.parts) {
+            if (part.kind == "scatter")
+                findings.push_back("species " + id + " has one part and needs 3 to 5 variants");
+        }
+    }
+    if (strictVariants)
+        RequireVariety(findings);
+    if (kit.bundle.count == 1)
+        CheckMaterials(kit, findings);
+
+    // Bindings may share a large ordered pool. Count selectable members just once.
+    std::map<const VariationSet*, std::ptrdiff_t> counts;
+    for (const auto& [name, set] : variations.sets) {
+        counts.emplace(set.get(),
+                       std::count_if(set->pool.begin(), set->pool.end(), [](const auto& part) {
+                           return part.weight > 0;
+                       }));
+    }
+    const auto check = [&](const VariationPools& pools, const std::string& group, int minimum) {
+        for (const auto& [key, set] : pools) {
+            if (counts.at(set.get()) < minimum)
+                findings.push_back(group + " " + key + " needs at least " +
+                                   std::to_string(minimum) + " positive weights");
+        }
+    };
+    check(variations.cover, "cover", 2);
+    check(variations.canopy, "canopy", 3);
+    check(variations.vignetteSlots, "vignette_slots", 2);
+    for (const auto& [name, set] : variations.sets) {
+        for (const auto& entry : set->pool) {
+            const auto share = entry.weight / set->totalWeight;
+            if (share > 0.6) {
+                const auto percent = static_cast<int>(share * 100 + 0.5);
+                auto message =
+                    "pool " + name + " part " + entry.part + " exceeds 60% of total weight";
+                if (percent > 60)
+                    message += " (about " + std::to_string(percent) + "%)";
+                findings.push_back(std::move(message));
+            }
+        }
+    }
+    if (kit.admission != KitAdmission::Mod)
+        RequireVariety(findings);
+    return findings;
 }
 
 std::vector<KitLibrarySlot> LibrarySlots(std::span<const std::uint8_t> bytes) {
@@ -576,6 +692,37 @@ std::vector<KitLibrarySlot> LibrarySlots(std::span<const std::uint8_t> bytes) {
     return result;
 }
 
+void LoadFractures(WorldContentKit& kit,
+                   const Json& pins,
+                   const KitGlbs* members,
+                   std::size_t count) {
+    Require(pins.is_object() && pins.size() == count, "fracture sidecar inventory mismatch");
+    for (auto& [id, part] : kit.parts) {
+        if (!part.prop || part.prop->fractureGlb.empty())
+            continue;
+        const auto& glb = part.prop->fractureGlb;
+        const auto name = glb.substr(0, glb.size() - 4) + ".fracture.json";
+        Require(name.size() <= 255 && pins.contains(name) && pins.at(name).is_string(),
+                "fracture sidecar pin missing " + name);
+        const auto& pin = pins.at(name).get_ref<const std::string&>();
+        Require(pin.size() == 64 && pin.find_first_not_of("0123456789abcdef") == std::string::npos,
+                "invalid fracture sidecar pin " + name);
+        kit.fractureSidecarDigests.emplace(name, pin);
+        if (!members)
+            continue;
+        const auto found = members->find(name);
+        Require(found != members->end() && !found->second.empty() &&
+                    found->second.size() <= Destruction::kMaxSidecarBytes &&
+                    Sha256(found->second) == pin,
+                "fracture sidecar digest mismatch " + name);
+        const auto bytes = found->second;
+        auto loaded = Destruction::load_fracture_set(
+            {reinterpret_cast<const char*>(bytes.data()), bytes.size()}, members->at(glb));
+        Require(loaded.ok(), "invalid fracture set " + id);
+        part.prop->fractureSet = std::move(loaded.set);
+    }
+}
+
 void LoadParts(WorldContentKit& kit,
                const Json& manifest,
                const KitGlbs* glbs,
@@ -587,12 +734,13 @@ void LoadParts(WorldContentKit& kit,
         FieldsOptional(
             manifest,
             {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"},
-            {"bundle", "species_variants"});
+            {"bundle", "species_variants", "fracture_sidecars", "tree_species"});
     else
         Fields(manifest,
                {"schema", "kit_id", "material_version", "acoustic_version", "glbs", "parts"});
     Require(v2 || JsonEquals(manifest.at("schema"), kSchemaV1), "unsupported kit schema");
     kit.schemaVersion = v2 ? 2 : 1;
+    kit.admission = options.admission;
     kit.kitId = Id(manifest, "kit_id");
     CheckVersions(manifest);
     if (manifest.contains("bundle")) {
@@ -608,7 +756,9 @@ void LoadParts(WorldContentKit& kit,
     }
 
     const auto& files = manifest.at("glbs");
-    Require(files.is_object() && !files.empty() && (!glbs || files.size() == glbs->size()),
+    const auto sidecars = manifest.value("fracture_sidecars", Json::object());
+    Require(files.is_object() && !files.empty() &&
+                (!glbs || files.size() + sidecars.size() == glbs->size()),
             "GLB inventory mismatch");
     Names fileNames;
     for (const auto& [name, digest] : files.items()) {
@@ -618,6 +768,10 @@ void LoadParts(WorldContentKit& kit,
             Require(it != glbs->end() && !it->second.empty() && digest == Sha256(it->second),
                     "GLB digest mismatch " + name);
             auto slots = LibrarySlots(it->second);
+            if (options.hasMacroTint) {
+                for (auto& slot : slots)
+                    slot.macroTint = options.hasMacroTint(slot);
+            }
             if (!slots.empty())
                 kit.librarySlots.emplace(name, std::move(slots));
         } else {
@@ -709,9 +863,11 @@ void LoadParts(WorldContentKit& kit,
     for (const auto& name : fractureFiles)
         Require(!lodFiles.contains(name), "fracture GLB is also a LOD " + name);
     Require(usedFiles.size() == files.size(), "unused GLB");
+    LoadFractures(kit, sidecars, glbs, fractureFiles.size());
     if (v2 && glbs)
         CheckDetails(parts, kit, *glbs);
-    LoadSpecies(kit, manifest, v2 || options.strictVariants);
+    LoadSpecies(kit, manifest);
+    kit.warnings = VarietyFindings(kit, kit.variations, options.strictVariants);
 }
 
 Json ResolveBiomes(WorldContentKit& kit, const Json& atlas, const Json& bindings) {
@@ -855,9 +1011,11 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
     std::set<std::uint32_t> indices;
     WorldContentKit merged;
     merged.schemaVersion = 2;
+    merged.admission = first.admission;
     merged.kitId = first.kitId;
     Names sounds;
     for (const auto& bundle : bundles) {
+        Require(bundle.admission == first.admission, "bundle admission mismatch");
         Require(bundle.kitId == first.kitId, "bundle kit_id mismatch");
         Require(bundle.schemaVersion == 2 && bundle.bundle.count == first.bundle.count,
                 "bundle count mismatch");
@@ -866,7 +1024,13 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
             const auto [it, inserted] = merged.glbDigests.emplace(name, digest);
             Require(inserted || it->second == digest, "bundle GLB digest conflict " + name);
         }
+        for (const auto& [name, digest] : bundle.fractureSidecarDigests) {
+            const auto [it, inserted] = merged.fractureSidecarDigests.emplace(name, digest);
+            Require(inserted || it->second == digest,
+                    "bundle fracture sidecar digest conflict " + name);
+        }
         merged.speciesVariants.insert(bundle.speciesVariants.begin(), bundle.speciesVariants.end());
+        merged.treeSpecies.insert(bundle.treeSpecies.begin(), bundle.treeSpecies.end());
         merged.librarySlots.insert(bundle.librarySlots.begin(), bundle.librarySlots.end());
         for (const auto& [id, part] : bundle.parts) {
             Require(merged.parts.emplace(id, part).second, "duplicate part " + id);
@@ -876,13 +1040,23 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
     }
     Require(indices.size() == first.bundle.count && *indices.rbegin() + 1 == first.bundle.count,
             "missing bundle index");
+    merged.warnings = VarietyFindings(merged, merged.variations);
     return merged;
 }
 
 void WorldContentKit::loadVariationSets(std::string_view sidecar) {
     Require(bundle.count == 1, "merge bundles before variation binding");
-    variations = Authoring::LoadVariationSets(
+    auto candidate = Authoring::LoadVariationSets(
         sidecar, kitId, [this](const std::string& id) { return parts.contains(id); });
+    warnings = VarietyFindings(*this, candidate);
+    variations = std::move(candidate);
+}
+
+void ValidateOfficialModSet(std::span<const WorldContentKit> kits) {
+    for (const auto& kit : kits) {
+        Require(kit.bundle.count == 1, "merge bundles before variety admission");
+        RequireVariety(VarietyFindings(kit, kit.variations));
+    }
 }
 
 PartSounds

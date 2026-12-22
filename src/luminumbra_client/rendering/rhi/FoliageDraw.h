@@ -81,6 +81,8 @@ struct FoliageInputs {
 FoliageInputs foliage_inputs(const RenderContext&, RenderResourceRegistry&);
 
 struct FoliageDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Foliage;
+
     const RenderResourceRegistry& resources;
     FoliageInputs inputs;
     Extent extent;

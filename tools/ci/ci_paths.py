@@ -488,7 +488,7 @@ def needs_cpp(path: str) -> bool:
 NATIVE_PYTHON_INPUTS = frozenset({
     "tools/assets/acquire.py", "tools/check_runtime_data_manifest.py", "tools/blender/validate_glb.py",
     "test/fixtures/fracture/make_fracture_fixture.py", "test/tools/check_audio_shutdown_contract.py",
-    "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
+    "tools/assets/matlib.py", "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
 })
 SERVER_PERF_PYTHON_PREFIXES = ("tools/perf/", "tools/persistence/")
 

@@ -224,6 +224,8 @@ void create_gbuffer(GBuffer& gbuffer,
         desc.type = image.type;
         desc.min_filter = desc.mag_filter = GL_NEAREST;
         desc.debug_label = image.label;
+        if (image.alias == &GBuffer::motion_vector_texture)
+            desc.lifetime = ResourceLifetime::History;
         if (image.point == GL_DEPTH_ATTACHMENT) {
             desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_BORDER;
             desc.has_border_color = true; // cleared sky depth, zero border
@@ -245,6 +247,31 @@ void create_gbuffer(GBuffer& gbuffer,
         return;
     }
     gbuffer = pending;
+}
+
+void refresh_gbuffer(GBuffer& gbuffer, RenderResourceRegistry& registry) {
+    gbuffer.target = registry.fbo("gbuffer_fbo");
+    gbuffer.fbo_id = Resources::name(registry, gbuffer.target);
+    for (std::size_t i = 0; i < attachments.size(); ++i) {
+        const auto& image = attachments[i];
+        if (!registry.owns_texture(image.key))
+            continue;
+        gbuffer.images[i] = registry.texture(image.key);
+        publish_texture(registry, gbuffer.images[i], gbuffer.*image.alias);
+    }
+}
+
+bool resize_gbuffer(GBuffer& gbuffer, RenderResourceRegistry& registry, Extent extent) {
+    if (gbuffer.owner != &registry || !registry.valid(gbuffer.target))
+        return false;
+    std::array<RenderResourceRegistry::TargetExtent, attachments.size()> extents{};
+    const auto count = gbuffer.authored_texture ? attachments.size() : attachments.size() - 1;
+    for (std::size_t i = 0; i < count; ++i)
+        extents[i] = {attachments[i].key, extent.width, extent.height};
+    if (!registry.replace_targets(std::span(extents).first(count)))
+        return false;
+    refresh_gbuffer(gbuffer, registry);
+    return true;
 }
 
 void destroy_gbuffer(GBuffer& gbuffer, RenderResourceRegistry& registry) {
@@ -528,7 +555,7 @@ bool valid_surface_layout(GLuint program) {
 
 struct BatchLocations {
     GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind,
-        has_wind, flat, leaf;
+        has_wind, flat, leaf, kit, base_factor, emission, cutoff;
     bool valid_surface;
 };
 
@@ -757,6 +784,10 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
                               get("u_hasWind"),
                               get("u_forceFlat"),
                               get("u_leafSurface"),
+                              get("u_kitFlags"),
+                              get("u_kitBaseFactor"),
+                              get("u_kitEmission"),
+                              get("u_kitCutoff"),
                               valid_surface_layout(name)};
     });
     if (!loc.valid_surface)
@@ -776,6 +807,29 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     glUniform1i(loc.has_wind, mesh.wind != 0);
     glUniform1i(loc.flat, draw.flat);
     glUniform1i(loc.leaf, draw.leaf_surface);
+    const auto& surface = draw.compiled_material;
+    const bool compiled = surface != Authoring::LMeshMaterial{};
+    const bool mask = surface.alpha_mode == Authoring::LMeshAlphaMode::Mask;
+    const int flags =
+        (compiled ? 1 : 0) | (mask ? 2 : 0) | (mesh.base ? 4 : 0) | (mesh.emission ? 8 : 0);
+    glUniform1i(loc.kit, flags);
+    if (flags) {
+        glUniform4fv(loc.base_factor, 1, surface.base_color.data());
+        glUniform4f(loc.emission,
+                    surface.emissive[0],
+                    surface.emissive[1],
+                    surface.emissive[2],
+                    surface.emission_intensity);
+        glUniform1f(loc.cutoff, surface.alpha_cutoff);
+        if (mesh.base) {
+            glBindTextureUnit(7, mesh.base);
+            glBindSampler(7, 0);
+        }
+        if (mesh.emission) {
+            glBindTextureUnit(8, mesh.emission);
+            glBindSampler(8, 0);
+        }
+    }
     set_cull(draw.cull);
     for (std::size_t offset = 0; offset < batch.matrices.size();
          offset += kStaticInstanceCapacity) {

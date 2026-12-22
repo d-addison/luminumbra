@@ -132,6 +132,7 @@ struct EcotopePlacement::State {
     std::size_t pass{};
     int cursor{};
     EcotopeResult placements;
+    Observer observer;
 
     State(std::shared_ptr<const Program> compiled,
           std::uint64_t worldSeed,
@@ -310,6 +311,8 @@ struct EcotopePlacement::State {
         }
         const auto variant = rng.next_u64();
         EcotopeSite site{wx, wz, rule.pass, rule.variations->select(variant).part, variant};
+        if (observer)
+            observer(site, rule.description);
         if (tier == ModTier::SimData) {
             Props::Creation creation;
             creation.kit = program->kit;
@@ -354,6 +357,10 @@ EcotopePlacement::~EcotopePlacement() = default;
 
 bool EcotopePlacement::done() const {
     return state->pass == state->rules.size();
+}
+
+void EcotopePlacement::observe(Observer observer) {
+    state->observer = std::move(observer);
 }
 
 int EcotopePlacement::step() {

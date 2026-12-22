@@ -46,17 +46,30 @@
         }
       }
     },
+    "tree_species": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/id"}
+    },
     "species_variants": {
       "description": "Each vegetation species is keyed by its first scatter part. Every scatter part belongs to exactly one ordered list in its bundle.",
       "type": "object",
       "propertyNames": {"$ref": "#/$defs/id"},
       "additionalProperties": {
         "type": "array",
-        "minItems": 3,
+        "minItems": 1,
         "maxItems": 5,
         "uniqueItems": true,
         "items": {"$ref": "#/$defs/id"}
       }
+    },
+    "fracture_sidecars": {
+      "type": "object",
+      "propertyNames": {
+        "maxLength": 255,
+        "pattern": "^(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\\.fracture\\.json$"
+      },
+      "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
     },
     "glbs": {
       "type": "object",

@@ -78,6 +78,7 @@ public:
         int cascade = 0;
         u32 static_model_texture_array = 0;
         const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
+        ModelDetailStats* detail = nullptr;
     };
     // Prepare once before ShadowPass using this frame's camera, then share both cascades.
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
@@ -90,6 +91,9 @@ public:
     }
     void plan_held_shadows(std::span<const bool> active, std::span<const glm::mat4> matrices);
     void draw_held_casters(Shader& caster, const ShadowCasterView& view);
+    const ModelDetailStats& glass_detail() const {
+        return m_glassDetail;
+    }
     std::uint64_t held_glass_triangles() const {
         return m_heldGlassTriangles;
     }
@@ -266,7 +270,8 @@ private:
                                       entt::registry& registry,
                                       const Camera& camera,
                                       const glm::vec4 (&frustum_planes)[6],
-                                      GBufferDrawStats& stats);
+                                      GBufferDrawStats& stats,
+                                      RenderResourceRegistry* history = nullptr);
 
     FarWorldPassUniforms m_geometry_far_uniforms, m_static_far_uniforms, m_skinned_far_uniforms;
     FarWorldPassUniforms m_geometry_ladder_uniforms, m_static_ladder_uniforms,
@@ -297,6 +302,7 @@ private:
     std::shared_ptr<const BodyViewFrame> m_bodyFrame;
     BodyPass m_bodyPass{};
     const Mesh* m_bodyCaster = nullptr;
+    glm::vec4 m_bodyMorphWeights{0.0f};
     std::size_t m_bodyCasterLevel = 0;
     std::unique_ptr<Shader> m_bodyShader;
 
@@ -346,6 +352,7 @@ private:
     std::vector<HeldItemDraw> m_heldShadows;
     HeldItemStats m_heldStats;
     std::uint64_t m_heldGlassTriangles = 0;
+    ModelDetailStats m_glassDetail;
     bool m_heldDirty = true;
     bool m_heldPlanned = false;
     bool m_heldAiming = false;
@@ -395,8 +402,10 @@ private:
         bool active = false;    // appeared this frame
         float windStrength = 1; // authored material lane, shared with shadows
         int canopyLevel = 0;
+        int residentLevel = 0;
         bool held = false;
     };
+    void count_glass(const InstanceBatchCached& batch);
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;
     struct ShadowCasterMaterial {
         int alpha_test = 0;
@@ -418,6 +427,7 @@ private:
         Mesh* first = nullptr;
         std::string second;
         std::uint64_t generation = 0;
+        int level = 0;
     };
     using ResolvedStaticProps = std::unordered_map<std::uint64_t, ResolvedMesh>;
     ResolvedStaticProps m_resolveMemo; // persistent

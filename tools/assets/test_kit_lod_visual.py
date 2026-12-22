@@ -43,6 +43,7 @@ class LodVisual(unittest.TestCase):
         self.manifest = json.loads(fixture.read_bytes())
         self.prop = self.manifest["parts"][0]
         del self.prop["prop"]["fracture"]
+        self.manifest.pop("fracture_sidecars", None)
         self.prop["prop"]["material_slots"] = {"part": "steel"}
         self.prop["lods"][1]["max_deviation_m"] = .01
         self.report = self.root / "lod-reports" / "triangle-v1.json"

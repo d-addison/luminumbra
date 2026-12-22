@@ -3,6 +3,7 @@
 #include "luminumbra_common/world/BiomeTable.h"
 #include "rendering/Canopy.h"
 #include "rendering/GroundCover.h"
+#include "rendering/static_scene/MaterialLibrary.h"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
@@ -52,20 +54,30 @@ std::set<std::string> ShippedMaterialIds();
 
 // Enumerate the verified tree independently of the manifest. Keep the backing
 // strings alive until admission has checked every span, including shared LODs.
-WorldContentKit AdmitSnapshot(const fs::path& directory, std::string_view expected) {
+WorldContentKit AdmitSnapshot(const fs::path& directory,
+                              std::string_view expected,
+                              const KitLoadOptions* variety = nullptr) {
     std::deque<std::string> payloads;
     KitGlbs glbs;
     for (const auto& entry : fs::recursive_directory_iterator(directory)) {
         const auto name = entry.path().lexically_relative(directory).generic_string();
         if (entry.is_symlink())
             throw std::invalid_argument("unexpected link " + name);
-        if (entry.is_directory() || name == "manifest.json")
+        if (entry.is_directory() || name == "manifest.json" ||
+            (variety && name == "variation_sets.json"))
             continue;
-        if (!entry.is_regular_file() || entry.path().extension() != ".glb")
+        if (!entry.is_regular_file() ||
+            (!name.ends_with(".glb") && !name.ends_with(".fracture.json")))
             throw std::invalid_argument("unexpected kit file " + name);
         glbs.emplace(name, Bytes(payloads.emplace_back(Read(entry.path()))));
     }
     const auto manifest = Read(directory / "manifest.json");
+    if (variety) {
+        auto kit = LoadAssetKit(manifest, glbs, expected, *variety);
+        if (fs::exists(directory / "variation_sets.json"))
+            kit.loadVariationSets(Read(directory / "variation_sets.json"));
+        return kit;
+    }
     const auto materials = ShippedMaterialIds();
     KitLoadOptions options{[&](std::string_view id) {
         return materials.contains(std::string(id));
@@ -317,10 +329,8 @@ Json VariantAtlas(std::size_t count) {
 }
 
 TEST_F(WorldContentKitTest, SpeciesVariantsValidateBeforePinAndResolveAllLods) {
-    for (const auto count : {1u, 6u}) {
-        manifest = VariantAtlas(count).dump();
-        Refuses("3 to 5");
-    }
+    manifest = VariantAtlas(6).dump();
+    Refuses("1 to 5");
     auto doc = VariantAtlas(4);
     doc["parts"].back()["lods"] = Json::array({Json{{"level", 0}, {"glb", "far.glb"}}});
     const auto text = doc.dump();
@@ -351,6 +361,55 @@ TEST_F(WorldContentKitTest, SpeciesVariantsValidateBeforePinAndResolveAllLods) {
                                   pin,
                                   strict),
         std::invalid_argument);
+}
+
+TEST_F(WorldContentKitTest, UndersizedSpeciesWarnForModsAndBlockPublication) {
+    for (const auto count : {1u, 2u}) {
+        const auto text = VariantAtlas(count).dump();
+        const auto digest = AssetKitDigest(text);
+        const auto kit = LoadAssetKit(text, glbs, digest);
+        ASSERT_EQ(kit.warnings.size(), kit.speciesVariants.size());
+        EXPECT_FALSE(kit.warnings.empty());
+        EXPECT_TRUE(kit.parts.contains(kit.scatterPart("fern", 42)));
+        for (const auto admission : {KitAdmission::FirstParty, KitAdmission::OfficialServerList}) {
+            KitLoadOptions options;
+            options.admission = admission;
+            EXPECT_THROW((void)LoadAssetKit(text, glbs, digest, options), std::invalid_argument);
+        }
+    }
+}
+
+TEST_F(VariationSetTest, PublicationChecksCurrentSidecarAndFailedReloadIsAtomic) {
+    const auto text = VariantAtlas(3).dump();
+    const auto digest = AssetKitDigest(text);
+    KitLoadOptions options;
+    options.admission = KitAdmission::FirstParty;
+    auto firstParty = LoadAssetKit(text, glbs, digest, options);
+    auto mod = LoadAssetKit(text, glbs, digest);
+    auto data = Json::parse(document);
+    data.at("sets").erase(1);
+    auto& pool = data.at("sets").front().at("pool");
+    pool.front().at("weight") = 3;
+    pool.back().at("weight") = 2;
+    data.at("bindings") = {{"cover", {{"fern", "understory"}}}};
+    const auto balanced = data.dump();
+    firstParty.loadVariationSets(balanced);
+    const auto previous = firstParty.variations.cover.at("fern");
+    pool.front().at("weight") = 8;
+    EXPECT_THROW(firstParty.loadVariationSets(data.dump()), std::invalid_argument);
+    EXPECT_EQ(firstParty.variations.cover.at("fern"), previous);
+    EXPECT_TRUE(firstParty.warnings.empty());
+
+    mod.loadVariationSets(data.dump());
+    ASSERT_EQ(mod.warnings.size(), 1u);
+    EXPECT_EQ(mod.warnings.front(),
+              "pool understory part fern exceeds 60% of total weight (about 80%)");
+    std::vector<WorldContentKit> mods{firstParty, mod};
+    mods.back().warnings.clear();
+    EXPECT_THROW(ValidateOfficialModSet(mods), std::invalid_argument);
+    mods.back().loadVariationSets(balanced);
+    EXPECT_TRUE(mods.back().warnings.empty());
+    EXPECT_NO_THROW(ValidateOfficialModSet(mods));
 }
 
 TEST_F(WorldContentKitTest, ResolvesShippingAtlas) {
@@ -556,10 +615,12 @@ protected:
     std::string manifest = Read(root / "test/fixtures/world_content/prop_kit.json");
     std::string nearMesh = Read(fs::path(KIT_FIXTURE_DIR) / "near.glb");
     std::string farMesh = Read(fs::path(KIT_FIXTURE_DIR) / "far.glb");
-    std::string readback = Read(fs::path(KIT_FIXTURE_DIR) / "readback.glb");
+    std::string wall = Read(fs::path(FRACTURE_FIXTURE_DIR) / "synthetic_wall.glb");
+    std::string sidecar = Read(fs::path(FRACTURE_FIXTURE_DIR) / "synthetic_wall.fracture.json");
     KitGlbs glbs{{"near.glb", Bytes(nearMesh)},
                  {"far.glb", Bytes(farMesh)},
-                 {"readback.glb", Bytes(readback)}};
+                 {"synthetic_wall.glb", Bytes(wall)},
+                 {"synthetic_wall.fracture.json", Bytes(sidecar)}};
     std::set<std::string> materials = ShippedMaterialIds();
     KitLoadOptions options{[this](std::string_view id) {
         return materials.contains(std::string(id));
@@ -630,7 +691,7 @@ TEST_F(PropKitTest, LoadsThePropFixtureEndToEnd) {
     EXPECT_EQ(prop.proxies[2].points.size(), 6u);
     ASSERT_EQ(prop.sockets.size(), 1u);
     EXPECT_EQ(prop.sockets[0].name, "grip");
-    EXPECT_EQ(prop.fractureGlb, "readback.glb");
+    EXPECT_EQ(prop.fractureGlb, "synthetic_wall.glb");
     EXPECT_EQ(prop.containerJson, R"({"reserved":true})");
     EXPECT_EQ(kit.glbDigests.size(), 3u);
 }
@@ -757,6 +818,25 @@ TEST_F(PropKitTest, PropVariationRefusesInvalidRanges) {
     Change(path, Json{{"edge_wear", 1.01}}, "edge_wear out of range");
     Change(path, Json{{"dirt", true}}, "dirt must be a number");
     Change(path, Json{{"edge_wear", "1"}}, "edge_wear must be a number");
+}
+
+TEST_F(PropKitTest, FracturePinBindsTheExactSidecarBytes) {
+    const auto kit = Load();
+    const auto& tin_cup = kit.parts.at("tin_cup");
+    ASSERT_TRUE(tin_cup.prop.has_value());
+    if (!tin_cup.prop) {
+        return;
+    }
+    ASSERT_NE(tin_cup.prop->fractureSet, nullptr);
+    EXPECT_EQ(kit.fractureSidecarDigests.size(), 1u);
+    Change("/fracture_sidecars/synthetic_wall.fracture.json",
+           std::string(64, '0'),
+           "fracture sidecar digest mismatch");
+    sidecar.push_back(' ');
+    glbs.at("synthetic_wall.fracture.json") = Bytes(sidecar);
+    Refuses("fracture sidecar digest mismatch");
+    glbs.erase("synthetic_wall.fracture.json");
+    Refuses("GLB inventory mismatch");
 }
 
 TEST_F(PropKitTest, DigestPinsTheManifestButIgnoresFormatting) {
@@ -995,6 +1075,8 @@ TEST_F(PropKitTest, SharedFractureFileIsRefused) {
 
 TEST_F(PropKitTest, VersionOneStaysClosedToProps) {
     auto document = Json::parse(manifest);
+    document.erase("fracture_sidecars");
+    glbs.erase("synthetic_wall.fracture.json");
     document["schema"] = "luminumbra.asset_kit.v1";
     manifest = document.dump();
     EXPECT_THROW((void)LoadAssetKit(manifest, glbs, AssetKitDigest(manifest), options),
@@ -1074,6 +1156,21 @@ TEST_F(SplitKitTest, MergesEveryBundleOfOneKit) {
     EXPECT_EQ(merged.glbDigests.size(), 3u);
 }
 
+TEST_F(SplitKitTest, ChecksMaterialSharingAcrossTheWholeKit) {
+    options.admission = KitAdmission::FirstParty;
+    std::vector<WorldContentKit> bundles;
+    for (std::uint32_t index = 0; index < 5; ++index) {
+        const auto id = "cup_" + std::to_string(index);
+        auto bundle = LoadBundle(index, 5, id.c_str());
+        bundle.librarySlots["synthetic_wall.glb"].push_back(
+            {"handle", "pin", "wood", "", "matte_dielectric"});
+        bundles.push_back(std::move(bundle));
+    }
+    MergeRefuses(bundles, "material wood shared by 5 parts needs macro tint");
+    bundles.front().admission = KitAdmission::Mod;
+    MergeRefuses(bundles, "bundle admission mismatch");
+}
+
 TEST_F(SplitKitTest, RefusesIncompleteOrConflictingBundles) {
     MergeRefuses({}, "no bundles to merge");
     MergeRefuses({LoadBundle(0, 2, "tin_cup_a")}, "bundle count mismatch");
@@ -1118,14 +1215,17 @@ TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
     // reaching the digest mismatch proves every join passed without an "unused kit part".
     auto document = VariantAtlas(3);
     const auto prop = Json::parse(manifest).at("parts").at(0);
-    document.at("glbs")["readback.glb"] = Json::parse(manifest).at("glbs").at("readback.glb");
+    document["fracture_sidecars"] = Json::parse(manifest).at("fracture_sidecars");
+    document.at("glbs")["synthetic_wall.glb"] =
+        Json::parse(manifest).at("glbs").at("synthetic_wall.glb");
     document.at("parts").push_back(prop);
     const auto text = document.dump();
     const auto atlas = Read(root / "data/common/atlas_biomes.json");
     auto bindings = Read(root / "data/common/atlas_content.json");
     const KitGlbs files{{"near.glb", Bytes(nearMesh)},
                         {"far.glb", Bytes(farMesh)},
-                        {"readback.glb", Bytes(readback)}};
+                        {"synthetic_wall.glb", Bytes(wall)},
+                        {"synthetic_wall.fracture.json", Bytes(sidecar)}};
     std::string digest;
     try {
         (void)LoadWorldContentKit(atlas, bindings, text, files, "", options);
@@ -1153,6 +1253,40 @@ TEST_F(SplitKitTest, PropsAreExemptFromBiomeBindingAndCannotBeBound) {
 int main(int argc, char** argv) {
     auto& audioBindings = Luminumbra::TestSupport::AudioBindings();
     testing::InitGoogleTest(&argc, argv);
+    if (argc > 1 && std::string_view(argv[1]) == "--variety") {
+        if (argc != 5 && argc != 7)
+            return 2;
+        try {
+            KitLoadOptions options;
+            const std::string_view policy(argv[4]);
+            if (policy == "first-party")
+                options.admission = KitAdmission::FirstParty;
+            else if (policy == "official-server-list")
+                options.admission = KitAdmission::OfficialServerList;
+            else if (policy != "mod")
+                return 2;
+            if (argc == 7) {
+                auto library = Luminumbra::Rendering::MaterialLibrary::Load(
+                    argv[5], argv[6], root / "data/common/physical_materials.json");
+                options.hasMacroTint = [generation = std::move(library),
+                                        expected =
+                                            std::string(argv[6])](const KitLibrarySlot& slot) {
+                    if (slot.pin != expected)
+                        throw std::invalid_argument("matlib.pin");
+                    const auto& surface = generation.Resolve(slot.id, slot.strip);
+                    const auto& wear = surface.material->wear;
+                    return wear.enabled && wear.macro_amplitude > 0;
+                };
+            }
+            const auto kit = AdmitSnapshot(argv[2], argv[3], &options);
+            for (const auto& message : kit.warnings)
+                std::cerr << message << '\n';
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--admit") {
         if (argc != 4 && argc != 6) {
             std::cerr << "expected --admit DIRECTORY WORLD_CONTENT_SHA256 [PART_SOUND SHA256]\n";

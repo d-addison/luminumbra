@@ -283,6 +283,7 @@ class Turntable(unittest.TestCase):
         manifest["glbs"] = {path.name: identity(path)["sha256"]}
         part = manifest["parts"][0]
         del part["prop"]["fracture"]
+        del manifest["fracture_sidecars"]
         part["lods"] = [{"level": 0, "glb": path.name}]
         document = source / parts.MANIFEST
         document.write_text(json.dumps(manifest), encoding="utf-8")

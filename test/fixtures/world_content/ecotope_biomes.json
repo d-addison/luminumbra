@@ -1,0 +1,6 @@
+{
+  "schema": "luminumbra.biome_table.v1",
+  "biomes": [
+    {"id": 7, "name": "woodland", "surface": {}}
+  ]
+}

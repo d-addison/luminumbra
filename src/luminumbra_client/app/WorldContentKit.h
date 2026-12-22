@@ -12,10 +12,15 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace Luminumbra::Destruction {
+struct FractureSet;
+}
 
 namespace Luminumbra::Client::App {
 
@@ -68,6 +73,7 @@ struct KitProp {
     std::map<std::string, std::string> materialSlots; // GLB material name to material ID.
     std::vector<KitProxy> proxies;
     std::vector<KitSocket> sockets;
+    std::shared_ptr<const Destruction::FractureSet> fractureSet{};
     std::string fractureGlb;   // Fragment GLB key, empty if absent.
     std::string containerJson; // Reserved free object, canonical dump.
     Rendering::PropVariationRanges variation{};
@@ -115,6 +121,13 @@ using Authoring::VariationSets;
 
 struct KitLibrarySlot {
     std::string name, pin, id, strip, finish;
+    bool macroTint = false;
+};
+
+enum class KitAdmission {
+    Mod,
+    FirstParty,
+    OfficialServerList
 };
 
 struct WorldContentKit {
@@ -124,11 +137,14 @@ struct WorldContentKit {
     std::string kitId;
     KitBundle bundle;                              // {0,1} unless a v2 kit is split.
     std::map<std::string, std::string> glbDigests; // GLB key to sha256, for bundle merging.
+    std::map<std::string, std::string> fractureSidecarDigests;
     // Taken from the pinned GLB, independent of any compiled cache receipt.
     std::map<std::string, std::vector<KitLibrarySlot>> librarySlots;
     std::map<std::string, KitPart> parts;
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
     std::map<std::string, std::vector<std::string>> speciesVariants;
+    std::set<std::string> treeSpecies;
+    KitAdmission admission = KitAdmission::Mod;
     std::vector<std::string> warnings;
     VariationSets variations;
     [[nodiscard]] const std::string& scatterPart(const std::string& anchor,
@@ -155,7 +171,7 @@ using PartSounds = std::map<std::string, PartSound>;
 [[nodiscard]] PartSounds
 LoadPartSounds(const WorldContentKit& kit, std::string_view sidecar, std::string_view bank);
 
-// The caller supplies immutable, profile-validated GLBs keyed by snapshot basename.
+// The caller supplies immutable GLBs and fracture sidecars keyed by relative path.
 // Admission verifies the exact bytes and all joins before returning any metadata.
 // Throws std::invalid_argument on malformed input or a mismatched reviewed pin.
 using KitGlbs = std::map<std::string, std::span<const std::uint8_t>>;
@@ -163,8 +179,14 @@ struct KitLoadOptions {
     // Resolves a physical material ID against the registry. Required when a v2 kit has props;
     // the loader never guesses, so a missing resolver refuses every prop part.
     std::function<bool(std::string_view)> hasPhysicalMaterial;
-    bool strictVariants = false; // Also refuse single-part vegetation in legacy kits.
+    bool strictVariants = false; // Refuse undersized species independently of admission policy.
+    KitAdmission admission = KitAdmission::Mod;
+    // Resolve against the independently pinned library. Unknown tint counts as disabled.
+    std::function<bool(const KitLibrarySlot&)> hasMacroTint{};
 };
+
+// Recheck complete kits, including their current sidecars, before listing a mod set.
+void ValidateOfficialModSet(std::span<const WorldContentKit> kits);
 
 [[nodiscard]] WorldContentKit LoadWorldContentKit(std::string_view atlas,
                                                   std::string_view bindings,

@@ -1130,7 +1130,7 @@ def windows_condition(expression):
 def guarded_jobs(workflows):
     for filename, (job_id, check_name) in GUARDED.items():
         yield filename, job_id, check_name, jobs(workflows[filename])[job_id]
-    yield ("asan.yml", "asan-shard", "Linux / GCC ASan shard ${{ matrix.shard }}/5",
+    yield ("asan.yml", "asan-shard", "Linux / GCC ASan shard ${{ matrix.shard }}/8",
            jobs(workflows["asan.yml"])["asan-shard"])
     ci = jobs(workflows["ci.yml"])
     for job_id in ("linux", "python-contracts"):
@@ -2415,9 +2415,164 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn("matrix: ${{ fromJSON(needs.fast-compile.outputs.matrix) }}", worker)
         self.assertIn("SHARD: ${{ toJSON(matrix) }}", worker)
         self.assertIn('strict_ratchet.py --shard "$SHARD"', worker)
+        self.assertIn("comparison_base: ${{ steps.compare-base.outputs.sha }}", fast)
+        self.assertIn("CI_BASE_SHA: ${{ needs.fast-compile.outputs.comparison_base }}", worker)
+        self.assertIn('--base-ref "$CI_BASE_SHA"', worker)
+        self.assertIn("CI_STRICT_ISSUE: ${{ steps.tracker.outputs.number }}", worker)
+        self.assertIn("labels=strict-sweep", worker)
+        self.assertLess(worker.index("GH_TOKEN:"), worker.index("actions/checkout@"))
+        self.assertIn("fetch-depth: 0", worker)
+        self.assertIn("persist-credentials: false", worker)
+        self.assertEqual(load_yaml(self.workflows["ci.yml"])["jobs"]["strict-shard"]["permissions"],
+                         {"contents": "read", "issues": "read"})
         self.assertIn("--jobs 2 --time-budget-seconds 600", worker)
         self.assertNotIn("--max-pairs", worker + plan)
         self.assertNotIn("continue-on-error", worker)
+
+    def test_asan_and_strict_sweep_action_pins_and_permission_boundaries(self):
+        for name in ("asan.yml", "strict-sweep.yml"):
+            doc = load_yaml((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
+            self.assertEqual(doc["permissions"], {"contents": "read"})
+            for key, job in doc["jobs"].items():
+                with self.subTest(workflow=name, job=key):
+                    expected = {"contents": "read"}
+                    if name == "strict-sweep.yml" and key == "report":
+                        expected["issues"] = "write"
+                    self.assertEqual(job.get("permissions", doc["permissions"]), expected)
+                    self.assertNotIn("runner.", str(job.get("env", {})))
+                    for step in job["steps"]:
+                        action = step.get("uses")
+                        if action and not action.startswith("./"):
+                            self.assertRegex(action, r"^actions/[\w/-]+@[a-f0-9]{40}$")
+
+    def test_nightly_sweep_pins_devel_and_runs_the_complete_matrix(self):
+        doc = load_yaml((ROOT / ".github/workflows/strict-sweep.yml").read_text(encoding="utf-8"))
+        self.assertEqual(doc["on"], {"schedule": [{"cron": "37 8 * * *"}]})
+        self.assertEqual(doc["concurrency"], {"group": "strict-sweep", "cancel-in-progress": False})
+        self.assertEqual(set(doc["jobs"]), {"plan", "sweep", "report"})
+        plan, sweep, report = (doc["jobs"][key] for key in ("plan", "sweep", "report"))
+        self.assertEqual(plan["outputs"], {"sha": "${{ steps.candidate.outputs.commit }}",
+                                           "matrix": "${{ steps.plan.outputs.matrix }}"})
+        for job, ref in ((plan, "refs/heads/devel"), (sweep, "${{ needs.plan.outputs.sha }}"),
+                         (report, "${{ github.sha }}")):
+            checkout, = [s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+            self.assertEqual(checkout["with"]["ref"], ref)
+            self.assertIs(checkout["with"]["persist-credentials"], False)
+            self.assertNotIn("continue-on-error", str(job))
+            self.assertEqual(job["runs-on"], "ubuntu-24.04")
+            if job is not report:
+                self.assertNotIn("github.token", str(job))
+                self.assertNotIn("if", job)
+                self.assertEqual(job["timeout-minutes"], "35")
+                self.assertNotIn("if", job["steps"][-1])
+        self.assertEqual(plan["steps"][0]["id"], "candidate")
+        planner = plan["steps"][-1]
+        self.assertEqual(planner["id"], "plan")
+        self.assertIn('strict_ratchet.py --all --shard-output "$GITHUB_OUTPUT"', planner["run"])
+        for compiler in ("gcc", "clang"):
+            self.assertIn(f"configure_strict.sh {compiler} build/strict-{compiler} ON", str(plan))
+            self.assertIn(f"--{compiler}-build-dir build/strict-{compiler}", planner["run"])
+        configure = (ROOT / "tools/ci/configure_strict.sh").read_text(encoding="utf-8")
+        self.assertIn("set -euo pipefail", configure)
+        self.assertIn("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", configure)
+        self.assertIn("-DBUILD_TESTING=ON", configure)
+        self.assertIn('-DLUMINUMBRA_SHADER_SCENES="$scenes"', configure)
+        self.assertIn('cmake --build "$build" --target glad', configure)
+        self.assertEqual(sweep["needs"], "plan")
+        self.assertEqual(sweep["strategy"], {"fail-fast": False,
+                                             "matrix": "${{ fromJSON(needs.plan.outputs.matrix) }}"})
+        worker = sweep["steps"][-1]
+        self.assertEqual(worker["env"], {"COMPILER": "${{ matrix.compiler }}",
+                                         "SHARD": "${{ toJSON(matrix) }}"})
+        self.assertIn('configure_strict.sh "$COMPILER" build/strict ON', worker["run"])
+        self.assertIn('strict_ratchet.py --shard "$SHARD"', worker["run"])
+        self.assertIn('"--$COMPILER-build-dir" build/strict --jobs 2 --time-budget-seconds 600',
+                      worker["run"])
+        self.assertIn('--job-started-epoch "$CI_JOB_STARTED_EPOCH"', worker["run"])
+        self.assertNotIn("--max-pairs", worker["run"] + planner["run"])
+        self.assertNotIn("||", worker["run"] + planner["run"])
+        self.assertEqual(report["needs"], ["plan", "sweep"])
+        self.assertIn("always()", report["if"])
+        for ref, result, planned in product(("main", "devel", "topic"),
+                                            ("success", "failure", "skipped", "cancelled"),
+                                            ("success", "failure")):
+            context = {"github.event_name": "schedule", "github.ref": f"refs/heads/{ref}",
+                       "needs.plan.result": planned, "needs.sweep.result": result}
+            self.assertEqual(actions_eval(report["if"], context), ref in ("main", "devel")
+                             and planned == "success" and result in ("success", "failure"))
+        checkout, update = report["steps"]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertNotIn("if", update)
+        self.assertEqual(update["env"], {"GH_TOKEN": "${{ github.token }}",
+                                         "SWEEP_SHA": "${{ needs.plan.outputs.sha }}",
+                                         "SWEEP_RESULT": "${{ needs.sweep.result }}"})
+        self.assertEqual(update["run"], "python3 -I -B tools/ci/strict_sweep_report.py")
+        self.assertEqual(str(doc).count("github.token"), 1)
+
+    def test_nightly_report_creates_updates_closes_and_reopens_one_bot_issue(self):
+        import strict_sweep_report as reporter
+
+        worker = jobs(self.workflows["ci.yml"])["strict-shard"]
+        self.assertIn(f"labels={reporter.LABEL}", worker)
+        self.assertIn(f'.title == "{reporter.TITLE}"', worker)
+        env = dict(GITHUB_REPOSITORY="owner/project", GITHUB_SERVER_URL="https://github.com",
+                   GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="2", SWEEP_SHA="a" * 40,
+                   SWEEP_RESULT="failure")
+        issue = dict(title=reporter.TITLE, number=7, state="open",
+                     user={"login": "github-actions[bot]"})
+        others = [dict(issue, number=1, pull_request={}), dict(issue, number=2, title="Other"),
+                  dict(issue, number=3, user={"login": "someone"})]
+        with patch.object(reporter, "gh", side_effect=[json.dumps([others]), "[[]]", "", ""]) as gh:
+            reporter.report(env)
+            calls = [call.args for call in gh.call_args_list]
+            self.assertIn("state=all&labels=strict-sweep", calls[0][-1])
+            self.assertEqual(calls[2][:3], ("label", "create", reporter.LABEL))
+            self.assertEqual(calls[3][:2], ("issue", "create"))
+            self.assertIn(reporter.TITLE, calls[3])
+            self.assertIn("actions/runs/17/attempts/2", calls[3][-1])
+            self.assertIn(env["SWEEP_SHA"], calls[3][-1])
+        for before, result, after in (("open", "failure", "open"), ("open", "success", "closed"),
+                                      ("closed", "failure", "open")):
+            pages = json.dumps([others, [dict(issue, state=before), dict(issue, number=8)]])
+            with patch.object(reporter, "gh", side_effect=[pages, ""]) as gh:
+                reporter.report(dict(env, SWEEP_RESULT=result))
+                self.assertEqual(gh.call_count, 2)
+                args = gh.call_args.args
+                self.assertEqual(args[:4], ("api", "--method", "PATCH", "repos/owner/project/issues/7"))
+                self.assertIn(f"state={after}", args)
+        with patch.object(reporter, "gh", return_value="[[]]") as gh:
+            reporter.report(dict(env, SWEEP_RESULT="success"))
+            self.assertEqual(gh.call_count, 1)
+        for bad in ({"SWEEP_SHA": "a" * 40 + "\n@everyone"}, {"SWEEP_RESULT": "skipped"}):
+            with patch.object(reporter, "gh") as gh, self.assertRaises(ValueError):
+                reporter.report({**env, **bad})
+            gh.assert_not_called()
+        with patch.object(reporter, "gh", return_value="{}") as gh, self.assertRaises(ValueError):
+            reporter.report(env)
+        self.assertEqual(gh.call_count, 1)
+
+    def test_asan_ccache_launchers_and_reports_cover_every_shard(self):
+        job = load_yaml(self.workflows["asan.yml"])["jobs"]["asan-shard"]
+        named = {step["name"]: step for step in job["steps"]}
+        self.assertEqual(job["env"]["CCACHE_COMPILERCHECK"], "content")
+        directory = named["Use the restored compiler cache on the host and in the image"]
+        self.assertEqual(directory["shell"], "bash")
+        self.assertIn('echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"', directory["run"])
+        for language in ("C", "CXX"):
+            self.assertIn(f"-DCMAKE_{language}_COMPILER_LAUNCHER=ccache", named["Configure"]["run"])
+        restore = named["Restore compiler cache"]
+        save = named["Save compiler cache"]
+        for step, operation in ((restore, "restore"), (save, "save")):
+            self.assertEqual(step["uses"],
+                             f"actions/cache/{operation}@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
+            self.assertIn("inputs.qualification_capture != true", step["if"])
+        self.assertEqual(restore["with"]["key"], save["with"]["key"])
+        self.assertIn("CCACHE_DISABLE=1", named["Disable compiler cache for qualification captures"]["run"])
+        self.assertIn(job["name"], named["Report compiler cache statistics"]["run"])
+        order = ["Restore compiler cache", "Configure", "Reset compiler cache statistics", "Build",
+                 "Report compiler cache statistics", "Clean compiler cache before saving",
+                 "Save compiler cache"]
+        self.assertEqual([key for key in named if key in order], order)
 
     def test_fast_lane_has_bounded_caches_and_no_required_consumers(self):
         blocks = jobs(self.workflows["ci.yml"])
@@ -2549,7 +2704,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     for step in job["steps"]:
                         self.assertEqual(step.get("env", {}).get("CCACHE_SLOPPINESS", setting),
                                          setting, step.get("name"))
-        self.assertTrue({("ci.yml", "linux"), ("ci.yml", "diligent-rhi")} <= checked)
+        self.assertTrue({("ci.yml", "linux"), ("ci.yml", "diligent-rhi"),
+                         ("asan.yml", "asan-shard")} <= checked)
 
     def test_msvc_configure_keeps_dependency_compiles_cacheable(self):
         # Keep dependency PCHs disabled on both cached Windows lanes without
@@ -3051,13 +3207,13 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         blocks = jobs(workflow)
         self.assertEqual(set(blocks), {"changes", "fast-lane", "asan-shard", "asan"})
         shard, aggregate = blocks["asan-shard"], blocks["asan"]
-        self.assertEqual(value(shard, "name", 4), "Linux / GCC ASan shard ${{ matrix.shard }}/5")
+        self.assertEqual(value(shard, "name", 4), "Linux / GCC ASan shard ${{ matrix.shard }}/8")
         self.assertEqual(value(shard, "needs", 4), "[changes, fast-lane]")
         self.assertEqual(value(shard, "if", 4), "${{ (" + ASAN_ADMISSION + ") && (!cancelled() && ((github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) != 'false') || needs.changes.outputs.needs_cpp != 'false') && (github.event_name != 'pull_request' || toJSON(github.event.pull_request.draft) != 'false' || needs.fast-lane.result == 'success')) }}")
         self.assertEqual(value(shard, "runs-on", 4), "ubuntu-24.04")
         self.assertEqual(value(shard, "timeout-minutes", 4), "90")
         self.assertEqual(value(shard, "fail-fast", 6), "false")
-        self.assertEqual(value(shard, "shard", 8), "[1, 2, 3, 4, 5]")
+        self.assertEqual(value(shard, "shard", 8), "[1, 2, 3, 4, 5, 6, 7, 8]")
         self.assertIsNone(value(shard, "continue-on-error", 4))
         self.assertEqual(steps(shard)[0], steps(aggregate)[0])
         self.assertEqual(value(aggregate, "timeout-minutes", 4), "5")
@@ -3140,8 +3296,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         spec.loader.exec_module(planner)
         block = jobs(self.workflows["asan.yml"])["asan-shard"]
         self.assertEqual(value(block, "shard", 8), str(list(planner.shard_ids("asan"))))
-        for old, new in (("shard: [1, 2, 3, 4, 5]", "shard: [1, 2, 3]"),
-                         ("matrix.shard }}/5", "matrix.shard }}/3")):
+        for old, new in (("shard: [1, 2, 3, 4, 5, 6, 7, 8]", "shard: [1, 2, 3]"),
+                         ("matrix.shard }}/8", "matrix.shard }}/3")):
             case = type(self)("test_asan_matrix_and_aggregate_preserve_limits_coverage_and_evidence")
             case.workflows = {**self.workflows, "asan.yml": self.workflows["asan.yml"].replace(old, new)}
             result = unittest.TestResult()

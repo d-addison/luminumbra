@@ -6666,30 +6666,33 @@ std::uint64_t HashRegionDigestChunks(const std::vector<std::shared_ptr<Chunk>>& 
 
 namespace {
 
-// Process-local view of the container state bytes, registered under the container
-// contributor id so the composite hash folds them through the shared registry suffix.
-class RuntimeContainerContributor final : public IAuthorityStateContributor {
+// Borrow the immutable state for the duration of the composite capture.
+class RuntimeContributor final : public IAuthorityStateContributor {
 public:
-    explicit RuntimeContainerContributor(std::string_view state)
-        : m_state(state) {}
+    RuntimeContributor(std::string_view id, std::string_view state)
+        : m_id(id)
+        , m_state(state) {}
     [[nodiscard]] std::string_view contributor_id() const noexcept override {
-        return Containers::ContainerAuthorityContributor::kId;
+        return m_id;
     }
     [[nodiscard]] std::string_view canonical_state() const noexcept override {
         return m_state;
     }
 
 private:
+    std::string_view m_id;
     std::string_view m_state;
 };
 
-// Empty container state reproduces the seven-slot legacy composite byte for byte.
+// Empty contributor state reproduces the seven-slot legacy composite byte for byte.
 std::string ComposeCompositeWorldHash(const std::string& chunk,
                                       const AuthorityRuntimeHashes& runtime) {
-    const RuntimeContainerContributor containers(runtime.containers);
+    const RuntimeContributor containers(Containers::ContainerAuthorityContributor::kId,
+                                        runtime.containers);
+    const RuntimeContributor destruction("destruction", runtime.destruction);
     AuthorityContributorRegistry contributors;
-    if (!contributors.Register(containers)) {
-        throw std::logic_error("container authority contributor registration refused");
+    if (!contributors.Register(containers) || !contributors.Register(destruction)) {
+        throw std::logic_error("authority contributor registration refused");
     }
     return ComposeWorldHash(chunk,
                             runtime.wind,
