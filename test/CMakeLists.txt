@@ -474,6 +474,7 @@ add_executable(common_tests
     # by common_tests for both active-region settings.
     common/GameSessionHeadlessWorld_test.cpp
     common/AuthorityHashState_test.cpp
+    common/RuntimeCheckpoint_test.cpp
     common/GameSessionPlantPersistence_test.cpp
     common/GameSessionLegacyFieldRoundtrip_test.cpp
     common/PlantTerrainCache_test.cpp
@@ -645,6 +646,11 @@ target_link_libraries(common_tests PRIVATE
     luminumbra_save_fixture_support
     server_smoke_artifact_test_support
 )
+
+add_test(NAME RuntimeCheckpointSeparateProcess
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/runtime_checkpoint_process.py" "$<TARGET_FILE:common_tests>")
+set_tests_properties(RuntimeCheckpointSeparateProcess PROPERTIES TIMEOUT 180)
 
 # Explicit capture tool: built by default, never registered with CTest discovery.
 add_executable(region_fixture_capture tools/RegionFixtureCapture.cpp)

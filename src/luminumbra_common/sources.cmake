@@ -212,6 +212,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldClock.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/AuthorityHashState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/RuntimeCheckpoint.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
     #  semantic-knob -> generation_params response table + persisted layer.

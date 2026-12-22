@@ -7590,6 +7590,10 @@ std::uint64_t WorldSaveService::chunk_record_decode_count_for_testing() {
     return ChunkRecordDecodeCounter().load(std::memory_order_acquire);
 }
 
+std::uint64_t WorldSaveService::publication_revision() noexcept {
+    return PublicationRevision().load(std::memory_order_relaxed);
+}
+
 SaveWorkCounts WorldSaveService::work_counts() {
     return SaveWork();
 }
