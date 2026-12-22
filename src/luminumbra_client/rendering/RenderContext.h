@@ -192,6 +192,7 @@ struct RenderContext {
         glm::vec3(0.40f, 0.52f, 0.92f); // <- m_moonRadiance (rendering : the moon's
                                         // dedicated cool key colour; default == prior shader const)
     float sky_day_factor = 0.0f;        // <- m_skyDayFactor
+    glm::vec3 biome_tint{1.f};
     float underwater_factor = 0.0f;     // <- m_underwater_factor
     float emissive_lut_scale = 0.0f;    // <- kEmissiveLutScale
     glm::vec4 cascade_splits =

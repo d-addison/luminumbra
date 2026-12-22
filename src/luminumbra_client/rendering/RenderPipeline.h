@@ -8,6 +8,7 @@
 #include "DiagnosticCapture.h"
 #include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_common/core/SimulationClock.h"
+#include "luminumbra_common/world/BiomeAtmosphere.h"
 #include "luminumbra_common/world/WorldClock.h"
 #include <optional>
 
@@ -996,6 +997,12 @@ public:
     glm::vec3 get_season_palette_tint() const {
         return m_seasonPaletteTint;
     }
+    void set_biome_atmosphere(const World::BiomeAtmosphere& atmosphere) {
+        m_biomeAtmosphere = atmosphere;
+    }
+    glm::vec3 biome_tint() const {
+        return m_biomeAtmosphere.tint(m_skyDayFactor);
+    }
     // Long-period season cycle length in ticks (a full "year"). The phase wraps
     // on this; integer epoch math keeps it a pure tick function.
     static constexpr std::uint64_t kTicksPerSeasonCycle = 432000ull; // 4 h at 30 Hz
@@ -1706,6 +1713,7 @@ private:
     // of the clamped m_sun.intensity (which saturates to 1 while the sun is still low,
     // leaving the dusk dome stuck at full midday and the night dome bright).
     float m_skyDayFactor = 1.0f;
+    World::BiomeAtmosphere m_biomeAtmosphere;
     //  rendering: deterministic time-of-day exposure (eye adaptation),
     // computed in update_time_of_day as a pure function of the sun elevation and fed to
     // the lighting pass via RenderContext.exposure. DAY == the prior static LUMIN_GRADE

@@ -827,7 +827,7 @@ bool MiniaudioManager::StartVoice(const AudioEventID& eventID,
                          bed || (part && part->acousticClass == App::AcousticClass::Rustle) ||
                              def->is_looping);
     if (bed)
-        ma_sound_set_volume(sound.get(), def->volume * m_currentEnvironment.ambient_volume);
+        ma_sound_set_volume(sound.get(), def->volume * m_currentEnvironment.ambient_volume * gain);
     else if (!part)
         ApplyEnvironmentalEffects(sound.get());
     if (!bed && def->pitch_variation > 0.0f) {
@@ -1225,6 +1225,21 @@ void MiniaudioManager::PlayAmbientLoop(const AudioEventID& eventID,
     AudioEventHandle handle{};
     if (radius > 0 && StartVoice(eventID, handle, position, BusId::Ambient, radius))
         m_ambientSounds.emplace(eventID, handle);
+}
+
+AudioEventHandle MiniaudioManager::UpdateBiomeLoop(const AudioEventID& eventID,
+                                                  AudioEventHandle handle,
+                                                  const glm::vec3& position,
+                                                  float scale) {
+    const auto* def = GetEventDefinition(eventID);
+    if (!def)
+        return {};
+    if (handle) {
+        SetEventVolume(handle, def->volume * m_currentEnvironment.ambient_volume * scale);
+    } else {
+        StartVoice(eventID, handle, position, BusId::Ambient, 1.0e6f, nullptr, 0, scale);
+    }
+    return handle;
 }
 
 void MiniaudioManager::StopAmbientLoop(const AudioEventID& eventID) {

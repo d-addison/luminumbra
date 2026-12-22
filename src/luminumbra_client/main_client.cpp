@@ -1239,9 +1239,13 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                                           !g_app.capture.play_paths);
             glm::vec2 wind_xz(0.0f, 0.0f);
             if (auto* wind = gameSession->GetWindFieldSystem()) {
-                const Luminumbra::Vec2 w = wind->SampleWind(Luminumbra::Vec3(
-                    g_camera->Position.x, g_camera->Position.y, g_camera->Position.z));
-                wind_xz = glm::vec2(w.x, w.y);
+                const auto& position = g_camera->Position;
+                const auto biome = fol_ws->BiomeAtmosphereAt(position.x, position.z);
+                const auto* weather = gameSession->GetWeatherSystem();
+                const float storm = weather && biome.gust_scale != 1
+                                        ? weather->SampleAt(position).storm_intensity
+                                        : 0.f;
+                wind_xz = biome.wind(wind->SampleWind(position), storm);
             }
             foliage->set_wind(wind_xz);
             Luminumbra::Rendering::FoliageScatterContext fol_ctx{fol_ws};
@@ -3228,6 +3232,7 @@ int main(int argc, char* argv[]) {
     // common boundary for menu exits, world replacements and failed-entry drains.
     auto release_player_controller = [&]() {
         g_app.audio.Reset(audioManager.get());
+        renderPipeline.set_biome_atmosphere({});
         if (g_playerController) {
             ReleasePhotoModeAndHud(g_app, renderPipeline);
             g_playerController.reset();
@@ -6919,6 +6924,9 @@ int main(int argc, char* argv[]) {
                             renderPipeline.set_season_tick(sim_tick);
                             renderPipeline.set_time_of_day_tick(sim_tick);
                         }
+                        const auto biome = gameSession->GetWorldSystem()->BiomeAtmosphereAt(
+                            g_camera->Position.x, g_camera->Position.z);
+                        renderPipeline.set_biome_atmosphere(biome);
                         // Sample live simulation weather at the camera and drive
                         // the atmosphere, world-space precipitation and cloud layer
                         // through the pure WeatherRenderBridge mapping. The
@@ -6930,10 +6938,12 @@ int main(int argc, char* argv[]) {
                                 const Luminumbra::Vec3 cam_pos(g_camera->Position.x,
                                                                g_camera->Position.y,
                                                                g_camera->Position.z);
-                                const auto wsample = live_weather->SampleAt(cam_pos);
+                                const auto wsample =
+                                    Luminumbra::Rendering::WeatherBridge::LocalSample(
+                                        live_weather->SampleAt(cam_pos), biome);
                                 const auto weather_state =
                                     Luminumbra::Rendering::WeatherBridge::BuildWeatherRenderState(
-                                        wsample, &live_weather->SurfaceState());
+                                        wsample, &live_weather->SurfaceState(), biome);
                                 renderPipeline.set_weather_state(weather_state);
                                 if (auto* particles = renderPipeline.particles()) {
                                     particles->set_precipitation(root_dir / "data/common/particles",
@@ -6945,7 +6955,7 @@ int main(int argc, char* argv[]) {
                                 }
                                 renderPipeline.set_cloud_state(
                                     Luminumbra::Rendering::WeatherBridge::BuildCloudRenderState(
-                                        wsample, sim_tick));
+                                        wsample, sim_tick, glm::vec3(0, -1, 0), biome));
                                 // Consume the simulation StrikeSchedule in live play. Camera
                                 // weather and distance gate bolts, flashes and thunder. Visible
                                 // strikes use the camera view-projection and distance attenuation.
@@ -7147,7 +7157,9 @@ int main(int argc, char* argv[]) {
                                 if (const auto* world = gameSession->GetWorldSystem())
                                     ground_sample.y =
                                         world->GetTerrainHeightAt(ground_sample.x, ground_sample.z);
-                                const auto ssample = snow_weather->SampleAt(ground_sample);
+                                const auto ssample =
+                                    Luminumbra::Rendering::WeatherBridge::LocalSample(
+                                        snow_weather->SampleAt(ground_sample), biome);
                                 const float snowing =
                                     (ssample.category == Luminumbra::Systems::WeatherCategory::Snow)
                                         ? ssample.precip_intensity

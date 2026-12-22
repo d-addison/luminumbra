@@ -1431,6 +1431,7 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     ctx.moon_direction = m_moonDirection;
     ctx.moon_illumination = m_moonIllumination;
     ctx.sky_day_factor = m_skyDayFactor;
+    ctx.biome_tint = biome_tint();
     ctx.sky_lut_ready = m_sky_lut.ready();
     ctx.cloud_state = m_cloud_state;
     ctx.weather_state = &m_weather_state;
@@ -7423,11 +7424,13 @@ void RenderPipeline::update_time_of_day(float deltaTime,
 
     const auto skyIrradiance =
         m_sky_lut.ready() ? std::optional{m_skyScatterAmbient} : std::nullopt;
+    const auto tint = biome_tint();
+    m_sun.color *= tint;
     m_skyAmbientColor = ComputeSkyAmbient(skyIrradiance,
                                           NightAmbientColor(m_moonIllumination, m_moonUpFactor),
                                           m_seasonPaletteTint,
                                           m_sun.intensity,
-                                          sun_up_factor);
+                                          sun_up_factor) * tint;
 
     // Deterministic time-of-day exposure fallback. GPU metering and manual
     // photo EV override it when enabled. The shared day anchor keeps toggling

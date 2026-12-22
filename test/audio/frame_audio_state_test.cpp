@@ -56,6 +56,16 @@ public:
     void SetSfxVolume(float) override {}
     void SetBusVolume(BusId, float) override {}
     std::vector<AudioEventHandle> retired;
+    std::vector<float> biomeGains;
+    AudioEventHandle UpdateBiomeLoop(const AudioEventID& id,
+                                      AudioEventHandle handle,
+                                      const glm::vec3&,
+                                      float gain) override {
+        biomeGains.push_back(gain);
+        const AudioEventHandle expected = id == "ambient_wind" ? 7 : 8;
+        EXPECT_EQ(handle, gain == .5f && id == "ambient_wind" ? expected : 0u);
+        return expected;
+    }
     float lastWetness = 0;
     AudioEventHandle PlayPart(const Luminumbra::Client::App::PartSound& sound,
                               std::uint64_t site,
@@ -81,6 +91,24 @@ public:
         return true;
     }
 };
+
+TEST(BiomeEnvironment, ListenerCrossfadesWithoutRestartingOrStoppingGlobalBeds) {
+    FrameAudioState frame;
+    RecordingAudio backend;
+    frame.UpdateBiomeBeds(backend, {}, {});
+    EXPECT_TRUE(backend.biomeGains.empty());
+    frame.UpdateBiomeBeds(backend, {}, {{"ambient_wind", 1}});
+    const std::map<AudioEventID, float> border{{"ambient_wind", .5f}, {"frogs", .5f}};
+    frame.UpdateBiomeBeds(backend, {}, border);
+    frame.UpdateBiomeBeds(backend, {}, border);
+    EXPECT_EQ(backend.biomeGains, (std::vector<float>{1, .5f, .5f}));
+    frame.UpdateBiomeBeds(backend, {}, {{"frogs", .5f}});
+    EXPECT_EQ(backend.retired, (std::vector<AudioEventHandle>{7}));
+    frame.Reset(&backend);
+    EXPECT_EQ(backend.retired, (std::vector<AudioEventHandle>{7, 8}));
+    EXPECT_TRUE(backend.stopped.empty());
+    EXPECT_TRUE(frame.biomeBeds.empty());
+}
 
 TEST(FrameAudioState, PropRecordingChoicePreservesFallbackAndWorldLifetime) {
     using namespace Luminumbra::Client::PropAudio;

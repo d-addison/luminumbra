@@ -4750,7 +4750,8 @@ class StormLightningWiring(unittest.TestCase):
         self.assertNotIn("lweather->SampleAt", live)
         self.assertEqual(weather.count("GetWeatherSystem()"), 1)
         self.assertEqual(weather.count("const Luminumbra::Vec3 cam_pos("), 1)
-        self.assertIn("const auto wsample = live_weather->SampleAt(cam_pos);", weather)
+        self.assertIn("const auto wsample = Luminumbra::Rendering::WeatherBridge::LocalSample("
+                      " live_weather->SampleAt(cam_pos), biome);", compact(weather))
         self.assertIn(".category = wsample.category", weather)
         self.assertIn(".precip_intensity = wsample.precip_intensity", weather)
         self.assertIn(".storm_intensity = wsample.storm_intensity", weather)
